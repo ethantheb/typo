@@ -1409,7 +1409,7 @@ settings_list :: proc() {
 			if servers do count += len(server_rows())
 			header := Section_Header {
 				section   = section,
-				title     = key,
+				title     = SECTION_TITLES[section],
 				count     = count,
 				collapsed = section in collapsed,
 				toggles   = query == "",

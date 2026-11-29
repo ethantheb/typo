@@ -34,3 +34,41 @@ test_free_text_settings_are_users_only :: proc(t: ^testing.T) {
 		testing.expectf(t, info.user_only, "%v is free text a project could set", x)
 	}
 }
+
+
+// A setting that moved to another section is still read where it was, and
+// the new place wins when both are there
+@(test)
+test_moved_settings_read_from_old_place :: proc(t: ^testing.T) {
+	old := "[appearance]\nsmooth_scroll = false\nscroll_lines = 7\n" +
+	       "[terminal]\ntouchpad_speed = 2.5\n"
+	l := settings_parse(old, .User)
+	defer loaded_settings_destroy(&l)
+
+	testing.expect_value(t, l.values.smooth_scroll, false)
+	testing.expect_value(t, l.values.scroll_lines, 7)
+	testing.expect_value(t, l.values.terminal_touchpad, 2.5)
+	testing.expect_value(t, l.problems, "")
+
+	both := "[appearance]\nscroll_lines = 7\n[scrolling]\nlines = 9\n"
+	l2 := settings_parse(both, .User)
+	defer loaded_settings_destroy(&l2)
+	testing.expect_value(t, l2.values.scroll_lines, 9)
+}
+
+
+// Every section has a key and a title, and the settings a section lists are
+// next to each other in Setting (the order the window and the file show them)
+@(test)
+test_settings_grouped_by_section :: proc(t: ^testing.T) {
+	for section in Section {
+		testing.expectf(t, SECTION_KEYS[section] != "", "%v has no key", section)
+		testing.expectf(t, SECTION_TITLES[section] != "", "%v has no title", section)
+	}
+
+	last := min(Section)
+	for info, x in SETTINGS {
+		testing.expectf(t, info.section >= last, "%v is out of its section's place", x)
+		last = info.section
+	}
+}

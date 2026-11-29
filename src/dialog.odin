@@ -83,7 +83,7 @@ Dialog :: struct {
 	title:   string, // owned
 	message: string, // owned
 	icon:    gfx.Icon,
-	buttons: [3]Dialog_Button,
+	buttons: [3]Dialog_Button, // labels owned
 	count:   int,
 	focus:   int, // the button Enter presses
 	cancel:  int, // the button Esc presses
@@ -93,6 +93,8 @@ Dialog :: struct {
 }
 
 
+// Shows a dialog. It keeps its own copies of the title, message and labels,
+// which may be temp strings
 dialog_show :: proc(
 	title, message: string,
 	icon: gfx.Icon,
@@ -111,7 +113,9 @@ dialog_show :: proc(
 	d.message = strings.clone(message)
 	d.icon = icon
 	d.count = min(len(buttons), len(d.buttons))
-	copy(d.buttons[:], buttons)
+	for b, i in buttons[:d.count] {
+		d.buttons[i] = {strings.clone(b.label), b.role}
+	}
 	d.focus, d.cancel = focus, cancel
 	d.purpose = purpose
 	d.choice = -1
@@ -125,6 +129,7 @@ dialog_close :: proc() {
 
 	delete(d.title)
 	delete(d.message)
+	for b in d.buttons[:d.count] do delete(b.label)
 	#partial switch p in d.purpose {
 	case Deleting:        delete(p.path)
 	case Removing_Server: delete(p.name)

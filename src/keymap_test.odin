@@ -146,3 +146,16 @@ test_default_bindings_distinct :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+
+// A settings file naming one chord twice for a command binds it once, so the
+// next save writes it once
+@(test)
+test_bindings_read_each_chord_once :: proc(t: ^testing.T) {
+	text := "[keybindings]\nzoom_in = [\"Ctrl+=\", \"Ctrl+Shift+=\", \"Ctrl+=\"]\n"
+	l := settings_parse(text, .User)
+	defer loaded_settings_destroy(&l)
+
+	testing.expect_value(t, bindings_label(l.bindings[.Zoom_In], " "), "Ctrl+= Ctrl+Shift+=")
+	testing.expect_value(t, l.problems, "")
+}

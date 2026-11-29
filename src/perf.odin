@@ -6101,14 +6101,16 @@ phase_lsp_settings :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(p, &step, frame)
 
 	case 15: // a terminal runs it, and once it is found the server starts
-		last := g.panes.open[len(g.panes.open) - 1]
-		opened := count_terminals() == terminals + 1 && is_terminal(last) && !w.open
+		// (No pane yet when the phases before it were left out)
+		n := len(g.panes.open)
+		last_is_terminal := n > 0 && is_terminal(g.panes.open[n - 1])
+		opened := count_terminals() == terminals + 1 && last_is_terminal && !w.open
 		if !opened && waited < 10 {
 			return false
 		}
 
 		check(p, "Install runs it in a terminal", opened)
-		if opened do install_pane = last
+		if opened do install_pane = g.panes.open[n - 1]
 		next_step(p, &step, frame)
 
 	case 16:

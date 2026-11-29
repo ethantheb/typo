@@ -3,6 +3,7 @@ package editor
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -91,42 +92,61 @@ Settings_Scope :: enum {
 	Project,
 }
 
+// In the order the settings window and settings.toml list them, section by
+// section
 Setting :: enum {
+	// General
 	Restore_Session,
 	Recent_Files,
 	Ask_Above_Mb,
 	Collapsed_Sections,
+
+	// Appearance
 	Theme,
 	Ui_Font,
-	Smooth_Scroll,
-	Scroll_Lines,
-	Touchpad_Speed,
-	Text_Contrast,
 	Text_Antialiasing,
+	Text_Contrast,
+
+	// Editor font
 	Font_Family,
 	Font_Size,
 	Font_Weight,
 	Line_Height,
 	Letter_Spacing,
-	Terminal_Shell,
-	Terminal_Backend,
+
+	// Scrolling
+	Smooth_Scroll,
+	Scroll_Lines,
+	Touchpad_Speed,
 	Terminal_Smooth,
 	Terminal_Lines,
 	Terminal_Touchpad,
-	Bundled_Conpty,
-	Renderer,
-	Show_Fps,
+
+	// Markdown
 	Markdown_View,
 	Markdown_Font,
 	Markdown_Font_Size,
 	Markdown_Line_Height,
 	Markdown_Max_Width,
+
+	// Terminal
+	Terminal_Shell,
+	Terminal_Backend,
+	Bundled_Conpty,
+
+	// Completions
 	Words,
 	Words_Min_Length,
 	Words_In_Text_Files,
 	Lsp_Fetch_Timeout,
+
+	// Language servers
 	Lsp_Enabled,
 	Lsp_Hover_Delay,
+
+	// Advanced
+	Renderer,
+	Show_Fps,
 }
 
 // Sections of settings.toml and the settings window, in order
@@ -134,24 +154,52 @@ Section :: enum u8 {
 	General,
 	Appearance,
 	Font,
+	Scrolling,
 	Markdown,
-	Completions,
-	Keybindings,
 	Terminal,
+	Completions,
 	Language_Servers,
+	Keybindings,
 	Advanced,
 }
 
+// Each section's table in settings.toml (and its name in collapsed_sections)
 SECTION_KEYS := [Section]string {
 	.General          = "general",
 	.Appearance       = "appearance",
 	.Font             = "font",
+	.Scrolling        = "scrolling",
 	.Markdown         = "markdown",
-	.Completions      = "completions",
-	.Keybindings      = "keybindings",
 	.Terminal         = "terminal",
+	.Completions      = "completions",
 	.Language_Servers = "lsp",
+	.Keybindings      = "keybindings",
 	.Advanced         = "advanced",
+}
+
+// Each section's title in the settings window
+SECTION_TITLES := [Section]string {
+	.General          = "General",
+	.Appearance       = "Appearance",
+	.Font             = "Editor font",
+	.Scrolling        = "Scrolling",
+	.Markdown         = "Markdown",
+	.Terminal         = "Terminal",
+	.Completions      = "Completions",
+	.Language_Servers = "Language servers",
+	.Keybindings      = "Keybindings",
+	.Advanced         = "Advanced",
+}
+
+// Where settings that moved were read before, still read when the new place
+// is missing
+MOVED_SETTINGS := #partial [Setting]string {
+	.Smooth_Scroll     = "appearance.smooth_scroll",
+	.Scroll_Lines      = "appearance.scroll_lines",
+	.Touchpad_Speed    = "appearance.touchpad_speed",
+	.Terminal_Smooth   = "terminal.smooth_scroll",
+	.Terminal_Lines    = "terminal.scroll_lines",
+	.Terminal_Touchpad = "terminal.touchpad_speed",
 }
 
 // The small fields go last, together, which keeps SETTINGS under the size LLVM
@@ -181,7 +229,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "theme",
 		name        = "Theme",
-		description = "Color scheme for the whole window.",
+		description = "Colors for the whole window.",
 		keywords    = "dark light mode colors color scheme",
 		default     = gfx.DEFAULT_THEME,
 		choices     = gfx.THEME_NAMES[:],
@@ -191,10 +239,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "ui_font",
 		name        = "Interface font",
-		description = "Font for the file tree, pane titles, the status bar, menus and " +
-		              "dialogs: one of the bundled " + gfx.BUNDLED_MD_FAMILY + ", " +
-		              gfx.BUNDLED_PLEX_SANS + " or " + gfx.BUNDLED_FAMILY +
-		              ", or an installed font.",
+		description = "Font for the sidebar, pane titles, menus and dialogs.",
 		keywords    = "font family typeface ui interface sidebar menu",
 		default     = gfx.BUNDLED_MD_FAMILY,
 		picker      = true,
@@ -203,8 +248,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "restore_session",
 		name        = "Restore projects",
-		description = "Open a project as it was left, with its files and terminals where " +
-		              "they were. Started without a folder or file, reopen the last project.",
+		description = "Reopen a project's files and terminals as you left them, and the " +
+		              "last project when typo starts without one.",
 		keywords    = "startup reopen workspace panes session project",
 		default     = true,
 		user_only   = true,
@@ -213,8 +258,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "recent_files",
 		name        = "Recent files",
-		description = "How many recently used files the sidebar lists under RECENT, after " +
-		              "the pinned ones. 0 lists only pinned files.",
+		description = "Unpinned files listed under RECENT in the sidebar. 0 lists only " +
+		              "pinned ones.",
 		keywords    = "sidebar recent history pinned files",
 		default     = int(5),
 		min         = 0,
@@ -224,8 +269,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "ask_above_mb",
 		name        = "Ask before opening files larger than",
-		description = "In megabytes: a larger file opens only once you choose to, as it " +
-		              "takes at least that much memory. 0 never asks.",
+		description = "In megabytes. Larger files open only after asking. 0 never asks.",
 		keywords    = "large big huge file size memory open warning",
 		default     = int(256),
 		min         = 0,
@@ -240,32 +284,29 @@ SETTINGS := [Setting]Setting_Info {
 		user_only   = true,
 	},
 	.Smooth_Scroll = {
-		section     = .Appearance,
-		key         = "smooth_scroll",
+		section     = .Scrolling,
+		key         = "smooth",
 		name        = "Smooth scrolling",
-		description = "In files, diffs and lists: ease the view to where a wheel notch " +
-		              "takes it, and spread a touchpad's scrolling over a few frames, " +
-		              "instead of jumping.",
+		description = "In files, diffs and lists, ease to where a wheel notch goes and " +
+		              "spread touchpad motion over a few frames.",
 		keywords    = "scroll animation wheel touchpad trackpad",
 		default     = true,
 	},
 	.Scroll_Lines = {
-		section     = .Appearance,
-		key         = "scroll_lines",
+		section     = .Scrolling,
+		key         = "lines",
 		name        = "Lines per wheel notch",
-		description = "How far a wheel notch scrolls a file or diff. Lists scroll in " +
-		              "proportion.",
+		description = "In files and diffs. Lists scroll in proportion.",
 		keywords    = "scroll speed wheel mouse",
 		default     = int(WHEEL_LINES),
 		min         = 1,
 		max         = 20,
 	},
 	.Touchpad_Speed = {
-		section     = .Appearance,
+		section     = .Scrolling,
 		key         = "touchpad_speed",
-		name        = "Touchpad scrolling speed",
-		description = "How far a touchpad scrolls files, diffs and lists, as a multiple " +
-		              "of the distance the system's settings give.",
+		name        = "Touchpad speed",
+		description = "In files, diffs and lists, as a multiple of the system's.",
 		keywords    = "scroll speed touchpad trackpad precision",
 		default     = f64(1),
 		min         = 0.25,
@@ -276,8 +317,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "text_contrast",
 		name        = "Text contrast",
-		description = "How solid the edges of letters are drawn; raise it for thin or " +
-		              "small text. 0 draws them as the font is rasterized.",
+		description = "How solid letter edges are; raise it for thin or small text. Bold " +
+		              "text is left as it is.",
 		keywords    = "font smoothing antialiasing gamma thin dim weight sharp",
 		default     = f64(0.5),
 		min         = 0,
@@ -288,10 +329,9 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "text_antialiasing",
 		name        = "Text antialiasing",
-		description = "\"subpixel\" smooths letters with the red, green and blue stripes " +
-		              "of LCD screens, like ClearType: sharper below 200% scaling. " +
-		              "\"grayscale\" suits OLED and rotated screens. \"auto\" uses " +
-		              "subpixel below 200% when the system does.",
+		description = "\"subpixel\" uses an LCD's color stripes, like ClearType (sharper " +
+		              "below 200% scaling); \"grayscale\" suits OLED and rotated screens; " +
+		              "\"auto\" follows ClearType below 200%.",
 		keywords    = "cleartype lcd subpixel grayscale smoothing sharp blurry font",
 		default     = "auto",
 		choices     = ANTIALIASING[:],
@@ -300,8 +340,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Font,
 		key         = "family",
 		name        = "Font",
-		description = "Editor and terminal font: the bundled " + gfx.BUNDLED_FAMILY +
-		              " or an installed monospace font.",
+		description = "Editor and terminal font, bundled or installed (monospace).",
 		keywords    = "font family typeface monospace",
 		default     = gfx.BUNDLED_FAMILY,
 		picker      = true,
@@ -320,8 +359,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Font,
 		key         = "weight",
 		name        = "Font weight",
-		description = "Stroke thickness, from 100 (thin) to 900 (black). The font's " +
-		              "nearest weight is used.",
+		description = "100 (thin) to 900 (black); the font's nearest weight is used.",
 		keywords    = "font thickness bold light thin heavy",
 		default     = int(500),
 		min         = 100,
@@ -332,7 +370,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Font,
 		key         = "line_height",
 		name        = "Line height",
-		description = "Space from one line to the next, as a multiple of the font size.",
+		description = "Space between lines, as a multiple of the font size.",
 		keywords    = "font spacing leading",
 		default     = f64(1.35),
 		min         = 1,
@@ -343,8 +381,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Font,
 		key         = "letter_spacing",
 		name        = "Letter spacing",
-		description = "Extra space between characters, in pixels. Columns stay on " +
-		              "whole pixels of the screen, so small steps can round away.",
+		description = "Extra space between characters, in pixels. Columns stay on whole " +
+		              "pixels, so small steps can round away.",
 		keywords    = "font spacing tracking width",
 		default     = f64(0),
 		min         = -2,
@@ -356,7 +394,7 @@ SETTINGS := [Setting]Setting_Info {
 		key         = "shell",
 		name        = "Shell",
 		description = "Command line to run, e.g. \"pwsh -NoLogo\". Empty uses the " +
-		              "default. Applies on restart.",
+		              "default. Applies to new terminals.",
 		keywords    = "pwsh powershell cmd bash command line",
 		default     = "",
 		user_only   = true, // a project's settings must not run programs
@@ -365,44 +403,36 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Terminal,
 		key         = "backend",
 		name        = "Keep terminals running",
-		description = "Where new terminals run: \"local\" ends a shell with typo; \"herdr\" " +
-		              "runs it in herdr-core, so it keeps running after typo quits and " +
-		              "shows again, with its history, when the folder is reopened. " +
-		              "Terminals already open keep theirs.",
+		description = "\"herdr\" runs new terminals in herdr-core, so they outlive typo and " +
+		              "come back with their history; \"local\" ends them with typo.",
 		keywords    = "herdr persistent background session detach",
 		default     = "local",
 		choices     = TERMINAL_BACKENDS[:],
 	},
 	.Terminal_Smooth = {
-		section     = .Terminal,
-		key         = "smooth_scroll",
+		section     = .Scrolling,
+		key         = "terminal_smooth",
 		name        = "Smooth terminal scrolling",
-		description = "Ease through a terminal's history when a wheel notch scrolls it, " +
-		              "and spread a touchpad's scrolling over a few frames. A touchpad " +
-		              "stops part way through a row either way.",
+		description = "The same through a terminal's history.",
 		keywords    = "scroll animation wheel touchpad trackpad history scrollback",
 		default     = true,
 	},
 	.Terminal_Lines = {
-		section     = .Terminal,
-		key         = "scroll_lines",
-		name        = "Terminal lines per wheel notch",
-		description = "How far a wheel notch scrolls a terminal's history, or how many " +
-		              "arrow keys it sends a full-screen program such as less. A program " +
-		              "that takes the mouse (vim, htop) gets a wheel click per notch and " +
-		              "decides itself.",
+		section     = .Scrolling,
+		key         = "terminal_lines",
+		name        = "Terminal lines per notch",
+		description = "Through a terminal's history, or as arrow keys to programs like " +
+		              "less. Programs using the mouse get a wheel click per notch.",
 		keywords    = "scroll speed wheel mouse history scrollback",
 		default     = int(WHEEL_LINES),
 		min         = 1,
 		max         = 20,
 	},
 	.Terminal_Touchpad = {
-		section     = .Terminal,
-		key         = "touchpad_speed",
-		name        = "Terminal touchpad scrolling speed",
-		description = "How far a touchpad scrolls a terminal, as a multiple of the " +
-		              "distance the system's settings give. A program that takes the " +
-		              "mouse gets a wheel click for each row's worth.",
+		section     = .Scrolling,
+		key         = "terminal_touchpad_speed",
+		name        = "Terminal touchpad speed",
+		description = "In terminals, as a multiple of the system's.",
 		keywords    = "scroll speed touchpad trackpad precision history scrollback",
 		default     = f64(1),
 		min         = 0.25,
@@ -413,9 +443,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Terminal,
 		key         = "bundled_conpty",
 		name        = ODIN_OS == .Windows ? "Bundled console host" : "",
-		description = "Use the faster console host from Windows Terminal, saved once to " +
-		              "%LOCALAPPDATA%\\typo. Off uses the built-in one and deletes the " +
-		              "saved copy. Applies on restart.",
+		description = "Windows Terminal's faster console host, saved to %LOCALAPPDATA%\\typo " +
+		              "(off deletes it). Applies to new terminals.",
 		keywords    = "conpty openconsole windows terminal",
 		default     = true,
 		user_only   = true,
@@ -440,9 +469,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "view",
 		name        = "Open Markdown as",
-		description = "How Markdown files open: \"rendered\" (editable, with the syntax " +
-		              "shown where the caret is) or \"text\". Toggle a file with the eye " +
-		              "in the status bar.",
+		description = "\"rendered\" (editable, syntax shown at the caret) or \"text\". The " +
+		              "eye in the status bar switches a file.",
 		keywords    = "markdown preview rendered source live",
 		default     = "rendered",
 		choices     = MARKDOWN_VIEWS[:],
@@ -451,9 +479,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "font",
 		name        = "Markdown font",
-		description = "Font for rendered Markdown text: the bundled " + gfx.BUNDLED_MD_FAMILY +
-		              " or " + gfx.BUNDLED_PLEX_SANS + ", or an installed font. Code uses " +
-		              "the editor font.",
+		description = "Font for rendered Markdown. Code uses the editor font.",
 		keywords    = "markdown font family typeface prose",
 		default     = gfx.BUNDLED_MD_FAMILY,
 		picker      = true,
@@ -472,8 +498,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "line_height",
 		name        = "Markdown line height",
-		description = "Space from one line of rendered Markdown to the next, as a " +
-		              "multiple of the font size.",
+		description = "Space between lines, as a multiple of the font size.",
 		keywords    = "markdown spacing leading",
 		default     = f64(1.7),
 		min         = 1.2,
@@ -484,8 +509,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "max_width",
 		name        = "Markdown text width",
-		description = "Widest rendered Markdown text, in pixels, centered in the pane. " +
-		              "0 uses the whole pane. Wider tables may extend past it.",
+		description = "Widest text, in pixels, centered in the pane. 0 uses the whole " +
+		              "pane. Wide tables can go past it.",
 		keywords    = "markdown readable line length width column wrap",
 		default     = int(760),
 		min         = 0,
@@ -496,9 +521,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words",
 		name        = "Word completions",
-		description = "Complete words from the file: \"fallback\" when the language server " +
-		              "has nothing (no server, an empty answer or an error) or doesn't " +
-		              "answer in time, \"enabled\" alongside the server's, or \"disabled\".",
+		description = "Words from the file: \"fallback\" when the language server has " +
+		              "nothing or is late, \"enabled\" alongside it, or \"disabled\".",
 		keywords    = "completion words buffer autocomplete suggestions",
 		default     = "fallback",
 		choices     = WORDS_MODES[:],
@@ -507,8 +531,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words_min_length",
 		name        = "Word completions after",
-		description = "Characters typed before words are offered on their own. Trigger " +
-		              "completion offers them at any length.",
+		description = "Characters typed before words show. Trigger completion shows them " +
+		              "at any length.",
 		keywords    = "completion words minimum length characters",
 		default     = int(3),
 		min         = 1,
@@ -518,7 +542,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words_in_text_files",
 		name        = "Words in prose",
-		description = "Offer word completions in Markdown and plain text files too.",
+		description = "Also offer words in Markdown and plain text files.",
 		keywords    = "completion words markdown text prose",
 		default     = false,
 	},
@@ -526,9 +550,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "lsp_fetch_timeout_ms",
 		name        = "Server wait",
-		description = "How long the language server has to answer, in milliseconds, before " +
-		              "the file's words show instead (with \"fallback\") or without its " +
-		              "items (with \"enabled\"). 0 waits for its answer.",
+		description = "Milliseconds the language server has before words show without " +
+		              "its items. 0 always waits.",
 		keywords    = "completion timeout language server lsp words",
 		default     = int(500),
 		min         = 0,
@@ -539,9 +562,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Language_Servers,
 		key         = "enabled",
 		name        = "Language servers",
-		description = "Start the installed language servers for open files: hover, go to " +
-		              "definition, symbols and diagnostics. Each server can be turned on or " +
-		              "off, pointed at a program (path) or changed in an [lsp.<name>] table.",
+		description = "Start installed servers for open files: hover, definitions, " +
+		              "symbols, diagnostics. Each server is set up below.",
 		keywords    = "lsp language server intellisense diagnostics completion",
 		default     = true,
 	},
@@ -549,8 +571,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Language_Servers,
 		key         = "hover_delay",
 		name        = "Hover delay",
-		description = "How long the pointer rests on code before what the language server " +
-		              "knows about it shows, in milliseconds. 0 shows it only on Show hover.",
+		description = "Milliseconds the pointer rests on code before its hover shows. 0 " +
+		              "shows it only on Show hover.",
 		keywords    = "lsp hover tooltip documentation popup",
 		default     = int(400),
 		min         = 0,
@@ -814,6 +836,9 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 	}
 	for x in Setting {
 		v, found := toml.get(doc.root, setting_path(x))
+		if !found && MOVED_SETTINGS[x] != "" {
+			v, found = toml.get(doc.root, MOVED_SETTINGS[x])
+		}
 		if !found do continue
 
 		switch {
@@ -880,13 +905,15 @@ parse_bindings :: proc(b: ^Bindings, doc: ^toml.Document, problems: ^[dynamic]st
 			}
 		}
 
+		// Each chord once: a layout can give two names one key ("Ctrl+=", "Ctrl++")
 		b[cmd] = {}
 		n := 0
 		for text in texts {
 			chord, ok := parse_chord(text)
-			if !ok {
+			switch {
+			case !ok:
 				append(problems, fmt.tprintf("keybindings.%s: unknown key %q", info.key, text))
-			} else if n < MAX_CHORDS {
+			case n < MAX_CHORDS && !slice.contains(b[cmd][:n], chord):
 				b[cmd][n] = chord
 				n += 1
 			}

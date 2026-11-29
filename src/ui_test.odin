@@ -1,6 +1,8 @@
 package editor
 
+import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 import "gfx"
@@ -54,5 +56,28 @@ test_break_long_words_breaks_paths :: proc(t: ^testing.T) {
 		text_joined, _ := strings.replace_all(c.text, "\n", "", context.temp_allocator)
 		testing.expectf(t, got_joined == text_joined, "%q: text changed", c.text)
 	}
+	free_all(context.temp_allocator)
+}
+
+
+// A dialog's button labels outlive the frame that showed it, as the delete
+// dialog's "Move to Recycle Bin" (a temp string) must
+@(test)
+test_dialog_keeps_its_labels :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	testing.expect(t, !g.dialog.open)
+
+	label := fmt.tprintf("Move to %s", TRASH_NAME)
+	buttons := []Dialog_Button{{label, .Danger}, {"Cancel", .Normal}}
+	dialog_show("Delete?", "It goes.", .Trash, buttons, 0, 1, Notice{})
+	free_all(context.temp_allocator)
+
+	// The next frame's temp strings take the freed memory
+	_ = fmt.tprintf("%s", strings.repeat("x", 64, context.temp_allocator))
+	want := fmt.tprintf("Move to %s", TRASH_NAME)
+	testing.expect_value(t, g.dialog.buttons[0].label, want)
+	testing.expect_value(t, g.dialog.buttons[1].label, "Cancel")
+
+	dialog_close()
 	free_all(context.temp_allocator)
 }

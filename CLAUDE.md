@@ -166,9 +166,10 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   (`Terminal.scroll_frac`), the render state capturing the row below (overscan);
   at the bottom it rests on whole rows. A program reporting the mouse gets a wheel
   button per notch (a touchpad's: per row's worth), a full-screen one without
-  arrow keys, its fractions added up (`Terminal.wheel_rest`). Settings: files,
-  diffs and lists have `smooth_scroll`, `scroll_lines` and `touchpad_speed`,
-  terminals their own (`terminal_smooth`, `terminal_lines`, `terminal_touchpad`);
+  arrow keys, its fractions added up (`Terminal.wheel_rest`). Settings (the
+  `[scrolling]` section): files, diffs and lists have `smooth_scroll`,
+  `scroll_lines` and `touchpad_speed`, terminals their own (`terminal_smooth`,
+  `terminal_lines`, `terminal_touchpad`);
   `wheel_amount` scales a touchpad's input, `glide_take` takes the smooth one.
 - **Selections** are one padded, rounded shape each (`gfx.fill_selection`,
   `gfx.selection_look`). Both kinds draw what goes behind the text, then the
@@ -800,8 +801,10 @@ path_deleted :: proc(path: string) {
   `textedit.next_col`, `set_string`, `list_scrollbar` (with `SCROLLBAR_GUTTER` right
   padding and the layer of what holds the list), `list_reveal_row`, `list_row` (sidebar
   rows), `gfx.draw_caret`, `scroll_ease_step`, `WHEEL_LINES` and `WHEEL_COLUMNS`.
-- New setting: a `Setting` value, a `Setting_Values` field, a `SETTINGS` entry, a
-  `setting_value` case; `user_only` if a project can't set it. Long-list string
+- New setting: a `Setting` value (with its section's others: `Setting`'s order is
+  the window's and the file's), a `Setting_Values` field, a `SETTINGS` entry, a
+  `setting_value` case; `user_only` if a project can't set it. A setting moved to
+  another section or key keeps its old path in `MOVED_SETTINGS`, still read. Long-list string
   settings set `picker = true` and fill `picker_options`; related number settings go
   in `picker_extras`. Code reads the values in effect (`g.settings.x`); a change goes
   to a layer (`g.settings.user`, or the settings window's `edit_values`), then
