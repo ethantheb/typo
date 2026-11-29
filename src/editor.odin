@@ -41,6 +41,7 @@ Editor :: struct {
 	char_w:         f32,                  // monospace advance of the editor font
 	gutter_w:       f32,
 	widest:         Widest_Line,          // the text view's, for sideways scrolling
+	glide:          [2]f64,               // a touchpad's scrolling still to go (glide_take)
 
 	// Set once laid out at its real size with nothing in view still loading
 	// (editor_ready); until then the pane is drawn empty

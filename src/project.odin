@@ -186,7 +186,7 @@ project_edit_settings :: proc() {
 
 	path := project_file(p.root, PROJECT_SETTINGS)
 	if p.has_file {
-		if g.pending == nil do g.pending = Open_File(strings.clone(path))
+		defer_action(Open_File(strings.clone(path)))
 		return
 	}
 

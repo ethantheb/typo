@@ -40,6 +40,18 @@ TSInput :: struct {
 	decode:   rawptr,
 }
 
+TSParseState :: struct {
+	payload:             rawptr,
+	current_byte_offset: u32,
+	has_error:           bool,
+}
+
+// A progress callback returning true cancels the parse
+TSParseOptions :: struct {
+	payload:           rawptr,
+	progress_callback: proc "c" (state: ^TSParseState) -> bool,
+}
+
 TSInputEdit :: struct {
 	start_byte:    u32,
 	old_end_byte:  u32,
@@ -99,7 +111,14 @@ foreign ts {
 		old_tree: ^TSTree,
 		input: TSInput,
 	) -> ^TSTree ---
+	ts_parser_parse_with_options :: proc(
+		self: ^TSParser,
+		old_tree: ^TSTree,
+		input: TSInput,
+		options: TSParseOptions,
+	) -> ^TSTree ---
 
+	ts_tree_copy      :: proc(self: ^TSTree) -> ^TSTree ---
 	ts_tree_delete    :: proc(self: ^TSTree) ---
 	ts_tree_edit      :: proc(self: ^TSTree, edit: ^TSInputEdit) ---
 	ts_tree_root_node :: proc(self: ^TSTree) -> TSNode ---

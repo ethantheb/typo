@@ -1049,6 +1049,7 @@ panes_frame :: proc() {
 	drag_mouse(interactive)
 
 	busy := ps.divider.tile != nil || ps.drag.active
+	terminals_frame_begin()
 	for p in ps.open {
 		live := interactive && pane_live(p) && !busy
 		switch c in p.content {
@@ -1088,6 +1089,9 @@ panes_busy :: proc() -> bool {
 			}
 		case ^Terminal:
 			if c.busy do return true
+
+			scrolling := p.visible && c.scroll_to != 0
+			if scrolling do return true
 		case ^Git_View, ^Diff_View:
 		}
 	}

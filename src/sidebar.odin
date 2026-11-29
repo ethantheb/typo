@@ -320,7 +320,7 @@ open_file :: proc(file: int) {
 		return
 	}
 
-	g.pending = Open_File(strings.clone(g.finder.files[file]))
+	defer_action(Open_File(strings.clone(g.finder.files[file])))
 	sidebar_search_close()
 }
 
@@ -532,7 +532,7 @@ tree :: proc() {
 			// Files open on release, or drag into a pane (see drag_mouse)
 			pressed := tree_row(index, node, selected, changed, files_id)
 			if pressed && node.is_dir && !renaming(.Tree, node.path) {
-				g.pending = Toggle_Node(index)
+				defer_action(Toggle_Node(index))
 			}
 
 			if node.is_dir && creating_in(node.path) {

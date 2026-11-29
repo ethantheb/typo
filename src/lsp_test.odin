@@ -873,6 +873,75 @@ test_words_enabled :: proc(t: ^testing.T) {
 }
 
 
+// A document opened on a server in the frame it was edited (a server starting
+// or restarting while the user types): the text it is opened with holds the
+// frame's first edits, which must not reach the server a second time
+@(test)
+test_lsp_open_with_unsent_edits :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, utf16 = false)
+	defer stop_fake_server()
+
+	e: Editor
+	defer {
+		langs.doc_close(&e.lsp)
+		buffer.buffer_destroy(&e.buf)
+		delete(e.sels)
+		delete(e.path)
+	}
+	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone("hello\n"))
+	e.status = .Text
+	e.kind = &TEXT_KIND
+	e.on_edit = test_on_edit
+	e.path = strings.clone("doc.fake")
+	append(&e.sels, Selection{0, 0, -1})
+
+	// Typed before the frame's changes are taken; opened with it in the text
+	textedit.insert(&e, "abc", .Other)
+	testing.expect(t, attach_when_found(&e))
+	if len(e.lsp.clients) != 1 do return
+	c := e.lsp.clients[0].client
+
+	// More typing in the same frame, then the frame's changes go out
+	textedit.insert(&e, "x", .Other)
+	textedit.take_changes(&e)
+	textedit.insert(&e, "!", .Other)
+	textedit.take_changes(&e)
+
+	buffer_text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	testing.expect_value(t, fake_server_text(t, c, &e), buffer_text)
+}
+
+
+// The fake server's copy of an editor's document (fake/text), "" without an answer
+@(private = "file")
+fake_server_text :: proc(t: ^testing.T, c: ^langs.Client, e: ^Editor) -> string {
+	params := fmt.tprintf(`{{"uri":%s}}`, lsp.to_json(e.lsp.uri))
+	lsp.request_json(c.client, "fake/text", params)
+
+	got: [dynamic]lsp.Event
+	defer free_events(&got)
+	answered := poll_until(c, &got, proc(c: ^langs.Client, got: []lsp.Event) -> bool {
+		for ev in got {
+			_, is_response := ev.(lsp.Response)
+			if is_response do return true
+		}
+		return false
+	})
+	testing.expect(t, answered, "no answer to fake/text")
+
+	for ev in got {
+		r, is_response := ev.(lsp.Response)
+		if !is_response do continue
+
+		raw, _ := r.result.(lsp.Raw_Result)
+		text, _ := lsp.parse_json(string(raw)).(json.String)
+		return strings.clone(text, context.temp_allocator)
+	}
+	return ""
+}
+
+
 // Random multi-cursor edits, undo and redo, several per frame; after them the
 // server's copy of the document is the buffer's text, in both encodings
 @(test)

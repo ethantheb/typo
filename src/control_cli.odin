@@ -241,14 +241,18 @@ control_parse :: proc(args: []string) -> (request: Control_Args, problem: string
 		request.to = rest[1]
 
 	case "wait":
-		if len(rest) == 0 || rest[0] != "idle" do return {}, "wait takes idle"
+		if len(rest) == 0 || rest[0] != "idle" {
+			return {}, "wait takes idle"
+		}
 		for i := 1; i < len(rest); i += 1 {
 			if rest[i] != "--timeout" || i + 1 >= len(rest) {
 				return {}, fmt.tprintf("wait doesn't take %q", rest[i])
 			}
 			i += 1
 			seconds, ok := strconv.parse_f64(rest[i])
-			if !ok || seconds <= 0 do return {}, "--timeout takes seconds"
+			if !ok || seconds <= 0 {
+				return {}, "--timeout takes seconds"
+			}
 			request.timeout = seconds
 		}
 
@@ -263,7 +267,9 @@ control_parse :: proc(args: []string) -> (request: Control_Args, problem: string
 			}
 			i += 1
 			n, ok := strconv.parse_int(rest[i])
-			if !ok || n <= 0 do return {}, "--lines takes a number"
+			if !ok || n <= 0 {
+				return {}, "--lines takes a number"
+			}
 			request.lines = n
 		}
 
@@ -347,7 +353,9 @@ parse_pane_command :: proc(
 		if first == "" do return {}, fmt.tprintf("%s needs a pane", r.cmd)
 		r.pane = first
 	case "maximize":
-		if first == "" && !r.off do return {}, "maximize needs a pane (or --off)"
+		if first == "" && !r.off {
+			return {}, "maximize needs a pane (or --off)"
+		}
 		r.pane = first
 	case "rename":
 		if len(words) < 2 do return {}, "rename needs a pane and a name"
@@ -360,7 +368,9 @@ parse_pane_command :: proc(
 			if r.text == "-" do r.text = read_stdin()
 		}
 	}
-	if r.pinned && r.local do return {}, "a terminal is --pinned or --local"
+	if r.pinned && r.local {
+		return {}, "a terminal is --pinned or --local"
+	}
 
 	// A file naming a pane is found by its full path
 	r.pane = pane_arg(r.pane)
@@ -395,7 +405,9 @@ split_place :: proc(s: string) -> (path: string, line, col: int) {
 		if colon <= 1 do break
 
 		n, ok := strconv.parse_int(path[colon + 1:], 10)
-		if !ok || n <= 0 do break
+		if !ok || n <= 0 {
+			break
+		}
 		col, line = line, n
 		path = path[:colon]
 	}

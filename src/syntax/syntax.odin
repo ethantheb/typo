@@ -4,6 +4,7 @@ import "core:path/filepath"
 import "core:strings"
 
 import "../buffer"
+import "../uitime"
 
 // Syntax highlighting with two interchangeable backends:
 //  - Tree_Sitter: a real incremental parser for languages with a grammar, used
@@ -49,8 +50,8 @@ Language :: enum u8 {
 	Toml,
 }
 
-// Tree-sitter re-parses synchronously after each edit, which grows with file
-// size; larger files use the lexer to keep frames short
+// Tree-sitter keeps a tree of the whole file, re-parsed after each edit (off
+// the UI thread when slow); larger files use the lexer
 TREE_SITTER_MAX_BYTES :: 512 << 10
 
 Backend :: enum u8 {
@@ -158,11 +159,14 @@ highlighter_close :: proc(h: ^Highlighter) {
 
 
 // Applies the buffer's edits since the last call (buffer.take_changes) and
-// continues background work. Call once per frame before drawing
+// continues background work (a parse landing from another thread, lexer
+// checkpoints). Call once per frame before drawing
 highlighter_update :: proc(h: ^Highlighter, b: ^buffer.Buffer, changes: []buffer.Change) {
+	uitime.timed(&ui_share)
+
 	switch h.backend {
 	case .Tree_Sitter:
-		if len(changes) > 0 do ts_edit(&h.ts, b, changes)
+		ts_update(&h.ts, b, changes)
 	case .Lexer:
 		lexer_edit(&h.lx, changes)
 		lexer_catch_up(&h.lx, b)
@@ -180,6 +184,7 @@ highlighter_busy :: proc(h: ^Highlighter, b: ^buffer.Buffer) -> bool {
 
 // Fills out[i] with the highlight of byte start+i, for [start, start+len(out))
 highlight_range :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []Highlight) {
+	uitime.timed(&ui_share)
 	for &x in out do x = .None
 	if len(out) == 0 do return
 

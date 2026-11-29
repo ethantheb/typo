@@ -288,13 +288,14 @@ cell_items :: proc(
 			span_hi := markdown.block_to_doc(&b.bt, int(s.hi))
 			touched := reveal && touches(e, span_lo, span_hi)
 			line_off := seg.doc_lo - start - seg.lo
-			apply_span(ib, s, line_off, seg.lo, seg.hi, touched, text)
+			seg_hi := max(min(seg.hi, n - line_off), seg.lo) // the row as laid out (capped)
+			apply_span(ib, s, line_off, seg.lo, seg_hi, touched, text)
 
 			// A <br> tag breaks the cell's line, dimmed where a selection
 			// touches it and otherwise hidden
-			lo := clamp(int(s.lo), seg.lo, seg.hi) + line_off
-			hi := clamp(int(s.hi), seg.lo, seg.hi) + line_off
-			if s.kind != .Html || !is_line_break(text[lo:hi]) {
+			lo := clamp(int(s.lo), seg.lo, seg_hi) + line_off
+			hi := clamp(int(s.hi), seg.lo, seg_hi) + line_off
+			if s.kind != .Html || lo >= hi || !is_line_break(text[lo:hi]) {
 				continue
 			}
 			for k in lo ..< hi {

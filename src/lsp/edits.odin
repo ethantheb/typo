@@ -14,6 +14,7 @@ import "core:slice"
 import "core:strings"
 
 import "../buffer"
+import "../savefile"
 
 
 // Edits to files, sorted by path
@@ -63,17 +64,9 @@ write_file_edit :: proc(fe: File_Edit) -> string {
 	}
 	strings.write_bytes(&sb, data[at:])
 
-	// Written beside it, then put in its place, so it is never half written
-	tmp := strings.concatenate({fe.path, ".typo.tmp"}, context.temp_allocator)
-	if os.write_entire_file(tmp, sb.buf[:]) != nil {
-		os.remove(tmp)
-		return "it couldn't be written"
-	}
-	if os.rename(tmp, fe.path) != nil {
-		os.remove(tmp)
-		return "it couldn't be replaced"
-	}
-	return ""
+	// Written as a save is, so it is never half written
+	parts := [1][]u8{sb.buf[:]}
+	return savefile.save(fe.path, parts[:])
 }
 
 

@@ -7,6 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 
 import clay "../vendor/clay-odin"
 import "gfx"
@@ -15,6 +16,7 @@ import "process"
 import sdl "../vendor/sdl3"
 import "langs"
 import "mdview"
+import "syntax"
 
 App :: struct {
 	ctx:             runtime.Context,
@@ -33,7 +35,9 @@ App :: struct {
 	mouse_pressed:   bool,
 	mouse_clicks:    int, // 1, 2, 3 for single/double/triple click of the last press
 	last_press_pos:  [2]f32,
-	wheel:           [2]f32,
+	wheel:           [2]f32, // in notches
+	wheel_precise:   bool,   // the wheel is a touchpad's (see wheel_event)
+	wheel_fraction:  u64,    // event time of the last fraction of a notch
 	button_chord:    Maybe(Chord), // a mouse button a binding may name went down
 
 	frame:           u64,
@@ -231,6 +235,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	// config thread reads and writes settings files and projects' state from
 	// here on (config_io.odin)
 	gfx.wake = wake_main_loop
+	syntax.wake = wake_main_loop
 	md_env_init()
 	config_init()
 	settings_init(&g.settings)
@@ -527,10 +532,20 @@ schedule_next_frame :: proc() {
 
 // Makes an idle main loop run a frame. Safe to call from any thread
 wake_main_loop :: proc "contextless" (userdata: rawptr) {
+	// One wake event waiting is enough: what it wakes for is already handed over
+	if sync.atomic_exchange(&wake_queued, true) do return
+
 	event: sdl.Event
 	event.type = .USER
-	_ = sdl.PushEvent(&event)
+	if !sdl.PushEvent(&event) {
+		sync.atomic_store(&wake_queued, false)
+	}
 }
+
+
+// A wake event is in SDL's queue, not yet taken (wake_main_loop)
+@(private = "file")
+wake_queued: bool
 
 
 app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
@@ -549,6 +564,7 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 
 	// Input wakes the loop for a few frames; a wake event asks for just one
 	if event.type == .USER {
+		sync.atomic_store(&wake_queued, false)
 		g.wake_frames = max(g.wake_frames, 1)
 	} else {
 		g.wake_frames = WAKE_FRAMES
@@ -574,12 +590,34 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 		mouse_button_event(event)
 
 	case .MOUSE_WHEEL:
-		g.wheel += {event.wheel.x, event.wheel.y}
+		wheel_event(event)
 
 	case .WINDOW_DISPLAY_SCALE_CHANGED:
 		update_window_metrics()
 	}
 	return .CONTINUE
+}
+
+
+// Adds a wheel event to the frame's. A touchpad (or a free-spinning wheel) sends
+// fractions of a notch, many a second, the system's momentum included: that
+// input is precise and scrolls exactly as far, where a notch scrolls in a step
+wheel_event :: proc(event: ^sdl.Event) {
+	w := event.wheel
+	g.wheel += {w.x, w.y}
+	if is_fraction(w.x) || is_fraction(w.y) {
+		g.wheel_fraction = w.timestamp
+	}
+
+	// A touchpad's whole notches (a fast stroke) stay precise
+	recent := g.wheel_fraction != 0 && w.timestamp - g.wheel_fraction < WHEEL_PRECISE_HOLD
+	g.wheel_precise = recent
+}
+
+
+@(private = "file")
+is_fraction :: proc(x: f32) -> bool {
+	return abs(x - math.round(x)) > 0.001
 }
 
 
@@ -937,9 +975,30 @@ Action :: union {
 }
 
 
-// Sets the pending action, unless one is already waiting
-defer_action :: proc(a: Action) {
-	if g.pending == nil do g.pending = a
+// Sets the pending action, unless one is already waiting: then `a` is dropped
+// (and what it owns freed). Every action goes through here, so none replaces
+// another waiting one
+defer_action :: proc(a: Action) -> (taken: bool) {
+	if g.pending == nil {
+		g.pending = a
+		return true
+	}
+
+	action_destroy(a)
+	return false
+}
+
+
+// Frees what an action owns
+action_destroy :: proc(a: Action) {
+	switch x in a {
+	case Open_File:   delete(string(x))
+	case Open_Beside: delete(string(x))
+	case Open_Folder: delete(string(x))
+	case Open_Window: delete(string(x))
+	case Open_Files:  delete_paths(x.paths)
+	case Toggle_Node, Run_Command, Pane_Op:
+	}
 }
 
 
@@ -951,11 +1010,7 @@ apply_pending_action :: proc() {
 	// A folder picked in the dialog, for this window or another
 	if path, new_window, ok := take_picked_folder(); ok {
 		picked: Action = new_window ? Open_Window(path) : Open_Folder(path)
-		if g.pending == nil {
-			g.pending = picked
-		} else {
-			delete(path)
-		}
+		defer_action(picked)
 	}
 
 	switch a in g.pending {

@@ -58,6 +58,9 @@ Git_Discarding :: struct {
 Git_Remote_Failed :: struct {
 	line: string, // owned; the git command that failed, to run in a terminal
 }
+Opening_Link :: struct {
+	url: string, // owned; a link whose scheme isn't one typo opens without asking
+}
 
 Dialog_Purpose :: union {
 	Unsaved_Step,
@@ -72,6 +75,7 @@ Dialog_Purpose :: union {
 	Ending_Programs,
 	Git_Discarding,
 	Git_Remote_Failed,
+	Opening_Link,
 }
 
 Dialog :: struct {
@@ -127,6 +131,7 @@ dialog_close :: proc() {
 	case Reloading:       delete(p.path)
 	case Overwriting:     delete(p.path)
 	case Git_Remote_Failed: delete(p.line)
+	case Opening_Link:    delete(p.url)
 	case Git_Discarding:
 		for path in p.tracked do delete(path)
 		for path in p.untracked do delete(path)
@@ -213,6 +218,9 @@ dialog_apply :: proc(choice: int) {
 	case Git_Remote_Failed:
 		git_remote_failed_answer(p, run = confirmed)
 
+	case Opening_Link:
+		if confirmed do _ = sdl.OpenURL(strings.clone_to_cstring(p.url, context.temp_allocator))
+
 	case Unsaved_Step:
 		unsaved_answer((^Pane)(p), choice)
 
@@ -288,7 +296,11 @@ dialog_ui :: proc() {
 				label(d.title, gfx.theme.text_bright, 15, .SemiBold)
 			}
 
-			if d.message != "" do paragraph(d.message, gfx.theme.text_dim)
+			// The message, a long path or link broken to fit
+			if d.message != "" {
+				width := min(DIALOG_WIDTH, window.x - 32) - 2 * 20
+				paragraph(d.message, gfx.theme.text_dim, width)
+			}
 
 			// Buttons, on the right
 			if clay.UI()({

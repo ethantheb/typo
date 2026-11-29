@@ -46,6 +46,11 @@ Lsp_Action :: enum {
 @(private = "file")
 POPUP_WIDTH :: 440
 
+// The width a row's detail wraps in: the popup's, less its padding (8 a side),
+// a row's (4) and a detail's (16)
+@(private = "file")
+DETAIL_WIDTH :: POPUP_WIDTH - 2 * 8 - 4 - 16
+
 // SDL may call the file dialog's callback on another thread: the chosen program
 // is handed over here and applied on the main thread
 @(private = "file")
@@ -393,9 +398,7 @@ client_row :: proc(c: ^langs.Client, i: int) {
 			},
 		}) {
 			state_dot(c.state)
-			label(c.name, gfx.theme.text, FONT_SIZE_SIDEBAR)
-			label(project_name(c.root), gfx.theme.text_faint, FONT_SIZE_SMALL)
-			push_right()
+			name_and_project(c, i)
 
 			if c.state == .Stopped || c.state == .Crashed {
 				if button(clay.ID("LspStart", u32(i)), "Start") do choose(c, .Start)
@@ -403,6 +406,15 @@ client_row :: proc(c: ^langs.Client, i: int) {
 				if button(clay.ID("LspRestart", u32(i)), "Restart") do choose(c, .Restart)
 				if button(clay.ID("LspStop", u32(i)), "Stop") do choose(c, .Stop)
 			}
+
+			// Its program couldn't be started: another can be chosen
+			if c.state == .Crashed && c.launch_failed {
+				tip := "Choose where its program is installed"
+				if button(clay.ID("LspClientLocate", u32(i)), "Locate…", tip) {
+					choose_server(c.name, .Locate)
+				}
+			}
+
 			if button(clay.ID("LspDisable", u32(i)), "Disable", "Turn this server off") {
 				choose(c, .Disable)
 			}
@@ -412,9 +424,35 @@ client_row :: proc(c: ^langs.Client, i: int) {
 		// What it is doing, or why it stopped
 		if detail := client_detail(c); detail != "" {
 			if clay.UI()({layout = {padding = {left = 16}}}) {
-				paragraph(detail, c.state == .Crashed ? gfx.theme.error : gfx.theme.text_dim)
+				color := c.state == .Crashed ? gfx.theme.error : gfx.theme.text_dim
+				paragraph(detail, color, DETAIL_WIDTH)
 			}
 		}
+	}
+}
+
+
+// A client's name and project, taking the room the buttons leave; the project
+// ends in "…" where it doesn't fit
+@(private = "file")
+name_and_project :: proc(c: ^langs.Client, i: int) {
+	id := clay.ID("LspClientName", u32(i))
+	room, _ := element_rect(id)
+
+	if clay.UI(id)({
+		layout = {
+			sizing = {width = clay.SizingGrow()},
+			childGap = 8,
+			childAlignment = {y = .Center},
+		},
+		clip = row_clip(),
+	}) {
+		label(c.name, gfx.theme.text, FONT_SIZE_SIDEBAR)
+
+		name_w := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_SIDEBAR, c.name)
+		project_room := room.w > 0 ? max(room.w - name_w - 8, 1) : 0
+		project := fitted_text(project_name(c.root), project_room, FONT_SIZE_SMALL)
+		label(project, gfx.theme.text_faint, FONT_SIZE_SMALL)
 	}
 }
 
@@ -555,7 +593,7 @@ other_servers :: proc() {
 			how := missing ? install_how(&server, installs) : ""
 			if how != "" {
 				if clay.UI()({layout = {padding = {left = 16}}}) {
-					paragraph(how, gfx.theme.text_faint)
+					paragraph(how, gfx.theme.text_faint, DETAIL_WIDTH)
 				}
 			}
 		}

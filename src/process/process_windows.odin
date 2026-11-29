@@ -204,7 +204,7 @@ process_spawn :: proc(
 	}
 	if !started {
 		close_handles(p.stdin, p.stdout, p.stderr)
-		return false, fmt.tprintf("could not start %s (error %d)", exe, win.GetLastError())
+		return false, fmt.tprintf("could not start %s: %s", exe, start_error(win.GetLastError()))
 	}
 
 	if options.detached {
@@ -231,6 +231,23 @@ process_spawn :: proc(
 	win.CloseHandle(pi.hThread)
 	p.handle = pi.hProcess
 	return true, ""
+}
+
+
+// Why CreateProcessW failed, in words for the common errors (temp)
+@(private = "file")
+start_error :: proc(code: win.DWORD) -> string {
+	ERROR_BAD_EXE_FORMAT :: 193
+
+	switch code {
+	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND:
+		return "the file isn't there"
+	case win.ERROR_ACCESS_DENIED:
+		return "access denied"
+	case ERROR_BAD_EXE_FORMAT:
+		return "not a program Windows can run"
+	}
+	return fmt.tprintf("error %d", code)
 }
 
 

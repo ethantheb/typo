@@ -1,6 +1,8 @@
 package editor
 
 
+import "core:math"
+
 import clay "../vendor/clay-odin"
 import "gfx"
 
@@ -131,11 +133,19 @@ WHEEL_STEP :: 30 // pixels per wheel notch
 @(private = "file")
 MAX_WHEEL_LISTS :: 16
 
+// How long after a fraction of a notch the wheel still counts as a touchpad's
+WHEEL_PRECISE_HOLD :: 500 * 1_000_000
+
+// A touchpad's events come about every 16 ms; each is spread over about that
+// long, so the motion is even at any frame rate and still follows the fingers
+GLIDE_EASE :: 60
+
 @(private = "file")
 Smooth_Scroll :: struct {
 	id:     u32,
 	target: f32,
-	shown:  f32, // the position last set, to notice when something else moves it
+	shown:  f32,  // the position last set, to notice when something else moves it
+	glide:  bool, // a touchpad moved it: it follows at GLIDE_EASE
 }
 
 @(private = "file")
@@ -160,9 +170,38 @@ wheel_scroll_list :: proc(id: clay.ElementId) {
 }
 
 
+// This frame's wheel in notches, a touchpad's times its speed setting
+wheel_amount :: proc(touchpad_speed: f64) -> [2]f32 {
+	return g.wheel_precise ? g.wheel * f32(touchpad_speed) : g.wheel
+}
+
+
 // Whether a list is still easing toward its target
 smooth_scrolling :: proc() -> bool {
 	return smooth.n_moving > 0
+}
+
+
+// The part of the way a touchpad's scrolling goes this frame (independent of
+// the frame rate)
+glide_step :: proc(rate: f64 = GLIDE_EASE) -> f64 {
+	return 1 - math.exp(-f64(clamp(g.dt, 0, 1.0 / 30)) * rate)
+}
+
+
+// Takes this frame's part of the scrolling still to go: a touchpad's at
+// GLIDE_EASE, a notch's at SCROLL_EASE. All of it with smooth scrolling off
+// (the pane kind's setting) or once little is left
+glide_take :: proc(pending: ^f64, smooth: bool, rate: f64 = GLIDE_EASE) -> f64 {
+	if !smooth || abs(pending^) < 0.25 {
+		step := pending^
+		pending^ = 0
+		return step
+	}
+
+	step := pending^ * glide_step(rate)
+	pending^ -= step
+	return step
 }
 
 
@@ -200,7 +239,8 @@ update_scroll_containers :: proc() {
 
 			if data := scroll_data(lists[i]); data.found {
 				target, before = lists[i], data.scrollPosition.y
-				step := g.wheel * WHEEL_STEP
+				per_notch := WHEEL_STEP * f32(g.settings.scroll_lines) / WHEEL_LINES
+				step := wheel_amount(g.settings.touchpad_speed) * per_notch
 				if data.config.vertical do data.scrollPosition.y += step.y
 				if data.config.horizontal do data.scrollPosition.x += step.x
 			}
@@ -228,15 +268,16 @@ update_scroll_containers :: proc() {
 		}
 		if m != nil {
 			m.target += data.scrollPosition.y - before
+			m.glide = g.wheel_precise
 			data.scrollPosition.y = before
 			m.shown = before
 		}
 	}
 
 	// Ease the lists along
-	t := f32(scroll_ease_step())
 	for i := 0; i < smooth.n_moving; {
 		m := &smooth.moving[i]
+		t := f32(m.glide ? glide_step() : scroll_ease_step())
 		data := scroll_data(m.id)
 
 		// UpdateScrollContainers drops a list that wasn't declared last frame

@@ -52,7 +52,7 @@ Git_View :: struct {
 	selected:  Git_Row_Key,    // owned path; the row the keys act on
 	reveal:    bool,           // scroll the selected row into view when next laid out
 	collapsed: bit_set[git.Area],
-	history_collapsed: bool,
+	history_collapsed: bool, // true when the pane opens
 	list_drag: Maybe(f32),
 	chosen:    Maybe(Git_Row_Key), // owned path; a row clicked, its diff opened next frame
 	toggled:   Maybe(git.Oid),     // a commit clicked, opened or closed next frame (its
@@ -91,6 +91,9 @@ SECTIONS := [git.Area]string {
 
 git_view_init :: proc(gv: ^Git_View) {
 	text_area_init(&gv.message)
+
+	// The history waits under its header until asked for
+	gv.history_collapsed = true
 }
 
 
@@ -267,9 +270,13 @@ git_view_handle_event :: proc(p: ^Pane, gv: ^Git_View, event: ^sdl.Event) -> boo
 		case .Loading, .None:
 		}
 	case sdl.K_SPACE:
-		if at >= 0 && row_changes(row) do stage_or_unstage(row)
+		if at >= 0 && row_changes(row) {
+			stage_or_unstage(row)
+		}
 	case sdl.K_DELETE, sdl.K_BACKSPACE:
-		if at >= 0 && row_changes(row) do discard_row(row)
+		if at >= 0 && row_changes(row) {
+			discard_row(row)
+		}
 	case sdl.K_TAB:
 		gv.typing = true
 	case:
@@ -875,7 +882,9 @@ file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	}
 	tooltip(id, e.path)
 
-	if clicked(id, list) && !on_row_button(p, key) do choose_row(gv, key)
+	if clicked(id, list) && !on_row_button(p, key) {
+		choose_row(gv, key)
+	}
 }
 
 
@@ -916,8 +925,8 @@ history_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId)
 
 
 // A commit: a chevron (open or not), its summary, its short id and how long
-// ago it was made; its id, author and summary in the tooltip. A click opens or
-// closes it
+// ago it was made; its id, author and message in a tooltip the pointer can move
+// onto to scroll it. A click opens or closes it
 @(private = "file")
 commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	c := row.commit
@@ -943,8 +952,9 @@ commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) 
 		label(c.short, gfx.theme.text_faint, FONT_SIZE_SMALL)
 		label(ago(c.time), gfx.theme.text_faint, FONT_SIZE_SMALL)
 	}
-	if pointer_in(id) {
-		tooltip(id, fmt.tprintf("%s · %s · %s\n\n%s", c.short, c.author, ago(c.time), c.message))
+	if pointer_in(id) || tooltip_held(id) {
+		message := fmt.tprintf("%s · %s · %s\n\n%s", c.short, c.author, ago(c.time), c.message)
+		tooltip(id, message, hoverable = true)
 	}
 
 	if clicked(id, list) {

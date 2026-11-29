@@ -239,7 +239,9 @@ element_id :: proc(name: string) -> clay.ElementId {
 // all of it or a pane's part, and hands the pixels to the connection's thread
 control_capture :: proc() {
 	job := jobs.active
-	if job == nil || job.args.cmd != "screenshot" do return
+	if job == nil || job.args.cmd != "screenshot" {
+		return
+	}
 
 	// Timed apart from control_ui: reading the frame back waits for the GPU,
 	// which a test's screenshot may take, once
@@ -278,7 +280,9 @@ control_capture :: proc() {
 control_frame_end :: proc() {
 	uitime.timed(&control_ui)
 	job := jobs.active
-	if job == nil || job.args.cmd != "wait" do return
+	if job == nil || job.args.cmd != "wait" {
+		return
+	}
 
 	limit := WAIT_DEFAULT
 	if job.args.timeout > 0 do limit = time.Duration(job.args.timeout * f64(time.Second))

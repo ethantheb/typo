@@ -219,7 +219,9 @@ git_set_note :: proc(text: string, error: bool) {
 git_note_shown :: proc() -> string {
 	n := &g.git.note
 	finished := !n.error && g.git.remote == nil
-	if finished && sdl.GetTicksNS() - n.at > GIT_NOTE_SHOW do return ""
+	if finished && sdl.GetTicksNS() - n.at > GIT_NOTE_SHOW {
+		return ""
+	}
 	return n.text
 }
 
@@ -255,7 +257,9 @@ git_commit_toggle :: proc(id: git.Oid) {
 	gs := &g.git
 	open, is_open := gs.detail_id.?
 	commit_close()
-	if is_open && open == id do return
+	if is_open && open == id {
+		return
+	}
 
 	gs.detail_at = log_index(id)
 	if gs.detail_at < 0 do return

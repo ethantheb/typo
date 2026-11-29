@@ -157,16 +157,23 @@ editor_mouse :: proc(e: ^Editor) {
 	p := g.mouse_pos
 	inside := gfx.rect_contains(e.view, p)
 
-	// Wheel scrolling eases toward the new position; Shift or a horizontal
-	// wheel scrolls sideways
+	// Wheel scrolling eases toward the new position, a touchpad's follows the
+	// fingers (editor_animate); Shift or a horizontal wheel scrolls sideways
 	if inside && g.wheel != {} {
-		dx, dy := g.wheel.x, g.wheel.y
+		wheel := wheel_amount(g.settings.touchpad_speed)
+		dx, dy := wheel.x, wheel.y
 		if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
-		e.target_y -= f64(dy * WHEEL_LINES) * k.scroll_step(e)
 
+		step_y := f64(dy) * f64(g.settings.scroll_lines) * k.scroll_step(e)
 		step_x := dx * WHEEL_COLUMNS * e.char_w
-		if k.wheel_x == nil || !k.wheel_x(e, p, -step_x) {
-			e.target_x -= step_x
+		sideways_taken := k.wheel_x != nil && k.wheel_x(e, p, -step_x)
+
+		if g.wheel_precise {
+			e.glide.y -= step_y
+			if !sideways_taken do e.glide.x -= f64(step_x)
+		} else {
+			e.target_y -= step_y
+			if !sideways_taken do e.target_x -= step_x
 		}
 	}
 
@@ -323,6 +330,17 @@ clamp_scroll :: proc(e: ^Editor) {
 // smooth scrolling on, in one step with it off
 @(private = "file")
 editor_animate :: proc(e: ^Editor) {
+	// A touchpad moves the view and its target alike, leaving any easing as it was
+	if e.glide != {} {
+		step_y := glide_take(&e.glide.y, g.settings.smooth_scroll)
+		step_x := f32(glide_take(&e.glide.x, g.settings.smooth_scroll))
+		e.scroll_y += step_y
+		e.target_y += step_y
+		e.scroll_x += step_x
+		e.target_x += step_x
+		clamp_scroll(e)
+	}
+
 	if !g.settings.smooth_scroll {
 		e.scroll_y, e.scroll_x = e.target_y, e.target_x
 		return
@@ -346,7 +364,8 @@ scroll_ease_step :: proc() -> f64 {
 
 
 editor_scrolling :: proc(e: ^Editor) -> bool {
-	return e.status == .Text && (e.scroll_y != e.target_y || e.scroll_x != e.target_x)
+	moving := e.scroll_y != e.target_y || e.scroll_x != e.target_x || e.glide != {}
+	return e.status == .Text && moving
 }
 
 

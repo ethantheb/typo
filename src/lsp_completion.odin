@@ -77,6 +77,9 @@ Completion_State :: struct {
 	version:       u64,                       // of the buffer when last filtered
 	caret:         int,                       // likewise
 	generation:    int,                       // counts lists, for resolve answers
+	filtered_gen:  int,                       // the list the word below filtered
+	filtered_word: [64]u8,                    // the word it was last filtered by
+	filtered_len:  int,                       // its length; 0 if none or longer
 
 	// The chosen item's documentation, asked for
 	resolving:     int, // the request, or 0
@@ -464,24 +467,39 @@ in_comment_or_string :: proc(e: ^Editor, caret: int) -> bool {
 // the server's order, its preselected item chosen)
 @(private = "file")
 filter_completions :: proc(e: ^Editor, caret: int) {
+	uitime.timed(&langs.ui_share)
 	cs := &g.lsp.completion
 	cs.version = e.buf.version
 	cs.caret = caret
 	word := string(buffer.read_alloc(&e.buf, cs.start, caret))
 
-	clear(&cs.shown)
-	for item, i in cs.items {
-		key := item.sort != "" ? item.sort : item.label
-		if word == "" {
-			append(&cs.shown, Shown_Completion{index = i, key = key})
-			continue
+	// The word only grew since this list was last filtered: its matches are
+	// among the last ones (a longer query matches a subset), so only those are
+	// scored again
+	last := string(cs.filtered_word[:cs.filtered_len])
+	narrowing := cs.filtered_gen == cs.generation &&
+	             last != "" &&
+	             len(word) > len(last) &&
+	             strings.has_prefix(word, last)
+	candidates := make([dynamic]int, 0, narrowing ? len(cs.shown) : 0, context.temp_allocator)
+	if narrowing {
+		for s in cs.shown {
+			if s.index >= 0 do append(&candidates, s.index)
 		}
+	}
 
-		matched := item.filter != "" ? item.filter : item.label
-		score, ok := fuzzy.score(word, matched)
-		if ok do append(&cs.shown, Shown_Completion{index = i, score = score, key = key})
+	clear(&cs.shown)
+	if narrowing {
+		for i in candidates do add_if_matching(i, word)
+	} else {
+		for _, i in cs.items do add_if_matching(i, word)
 	}
 	filter_words(e, word)
+
+	// What was filtered, for the next keystroke
+	cs.filtered_gen = cs.generation
+	cs.filtered_len = len(word) <= len(cs.filtered_word) ? len(word) : 0
+	copy(cs.filtered_word[:], word[:cs.filtered_len])
 	slice.sort_by(cs.shown[:], shown_less)
 
 	cs.selected = 0
@@ -493,6 +511,23 @@ filter_completions :: proc(e: ^Editor, caret: int) {
 			break
 		}
 	}
+}
+
+
+// Shows item `i` if it matches `word` (every item with no word)
+@(private = "file")
+add_if_matching :: proc(i: int, word: string) {
+	cs := &g.lsp.completion
+	item := cs.items[i]
+	key := item.sort != "" ? item.sort : item.label
+	if word == "" {
+		append(&cs.shown, Shown_Completion{index = i, key = key})
+		return
+	}
+
+	matched := item.filter != "" ? item.filter : item.label
+	score, ok := fuzzy.score(word, matched)
+	if ok do append(&cs.shown, Shown_Completion{index = i, score = score, key = key})
 }
 
 
@@ -877,6 +912,7 @@ clear_completions :: proc() {
 	clear(&cs.item_texts)
 	for &item in cs.items do lsp.completion_destroy(&item)
 	clear(&cs.items)
+	cs.generation += 1 // what was shown and asked for was about the old items
 }
 
 

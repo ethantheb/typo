@@ -102,7 +102,10 @@ name_problem :: proc(name: string) -> string {
 
 
 // Renames a file or folder to `name` in the same folder. Returns why it
-// couldn't, or ""
+// can't, or "". The rename itself is made on the writer thread, after the saves
+// asked before it (so none brings the old name back); open files take the new
+// path at once, so saves asked after it go there. rename_landed takes the
+// outcome
 rename_path :: proc(path, name: string) -> (problem: string) {
 	if strings.contains_any(name, `/\`) {
 		return "A name can't contain slashes."
@@ -114,48 +117,77 @@ rename_path :: proc(path, name: string) -> (problem: string) {
 
 	to, _ := filepath.join({filepath.dir(path), name}, context.temp_allocator)
 
-	// Only the case differs: the same file on Windows, so no clash
+	// Only the case differs: the same file on Windows, so no clash. (The
+	// writer checks again before renaming)
 	same_file := ODIN_OS == .Windows && strings.equal_fold(to, path)
 	if os.exists(to) && !same_file {
 		return fmt.tprintf("%s already exists.", name)
 	}
-	if err := os.rename(path, to); err != nil {
-		return fmt.tprintf("Couldn't rename: %v", err)
+
+	editors_moved(path, to)
+	r, done := io_post_rename(Rename_Job{strings.clone(path), strings.clone(to)})
+	if done {
+		rename_landed(r)
+		io_result_destroy(r)
+	}
+	return ""
+}
+
+
+// A rename made on the writer thread, or refused there: open files go back to
+// the old path if it failed; else the rest follows the new one
+rename_landed :: proc(r: Rename_Result) {
+	defer {
+		workspace_refresh(&g.workspace)
+		finder_invalidate()
 	}
 
-	// Open files follow their new path
+	if r.problem != "" {
+		editors_moved(r.to, r.from)
+		show_notice("Couldn't rename", r.problem)
+		return
+	}
+
+	// Open files take in their new path (language, highlighter, the watcher)
 	for p in g.panes.open {
 		e, is_editor := p.content.(^Editor)
-		if !is_editor || !path_within(e.path, path) {
-			continue
+		if is_editor && path_within(e.path, r.to) {
+			editor_path_changed(e)
 		}
-
-		renamed := strings.concatenate({to, e.path[len(path):]})
-		delete(e.path)
-		e.path = renamed
-		editor_path_changed(e)
 	}
 
 	// So do the Markdown modes chosen this session
 	moved := make([dynamic]string, context.temp_allocator)
 	for key in g.md_modes {
-		if path_within(key, path) do append(&moved, key)
+		if path_within(key, r.from) do append(&moved, key)
 	}
 	for key in moved {
 		mode := g.md_modes[key]
-		renamed := strings.concatenate({to, key[len(path):]})
+		renamed := strings.concatenate({r.to, key[len(r.from):]})
 		delete_key(&g.md_modes, key)
 		delete(key)
 		g.md_modes[renamed] = mode
 	}
 
 	// And the recent and pinned files
-	recent_renamed(&g.recent, path, to)
-	project_pins_renamed(path, to)
+	recent_renamed(&g.recent, r.from, r.to)
+	project_pins_renamed(r.from, r.to)
+}
 
-	workspace_refresh(&g.workspace)
-	finder_invalidate()
-	return ""
+
+// Open files inside `from` take the path they have inside `to`
+@(private = "file")
+editors_moved :: proc(from, to: string) {
+	for p in g.panes.open {
+		e, is_editor := p.content.(^Editor)
+		if !is_editor || !path_within(e.path, from) {
+			continue
+		}
+
+		renamed := strings.concatenate({to, e.path[len(from):]})
+		delete(e.path)
+		e.path = renamed
+	}
 }
 
 

@@ -1014,7 +1014,7 @@ page_footer :: proc(row: Server_Row) {
 
 			if g.settings.path != "" {
 				if button(clay.ID("ServerEditFile"), "Edit settings.toml", g.settings.path) {
-					g.pending = Open_File(strings.clone(g.settings.path))
+					defer_action(Open_File(strings.clone(g.settings.path)))
 					settings_window_toggle()
 				}
 			}

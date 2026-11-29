@@ -102,6 +102,23 @@ snapshot_read_alloc :: proc(
 }
 
 
+// The rest of the span holding `offset`, read in place (empty at the end): for
+// readers that take the text a piece at a time, as tree-sitter does
+snapshot_chunk_at :: proc(s: ^Snapshot, offset: int) -> []u8 {
+	if offset < 0 || offset >= s.length || len(s.spans) == 0 {
+		return nil
+	}
+
+	for i := span_at(s, offset); i < len(s.spans); i += 1 {
+		span := s.spans[i]
+		if offset < span.offset + len(span.text) {
+			return span.text[offset - span.offset:]
+		}
+	}
+	return nil
+}
+
+
 // Offset of the first byte of `line` (clamped to the last line). Scans the span
 // holding the line feed before it
 snapshot_line_start :: proc(s: ^Snapshot, line: int) -> int {

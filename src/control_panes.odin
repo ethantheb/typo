@@ -56,11 +56,17 @@ panes_prepare :: proc(job: ^Control_Job) -> string {
 		if !filepath.is_abs(a.path) do return "diff needs a file"
 
 	case "git":
-		if a.git != "open" && a.git != "message" do return "git takes open or message"
+		if a.git != "open" && a.git != "message" {
+			return "git takes open or message"
+		}
 	}
 
-	if a.side != "" && !side_known(a.side) do return fmt.tprintf("%q isn't a side", a.side)
-	if a.edge != "" && !side_known(a.edge) do return fmt.tprintf("%q isn't a side", a.edge)
+	if a.side != "" && !side_known(a.side) {
+		return fmt.tprintf("%q isn't a side", a.side)
+	}
+	if a.edge != "" && !side_known(a.edge) {
+		return fmt.tprintf("%q isn't a side", a.edge)
+	}
 	return ""
 }
 
@@ -198,7 +204,9 @@ move_apply :: proc(job: ^Control_Job) -> string {
 		d = {kind = g.panes.root == nil ? .Fill : .Edge, side = side_of(a.edge)}
 	case a.of != "":
 		q := control_pane(a.of, job.self)
-		if q == nil || !pane_shown(q) do return no_pane(a.of)
+		if q == nil || !pane_shown(q) {
+			return no_pane(a.of)
+		}
 		if q == p do return "a pane can't go beside itself"
 		d = {kind = .Split, target = q, side = side_of(a.side)}
 	case:
@@ -233,7 +241,9 @@ maximize_apply :: proc(job: ^Control_Job) -> string {
 	}
 
 	p := control_pane(job.args.pane, job.self)
-	if p == nil || !pane_shown(p) do return no_pane(job.args.pane)
+	if p == nil || !pane_shown(p) {
+		return no_pane(job.args.pane)
+	}
 	if ps.maximized != p {
 		pane_focus(p)
 		pane_toggle_maximized()
@@ -295,7 +305,9 @@ diff_apply :: proc(job: ^Control_Job) -> (problem, result: string) {
 // The Git pane, shown; or its commit message set (the pane opened for it)
 @(private = "file")
 git_apply :: proc(job: ^Control_Job) -> string {
-	if !git_available() && git_pane() == nil do return "this folder has no repository"
+	if !git_available() && git_pane() == nil {
+		return "this folder has no repository"
+	}
 
 	p := git_pane()
 	if p == nil {
@@ -341,7 +353,9 @@ drop_at :: proc(job: ^Control_Job, p: ^Pane) -> (d: Drop, problem: string) {
 	if a.at == "" do return {}, ""
 
 	q := control_pane(a.at, job.self)
-	if q == nil || !pane_shown(q) do return {}, no_pane(a.at)
+	if q == nil || !pane_shown(q) {
+		return {}, no_pane(a.at)
+	}
 	if q == p do return {}, "a pane can't go beside itself"
 	return {kind = .Split, target = q, side = side_of(a.side)}, ""
 }

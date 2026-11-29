@@ -103,6 +103,7 @@ Diff_View :: struct {
 	zoom:        int,
 	scroll_y:    f64,
 	target_y:    f64,
+	glide:       f64, // a touchpad's scrolling still to go (glide_take)
 	scroll_x:    f32,
 	widest:      int, // columns of the widest line shown since it loaded
 	char_w:      f32,
@@ -287,7 +288,8 @@ diff_views_busy :: proc() -> bool {
 		// covers isn't laid out until it shows
 		unplaced := dv.status == .Ready && dv.areas[.Right].w == 0 && p.visible
 		waiting := dv.status == .Loading || unplaced
-		if waiting || dv.edited_at != {} || dv.scroll_y != dv.target_y {
+		scrolling := dv.scroll_y != dv.target_y || dv.glide != 0
+		if waiting || dv.edited_at != {} || scrolling {
 			return true
 		}
 	}
@@ -311,7 +313,9 @@ diff_view_with_id :: proc(id: u64) -> ^Diff_View {
 // editor opening or closing) loads it again once edits rest
 @(private = "file")
 follow_editor :: proc(dv: ^Diff_View) {
-	if dv.area == .Staged || dv.commit != nil do return
+	if dv.area == .Staged || dv.commit != nil {
+		return
+	}
 
 	e := editor_with_path(dv.path)
 	open := e != nil && e.status == .Text
@@ -638,9 +642,16 @@ diff_mouse :: proc(dv: ^Diff_View) {
 	over := gfx.rect_contains(dv.areas[.Left], g.mouse_pos) ||
 	        gfx.rect_contains(dv.areas[.Right], g.mouse_pos)
 	if over && g.wheel != {} {
-		dx, dy := g.wheel.x, g.wheel.y
+		wheel := wheel_amount(g.settings.touchpad_speed)
+		dx, dy := wheel.x, wheel.y
 		if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
-		dv.target_y -= f64(dy * WHEEL_LINES) * f64(diff_line_height(dv))
+
+		step_y := f64(dy) * f64(g.settings.scroll_lines) * f64(diff_line_height(dv))
+		if g.wheel_precise {
+			dv.glide -= step_y
+		} else {
+			dv.target_y -= step_y
+		}
 		dv.scroll_x -= dx * WHEEL_COLUMNS * dv.char_w
 	}
 
@@ -701,7 +712,9 @@ divider_mouse :: proc(dv: ^Diff_View) {
 @(private = "file")
 on_hunk_buttons :: proc(dv: ^Diff_View, at: [2]f32) -> bool {
 	revert, stage := hunk_actions(dv)
-	if !revert && !stage do return false
+	if !revert && !stage {
+		return false
+	}
 
 	lh := f64(diff_line_height(dv))
 	row := int((f64(at.y - dv.areas[.Right].y) + dv.scroll_y) / lh)
@@ -714,7 +727,9 @@ on_hunk_buttons :: proc(dv: ^Diff_View, at: [2]f32) -> bool {
 diff_divider_hot :: proc() -> bool {
 	for p in g.panes.open {
 		dv, is_diff := p.content.(^Diff_View)
-		if is_diff && pane_shown(p) && dv.divider_hot do return true
+		if is_diff && pane_shown(p) && dv.divider_hot {
+			return true
+		}
 	}
 	return false
 }
@@ -725,7 +740,9 @@ diff_divider_hot :: proc() -> bool {
 @(private = "file")
 left_width :: proc(dv: ^Diff_View) -> f32 {
 	sides := dv.areas[.Left].w + dv.areas[.Right].w
-	if dv.split == 0 || sides <= 2 * DIFF_SIDE_MIN do return 0
+	if dv.split == 0 || sides <= 2 * DIFF_SIDE_MIN {
+		return 0
+	}
 	return clamp(math.round(sides * dv.split), DIFF_SIDE_MIN, sides - DIFF_SIDE_MIN)
 }
 
@@ -759,6 +776,14 @@ clamp_diff_scroll :: proc(dv: ^Diff_View) {
 // Eases toward the scroll target as the editor does
 @(private = "file")
 animate_diff_scroll :: proc(dv: ^Diff_View) {
+	// A touchpad moves the view and its target alike
+	if dv.glide != 0 {
+		step := glide_take(&dv.glide, g.settings.smooth_scroll)
+		dv.scroll_y += step
+		dv.target_y += step
+		clamp_diff_scroll(dv)
+	}
+
 	if !g.settings.smooth_scroll {
 		dv.scroll_y = dv.target_y
 		return
@@ -1291,7 +1316,9 @@ draw_diff_scrollbars :: proc(dv: ^Diff_View, scale: f32) {
 @(private = "file")
 draw_hunk_marks :: proc(dv: ^Diff_View, scale: f32) {
 	track, _, ok := diff_scrollbar(dv, .Vertical)
-	if !ok || dv.rows.count == 0 do return
+	if !ok || dv.rows.count == 0 {
+		return
+	}
 
 	per_row := track.h / f32(dv.rows.count)
 	for h, k in dv.rows.hunks {

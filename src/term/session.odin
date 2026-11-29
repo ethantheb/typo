@@ -28,6 +28,10 @@ Notify_Proc :: #type proc "contextless" (userdata: rawptr)
 @(private = "file")
 READ_CHUNK :: 64 * 1024
 
+// Output fed to the terminal at a time, between checks of the budget
+@(private = "file")
+PUMP_CHUNK :: 16 * 1024
+
 // The reader pauses while this much output is waiting to be parsed
 @(private = "file")
 MAX_PENDING :: 8 * 1024 * 1024
@@ -57,6 +61,8 @@ Session :: struct {
 	work:       [dynamic]u8, // UI-thread copy being fed to the terminal
 	work_pos:   int,
 	parsed:     u64, // bytes of program output fed to the terminal so far
+	repainting: bool,      // a repaint is being parsed: the screen isn't whole yet
+	repaint_at: time.Tick, // when it began
 	wake:       Notify_Proc,
 	wake_data:  rawptr,
 }
@@ -70,10 +76,16 @@ Backend :: union {
 // A shell on a pty, read by a reader thread
 Local :: struct {
 	pty:      Pty,
-	closing:  bool, // set by local_stop for the reader thread (atomic)
+	closing:  bool, // set by local_stop for the reader and writer threads (atomic)
 	reader:   ^thread.Thread,
 	mutex:    sync.Mutex,
 	incoming: [dynamic]u8, // written by the reader thread, guarded by mutex
+
+	// Input for the program, written by the writer thread in order: a program
+	// not reading its input can't hold up the UI thread
+	writer:   ^thread.Thread,
+	out_cond: sync.Cond,
+	outgoing: [dynamic]u8, // guarded by mutex
 }
 
 // A herdr-core terminal, through the client's stream
@@ -85,10 +97,15 @@ Remote :: struct {
 
 // What session_pump found
 Pump :: struct {
-	busy:   bool,   // output is still waiting
-	notice: string, // a line to show in the terminal (temp), or ""
-	ended:  bool,   // the program ended (once): nothing takes input now
+	busy:       bool,   // output is still waiting
+	notice:     string, // a line to show in the terminal (temp), or ""
+	ended:      bool,   // the program ended (once): nothing takes input now
+	repainting: bool,   // a repaint is half parsed: keep showing the screen of before
 }
+
+// The longest a repaint's screen is held back while output keeps coming (a
+// busy program right after an attach): then it shows as it is
+REPAINT_HOLD :: 300 * time.Millisecond
 
 
 // Creates the terminal state. No shell runs until session_spawn.
@@ -121,6 +138,12 @@ session_init :: proc(
 	// Rendering, input encoding and selection
 	render_state_new(nil, &s.render)
 	render_state_row_iterator_new(nil, &s.row_iter)
+
+	// The row below the viewport too, shown while the view is part of a row up
+	// from where it scrolled to (smooth scrolling)
+	overscan := Render_Overscan{below = 1}
+	render_state_set(s.render, .Overscan, &overscan)
+
 	render_state_row_cells_new(nil, &s.cells)
 	key_encoder_new(nil, &s.key_enc)
 	key_event_new(nil, &s.key_ev)
@@ -189,6 +212,7 @@ session_spawn :: proc(
 
 	s.running = true
 	l.reader = thread.create_and_start_with_poly_data2(s, l, reader_proc)
+	l.writer = thread.create_and_start_with_poly_data(l, writer_proc)
 	return true
 }
 
@@ -331,11 +355,21 @@ session_detach :: proc(s: ^Session) {
 }
 
 
-// Ends the shell and joins the reader thread (keeping what it read)
+// Ends the shell and joins the reader and writer threads (keeping what was read)
 @(private = "file")
 local_stop :: proc(s: ^Session, l: ^Local) {
+	// Under the mutex, so the writer can't miss it between its check and its wait
+	sync.lock(&l.mutex)
 	sync.atomic_store(&l.closing, true)
+	sync.cond_signal(&l.out_cond)
+	sync.unlock(&l.mutex)
+
+	// Closing the console ends a write in progress; only then is the input
+	// handle closed
 	pty_close(&l.pty)
+	thread.join(l.writer)
+	thread.destroy(l.writer)
+	pty_close_input(&l.pty)
 	thread.join(l.reader)
 	thread.destroy(l.reader)
 	pty_close_output(&l.pty)
@@ -343,7 +377,43 @@ local_stop :: proc(s: ^Session, l: ^Local) {
 	// What the reader read last, for the terminal
 	append(&s.work, ..l.incoming[:])
 	delete(l.incoming)
+	delete(l.outgoing)
 	l^ = {}
+}
+
+
+// Queues input for the program; the writer thread writes it
+@(private = "file")
+local_write :: proc(l: ^Local, data: []u8) {
+	sync.lock(&l.mutex)
+	append(&l.outgoing, ..data)
+	sync.unlock(&l.mutex)
+	sync.cond_signal(&l.out_cond)
+}
+
+
+// Writes queued input to the pty, in order, until the session stops
+@(private = "file")
+writer_proc :: proc(l: ^Local) {
+	batch: [dynamic]u8
+	defer delete(batch)
+
+	for {
+		// The next input, or the end
+		sync.lock(&l.mutex)
+		for len(l.outgoing) == 0 && !sync.atomic_load(&l.closing) {
+			sync.cond_wait(&l.out_cond, &l.mutex)
+		}
+		if sync.atomic_load(&l.closing) {
+			sync.unlock(&l.mutex)
+			return
+		}
+		batch, l.outgoing = l.outgoing, batch
+		sync.unlock(&l.mutex)
+
+		pty_write(&l.pty, batch[:])
+		clear(&batch)
+	}
 }
 
 
@@ -386,7 +456,7 @@ on_write_pty :: proc "c" (t: Terminal, userdata: rawptr, data: [^]u8, len: uint)
 	trace("reply", data[:len])
 
 	switch &b in s.backend {
-	case Local:  pty_write(&b.pty, data[:len])
+	case Local:  local_write(&b, data[:len])
 	case Remote: herdr.stream_write(b.stream, b.client, data[:len], automatic = true)
 	}
 }
@@ -400,7 +470,7 @@ session_write :: proc(s: ^Session, data: []u8) {
 
 	trace("input", data)
 	switch &b in s.backend {
-	case Local:  pty_write(&b.pty, data)
+	case Local:  local_write(&b, data)
 	case Remote: herdr.stream_write(b.stream, b.client, data)
 	}
 }
@@ -487,9 +557,12 @@ remote_notice :: proc(info: herdr.Stream_Info) -> Pump {
 // Feeds pending output to the terminal for up to `budget`. `busy` while output
 // is still waiting, so the caller keeps drawing frames. A notice comes with
 // changes in the program's state, and `ended` once it ended (after its last
-// output was consumed)
+// output was consumed). A repaint (after an attach) is parsed within the budget
+// too, over several frames: `repainting` until its output stops coming, so the
+// caller can keep showing the screen of before rather than a half-drawn one
 session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 	p = check_backend(s)
+	defer p.repainting = s.repainting
 
 	start := time.tick_now()
 	unlimited := p.ended
@@ -499,24 +572,30 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 			clear(&s.work)
 			s.work_pos = 0
 			if take_output(s) {
-				// A repaint follows: parsed in one go, so a half-drawn screen
-				// never shows
 				terminal_reset(s.vt)
-				unlimited = true
+				s.repainting = true
+				s.repaint_at = time.tick_now()
 			}
+
+			// Nothing more: a repaint is whole
 			if len(s.work) == 0 {
+				s.repainting = false
 				p.busy = false
 				return
 			}
 		}
 
-		// Feed the terminal a chunk of it
-		end := min(s.work_pos + READ_CHUNK, len(s.work))
+		// Feed the terminal a chunk of it, small enough not to overrun the budget
+		// by much
+		end := min(s.work_pos + PUMP_CHUNK, len(s.work))
 		terminal_vt_write(s.vt, &s.work[s.work_pos], uint(end - s.work_pos))
 		s.parsed += u64(end - s.work_pos)
 		s.work_pos = end
 
 		if !unlimited && time.tick_since(start) > budget {
+			if s.repainting && time.tick_since(s.repaint_at) > REPAINT_HOLD {
+				s.repainting = false
+			}
 			p.busy = true
 			return
 		}
@@ -673,8 +752,18 @@ session_print_notice :: proc(s: ^Session, msg: string) {
 }
 
 
+// Scrolls the view by rows, toward newer output when positive
 session_scroll :: proc(s: ^Session, rows: int) {
 	terminal_scroll_viewport(s.vt, {tag = .Delta, value = {delta = rows}})
+}
+
+
+// Where the view is: its first row's place among all rows (history and
+// screen), and whether it shows the bottom
+session_view_offset :: proc(s: ^Session) -> (offset: u64, at_bottom: bool) {
+	bar: Terminal_Scrollbar
+	terminal_get(s.vt, .Scrollbar, &bar)
+	return bar.offset, bar.offset + bar.len >= bar.total
 }
 
 

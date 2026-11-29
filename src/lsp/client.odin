@@ -38,12 +38,13 @@ Client :: struct {
 	using config: Client_Config, // owned copies; both threads read them
 
 	// The UI thread's view of it, updated by client_poll
-	state:        State,
-	reason:       string,       // why it crashed or failed to start (owned)
-	encoding:     Encoding,
-	caps:         Capabilities, // once Running (owned)
-	progress:     [dynamic]Progress,
-	next_id:      int,          // of the next request
+	state:         State,
+	reason:        string,       // why it crashed or failed to start (owned)
+	launch_failed: bool,         // Crashed because its program couldn't be started
+	encoding:      Encoding,
+	caps:          Capabilities, // once Running (owned)
+	progress:      [dynamic]Progress,
+	next_id:       int,          // of the next request
 
 	// Shared with the client thread, guarded by mutex
 	mutex:        sync.Mutex,
@@ -215,10 +216,11 @@ Show_Message :: struct {
 }
 
 Status_Change :: struct {
-	state:    State,
-	reason:   string, // owned
-	encoding: Encoding,
-	caps:     Maybe(Capabilities), // owned; when it starts running
+	state:         State,
+	reason:        string, // owned
+	encoding:      Encoding,
+	caps:          Maybe(Capabilities), // owned; when it starts running
+	launch_failed: bool,                // its program couldn't be started
 }
 
 Progress_Change :: struct {
@@ -577,6 +579,7 @@ client_poll :: proc(c: ^Client, out: ^[dynamic]Event) {
 		#partial switch &x in ev {
 		case Status_Change:
 			c.state = x.state
+			c.launch_failed = x.launch_failed
 			c.encoding = x.encoding
 			delete(c.reason)
 			c.reason, x.reason = x.reason, ""

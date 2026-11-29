@@ -26,9 +26,10 @@ Doc :: struct {
 }
 
 Doc_Client :: struct {
-	client:   ^Client,
-	opened:   bool,          // sent to the client as it runs now
-	problems: []lsp.Problem, // owned, with their strings; sorted by start
+	client:       ^Client,
+	opened:       bool,          // sent to the client as it runs now
+	open_version: u64,           // of the buffer when it was sent
+	problems:     []lsp.Problem, // owned, with their strings; sorted by start
 }
 
 // An edit of the buffer, and the version it made
@@ -157,9 +158,24 @@ doc_changed :: proc(d: ^Doc, changes: []buffer.Change) {
 
 	problems_edited(d, changes)
 
+	// Each client gets the changes its copy doesn't have: one opened this frame
+	// was sent the text with some of them already in it
 	edits := lsp.edits_for_changes(buf, changes)
 	for dc in d.clients {
-		if dc.opened do lsp.client_change(dc.client.client, d.uri, buf.version, edits)
+		if !dc.opened do continue
+
+		had := 0
+		if dc.open_version > first {
+			had = int(min(dc.open_version - first, u64(len(changes))))
+		}
+
+		switch {
+		case had == 0:
+			lsp.client_change(dc.client.client, d.uri, buf.version, edits)
+		case had < len(changes):
+			rest := lsp.edits_for_changes(buf, changes[had:])
+			lsp.client_change(dc.client.client, d.uri, buf.version, rest)
+		}
 	}
 }
 
@@ -215,5 +231,6 @@ doc_open_pending :: proc(d: ^Doc) {
 		text := buffer.snapshot(&d.view.buf)
 		lsp.client_open(dc.client.client, d.uri, d.language, text)
 		dc.opened = true
+		dc.open_version = text.version
 	}
 }

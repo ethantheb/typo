@@ -44,6 +44,7 @@ test_abi_matches_manifest :: proc(t: ^testing.T) {
 	check_size(t, types, "GhosttySelectionGestureGeometry", size_of(Gesture_Geometry))
 	check_size(t, types, "GhosttyCodepointBuffer", size_of(Codepoint_Buffer))
 	check_size(t, types, "GhosttyTerminalScrollbar", size_of(Terminal_Scrollbar))
+	check_size(t, types, "GhosttyRenderStateOverscan", size_of(Render_Overscan))
 
 	// Every value of the enums we bind must be the one the library gives it
 	check_enum(t, types, "GhosttyResult", Result)
@@ -57,6 +58,7 @@ test_abi_matches_manifest :: proc(t: ^testing.T) {
 	check_enum(t, types, "GhosttyCursorStyle", Cursor_Visual_Style)
 	check_enum(t, types, "GhosttyRenderStateData", Render_Data)
 	check_enum(t, types, "GhosttyRenderStateRowData", Row_Data)
+	check_enum(t, types, "GhosttyRenderStateOption", Render_Option)
 	check_enum(t, types, "GhosttyRenderStateRowCellsData", Row_Cells_Data)
 	check_enum(t, types, "GhosttyPointTag", Point_Tag)
 	check_enum(t, types, "GhosttyFormatterFormat", Formatter_Format)

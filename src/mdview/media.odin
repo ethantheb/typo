@@ -367,6 +367,62 @@ has_scheme :: proc(s: string) -> bool {
 }
 
 
+// A path to another machine ("//host/share", "\\host\share", "\\?\UNC\..."):
+// not a local file. Looking at it would connect there, sending the user's
+// credentials (and may take a long while)
+@(private = "file")
+is_remote_path :: proc(path: string) -> bool {
+	if len(path) < 2 do return false
+	return (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\')
+}
+
+
+// http:, https: or mailto:, the links opened without asking
+@(private = "file")
+is_web_or_mail :: proc(s: string) -> bool {
+	for scheme in ([]string{"http:", "https:", "mailto:"}) {
+		if len(s) >= len(scheme) && strings.equal_fold(s[:len(scheme)], scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+
+// The path a file: URL names ("file:///C:/a%20b.md" -> "C:/a%20b.md", still
+// percent-encoded, as relative links are). Only local files: a host other than
+// "localhost" isn't one
+@(private = "file")
+file_url_path :: proc(s: string) -> (path: string, ok: bool) {
+	PREFIX :: "file:"
+	if len(s) < len(PREFIX) || !strings.equal_fold(s[:len(PREFIX)], PREFIX) {
+		return
+	}
+
+	rest := s[len(PREFIX):]
+	if strings.has_prefix(rest, "//") {
+		rest = rest[2:]
+		slash := strings.index_byte(rest, '/')
+		if slash < 0 do return
+		host := rest[:slash]
+		if host != "" && !strings.equal_fold(host, "localhost") {
+			return
+		}
+		rest = rest[slash:]
+	}
+
+	if is_remote_path(rest) do return
+
+	// "/C:/..." is a Windows drive
+	when ODIN_OS == .Windows {
+		if len(rest) >= 3 && rest[0] == '/' && rest[2] == ':' {
+			rest = rest[1:]
+		}
+	}
+	return rest, rest != ""
+}
+
+
 @(private = "file")
 is_scheme_char :: proc(c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') ||
@@ -381,17 +437,35 @@ is_scheme_char :: proc(c: u8) -> bool {
 // Opens a link's destination, at the heading its "#..." names
 @(private)
 open_link :: proc(e: ^View, target: string, wiki: bool) {
+	// Web and mail addresses open at once; a file: link opens in typo; any
+	// other scheme (one the system hands to some program) asks first
+	path := target
 	if has_scheme(target) {
-		_ = sdl.OpenURL(strings.clone_to_cstring(target, context.temp_allocator))
-		return
+		file, is_file := file_url_path(target)
+		switch {
+		case is_file:
+			path = file
+		case is_web_or_mail(target):
+			_ = sdl.OpenURL(strings.clone_to_cstring(target, context.temp_allocator))
+			return
+		case:
+			env.open_url(target)
+			return
+		}
 	}
 
 	// The file and the heading
-	path, heading := target, ""
+	heading := ""
 	if hash := strings.index_byte(path, '#'); hash >= 0 {
 		path, heading = path[:hash], path[hash + 1:]
 	}
 	path, heading = percent_decode(path), percent_decode(heading)
+
+	// On another machine: asks, as other schemes do
+	if is_remote_path(path) {
+		env.open_url(target)
+		return
+	}
 
 	// The file's full path; no path is this document
 	full := e.path

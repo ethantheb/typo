@@ -86,11 +86,13 @@ test_md_text_view_plain_keys :: proc(t: ^testing.T) {
 	expect_after(t, e, "- a\n  - \n  |")
 	press(e, sdl.K_TAB)
 	expect_after(t, e, "- a\n  - \n  \t|")
-	press(e, sdl.K_TAB, sdl.KMOD_SHIFT)
-	expect_after(t, e, "- a\n  - \n  \t|")
 	press(e, sdl.K_BACKSPACE)
+	expect_after(t, e, "- a\n  - \n  |")
+	press(e, sdl.K_TAB)
+	press(e, sdl.K_TAB, sdl.KMOD_SHIFT) // back to the tab stop before
+	expect_after(t, e, "- a\n  - \n|")
 	press(e, sdl.K_BACKSPACE)
-	expect_after(t, e, "- a\n  - \n |")
+	expect_after(t, e, "- a\n  - |")
 
 	mdview.set_mode(&e.md_view, .Rendered)
 	testing.expect(t, e.kind == &mdview.KIND)

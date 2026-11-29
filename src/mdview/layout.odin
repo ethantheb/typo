@@ -692,17 +692,22 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 	if b := block_at(e, i); b != nil {
 		seg := b.bt.segs[i - b.bt.first]
 		line_off := seg.doc_lo - start - seg.lo // block text position -> line byte
+
+		// Where the line's text ends, as laid out: a long line is cut at
+		// MAX_LAYOUT_BYTES, and nothing past it may be indexed
+		seg_hi := max(min(seg.hi, n - line_off), seg.lo)
 		for s in b.spans {
-			if int(s.hi) < seg.lo || int(s.lo) > seg.hi {
+			past_cap := int(s.lo) + line_off > n
+			if int(s.hi) < seg.lo || int(s.lo) > seg_hi || past_cap {
 				continue
 			}
 
 			span_lo := markdown.block_to_doc(&b.bt, int(s.lo))
 			span_hi := markdown.block_to_doc(&b.bt, int(s.hi))
 			touched := touches(e, span_lo, span_hi)
-			apply_span(&ib, s, line_off, seg.lo, seg.hi, touched, text)
+			apply_span(&ib, s, line_off, seg.lo, seg_hi, touched, text)
 			if s.kind == .Wikilink && !s.embed && !touched {
-				wikilink_look(e, &ib, b.bt.text, s, line_off, seg.lo, seg.hi)
+				wikilink_look(e, &ib, b.bt.text, s, line_off, seg.lo, seg_hi)
 			}
 
 			// An image starting on this line: shown below it, its syntax hidden
@@ -719,7 +724,7 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 				img := get_image(path)
 
 				lo := int(s.lo) + line_off
-				hi := min(int(s.hi), seg.hi) + line_off
+				hi := min(int(s.hi), seg_hi) + line_off
 				if !touched {
 					for k in lo ..< hi do ib.hidden[k] = true
 				}
@@ -727,8 +732,8 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 				size := [2]f32{260, img.state == .Loading ? 140 : 72}
 				if img.w > 0 do size = {f32(img.w), f32(img.h)}
 				append(&images, Item{
-					lo      = i32(int(s.open_hi) + line_off),
-					hi      = i32(min(int(s.close_lo), seg.hi) + line_off),
+					lo      = i32(min(int(s.open_hi), seg_hi) + line_off),
+					hi      = i32(min(int(s.close_lo), seg_hi) + line_off),
 					kind    = .Image,
 					subst   = path,
 					size    = size,

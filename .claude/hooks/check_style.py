@@ -38,14 +38,16 @@ def code_only(line: str) -> str:
     return line
 
 
-def line_problems(line: str) -> list[str]:
+def line_problems(line: str, code: str | None = None) -> list[str]:
+    """The line's problems; `code` is the part of it that is code, when only
+    some of it is (a raw string ends or starts on it)."""
     problems = []
 
     width = len(line.expandtabs(TAB_WIDTH))
     if width > MAX_WIDTH:
         problems.append(f"{width} columns, over the {MAX_WIDTH} limit")
 
-    match = DO_LINE.match(code_only(line))
+    match = DO_LINE.match(code_only(line if code is None else code))
     if match:
         condition, body = match.group(2), match.group(3)
         if COMPLEX_CONDITION.search(condition):
@@ -64,12 +66,36 @@ def check_files(paths: list[str]) -> int:
         with open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
 
+        in_raw = False  # inside a raw string (`...`) that spans lines
         for number, line in enumerate(lines, 1):
-            for problem in line_problems(line):
+            code, in_raw = code_part(line, in_raw)
+            for problem in line_problems(line, code):
                 print(f"{path}:{number}: {problem}")
                 failed += 1
 
     return 1 if failed else 0
+
+
+def code_part(line: str, in_raw: bool) -> tuple[str, bool]:
+    """The part of a line that is code, given whether a raw string spans into
+    it, and whether one spans out of it."""
+    if in_raw:
+        end = line.find("`")
+        if end < 0:
+            return "", True
+        line = line[end + 1:]
+
+    # A raw string left open at the end of the line goes on to the next.
+    # Strings are blanked keeping their length, so positions match the line's
+    blank = lambda m: m[0][0] + " " * (len(m[0]) - 2) + m[0][-1]
+    blanked = re.sub(r'"(?:\\.|[^"\\])*"', blank, line)
+    blanked = re.sub(r"'(?:\\.|[^'\\])+'", blank, blanked)  # rune literals, '`' too
+    comment = blanked.find("//")
+    if comment >= 0:
+        blanked = blanked[:comment]
+    if blanked.count("`") % 2 == 1:
+        return line[:blanked.rfind("`")], True
+    return line, False
 
 
 def main() -> int:

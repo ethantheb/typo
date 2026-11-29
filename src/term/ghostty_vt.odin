@@ -194,12 +194,24 @@ Render_Data :: enum c.int {
 	Row_Iterator = 4,
 	Cursor       = 18,
 	Colors       = 19,
+	Overscan     = 20, // Render_Overscan: the rows the last update captured
+}
+
+Render_Option :: enum c.int {
+	Overscan = 2, // Render_Overscan: the rows to capture past the viewport
+}
+
+// Rows captured above and below the viewport
+Render_Overscan :: struct {
+	above: u16,
+	below: u16,
 }
 
 Row_Data :: enum c.int {
-	Dirty     = 1,
-	Cells     = 3,
-	Selection = 4,
+	Dirty      = 1,
+	Cells      = 3,
+	Selection  = 4,
+	Viewport_Y = 6, // i32: rows below the viewport start at its row count
 }
 
 Row_Cells_Data :: enum c.int {
@@ -475,6 +487,11 @@ foreign vt {
 	render_state_update :: proc(state: Render_State, terminal: Terminal) -> Result ---
 	render_state_clean :: proc(state: Render_State) -> Result ---
 	render_state_get :: proc(state: Render_State, data: Render_Data, out: rawptr) -> Result ---
+	render_state_set :: proc(
+		state: Render_State,
+		option: Render_Option,
+		value: rawptr,
+	) -> Result ---
 	render_state_row_iterator_new :: proc(allocator: rawptr, iterator: ^Row_Iterator) -> Result ---
 	render_state_row_iterator_free :: proc(iterator: Row_Iterator) ---
 	render_state_row_iterator_next :: proc(iterator: Row_Iterator) -> bool ---

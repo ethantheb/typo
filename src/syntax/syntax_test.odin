@@ -4,6 +4,7 @@ import "core:log"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 import "../buffer"
 
@@ -134,6 +135,7 @@ test_tree_sitter_incremental :: proc(t: ^testing.T) {
 		buffer.end(&b, {})
 		if rand.int_max(5) == 0 do buffer.undo(&b)
 		highlighter_update(&h, &b, buffer.take_changes(&b))
+		if !wait_for_parse(t, &h, &b) do return
 
 		// Compared with a fresh parse
 		incremental := highlight_all(&h, &b)
@@ -154,6 +156,96 @@ test_tree_sitter_incremental :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 		if t.error_count > 0 do break
 	}
+}
+
+
+// Every re-parse sent to another thread (no budget on this one), with edits
+// going on while parses are under way: once they land, the tree highlights
+// exactly like a fresh parse of the text
+@(test)
+test_tree_sitter_parse_on_thread :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	rand.reset(4242)
+	b := make_buffer(SAMPLE)
+	defer buffer.buffer_destroy(&b)
+
+	h: Highlighter
+	highlighter_open(&h, &b, "demo.odin")
+	defer highlighter_close(&h)
+
+	snippets := []string{"x", "\n", "/*", "*/", `"`, "proc", "{", "}", "// c\n"}
+	went_to_thread := false
+	for step in 0 ..< 60 {
+		// Edits, a few while a parse is under way
+		for _ in 0 ..< 1 + rand.int_max(3) {
+			n := buffer.length(&b)
+			offset := rand.int_max(n + 1)
+			buffer.begin(&b, .Other, u64(step) << 40, {})
+			remove := min(rand.int_max(4), n - offset)
+			buffer.replace(&b, offset, remove, rand.choice(snippets))
+			buffer.end(&b, {})
+			highlighter_update(&h, &b, buffer.take_changes(&b))
+			went_to_thread ||= ts_parsing(&h.ts)
+		}
+
+		if !wait_for_parse(t, &h, &b) do return
+
+		// Compared with a fresh parse
+		incremental := highlight_all(&h, &b)
+		text := string(buffer.read_alloc(&b, 0, buffer.length(&b)))
+		fresh_b := make_buffer(text)
+		fresh: Highlighter
+		highlighter_open(&fresh, &fresh_b, "demo.odin")
+		expected := highlight_all(&fresh, &fresh_b)
+
+		got := string(transmute([]u8)incremental)
+		want := string(transmute([]u8)expected)
+		if !testing.expect_value(t, got, want) {
+			log.infof("step %d text:\n%s", step, text)
+		}
+
+		highlighter_close(&fresh)
+		buffer.buffer_destroy(&fresh_b)
+		free_all(context.temp_allocator)
+		if t.error_count > 0 do break
+	}
+	testing.expect(t, went_to_thread, "no parse went to another thread")
+}
+
+
+// Frames until a parse under way on another thread has landed; false (and a
+// failure) if it never does
+@(private = "file")
+wait_for_parse :: proc(t: ^testing.T, h: ^Highlighter, b: ^buffer.Buffer) -> bool {
+	for i := 0; ts_parsing(&h.ts); i += 1 {
+		if !testing.expect(t, i < 5000, "a parse never landed") do return false
+		time.sleep(time.Millisecond)
+		highlighter_update(h, b, nil)
+	}
+	return true
+}
+
+
+// A parse under way when its highlighter closes is stopped, and nothing leaks
+@(test)
+test_tree_sitter_close_while_parsing :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	// Long enough that the parse checks its progress before it ends
+	b := make_buffer(strings.repeat(SAMPLE, 200, context.temp_allocator))
+	defer buffer.buffer_destroy(&b)
+
+	h: Highlighter
+	highlighter_open(&h, &b, "demo.odin")
+	buffer.begin(&b, .Other, 0, {})
+	buffer.replace(&b, 0, 0, "/*")
+	buffer.end(&b, {})
+	highlighter_update(&h, &b, buffer.take_changes(&b))
+	testing.expect(t, ts_parsing(&h.ts))
+	highlighter_close(&h)
 }
 
 

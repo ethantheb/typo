@@ -2126,7 +2126,7 @@ footer :: proc() {
 			}
 			if g.settings.path != "" {
 				if button(edit_id, "Edit settings.toml", g.settings.path) {
-					g.pending = Open_File(strings.clone(g.settings.path))
+					defer_action(Open_File(strings.clone(g.settings.path)))
 					settings_window_toggle()
 				}
 			}

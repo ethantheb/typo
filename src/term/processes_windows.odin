@@ -106,7 +106,9 @@ process_ancestors :: proc(pid: int, limit: int, allocator := context.allocator) 
 			break
 		}
 		at, ok := started_at(parent)
-		if !ok || at > born do break
+		if !ok || at > born {
+			break
+		}
 
 		append(&chain, int(parent))
 		child, born = parent, at

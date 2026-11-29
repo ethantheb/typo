@@ -203,11 +203,31 @@ finder_invalidate :: proc() {
 	f := &g.finder
 	stop_indexer()
 
-	for path in f.files do delete(path)
-	clear(&f.files)
+	// A large index is freed on another thread (a path at a time takes a while;
+	// the paths come from the heap, which any thread may free to)
+	if len(f.files) > FREE_ON_THREAD {
+		old := f.files
+		f.files = make([dynamic]string, 0, len(old) / 2)
+		thread.create_and_start_with_poly_data(old, free_paths, self_cleanup = true)
+	} else {
+		for path in f.files do delete(path)
+		clear(&f.files)
+	}
 
 	if f.source == .Files do finder_restart_search()
 	sidebar_search_restart()
+}
+
+
+// More indexed paths than this are freed on another thread
+@(private = "file")
+FREE_ON_THREAD :: 20_000
+
+
+@(private = "file")
+free_paths :: proc(paths: [dynamic]string) {
+	for path in paths do delete(path)
+	delete(paths)
 }
 
 
@@ -711,7 +731,7 @@ open_row :: proc(row: int) {
 	f := &g.finder
 	if row >= 0 && row < row_count(&f.search) {
 		if f.source == .Files {
-			g.pending = Open_File(strings.clone(f.files[row]))
+			defer_action(Open_File(strings.clone(f.files[row])))
 		} else if item := f.items[row]; item.path != "" {
 			jump_to(item.path, item.target)
 		}

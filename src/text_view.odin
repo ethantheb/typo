@@ -412,12 +412,23 @@ text_edit_key :: proc(v: ^textedit.View, key: sdl.KeyboardEvent) -> bool {
 	case sdl.K_BACKSPACE:              textedit.delete_text(v, -1, ctrl)
 	case sdl.K_DELETE:                 textedit.delete_text(v, +1, ctrl)
 	case sdl.K_RETURN, sdl.K_KP_ENTER: newline(v)
-	case sdl.K_TAB:
-		if key.mod & sdl.KMOD_SHIFT == {} do textedit.insert(v, "\t", .Other)
+	case sdl.K_TAB:                    tab_key(v, key.mod & sdl.KMOD_SHIFT != {})
 	case:
 		return false
 	}
 	return true
+}
+
+
+// Tab inserts a tab, or with a selection over several lines indents them;
+// Shift+Tab outdents the lines the selections are on
+@(private = "file")
+tab_key :: proc(v: ^textedit.View, shift: bool) {
+	switch {
+	case shift:                             textedit.indent_lines(v, -1)
+	case textedit.selection_spans_lines(v): textedit.indent_lines(v, +1)
+	case:                                   textedit.insert(v, "\t", .Other)
+	}
 }
 
 

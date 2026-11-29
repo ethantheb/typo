@@ -199,7 +199,7 @@ ipc_frame :: proc() {
 	if len(remote.queue) == 0 do return
 
 	paths := pop_front(&remote.queue)
-	g.pending = Open_Files{paths = paths, raise = true}
+	defer_action(Open_Files{paths = paths, raise = true})
 }
 
 

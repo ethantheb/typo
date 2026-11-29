@@ -62,7 +62,9 @@ phase_control :: proc(p: ^Perf, frame: int) -> bool {
 	case 1:
 		shot, _ := os.read_entire_file(control_file("shot.json"), context.temp_allocator)
 		done := len(shot) > 0 && thread.is_done(pc.outsider)
-		if !done && time.tick_since(pc.since) < CONTROL_WAIT do return false
+		if !done && time.tick_since(pc.since) < CONTROL_WAIT {
+			return false
+		}
 
 		// The terminal's answer names it as the caller
 		Ls :: struct {
@@ -94,7 +96,9 @@ phase_control :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 2:
 		busy, _ := os.read_entire_file(control_file("busy.txt"), context.temp_allocator)
-		if len(busy) == 0 && time.tick_since(pc.since) < CONTROL_WAIT do return false
+		if len(busy) == 0 && time.tick_since(pc.since) < CONTROL_WAIT {
+			return false
+		}
 
 		turned_away := strings.contains(string(busy), "asking the user")
 		check(p, "a request while the user is asked is turned away", turned_away)

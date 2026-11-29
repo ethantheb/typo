@@ -57,6 +57,21 @@ big_text :: proc(changed: bool) -> string {
 }
 
 
+// A commit message whose summary is "second", with a word wider than any tip
+// and more lines than the window holds
+@(private = "file")
+long_commit_message :: proc() -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "second\n\nSee ")
+	for _ in 0 ..< 40 do strings.write_string(&sb, "a_long_path_segment/")
+	strings.write_string(&sb, "\n\n")
+	for i in 0 ..< 150 {
+		fmt.sbprintf(&sb, "Line %d of a long message, which goes on past the tip's width.\n", i)
+	}
+	return strings.to_string(sb)
+}
+
+
 @(private = "file")
 perf_git :: proc(dir: string, args: ..string) -> string {
 	all := make([dynamic]string, context.temp_allocator)
@@ -169,7 +184,9 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		run_command(.Open_Git)
 
 		// A message set before the box was ever laid out (typo ctl git message)
-		if gv := perf_git_view(); gv != nil do text_area_set(&gv.message, "A draft message")
+		if gv := perf_git_view(); gv != nil {
+			text_area_set(&gv.message, "A draft message")
+		}
 		p.mark_frame = frame
 		step = 1
 
@@ -418,9 +435,11 @@ phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// The history: the branch's commits listed, the newest opened to its files,
-// one file's commit diff opened (nothing in it stages or reverts), the diff's
-// divider dragged left; another commit clicked while one is open (its rows
+// The history: the branch's commits listed, collapsed until its header is
+// pressed, the newest's long message in a tip
+// (wrapped, cut at the window, scrolled with the pointer on it), the newest
+// opened to its files, one file's commit diff opened (nothing in it stages or
+// reverts), the diff's divider dragged left; another commit clicked while one is open (its rows
 // were declared with the open one's strings); the open commit amended away,
 // which closes it. The workspace of before comes back at the end
 phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
@@ -433,8 +452,11 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 		step = 0
 		git_perf.since = time.tick_now()
 
-		// A second commit (what the Git pane's phase staged); the panes wide again
-		perf_git(git_perf.repo, "commit", "-q", "-m", "second")
+		// A second commit (what the Git pane's phase staged), with a long message;
+		// the panes wide again
+		message_file := path_in_dir(p, "commit-message.txt")
+		_ = os.write_entire_file(message_file, long_commit_message())
+		perf_git(git_perf.repo, "commit", "-q", "-F", message_file)
 		if t := tile_find(g.panes.root, git_pane()); t != nil && t.parent != nil {
 			t.parent.ratio = 0.4
 		}
@@ -453,6 +475,73 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		summaries := gs.log.commits[0].summary == "second" && gs.log.commits[1].summary == "first"
 		check(p, "newest first, with each one's summary", summaries)
+
+		// Collapsed at first: a press on its header opens it
+		gv := git_pane().content.(^Git_View)
+		check(p, "the history starts collapsed", gv.history_collapsed)
+		header, _ := element_rect(clay.ID("GitHistory", git_pane().id))
+		g.mouse_pos = {header.x + 60, header.y + GIT_ROW_HEIGHT / 2}
+		g.mouse_pressed, g.mouse_clicks = true, 1
+		p.mark_frame = frame
+		step = 11
+
+	case 11: // open: the pointer rests on the newest commit, under the header
+		if frame < p.mark_frame + 2 do return false
+		gv := git_pane().content.(^Git_View)
+		check(p, "a press on the history's header opens it", !gv.history_collapsed)
+
+		header, _ := element_rect(clay.ID("GitHistory", git_pane().id))
+		g.mouse_pos = {header.x + 60, header.y + GIT_ROW_HEIGHT * 1.5}
+		git_perf.since = time.tick_now()
+		step = 8
+
+	case 8: // its message's tip, placed: wrapped within it, cut at the window
+		tip, shown := element_rect(clay.ID("Tooltip"))
+		shown &= g.tooltip.placed
+		if git_waiting(shown) do return false
+
+		check(p, "a commit's message shows in a tip", shown)
+		if !shown {
+			git_perf_end()
+			return true
+		}
+		within_window := tip.x >= 0 &&
+		                 tip.y >= 0 &&
+		                 tip.x + tip.w <= f32(g.window_w) &&
+		                 tip.y + tip.h <= f32(g.window_h)
+		check(p, "the tip stays in the window", within_window)
+
+		body := clay.GetScrollContainerData(clay.ID("TooltipBody", g.tooltip.id))
+		fits := body.found && body.contentDimensions.width <= tip.w + 0.5
+		check(p, "the message wraps within the tip, a long word too", fits)
+		scrolls := body.found && body.contentDimensions.height > tip.h
+		check(p, "a message taller than the window scrolls", scrolls)
+
+		// The pointer onto the tip, and the wheel there
+		g.mouse_pos = {tip.x + tip.w / 2, tip.y + tip.h / 2}
+		p.mark_frame = frame
+		step = 9
+
+	case 9:
+		if frame == p.mark_frame + 2 do g.wheel = {0, -3}
+		if frame < p.mark_frame + 4 do return false
+
+		body := clay.GetScrollContainerData(clay.ID("TooltipBody", g.tooltip.id))
+		stays := g.tooltip.shown && g.tooltip.placed && tooltip_covers_pointer()
+		check(p, "the tip stays with the pointer on it", stays)
+		scrolled := body.found && body.scrollPosition.y < 0
+		check(p, "the wheel scrolls the tip", scrolled)
+
+		// The pointer away: the tip goes once its grace is over
+		g.mouse_pos = {4, f32(g.window_h) - 4}
+		git_perf.since = time.tick_now()
+		step = 10
+
+	case 10:
+		gone := !g.tooltip.shown
+		if git_waiting(gone) do return false
+		check(p, "the tip goes once the pointer leaves it", gone)
+
 		git_commit_toggle(gs.log.commits[0].id)
 		git_perf.since = time.tick_now()
 		step = 1
@@ -473,7 +562,8 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 	case 2: // the commit diff, laid out; its divider taken
 		_, dv = perf_diff_view()
 		ready := dv != nil && dv.commit != nil && dv.status == .Ready && dv.areas[.Left].w > 0
-		if git_waiting(ready && !g.animating) do return false
+		settled := ready && !g.animating
+		if git_waiting(settled) do return false
 
 		check(p, "a file of it opens as the commit's diff", ready)
 		if !ready {
@@ -529,7 +619,8 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 	case 7: // the log read again without it: it closes, and no rows are left over
 		amended := len(gs.log.commits) == 2 && gs.log.commits[0].summary == "second, amended"
 		closed := gs.detail_id == nil && gs.detail_at == -1
-		if git_waiting(amended && closed) do return false
+		gone := amended && closed
+		if git_waiting(gone) do return false
 		check(p, "a commit HEAD moved off closes", amended && closed)
 		git_perf_end()
 		return true

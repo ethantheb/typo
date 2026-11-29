@@ -493,10 +493,9 @@ clear_jumps :: proc(list: ^[dynamic]Jump) {
 // Opens a file (next frame) with the caret at `target`
 @(private = "file")
 open_at :: proc(path: string, target: Open_Target) {
-	if g.pending != nil do return
-
-	g.pending = Open_File(strings.clone(path))
-	g.open_target = target
+	if defer_action(Open_File(strings.clone(path))) {
+		g.open_target = target
+	}
 }
 
 

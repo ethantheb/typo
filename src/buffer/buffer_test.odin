@@ -119,9 +119,11 @@ test_random_against_reference :: proc(t: ^testing.T) {
 	}
 	append(&snapshots, strings.clone(string(ref[:])))
 
-	// Random steps of a few edits each, made to the buffer and the reference
+	// Random steps of a few edits each, made to the buffer and the reference. A
+	// step whose edits all replace nothing with nothing isn't an undo step
 	for step in 0 ..< 400 {
 		begin(&b, .Other, u64(step) * 10 * COALESCE_NS, {})
+		changed := false
 		for _ in 0 ..< 1 + rand.int_max(3) {
 			offset := rand.int_max(len(ref) + 1)
 			remove := min(rand.int_max(8), len(ref) - offset)
@@ -129,9 +131,12 @@ test_random_against_reference :: proc(t: ^testing.T) {
 			replace(&b, offset, remove, text)
 			remove_range_ref(&ref, offset, remove)
 			inject_at(&ref, offset, ..transmute([]u8)text)
+			if remove > 0 || len(text) > 0 {
+				changed = true
+			}
 		}
 		end(&b, {})
-		append(&snapshots, strings.clone(string(ref[:])))
+		if changed do append(&snapshots, strings.clone(string(ref[:])))
 
 		testing.expect_value(t, contents(&b), string(ref[:]))
 		if step % 50 == 0 do check_lines(t, &b, string(ref[:]))
@@ -154,6 +159,31 @@ test_random_against_reference :: proc(t: ^testing.T) {
 		testing.expect_value(t, contents(&b), snapshots[i])
 	}
 	check_lines(t, &b, snapshots[len(snapshots) - 1])
+}
+
+
+// A step after an undo that changes nothing (Backspace at the start) keeps
+// what can be redone; one that changes something drops it
+@(test)
+test_no_op_step_keeps_redo :: proc(t: ^testing.T) {
+	b := make_buffer("")
+	defer buffer_destroy(&b)
+
+	type_char(&b, "a", 0)
+	undo(&b)
+
+	begin(&b, .Deleting, 1, {})
+	replace(&b, 0, 0, "")
+	end(&b, {})
+	_, redone := redo(&b)
+	testing.expect(t, redone)
+	testing.expect_value(t, contents(&b), "a")
+
+	undo(&b)
+	type_char(&b, "b", 2)
+	_, redone = redo(&b)
+	testing.expect(t, !redone)
+	testing.expect_value(t, contents(&b), "b")
 }
 
 

@@ -376,6 +376,67 @@ swap_with_neighbor :: proc(b: ^buffer.Buffer, block: Line_Block, dir: int) -> in
 }
 
 
+// --- Indenting lines ---------------------------------------------------------------
+
+// Whether a selection reaches past its first line (to the next line's start
+// counts)
+selection_spans_lines :: proc(v: ^View) -> bool {
+	for s in v.sels {
+		lo_line := buffer.offset_to_line(&v.buf, sel_lo(s))
+		if buffer.offset_to_line(&v.buf, sel_hi(s)) != lo_line do return true
+	}
+	return false
+}
+
+
+// Indents the lines the selections cover a level (dir = 1: a tab before each
+// line that isn't empty) or outdents them (dir = -1: each line's indentation
+// goes back to the tab stop before where it ends, so a line with less than a
+// level loses all of it), as one undo step. The selections stay on their text
+indent_lines :: proc(v: ^View, dir: int) {
+	edits := make([dynamic]Text_Edit, 0, len(v.sels), context.temp_allocator)
+	done := -1 // the last line edited, as selections can share one
+
+	for s in v.sels {
+		first, last := selected_lines(v, s)
+		for line in max(first, done + 1) ..= last {
+			text, start := line_text(v, line)
+			if dir > 0 {
+				if len(text) > 0 {
+					append(&edits, Text_Edit{lo = start, hi = start, text = "\t"})
+				}
+				continue
+			}
+
+			keep, n := outdent_keep(text)
+			if keep < n do append(&edits, Text_Edit{lo = start + keep, hi = start + n})
+		}
+		done = max(done, last)
+	}
+
+	apply_edits(v, .Other, edits[:])
+}
+
+
+// How much of a line's indentation (n bytes) it keeps when outdented: the bytes
+// up to the tab stop before the indentation's end
+@(private = "file")
+outdent_keep :: proc(text: string) -> (keep, n: int) {
+	n = indent_len(text)
+	if n == 0 do return 0, 0
+
+	// A space moves a column and a tab to the next stop, so the columns reach
+	// the stop exactly
+	target := (visual_col(text, n) - 1) / TAB_WIDTH * TAB_WIDTH
+	col := 0
+	for keep < n && col < target {
+		col = next_col(col, rune(text[keep]))
+		keep += 1
+	}
+	return keep, n
+}
+
+
 // --- Undo --------------------------------------------------------------------------
 
 undo :: proc(v: ^View) {

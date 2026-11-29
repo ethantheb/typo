@@ -551,6 +551,10 @@ file_load_frame :: proc() {
 		case Delete_Result:
 			delete_landed(r)
 			io_result_destroy(r)
+
+		case Rename_Result:
+			rename_landed(r)
+			io_result_destroy(r)
 		}
 	}
 

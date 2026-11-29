@@ -473,9 +473,15 @@ pty_resize :: proc(p: ^Pty, cols, rows: u16) {
 pty_close :: proc(p: ^Pty) {
 	if p.wait != nil do win.UnregisterWaitEx(p.wait, win.INVALID_HANDLE_VALUE)
 	close_console(p)
-	win.CloseHandle(p.input)
 	if !pty_exited(p) do win.TerminateProcess(p.process, 1)
 	win.CloseHandle(p.process)
+}
+
+
+// Called after the writer thread has finished: a write in progress fails once
+// the console is closed, and its handle must not be reused before it returns
+pty_close_input :: proc(p: ^Pty) {
+	win.CloseHandle(p.input)
 }
 
 

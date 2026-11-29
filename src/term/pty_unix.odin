@@ -175,6 +175,11 @@ pty_close :: proc(p: ^Pty) {
 }
 
 
+// Called after the writer thread has finished. Input goes to the master,
+// which pty_close_output closes
+pty_close_input :: proc(p: ^Pty) {}
+
+
 // Called after the reader thread has finished
 pty_close_output :: proc(p: ^Pty) {
 	posix.close(p.master)

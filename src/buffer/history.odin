@@ -54,6 +54,13 @@ History :: struct {
 	save_point:  int,  // value of `applied` when last saved; -1 if unreachable
 	writing:     bool, // a write of the text is under way (begin_save)
 	write_point: int,  // value of `applied` when it began; -1 if unreachable since
+
+	// A step begun over undone ones, not recorded until its first edit, so one
+	// that changes nothing keeps them for redo
+	deferred:      bool,
+	deferred_sels: [dynamic]Selection,
+	deferred_kind: Edit_Kind,
+	deferred_time: u64,
 }
 
 // Groups of the same kind closer together than this merge into one undo step
@@ -65,6 +72,7 @@ history_destroy :: proc(h: ^History) {
 	delete(h.edits)
 	delete(h.groups)
 	delete(h.selections)
+	delete(h.deferred_sels)
 	h^ = {}
 }
 
@@ -136,7 +144,24 @@ begin :: proc(b: ^Buffer, kind: Edit_Kind, now: u64, sels: []Selection) {
 		}
 	}
 
-	// A new step discards anything that was undone
+	// Over undone steps, it waits for its first edit (which discards them)
+	if h.applied < len(h.groups) {
+		h.deferred = true
+		h.deferred_kind = kind
+		h.deferred_time = now
+		clear(&h.deferred_sels)
+		append(&h.deferred_sels, ..sels)
+		return
+	}
+
+	open_group(h, kind, now, sels)
+}
+
+
+// Records a new step's group, after the steps in effect
+@(private = "file")
+open_group :: proc(h: ^History, kind: Edit_Kind, now: u64, sels: []Selection) {
+	// It discards anything that was undone
 	if h.applied < len(h.groups) {
 		g := h.groups[h.applied]
 		resize(&h.edits, g.edits.lo)
@@ -183,6 +208,12 @@ end :: proc(b: ^Buffer, sels: []Selection) {
 	assert(h.open)
 	h.open = false
 
+	// A deferred step that changed nothing: the undone steps stay for redo
+	if h.deferred {
+		h.deferred = false
+		return
+	}
+
 	// Nothing changed (e.g. backspace at the start of the file): drop the step
 	g := &h.groups[len(h.groups) - 1]
 	if !h.coalesced && g.edits.lo == len(h.edits) {
@@ -201,6 +232,17 @@ end :: proc(b: ^Buffer, sels: []Selection) {
 replace :: proc(b: ^Buffer, offset, remove_len: int, text: string) {
 	h := &b.history
 	assert(h.open, "replace outside begin/end")
+
+	// Replacing nothing with nothing (Backspace at the start) isn't an edit
+	if remove_len == 0 && len(text) == 0 {
+		return
+	}
+
+	// The first edit of a deferred step records it
+	if h.deferred {
+		h.deferred = false
+		open_group(h, h.deferred_kind, h.deferred_time, h.deferred_sels[:])
+	}
 
 	e := Edit{offset = offset, removed_len = remove_len, inserted_len = len(text)}
 	change := begin_change(b, offset, remove_len)

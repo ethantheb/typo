@@ -12,6 +12,7 @@ import sdl "../vendor/sdl3"
 import ttf "../vendor/sdl3/ttf"
 import "gfx"
 import "textedit"
+import "uitime"
 
 // One terminal: a term.Session (libghostty-vt plus its program, on a pty here
 // or in herdr-core: terminal_persist.odin) and the view of it.
@@ -22,8 +23,21 @@ import "textedit"
 // that cache, so an unchanged terminal costs almost nothing per frame
 
 
-TERMINAL_PUMP_BUDGET :: 4 * time.Millisecond
-TERMINAL_PADDING     :: 8 // logical pixels around the cell grid
+// Parsing output on the UI thread, per frame: the focused terminal gets its
+// own budget; the others share one, shown ones before the shelf's, each at
+// least a sliver so none stalls
+TERMINAL_PUMP_BUDGET   :: 4 * time.Millisecond
+TERMINAL_OTHERS_BUDGET :: 3 * time.Millisecond
+TERMINAL_MIN_SLICE     :: 250 * time.Microsecond
+TERMINAL_PADDING       :: 8 // logical pixels around the cell grid
+
+// The terminals' share of the UI thread: parsing output and refreshing rows
+@(thread_local)
+terminal_ui: uitime.Share
+
+// What the frame's terminals other than the focused one have spent parsing
+@(private = "file")
+others_spent: time.Duration
 
 Terminal :: struct {
 	session:     term.Session,
@@ -42,7 +56,8 @@ Terminal :: struct {
 
 	busy:        bool, // output is still waiting to be parsed
 	full_redraw: bool, // colors changed: rebuild every row
-	rows:        [dynamic]Term_Row,
+	rows:        [dynamic]Term_Row, // the grid's, then the row below it while scrolled up
+	grid_rows:   int,               // the grid's rows
 	cursor:      term.Render_Cursor,
 	colors:      term.Render_Colors,
 	view:        gfx.Rect, // cell grid area from the last layout
@@ -54,6 +69,13 @@ Terminal :: struct {
 	selecting:   bool,   // left button went down on the grid and selects text
 	reporting:   bool,   // left button went down on the grid and is sent to the program
 	last_cell:   [2]int, // cell under the pointer at the last mouse report
+	wheel_rest:  f32,    // notches turned too few to scroll yet (a touchpad's fractions)
+
+	// Smooth scrolling through the history: the view sits `scroll_frac` pixels
+	// below its first row, drawn shifted up with the row below showing
+	scroll_frac:  f32,
+	scroll_to:    f64,  // pixels still to scroll, toward newer output when positive
+	scroll_glide: bool, // those are a touchpad's: they follow at GLIDE_EASE
 }
 
 Term_Run :: struct {
@@ -301,11 +323,32 @@ to_color :: proc(c: term.Color_Rgb) -> clay.Color {
 
 // --- Per frame ---------------------------------------------------------------------
 
+// Before the frame's terminals: their shared parsing budget starts again
+terminals_frame_begin :: proc() {
+	others_spent = 0
+}
+
+
 // Parses pending output, and while visible, sizes the grid to its element,
-// handles the mouse and refreshes the row cache
+// handles the mouse and refreshes the row cache (not while a repaint is half
+// parsed: the screen of before stays until it is whole)
 terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interactive: bool) {
+	uitime.timed(&terminal_ui)
 	s := &t.session
-	pump := term.session_pump(s, TERMINAL_PUMP_BUDGET)
+
+	// The output, within this terminal's part of the frame's budget
+	focused := focused_terminal() == t
+	budget := TERMINAL_PUMP_BUDGET
+	if !focused {
+		left := TERMINAL_OTHERS_BUDGET - others_spent
+		budget = visible ? max(left, TERMINAL_MIN_SLICE) : TERMINAL_MIN_SLICE
+	}
+	pump_start := time.tick_now()
+	pump := term.session_pump(s, budget)
+	if !focused && visible {
+		others_spent += time.tick_since(pump_start)
+	}
+
 	t.busy = pump.busy
 	if pump.ended {
 		term.session_print_notice(s, fmt.tprintf("%s Press Enter to restart.", pump.notice))
@@ -325,6 +368,7 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 	zoom := textedit.zoom_factor(t.zoom)
 	t.cell_w = editor_char_width(zoom)
 	t.cell_h = f32(editor_line_height(zoom))
+	if t.scroll_frac >= t.cell_h do t.scroll_frac = 0
 
 	if r, ok := element_rect(element); ok {
 		t.view = {
@@ -358,7 +402,53 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 	}
 
 	if interactive do terminal_mouse(t, element)
+	terminal_scroll(t)
+
+	// A repaint shows once whole, all of it
+	if pump.repainting {
+		t.full_redraw = true
+		return
+	}
 	update_rows(t)
+}
+
+
+// Moves the view through the history by this frame's part of the scrolling
+// still to go: whole rows scroll the grid, the rest shifts it up within its
+// first row. At the bottom it rests on whole rows, so new output lines up
+@(private = "file")
+terminal_scroll :: proc(t: ^Terminal) {
+	// The offset changes without the view moving too: a full history drops its
+	// oldest row for each new one. Typing snaps the view to the bottom, where
+	// it rests on whole rows
+	s := &t.session
+	offset, at_bottom := term.session_view_offset(s)
+
+	if t.scroll_to != 0 {
+		rate: f64 = t.scroll_glide ? GLIDE_EASE : SCROLL_EASE
+		step := glide_take(&t.scroll_to, g.settings.terminal_smooth, rate)
+		frac := f64(t.scroll_frac) + step
+		rows := int(math.floor(frac / f64(t.cell_h) + 1e-6)) // 19.9999 of 20 is a row
+		frac = max(frac - f64(rows) * f64(t.cell_h), 0)
+
+		if rows != 0 {
+			term.session_scroll(s, rows)
+			before := offset
+			offset, at_bottom = term.session_view_offset(s)
+
+			// Stopped at the top or the bottom
+			if int(offset) - int(before) != rows {
+				frac = 0
+				t.scroll_to = 0
+			}
+		}
+		t.scroll_frac = f32(frac)
+	}
+
+	if at_bottom {
+		t.scroll_frac = 0
+		if t.scroll_to > 0 do t.scroll_to = 0
+	}
 }
 
 
@@ -371,15 +461,20 @@ update_rows :: proc(t: ^Terminal) {
 	t.colors = term.init_sized(term.Render_Colors)
 	term.render_state_get(s.render, .Colors, &t.colors)
 
-	// As many cached rows as the grid has
-	n: u16
-	term.render_state_get(s.render, .Rows, &n)
-	for len(t.rows) > int(n) {
+	// As many cached rows as the grid has, and the row below it if captured
+	grid: u16
+	term.render_state_get(s.render, .Rows, &grid)
+	overscan: term.Render_Overscan
+	term.render_state_get(s.render, .Overscan, &overscan)
+	t.grid_rows = int(grid)
+
+	n := int(grid) + int(overscan.below)
+	for len(t.rows) > n {
 		row_destroy(&t.rows[len(t.rows) - 1])
 		pop(&t.rows)
 	}
-	resized := len(t.rows) < int(n)
-	for len(t.rows) < int(n) do append(&t.rows, Term_Row{})
+	resized := len(t.rows) < n
+	for len(t.rows) < n do append(&t.rows, Term_Row{})
 
 	dirty: term.Render_Dirty
 	term.render_state_get(s.render, .Dirty, &dirty)
@@ -559,7 +654,7 @@ draw_terminal :: proc(t: ^Terminal, b: clay.BoundingBox, scale: f32) {
 	gfx.push_clip_box(b)
 	defer gfx.pop_clip()
 
-	ox, oy := t.view.x * scale, t.view.y * scale
+	ox, oy := t.view.x * scale, (t.view.y - t.scroll_frac) * scale
 	adv, lh := t.cell_w * scale, t.cell_h * scale
 	text_dy := math.round((lh - f32(ttf.GetFontHeight(font))) / 2)
 	line_w := max(math.round(scale), 1)

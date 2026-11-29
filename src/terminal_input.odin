@@ -163,7 +163,7 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 	rel := g.mouse_pos - {t.view.x, t.view.y}
 	px := rel * gfx.scale
 	col := int(math.floor(rel.x / t.cell_w))
-	row := int(math.floor(rel.y / t.cell_h))
+	row := int(math.floor((rel.y + t.scroll_frac) / t.cell_h)) // the grid is drawn shifted up by it
 	inside := pointer_in(element)
 	mods := term_mods(sdl.GetModState())
 	report := s.running && mods & term.MOD_SHIFT == {} && term.session_mouse_tracking(s)
@@ -201,27 +201,49 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 	}
 	t.last_cell = {col, row}
 
-	// The wheel
-	if !inside || g.wheel.y == 0 {
+	// The wheel scrolls the history smoothly, the terminal_lines setting a notch
+	// (see terminal_scroll); a touchpad's follows the fingers
+	if !inside {
+		t.wheel_rest = 0
+		return
+	}
+	if g.wheel.y == 0 do return
+
+	notches := wheel_amount(g.settings.terminal_touchpad).y
+	lines := f32(g.settings.terminal_lines)
+	full_screen := s.running && term.session_full_screen(s)
+	if !report && !full_screen {
+		t.scroll_to -= f64(notches * lines * t.cell_h)
+		t.scroll_glide = g.wheel_precise
 		return
 	}
 
-	notches := int(math.round(g.wheel.y))
-	if notches == 0 {
-		notches = g.wheel.y > 0 ? 1 : -1
-	}
+	// A full-screen program without the mouse (less, man) gets arrow keys, a
+	// row's worth each. A program reporting the mouse gets a wheel click per
+	// notch, a touchpad's a click per row's worth, so it moves in small steps
+	// as the fingers do. A touchpad's fractions add up across frames
+	if t.wheel_rest * notches < 0 do t.wheel_rest = 0
+	t.wheel_rest += notches
 
-	switch {
-	case report:
-		for _ in 0 ..< abs(notches) {
-			term.session_send_mouse(s, .Press, notches > 0 ? .Four : .Five, mods, px, t.reporting)
+	per_notch := report && !g.wheel_precise ? 1 : lines
+	steps := whole_steps(t.wheel_rest * per_notch)
+	if steps == 0 do return
+	t.wheel_rest -= f32(steps) / per_notch
+
+	if report {
+		for _ in 0 ..< abs(steps) {
+			term.session_send_mouse(s, .Press, steps > 0 ? .Four : .Five, mods, px, t.reporting)
 		}
-
-	case s.running && term.session_full_screen(s):
-		// Full-screen programs without mouse support (less, man) get arrow keys
-		term.session_send_arrows(s, notches > 0, abs(notches) * 3)
-
-	case:
-		term.session_scroll(s, -notches * 3)
+	} else {
+		term.session_send_arrows(s, steps > 0, abs(steps))
 	}
+}
+
+
+// The whole steps in an amount, toward zero; the margin keeps a float's
+// 2.9999 from losing a step
+@(private = "file")
+whole_steps :: proc(amount: f32) -> int {
+	margin: f32 = amount > 0 ? 0.001 : -0.001
+	return int(amount + margin)
 }

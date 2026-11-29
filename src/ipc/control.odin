@@ -124,7 +124,9 @@ slot_new :: proc() -> ^Slot {
 // didn't (the slot was filled, or the client went away), so the caller keeps it
 slot_fill :: proc(s: ^Slot, status: Control_Status, json: string, data: rawptr = nil) -> bool {
 	sync.guard(&s.mutex)
-	if s.filled || s.abandoned do return false
+	if s.filled || s.abandoned {
+		return false
+	}
 
 	s.reply = {status, strings.clone(json)}
 	s.data = data

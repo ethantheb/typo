@@ -68,7 +68,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parent
 OUT  = ROOT / "build"
 OBJ  = OUT / "obj"
@@ -99,6 +98,7 @@ TEST_PACKAGES = [
     "src/herdr",
     "src/process",
     "src/trash",
+    "src/savefile",
     "src",
 ]
 
@@ -635,9 +635,23 @@ def build_fake_lsp():
     check(["odin", "build", "src/lsp/fake_server", f"-out:{FAKE_LSP_EXE}", "-o:speed"])
 
 
+def check_style():
+    """Returns True if every source file keeps CLAUDE.md's mechanical style rules
+    (the same checker Claude Code's hook runs on each edit)."""
+    print("Checking code style...", flush=True)
+    files = sorted(str(p) for p in (ROOT / "src").rglob("*.odin"))
+    checker = str(ROOT / ".claude/hooks/check_style.py")
+
+    # In batches, keeping each command line well under Windows' limit
+    ok = True
+    for i in range(0, len(files), 50):
+        ok &= subprocess.run([sys.executable, checker, *files[i:i + 50]]).returncode == 0
+    return ok
+
+
 def run_unit_tests():
     """Returns True if every package's tests pass."""
-    ok = True
+    ok = check_style()
     for package in TEST_PACKAGES:
         name = Path(package).name if package != "src" else "typo"
         out = OUT / f"{name}_test{'.exe' if IS_WINDOWS else ''}"

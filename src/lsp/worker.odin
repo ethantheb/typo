@@ -6,6 +6,7 @@ package lsp
 // each open document's text as the server has it, so positions are converted
 // here, against the text they were sent for
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -83,6 +84,9 @@ MAX_COMPLETIONS :: 5000
 
 @(private)
 worker_proc :: proc(c: ^Client) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	w := &c.worker
 	open_log(c)
 	start(c)
@@ -110,7 +114,7 @@ start :: proc(c: ^Client) {
 
 	ok, reason := conn_start(&w.conn, c.command, c.root, signal, c)
 	if !ok {
-		fail(c, reason)
+		fail(c, reason, launch_failed = true)
 		return
 	}
 
@@ -260,18 +264,26 @@ post :: proc(c: ^Client) {
 
 
 @(private = "file")
-set_state :: proc(c: ^Client, state: State, reason := "") {
+set_state :: proc(c: ^Client, state: State, reason := "", launch_failed := false) {
 	w := &c.worker
 	w.state = state
-	append(&w.events, Status_Change{state, strings.clone(reason), w.encoding, nil})
+
+	change := Status_Change {
+		state         = state,
+		reason        = strings.clone(reason),
+		encoding      = w.encoding,
+		launch_failed = launch_failed,
+	}
+	append(&w.events, change)
 }
 
 
-// The client can't run; `reason` is shown in the status popup
+// The client can't run; `reason` is shown in the status popup. `launch_failed`:
+// its program couldn't be started at all
 @(private = "file")
-fail :: proc(c: ^Client, reason: string) {
+fail :: proc(c: ^Client, reason: string, launch_failed := false) {
 	log_line(c, "failed: %s", reason)
-	set_state(c, .Crashed, reason)
+	set_state(c, .Crashed, reason, launch_failed)
 }
 
 
@@ -480,6 +492,9 @@ change_doc :: proc(c: ^Client, x: Change_Command) {
 	w := &c.worker
 	doc := find_doc(w, x.uri)
 	if doc == nil do return
+
+	// Changes the text it was opened with already holds
+	if x.version <= doc.version do return
 
 	changes := make([dynamic]Content_Change, 0, len(x.edits), context.temp_allocator)
 	for edit in x.edits {
@@ -716,7 +731,12 @@ initialized :: proc(c: ^Client, result: json.Value, error: string) {
 	w.caps = parse_capabilities(caps)
 	w.encoding = get_string(caps, "positionEncoding") == "utf-8" ? .UTF8 : .UTF16
 	w.state = .Running
-	append(&w.events, Status_Change{.Running, "", w.encoding, parse_capabilities(caps)})
+	running := Status_Change {
+		state    = .Running,
+		encoding = w.encoding,
+		caps     = parse_capabilities(caps),
+	}
+	append(&w.events, running)
 
 	notify(c, "initialized", "{}")
 	if settings := parse_json(c.settings); settings != nil {

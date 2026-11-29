@@ -7,6 +7,7 @@ package editor
 // the server read it). Nothing changes if an open file changed since the server
 // worked the edit out. A server's request is answered once it is all done
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -44,7 +45,7 @@ File_Writing :: struct {
 
 Write_Failure :: struct {
 	index:  int,    // in files
-	reason: string, // not owned (write_file_edit's constants)
+	reason: string, // owned
 }
 
 
@@ -197,8 +198,17 @@ lsp_edits_destroy :: proc() {
 		ed.writer = nil
 	}
 	if ed.active do finish(false, "typo is closing", quiet = true)
+	clear_failures(&ed.writing)
 	delete(ed.writing.failed)
 	ed^ = {}
+}
+
+
+// Forgets the files that couldn't be written
+@(private = "file")
+clear_failures :: proc(w: ^File_Writing) {
+	for f in w.failed do delete(f.reason)
+	clear(&w.failed)
 }
 
 
@@ -271,7 +281,7 @@ start_writing :: proc(files: []lsp.File_Edit) {
 	delete(w.files)
 	w.files = make([]lsp.File_Edit, len(files))
 	copy(w.files, files)
-	clear(&w.failed)
+	clear_failures(w)
 	w.done = false
 
 	ed.writer = thread.create_and_start_with_poly_data(w, write_files, context)
@@ -281,9 +291,12 @@ start_writing :: proc(files: []lsp.File_Edit) {
 // The writer thread
 @(private = "file")
 write_files :: proc(w: ^File_Writing) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	for fe, i in w.files {
 		reason := lsp.write_file_edit(fe)
-		if reason != "" do append(&w.failed, Write_Failure{i, reason})
+		if reason != "" do append(&w.failed, Write_Failure{i, strings.clone(reason)})
 		free_all(context.temp_allocator)
 	}
 
@@ -320,7 +333,7 @@ finish :: proc(applied: bool, reason: string, quiet := false) {
 	lsp.workspace_edit_destroy(&p.edit)
 	delete(p.reply)
 	delete(p.what)
-	clear(&ed.writing.failed)
+	clear_failures(&ed.writing)
 	delete(ed.writing.files)
 	ed.writing.files = nil
 	ed.pending = {}

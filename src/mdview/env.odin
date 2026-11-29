@@ -43,6 +43,9 @@ Env :: struct {
 
 	// A link to another file, at the heading it names ("" for none)
 	open_file:    proc(path, heading: string),
+
+	// A link with a scheme typo doesn't open without asking: the app asks
+	open_url:     proc(url: string),
 }
 
 env: Env

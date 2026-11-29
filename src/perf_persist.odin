@@ -211,7 +211,7 @@ next_step :: proc(step: Persist_Step) {
 terminal_shows :: proc(t: ^Terminal, text: string) -> bool {
 	if t == nil do return false
 
-	for row in t.rows {
+	for row in t.rows[:min(t.grid_rows, len(t.rows))] {
 		if strings.contains(string(row.text[:]), text) do return true
 	}
 	return false

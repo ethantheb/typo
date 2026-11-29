@@ -134,6 +134,9 @@ conn_stop :: proc(c: ^Connection, wait_ms: int) {
 // Splits stdout into messages
 @(private = "file")
 reader_proc :: proc(c: ^Connection) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	buf := make([]u8, READ_CHUNK)
 	defer delete(buf)
 	framer: Framer
@@ -166,6 +169,8 @@ reader_proc :: proc(c: ^Connection) {
 // Writes queued messages, so a server that is slow to read never blocks the UI
 @(private = "file")
 writer_proc :: proc(c: ^Connection) {
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	pending: [dynamic]u8
 	defer delete(pending)
 
@@ -189,6 +194,8 @@ writer_proc :: proc(c: ^Connection) {
 // Keeps the tail of stderr for the log
 @(private = "file")
 logger_proc :: proc(c: ^Connection) {
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	buf := make([]u8, READ_CHUNK)
 	defer delete(buf)
 

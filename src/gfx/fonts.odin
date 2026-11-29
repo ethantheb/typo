@@ -411,6 +411,9 @@ Scan_State :: struct {
 
 @(private = "file")
 scan_fonts :: proc(s: ^Font_Scan) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	// Every font file in the font folders
 	found := make([dynamic]Font_Family)
 	st := Scan_State{s, &found}

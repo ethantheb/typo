@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
+import "savefile"
 import "toml"
 import sdl "../vendor/sdl3"
 import "gfx"
@@ -52,11 +53,16 @@ Setting_Values :: struct {
 	line_height:          f64, // times the font size
 	letter_spacing:       f64, // logical pixels
 	smooth_scroll:        bool,
+	scroll_lines:         int, // a wheel notch, in files and diffs (lists in proportion)
+	touchpad_speed:       f64, // a touchpad's scrolling, times the system's
 	text_contrast:        f64,
 	text_antialiasing:    string, // "auto", "subpixel" or "grayscale"
 	terminal_shell:       string, // "" = platform default
 	bundled_conpty:       bool,   // Windows only
 	terminal_backend:     string, // new terminals: "local" or "herdr" (herdr-core)
+	terminal_smooth:      bool,   // terminal_scroll eases and shifts by part rows
+	terminal_lines:       int,    // a wheel notch through a terminal's history
+	terminal_touchpad:    f64,    // a touchpad's scrolling in terminals, times the system's
 	renderer:             string, // SDL render backend; applies on restart
 	show_fps:             bool,
 	markdown_view:        string, // "rendered" or "text"
@@ -93,6 +99,8 @@ Setting :: enum {
 	Theme,
 	Ui_Font,
 	Smooth_Scroll,
+	Scroll_Lines,
+	Touchpad_Speed,
 	Text_Contrast,
 	Text_Antialiasing,
 	Font_Family,
@@ -102,6 +110,9 @@ Setting :: enum {
 	Letter_Spacing,
 	Terminal_Shell,
 	Terminal_Backend,
+	Terminal_Smooth,
+	Terminal_Lines,
+	Terminal_Touchpad,
 	Bundled_Conpty,
 	Renderer,
 	Show_Fps,
@@ -232,9 +243,34 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "smooth_scroll",
 		name        = "Smooth scrolling",
-		description = "Ease the view when scrolling, instead of moving in notches.",
-		keywords    = "scroll animation wheel",
+		description = "In files, diffs and lists: ease the view to where a wheel notch " +
+		              "takes it, and spread a touchpad's scrolling over a few frames, " +
+		              "instead of jumping.",
+		keywords    = "scroll animation wheel touchpad trackpad",
 		default     = true,
+	},
+	.Scroll_Lines = {
+		section     = .Appearance,
+		key         = "scroll_lines",
+		name        = "Lines per wheel notch",
+		description = "How far a wheel notch scrolls a file or diff. Lists scroll in " +
+		              "proportion.",
+		keywords    = "scroll speed wheel mouse",
+		default     = int(WHEEL_LINES),
+		min         = 1,
+		max         = 20,
+	},
+	.Touchpad_Speed = {
+		section     = .Appearance,
+		key         = "touchpad_speed",
+		name        = "Touchpad scrolling speed",
+		description = "How far a touchpad scrolls files, diffs and lists, as a multiple " +
+		              "of the distance the system's settings give.",
+		keywords    = "scroll speed touchpad trackpad precision",
+		default     = f64(1),
+		min         = 0.25,
+		max         = 4,
+		step        = 0.25,
 	},
 	.Text_Contrast = {
 		section     = .Appearance,
@@ -323,6 +359,7 @@ SETTINGS := [Setting]Setting_Info {
 		              "default. Applies on restart.",
 		keywords    = "pwsh powershell cmd bash command line",
 		default     = "",
+		user_only   = true, // a project's settings must not run programs
 	},
 	.Terminal_Backend = {
 		section     = .Terminal,
@@ -335,6 +372,42 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "herdr persistent background session detach",
 		default     = "local",
 		choices     = TERMINAL_BACKENDS[:],
+	},
+	.Terminal_Smooth = {
+		section     = .Terminal,
+		key         = "smooth_scroll",
+		name        = "Smooth terminal scrolling",
+		description = "Ease through a terminal's history when a wheel notch scrolls it, " +
+		              "and spread a touchpad's scrolling over a few frames. A touchpad " +
+		              "stops part way through a row either way.",
+		keywords    = "scroll animation wheel touchpad trackpad history scrollback",
+		default     = true,
+	},
+	.Terminal_Lines = {
+		section     = .Terminal,
+		key         = "scroll_lines",
+		name        = "Terminal lines per wheel notch",
+		description = "How far a wheel notch scrolls a terminal's history, or how many " +
+		              "arrow keys it sends a full-screen program such as less. A program " +
+		              "that takes the mouse (vim, htop) gets a wheel click per notch and " +
+		              "decides itself.",
+		keywords    = "scroll speed wheel mouse history scrollback",
+		default     = int(WHEEL_LINES),
+		min         = 1,
+		max         = 20,
+	},
+	.Terminal_Touchpad = {
+		section     = .Terminal,
+		key         = "touchpad_speed",
+		name        = "Terminal touchpad scrolling speed",
+		description = "How far a touchpad scrolls a terminal, as a multiple of the " +
+		              "distance the system's settings give. A program that takes the " +
+		              "mouse gets a wheel click for each row's worth.",
+		keywords    = "scroll speed touchpad trackpad precision history scrollback",
+		default     = f64(1),
+		min         = 0.25,
+		max         = 4,
+		step        = 0.25,
 	},
 	.Bundled_Conpty = {
 		section     = .Terminal,
@@ -508,10 +581,15 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Line_Height:          return &s.line_height
 	case .Letter_Spacing:       return &s.letter_spacing
 	case .Smooth_Scroll:        return &s.smooth_scroll
+	case .Scroll_Lines:         return &s.scroll_lines
+	case .Touchpad_Speed:       return &s.touchpad_speed
 	case .Text_Contrast:        return &s.text_contrast
 	case .Text_Antialiasing:    return &s.text_antialiasing
 	case .Terminal_Shell:       return &s.terminal_shell
 	case .Terminal_Backend:     return &s.terminal_backend
+	case .Terminal_Smooth:      return &s.terminal_smooth
+	case .Terminal_Lines:       return &s.terminal_lines
+	case .Terminal_Touchpad:    return &s.terminal_touchpad
 	case .Bundled_Conpty:       return &s.bundled_conpty
 	case .Renderer:             return &s.renderer
 	case .Show_Fps:             return &s.show_fps
@@ -1030,16 +1108,15 @@ settings_save_later :: proc(s: ^Settings) {
 }
 
 
-// Writes a temp file, then moves it into place (on any thread). Returns the
-// file's new time
+// Writes the file as a save does (savefile.save; on any thread). Returns its
+// new time
 write_file_atomic :: proc(path, text: string) -> (mtime: time.Time, ok: bool) {
 	_ = os.make_directory_all(os.dir(path))
 
-	tmp := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	write_err := os.write_entire_file(tmp, text)
-	if write_err != nil || os.rename(tmp, path) != nil {
-		_ = os.remove(tmp)
-		sdl.Log("could not write %s", strings.clone_to_cstring(path, context.temp_allocator))
+	parts := [1][]u8{transmute([]u8)text}
+	if problem := savefile.save(path, parts[:]); problem != "" {
+		message := fmt.tprintf("could not write %s: %s", path, problem)
+		sdl.Log("%s", strings.clone_to_cstring(message, context.temp_allocator))
 		return {}, false
 	}
 

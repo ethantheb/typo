@@ -118,6 +118,9 @@ push :: proc(l: ^Lookups, x: Lookup) {
 
 @(private = "file")
 lookups_proc :: proc(l: ^Lookups) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	for {
 		// The next one, if not closing
 		sync.lock(&l.mutex)

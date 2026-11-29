@@ -60,6 +60,8 @@ Perf :: struct {
 	herdr_times:      [dynamic]f64,        // herdr-core client work on the UI thread, per frame
 	git_times:        [dynamic]f64,        // Git and diff view work on the UI thread, per frame
 	control_times:    [dynamic]f64,        // control requests' work on the UI thread, per frame
+	terminal_times:   [dynamic]f64,        // terminals' work on the UI thread, per frame
+	syntax_times:     [dynamic]f64,        // highlighting's work on the UI thread, per frame
 	frame_t0:         time.Tick,           // when the current frame's work began
 	marks:            [Frame_Part]time.Tick,
 	first_present_ns: i64,
@@ -112,6 +114,13 @@ Phase :: struct {
 	// Limit (ms) on control requests' work on the UI thread in any frame
 	// (publishing the terminals, applying and answering requests); 0 = not reported
 	control_limit: f64,
+	// Limit (ms) on the terminals' work on the UI thread in any frame (parsing
+	// output, refreshing rows); 0 = not reported
+	terminal_limit: f64,
+	// Limit (ms) on highlighting's work on the UI thread in any frame (re-parsing
+	// after edits, taking parses from their thread, highlighting what is drawn);
+	// 0 = not reported
+	syntax_limit: f64,
 	idle:        bool, // let the app sleep between frames
 }
 
@@ -128,7 +137,20 @@ PHASES := [?]Phase {
 	{name = "terminal emulation", step = phase_vt},
 	{name = "open code file (tree-sitter)", step = phase_open_code, frame_limit = 8},
 	{name = "idle with a file open", step = phase_idle, idle = true},
-	{name = "typing (tree-sitter)", step = phase_type, frame_limit = 8, words_limit = 1},
+	{
+		name         = "typing (tree-sitter)",
+		step         = phase_type,
+		frame_limit  = 8,
+		words_limit  = 1,
+		syntax_limit = 3,
+	},
+	{
+		name         = "typing structure near the top (tree-sitter)",
+		step         = phase_type_structure,
+		frame_limit  = 8,
+		max_limit    = 16,
+		syntax_limit = 3,
+	},
 	{
 		name        = "word completions",
 		step        = phase_word_completion,
@@ -141,6 +163,7 @@ PHASES := [?]Phase {
 	{name = "scrolling (tree-sitter)", step = phase_scroll, frame_limit = 8},
 	{name = "resizing the window (tree-sitter)", step = phase_resize, frame_limit = 8},
 	{name = "sideways scroll bar", step = phase_sideways},
+	{name = "touchpad scrolling in an editor", step = phase_touchpad_editor}, // perf_scroll.odin
 	{name = "list numbers (rendered)", step = phase_list_numbers},
 	{name = "go to definition into a file not open", step = phase_jump_closed},
 	{name = "open Markdown (rendered)", step = phase_open_markdown, frame_limit = 8},
@@ -189,6 +212,21 @@ PHASES := [?]Phase {
 	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 8},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
 	{name = "scrolling with letter spacing", step = phase_letter_spacing, frame_limit = 8},
+	// perf_lexer.odin
+	{
+		name         = "typing a string opener near the top (lexer)",
+		step         = phase_lexer_string,
+		frame_limit  = 8,
+		max_limit    = 16,
+		syntax_limit = 3,
+	},
+	{
+		name         = "typing a block comment near the top (lexer)",
+		step         = phase_lexer_comment,
+		frame_limit  = 8,
+		max_limit    = 16,
+		syntax_limit = 3,
+	},
 	{
 		name        = "open 64 MB file while frames go on (lexer)",
 		step        = phase_open_large,
@@ -206,8 +244,14 @@ PHASES := [?]Phase {
 	{name = "terminal full-screen redraws", step = phase_terminal_redraw, frame_limit = 12},
 	{name = "block elements and box drawing fill their cells", step = phase_box_glyphs},
 	{name = "terminal full of block characters", step = phase_terminal_blocks, frame_limit = 12},
-	{name = "terminal shell output (4 MB)", step = phase_terminal_output, frame_limit = 16},
+	{
+		name           = "terminal shell output (4 MB)",
+		step           = phase_terminal_output,
+		frame_limit    = 16,
+		terminal_limit = 8,
+	},
 	{name = "find in the terminal", step = phase_find_terminal, frame_limit = 16},
+	{name = "touchpad scrolling in the terminal", step = phase_touchpad_terminal},
 	{
 		name        = "typing beside other panes (tree-sitter)",
 		step        = phase_panes_typing,
@@ -216,7 +260,8 @@ PHASES := [?]Phase {
 	{name = "moving panes", step = phase_panes_moving, frame_limit = 8},
 	{name = "pane title bar and mouse buttons", step = phase_pane_header},
 	{name = "typo <file> in the terminal", step = phase_ipc_open},
-	{name = "typo ctl in the terminal", step = phase_control, control_limit = 1}, // perf_control.odin
+	// perf_control.odin
+	{name = "typo ctl in the terminal", step = phase_control, control_limit = 1},
 	{name = "closing a terminal that runs a program", step = phase_terminal_close},
 	{
 		name        = "persistent terminal (herdr-core)",
@@ -253,7 +298,7 @@ PHASES := [?]Phase {
 		name        = "completion and signature help",
 		step        = phase_lsp_completion,
 		frame_limit = 8,
-		lsp_limit   = 1,
+		lsp_limit   = 2, // a new list of thousands of items is filtered whole once
 	},
 	{name = "renaming a symbol, a server's edit", step = phase_lsp_rename, lsp_limit = 1},
 	{name = "language server popup", step = phase_lsp_popup, lsp_limit = 1},
@@ -302,6 +347,8 @@ perf_end :: proc() {
 	delete(p.herdr_times)
 	delete(p.git_times)
 	delete(p.control_times)
+	delete(p.terminal_times)
+	delete(p.syntax_times)
 	for f in p.failures do delete(f)
 	delete(p.failures)
 	delete(p.read_back)
@@ -354,10 +401,20 @@ perf_frame :: proc() -> (done, ok: bool) {
 		append(&p.herdr_times, time.duration_milliseconds(herdr.ui_share.total))
 		append(&p.git_times, time.duration_milliseconds(git_ui.total))
 		append(&p.control_times, time.duration_milliseconds(control_ui.total))
+		append(&p.terminal_times, time.duration_milliseconds(terminal_ui.total))
+		append(&p.syntax_times, time.duration_milliseconds(syntax.ui_share.total))
 	}
 
 	// Each frame's from zero
-	shares := []^uitime.Share{&langs.ui_share, &words_ui, &herdr.ui_share, &git_ui, &control_ui}
+	shares := []^uitime.Share {
+		&langs.ui_share,
+		&words_ui,
+		&herdr.ui_share,
+		&git_ui,
+		&control_ui,
+		&terminal_ui,
+		&syntax.ui_share,
+	}
 	for share in shares do uitime.take(share)
 
 	// This frame's step, moving on to the next phase when one finishes. With
@@ -402,6 +459,8 @@ start_phase :: proc(p: ^Perf) {
 	clear(&p.herdr_times)
 	clear(&p.git_times)
 	clear(&p.control_times)
+	clear(&p.terminal_times)
+	clear(&p.syntax_times)
 
 	p.clay_errors = g.clay_errors.count
 	p.most_clips = 0
@@ -453,6 +512,14 @@ finish_phase :: proc(p: ^Perf) {
 	if phase.control_limit > 0 {
 		worst := slice.max(p.control_times[:]) if len(p.control_times) > 0 else 0
 		result(p, "control requests, UI thread, worst", worst, "ms", phase.control_limit)
+	}
+	if phase.terminal_limit > 0 {
+		worst := slice.max(p.terminal_times[:]) if len(p.terminal_times) > 0 else 0
+		result(p, "terminals, UI thread, worst", worst, "ms", phase.terminal_limit)
+	}
+	if phase.syntax_limit > 0 {
+		worst := slice.max(p.syntax_times[:]) if len(p.syntax_times) > 0 else 0
+		result(p, "highlighting, UI thread, worst", worst, "ms", phase.syntax_limit)
 	}
 
 	limit := phase.frame_limit
@@ -1406,6 +1473,45 @@ phase_type :: proc(p: ^Perf, frame: int) -> bool {
 	text := "the quick brown fox "
 	editor_text_input(e, text[frame % len(text):][:1])
 	return frame == 120
+}
+
+
+// Near the top of the open file (code.odin, 400 KB), one per frame, what
+// changes the structure below it: an opened block comment, a string, a raw
+// string and a brace, each taken back the frame after. Re-parsing that much
+// doesn't fit a frame: the frame waits for it at most a moment and goes on,
+// and the old trees are freed on another thread, so frames stay short.
+// Afterwards the tree catches up with the text
+@(private = "file")
+phase_type_structure :: proc(p: ^Perf, frame: int) -> bool {
+	e := focused_editor()
+	FRAMES :: 80
+
+	if frame == 0 {
+		top := buffer.line_start(&e.buf, 10)
+		textedit.show_caret(e, true)
+		textedit.set_single_selection(e, {top, top, -1})
+		e.reveal = true
+		return false
+	}
+
+	// Typed, then taken back
+	if frame < FRAMES {
+		if frame % 2 == 1 {
+			typed := []string{"/*", "\"", "`", "{"}
+			editor_text_input(e, typed[(frame / 2) % len(typed)])
+		} else {
+			textedit.undo(e)
+		}
+		return false
+	}
+
+	// The tree catches up once the parses have landed
+	if syntax.ts_parsing(&e.hl.ts) && frame < FRAMES + 600 {
+		return false
+	}
+	check(p, "slow re-parses finish on their thread", !syntax.ts_parsing(&e.hl.ts))
+	return true
 }
 
 
@@ -2382,9 +2488,13 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		event.text.text = "renamed"
 		handle_key_event(&event)
 		press(sdl.K_RETURN)
-		step = 3
+		step, since = 3, time.tick_now()
 
-	case 3: // renamed; now leave unsaved changes in it and close it
+	case 3: // renamed (on the writer thread); now leave unsaved changes in it and close it
+		if io_writing() && time.tick_since(since) < 3 * time.Second {
+			return false
+		}
+
 		renamed_ok := !g.rename.active && os.exists(renamed) && !os.exists(old)
 		check(p, "typing replaces the name and Enter renames", renamed_ok)
 
@@ -5588,9 +5698,9 @@ is_word_byte :: proc(c: u8) -> bool {
 
 
 // The status bar item's popup with the fake server running: Restart, then
-// Locate… for a server pointed at a missing program and Turn on for one that
-// is off, Turn off for the missing one, then removing the servers from the
-// settings
+// Locate… for a server pointed at a missing program and for one whose program
+// can't be started, and Turn on for one that is off, Turn off for the missing
+// one, then removing the servers from the settings
 @(private = "file")
 phase_lsp_popup :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -5646,19 +5756,39 @@ phase_lsp_popup :: proc(p: ^Perf, frame: int) -> bool {
 		lost.path = strings.clone("C:/no/such/server.exe")
 		lost.languages = make([]string, 1)
 		lost.languages[0] = strings.clone("odin")
+
+		// And one whose program is there, under a long path, but can't be started
+		broken_dir := path_in_dir(p, strings.repeat("broken-server-", 8))
+		_ = os.make_directory_all(broken_dir)
+		broken_path, _ := os.join_path({broken_dir, "server.txt"}, context.temp_allocator)
+		_ = os.write_entire_file(broken_path, "not a program\n")
+		broken := langs.server_override(&g.settings.servers, "fake-broken")
+		broken.path = strings.clone(broken_path)
+		broken.languages = make([]string, 1)
+		broken.languages[0] = strings.clone("odin")
+
 		settings_changed()
 		step, p.mark_frame = 4, frame
 
 	case 4: // the popup lists them (once the missing program was looked for): Turn on one
 		_, locate := element_rect(clay.ID("LspLocate", u32(server_index("fake-lost"))))
 		at, turn_on := element_center(clay.ID("LspTurnOn", u32(server_index("fake-off"))))
-		listed := locate && turn_on
+
+		// The one that can't be started
+		broken := -1
+		for c, i in langs.state.clients {
+			if c.name == "fake-broken" do broken = i
+		}
+		_, relocate := element_rect(clay.ID("LspClientLocate", u32(broken)))
+
+		listed := locate && turn_on && relocate
 		if !listed && frame - p.mark_frame < 600 {
 			return false
 		}
 
 		check(p, "a server not found offers Locate", locate)
 		check(p, "a server that is off offers Turn on", turn_on)
+		check(p, "a server whose program can't be started offers Locate", relocate)
 		g.mouse_pos, g.mouse_pressed = at, true
 		running = client.client
 		step, p.mark_frame = 5, frame

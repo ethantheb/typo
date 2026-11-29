@@ -2,6 +2,8 @@ package mdview
 
 import "core:math"
 import "core:math/rand"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -15,12 +17,12 @@ import "../textedit"
 
 
 // What the tests' env reports as the pointer and the workspace's files, and
-// the last file a link opened
+// what the last link did (per test thread, as tests run in parallel)
 @(private)
 test_input: Input
 @(private)
 test_files: [dynamic]string
-@(private)
+@(private, thread_local)
 test_opened: string
 
 
@@ -33,7 +35,14 @@ test_env :: proc() {
 		files        = env_files,
 		ensure_index = env_ensure_index,
 		open_file    = env_open_file,
+		open_url     = env_open_url,
 	}
+}
+
+
+@(private = "file")
+env_open_url :: proc(url: string) {
+	test_opened = "asked"
 }
 
 
@@ -113,6 +122,67 @@ destroy_view :: proc(e: ^View) {
 	delete(e.path)
 	free(e.tv)
 	free(e)
+}
+
+
+// Ctrl+click's links: a scheme the system would hand to some program asks
+// first; a file: URL opens the file in typo, not through the system. (Web
+// addresses go to the browser, so they aren't clicked here)
+@(test)
+test_link_schemes :: proc(t: ^testing.T) {
+	e := make_view("x\n\ntext")
+	defer destroy_view(e)
+
+	asked := []string {
+		"ms-msdt:/id PCWDiagnostic",
+		"search-ms:query=x",
+		"file://host/share/a",
+		"file:////host/share/a.md",
+		"file://localhost//host/share/a.md",
+		`file:///\\host\share\a.md`,
+		`\\host\share\a.md`,
+		"//host/share/a.md",
+	}
+	for url in asked {
+		test_opened = ""
+		open_link(e, url, wiki = false)
+		testing.expectf(t, test_opened == "asked", "%q: %q", url, test_opened)
+	}
+
+	// A local file: URL, to a file that exists
+	dir := os.temp_directory(context.temp_allocator) or_else "."
+	path, _ := filepath.join({dir, "typo-link-test.md"}, context.temp_allocator)
+	_ = os.write_entire_file(path, "# Linked\n")
+	defer os.remove(path)
+
+	slashed, _ := strings.replace_all(path, `\`, "/", context.temp_allocator)
+	url := strings.has_prefix(slashed, "/") ? "file://" : "file:///"
+	test_opened = ""
+	open_link(e, strings.concatenate({url, slashed}, context.temp_allocator), wiki = false)
+	testing.expect_value(t, test_opened, "opened")
+}
+
+
+// Lines longer than MAX_LAYOUT_BYTES are laid out cut there: an image, a
+// wikilink and a <br> in a table cell past the cut are left out, not read past
+// the end of the line's layout
+@(test)
+test_spans_past_the_layout_cap :: proc(t: ^testing.T) {
+	filler := strings.repeat("x ", MAX_LAYOUT_BYTES / 2 + 100, context.temp_allocator)
+	spans := "![img](a.png) [[Note#Part]] ![[pic.png]] &amp; **bold**"
+	lines := []string {
+		strings.concatenate({"x\n\n", filler, spans}, context.temp_allocator),
+		strings.concatenate({"x\n\n| h |\n|---|\n| ", filler, "a<br>b |"}, context.temp_allocator),
+	}
+
+	for text in lines {
+		e := make_view(text)
+		defer destroy_view(e)
+
+		last := buffer.line_count(&e.buf) - 1
+		L := line_layout(e, last)
+		testing.expect(t, L != nil)
+	}
 }
 
 

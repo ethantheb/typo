@@ -509,8 +509,28 @@ stream_free :: proc(c: ^Client, s: ^Stream) {
 
 @(private = "file")
 queue :: proc(c: ^Client, cmd: Command) {
+	// An open still waiting to be sent covers another for the same stream (one
+	// queued before connecting, then again on connecting): both would start
+	// the terminal, leaving one running unseen in the core
+	if open, is_open := cmd.(Cmd_Open); is_open && open_queued(c, open.stream) {
+		return
+	}
+
 	append(&c.commands, cmd)
 	sync.cond_broadcast(&c.cond)
+}
+
+
+// Whether an open for the stream is waiting to be sent (mutex held)
+@(private = "file")
+open_queued :: proc(c: ^Client, stream: int) -> bool {
+	for queued in c.commands {
+		open, is_open := queued.(Cmd_Open)
+		if is_open && open.stream == stream {
+			return true
+		}
+	}
+	return false
 }
 
 

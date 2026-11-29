@@ -107,7 +107,9 @@ oid_from_hex :: proc(s: string) -> (id: Oid, ok: bool) {
 	for &b, i in id.id {
 		hi, hi_ok := hex_digit(s[2 * i])
 		lo, lo_ok := hex_digit(s[2 * i + 1])
-		if !hi_ok || !lo_ok do return {}, false
+		if !hi_ok || !lo_ok {
+			return {}, false
+		}
 		b = hi << 4 | lo
 	}
 	return id, true

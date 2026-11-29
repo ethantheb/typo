@@ -1,5 +1,6 @@
 package editor
 
+import "core:fmt"
 import "core:strings"
 
 import sdl "../vendor/sdl3"
@@ -17,6 +18,7 @@ md_env_init :: proc() {
 		files            = md_files,
 		ensure_index     = finder_ensure_index,
 		open_file        = md_open_file,
+		open_url         = md_open_url,
 	}
 }
 
@@ -49,7 +51,18 @@ md_files :: proc() -> []string {
 // Opens a linked file next frame, with the caret at the heading it names
 @(private = "file")
 md_open_file :: proc(path, heading: string) {
-	g.pending = Open_File(strings.clone(path))
+	if !defer_action(Open_File(strings.clone(path))) do return
+
 	delete(g.open_heading)
 	g.open_heading = strings.clone(heading)
+}
+
+
+// A link with a scheme the system may hand to any program (file:, ms-msdt:,
+// search-ms: ...): opened only once the user has seen it whole and agreed
+@(private = "file")
+md_open_url :: proc(url: string) {
+	message := fmt.tprintf("This link isn't a web or mail address:\n\n%s", url)
+	buttons := []Dialog_Button{{"Cancel", .Normal}, {"Open", .Primary}}
+	dialog_show("Open link?", message, .Alert, buttons, 0, 0, Opening_Link{strings.clone(url)})
 }

@@ -298,6 +298,9 @@ Work :: struct {
 
 @(private = "file")
 worker_proc :: proc(w: ^Worker) {
+	// Started with a context: its temp arena is freed here, not by core:thread
+	defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+
 	work := Work{folder_gen = -1}
 	defer {
 		repo_close(&work.repo)

@@ -1,15 +1,16 @@
 package editor
 
 import "base:runtime"
-import "core:fmt"
 import "core:hash/xxhash"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 
 import "buffer"
+import "savefile"
 import "syntax"
 import "trash"
 
@@ -106,12 +107,24 @@ Delete_Result :: struct {
 	outcome: trash.Result,
 }
 
+// Asks for a file or folder to be renamed: after the writes asked before it,
+// so a save on its way can't bring the old name back
+Rename_Job :: struct {
+	from, to: string, // owned
+}
+
+Rename_Result :: struct {
+	from, to: string, // owned
+	problem:  string, // owned; why it wasn't renamed, "" when it was
+}
+
 IO_Result :: union {
 	Load_Result,
 	Load_Sized,
 	Write_Result,
 	Patch_Result,
 	Delete_Result,
+	Rename_Result,
 }
 
 // What the writer thread does, in the order asked
@@ -120,6 +133,7 @@ Write_Request :: union {
 	Write_Job,
 	Patch_Job,
 	Delete_Job,
+	Rename_Job,
 }
 
 @(private = "file")
@@ -285,6 +299,24 @@ io_post_delete :: proc(job: Delete_Job) -> (r: Delete_Result, done: bool) {
 }
 
 
+io_post_rename :: proc(job: Rename_Job) -> (r: Rename_Result, done: bool) {
+	if !io.running {
+		job := job
+		r = rename_item(&job)
+		delete(job.from)
+		delete(job.to)
+		return r, true
+	}
+
+	if sync.guard(&io.mutex) {
+		append(&io.writes, job)
+		io.writing += 1
+	}
+	sync.cond_signal(&io.write_cond)
+	return
+}
+
+
 // Whether writes are waiting or under way
 io_writing :: proc() -> bool {
 	if !io.running do return false
@@ -327,6 +359,10 @@ io_result_destroy :: proc(r: IO_Result) {
 		delete(r.problem)
 	case Delete_Result:
 		delete(r.path)
+	case Rename_Result:
+		delete(r.from)
+		delete(r.to)
+		delete(r.problem)
 	}
 }
 
@@ -487,6 +523,7 @@ writer_proc :: proc() {
 		case Write_Job:  r = write_file(&job)
 		case Patch_Job:  r = patch_file(&job)
 		case Delete_Job: r = delete_item(&job)
+		case Rename_Job: r = rename_item(&job)
 		}
 		write_request_destroy(&request)
 
@@ -515,9 +552,10 @@ next_write :: proc() -> (job: Write_Request, ok: bool) {
 }
 
 
-// Writes to a temporary file and renames it over the original, so a failed
-// write never leaves a half-written file. The watcher is told what was written
-// before the result is handed over, so it never takes the write for a change
+// Writes the file through savefile.save (a temporary file put in its place, so
+// a failed write never leaves it half written, keeping its links, permissions
+// and attributes). The watcher is told what was written before the result is
+// handed over, so it never takes the write for a change
 @(private = "file")
 write_file :: proc(job: ^Write_Job) -> (r: Write_Result) {
 	r.id = job.id
@@ -526,30 +564,15 @@ write_file :: proc(job: ^Write_Job) -> (r: Write_Result) {
 		_ = os.make_directory_all(os.dir(job.path))
 	}
 
-	// The temporary file, hashing what is written
-	tmp := strings.concatenate({job.path, ".typo.tmp"}, context.temp_allocator)
-	f, err := os.create(tmp)
-	if err != nil {
-		r.problem = fmt.aprintf("it can't be created (%s)", os.error_string(err))
-		return
-	}
-
+	// The text, hashed as it is written
+	parts := make([][]u8, len(job.text.spans), context.temp_allocator)
 	hasher, _ := xxhash.XXH3_create_state(context.temp_allocator)
-	for span in job.text.spans {
-		if _, werr := os.write(f, span.text); werr != nil {
-			os.close(f)
-			os.remove(tmp)
-			r.problem = fmt.aprintf("writing it failed (%s)", os.error_string(werr))
-			return
-		}
+	for span, i in job.text.spans {
+		parts[i] = span.text
 		xxhash.XXH3_64_update(hasher, span.text)
 	}
-	os.close(f)
-
-	// In place of the original
-	if rerr := os.rename(tmp, job.path); rerr != nil {
-		os.remove(tmp)
-		r.problem = fmt.aprintf("it can't be replaced (%s)", os.error_string(rerr))
+	if problem := savefile.save(job.path, parts); problem != "" {
+		r.problem = strings.clone(problem)
 		return
 	}
 
@@ -583,12 +606,15 @@ write_request_destroy :: proc(r: ^Write_Request) {
 	case Write_Job:  write_job_destroy(&job)
 	case Patch_Job:  patch_job_destroy(&job)
 	case Delete_Job: delete(job.path)
+	case Rename_Job:
+		delete(job.from)
+		delete(job.to)
 	}
 }
 
 
-// Replaces bytes of a file that must still be as it was read, writing a
-// temporary file and renaming it over the original as a save does
+// Replaces bytes of a file that must still be as it was read, written as a
+// save is
 @(private = "file")
 patch_file :: proc(job: ^Patch_Job) -> (r: Patch_Result) {
 	r.id = job.id
@@ -606,29 +632,28 @@ patch_file :: proc(job: ^Patch_Job) -> (r: Patch_Result) {
 		return
 	}
 
-	// The temporary file: the text around the patch, and the patch
-	tmp := strings.concatenate({job.path, ".typo.tmp"}, context.temp_allocator)
-	f, cerr := os.create(tmp)
-	if cerr != nil {
-		r.problem = fmt.aprintf("it can't be written (%s)", os.error_string(cerr))
-		return
-	}
+	// The text around the patch, and the patch
 	parts := [3][]u8{data[:job.lo], job.text, data[job.hi:]}
-	for part in parts {
-		if _, werr := os.write(f, part); werr != nil {
-			os.close(f)
-			os.remove(tmp)
-			r.problem = fmt.aprintf("writing it failed (%s)", os.error_string(werr))
-			return
-		}
-	}
-	os.close(f)
-
-	if rerr := os.rename(tmp, job.path); rerr != nil {
-		os.remove(tmp)
-		r.problem = fmt.aprintf("it can't be replaced (%s)", os.error_string(rerr))
+	if problem := savefile.save(job.path, parts[:]); problem != "" {
+		r.problem = strings.clone(problem)
 	}
 	return
+}
+
+
+// Renames a file or folder, unless something has its new name (only the case
+// differing is the same file on Windows)
+@(private = "file")
+rename_item :: proc(job: ^Rename_Job) -> Rename_Result {
+	r := Rename_Result{from = strings.clone(job.from), to = strings.clone(job.to)}
+
+	same_file := ODIN_OS == .Windows && strings.equal_fold(job.to, job.from)
+	if os.exists(job.to) && !same_file {
+		r.problem = strings.concatenate({filepath.base(job.to), " already exists."})
+	} else if err := os.rename(job.from, job.to); err != nil {
+		r.problem = strings.concatenate({"Couldn't rename: ", os.error_string(err)})
+	}
+	return r
 }
 
 

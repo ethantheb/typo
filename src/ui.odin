@@ -66,6 +66,7 @@ ui_interactive :: proc() -> bool {
 	case lsp_hover_covers_pointer():                  return g.in_popup
 	case lsp_completion_covers_pointer():             return g.in_popup
 	case lsp_rename_covers_pointer():                 return g.in_popup
+	case tooltip_covers_pointer():                    return false
 	case search_popup_covers_pointer():               return g.in_search_popup
 	case project_picker_covers_pointer():             return g.in_project_picker
 	case g.in_sidebar && !pointer_on_sidebar():       return false
@@ -158,12 +159,66 @@ count_label :: proc(n: int, color: clay.Color) {
 }
 
 
-// Small text that wraps at word boundaries to fit its container
-paragraph :: proc(s: string, color := gfx.theme.text) {
+// Small text that wraps at word boundaries to fit its container. With `max_w`
+// (the container's width), a word wider than it (a path) is broken to fit too
+paragraph :: proc(s: string, color := gfx.theme.text, max_w: f32 = 0) {
 	config := text_config(color, FONT_SIZE_SMALL)
 	config.lineHeight = PARAGRAPH_LINE_HEIGHT
 	config.wrapMode = .Words
-	clay.TextDynamic(s, config)
+
+	text := max_w > 0 ? break_long_words(s, max_w, FONT_SIZE_SMALL) : s
+	clay.TextDynamic(text, config)
+}
+
+
+// Text with each word wider than `max_w` broken into lines that fit, so that
+// wrapping it at words keeps it within `max_w`; Clay only breaks lines at
+// spaces and line breaks (temp when anything was broken)
+break_long_words :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.Body) -> string {
+	if max_w <= 0 || !has_long_word(s, max_w, size, font) {
+		return s
+	}
+
+	ts := &gfx.text_system
+	sb := strings.builder_make(context.temp_allocator)
+	rest := s
+	for len(rest) > 0 {
+		end := strings.index_any(rest, " \n")
+		if end < 0 do end = len(rest)
+
+		// The word, in pieces that fit
+		word := rest[:end]
+		for gfx.text_width(ts, font, size, word) > max_w {
+			n := gfx.text_fit(ts, font, size, word, max_w)
+			if n >= len(word) do break
+
+			strings.write_string(&sb, word[:n])
+			strings.write_byte(&sb, '\n')
+			word = word[n:]
+		}
+		strings.write_string(&sb, word)
+
+		// The space or line break after it
+		if end < len(rest) do strings.write_byte(&sb, rest[end])
+		rest = rest[min(end + 1, len(rest)):]
+	}
+	return strings.to_string(sb)
+}
+
+
+// Whether a word of `s` (between spaces and line breaks) is wider than `max_w`
+@(private = "file")
+has_long_word :: proc(s: string, max_w: f32, size: u16, font: gfx.Font_Id) -> bool {
+	ts := &gfx.text_system
+	rest := s
+	for len(rest) > 0 {
+		end := strings.index_any(rest, " \n")
+		if end < 0 do end = len(rest)
+
+		if gfx.text_width(ts, font, size, rest[:end]) > max_w do return true
+		rest = rest[min(end + 1, len(rest)):]
+	}
+	return false
 }
 
 
@@ -440,10 +495,17 @@ clicked_outside :: proc(panel: clay.ElementId, opened_frame: u64) -> bool {
 
 // tooltip() goes right after the element it describes. When the pointer has
 // rested on it for TOOLTIP_DELAY the tip appears at the pointer: below it, or
-// above when there is no room, and shifted to stay in the window. A click hides
-// it until the pointer leaves
+// above when there is no room, and shifted to stay in the window. Long text
+// wraps; a tip taller than the window is cut at its edges. A click hides it
+// until the pointer leaves.
+//
+// A `hoverable` tip (a commit's message) stays while the pointer moves onto it,
+// crossing what lies between within TOOLTIP_GRACE, and scrolls with the wheel
+// there. Its caller keeps calling tooltip() while `tooltip_held` says so, even
+// with the pointer off the element
 
 TOOLTIP_DELAY :: 500_000_000 // ns
+TOOLTIP_GRACE :: 300_000_000 // ns; how long a hoverable tip waits for the pointer
 
 TOOLTIP_PAD_X  :: 8
 TOOLTIP_PAD_Y  :: 4
@@ -464,19 +526,39 @@ Tooltip_State :: struct {
 	shown:      bool,   // the tip is showing, anchored at `at`
 	placed:     bool,   // measured by Clay and placed (not out of sight)
 	at:         [2]f32, // where the pointer was when it appeared
+	hoverable:  bool,   // stays while the pointer is on it
+	left_at:    u64,    // ns; when the pointer left a hoverable tip's element and it, or 0
 }
 
 
-tooltip :: proc(id: clay.ElementId, text: string, shortcut := "") {
-	if !ui_interactive() || !pointer_in(id) {
+tooltip :: proc(id: clay.ElementId, text: string, shortcut := "", hoverable := false) {
+	t := &g.tooltip
+	now := sdl.GetTicksNS()
+
+	// A hoverable tip stays while the pointer is on it, or on its way there
+	mine := hoverable && t.id == id.id && t.shown
+	on_element := ui_interactive() && pointer_in(id)
+	on_tip := mine && tooltip_covers_pointer()
+	if mine && (on_element || on_tip) {
+		t.left_at = 0
+	} else if mine && t.left_at == 0 {
+		t.left_at = now
+	}
+	held := mine && t.left_at != 0 && now - t.left_at < TOOLTIP_GRACE
+	if !on_element && !on_tip && !held {
+		return
+	}
+
+	// Another element's hoverable tip keeps the pointer while it crosses here;
+	// once its grace is over, its element stops calling and it goes
+	if t.id != id.id && t.hoverable && t.shown {
 		return
 	}
 
 	// Hovered: shown once the delay passed, unless clicked
-	t := &g.tooltip
 	t.seen = true
-	now := sdl.GetTicksNS()
 	if t.id != id.id do t^ = {id = id.id, since = now, seen = true}
+	t.hoverable = hoverable
 	if g.mouse_down || g.mouse_pressed {
 		t.suppressed = true
 	}
@@ -499,17 +581,23 @@ tooltip :: proc(id: clay.ElementId, text: string, shortcut := "") {
 		t.placed = true
 	}
 
+	// At most the window's size, less its margins
+	max_w := min(f32(TOOLTIP_MAX_WIDTH), f32(g.window_w) - 2 * TOOLTIP_MARGIN)
+	max_h := max(f32(g.window_h) - 2 * TOOLTIP_MARGIN, 0)
+
+	// The width the text wraps in
+	ts := &gfx.text_system
+	text_w := max_w - 2 * TOOLTIP_PAD_X
+	if shortcut != "" {
+		text_w -= gfx.text_width(ts, .Body, FONT_SIZE_SMALL, shortcut) + TOOLTIP_GAP
+	}
+	wrapped := break_long_words(text, text_w, FONT_SIZE_SMALL)
+	text_cfg := text_config(gfx.theme.text, FONT_SIZE_SMALL)
+	text_cfg.wrapMode = .Words
+
 	if clay.UI(tip)({
 		layout = {
-			sizing = {width = clay.SizingFit({max = TOOLTIP_MAX_WIDTH})},
-			padding = {
-				left = TOOLTIP_PAD_X,
-				right = TOOLTIP_PAD_X,
-				top = TOOLTIP_PAD_Y,
-				bottom = TOOLTIP_PAD_Y,
-			},
-			childGap = TOOLTIP_GAP,
-			childAlignment = {y = .Center},
+			sizing = {clay.SizingFit({max = max_w}), clay.SizingFit({max = max_h})},
 		},
 		backgroundColor = gfx.theme.panel,
 		cornerRadius = clay.CornerRadiusAll(5),
@@ -518,12 +606,46 @@ tooltip :: proc(id: clay.ElementId, text: string, shortcut := "") {
 			attachTo = .Root,
 			offset = offset,
 			zIndex = 300,
-			pointerCaptureMode = .Passthrough,
+			pointerCaptureMode = hoverable ? .Capture : .Passthrough,
 		},
 	}) {
-		label(text, gfx.theme.text, FONT_SIZE_SMALL)
-		if shortcut != "" do label(shortcut, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		// Each tip scrolls on its own, from the top
+		body := clay.ID("TooltipBody", id.id)
+		if hoverable do wheel_scroll_list(body)
+		if clay.UI(body)({
+			layout = {
+				sizing = {clay.SizingFit({max = max_w}), clay.SizingFit({max = max_h})},
+				padding = {
+					left = TOOLTIP_PAD_X,
+					right = TOOLTIP_PAD_X,
+					top = TOOLTIP_PAD_Y,
+					bottom = TOOLTIP_PAD_Y,
+				},
+				childGap = TOOLTIP_GAP,
+				childAlignment = {y = .Center},
+			},
+			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
+		}) {
+			clay.TextDynamic(wrapped, text_cfg)
+			if shortcut != "" do label(shortcut, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		}
 	}
+}
+
+
+// Whether `id`'s hoverable tip is showing: its caller keeps calling tooltip()
+// with the pointer off the element, so the tip can stay
+tooltip_held :: proc(id: clay.ElementId) -> bool {
+	t := &g.tooltip
+	return t.id == id.id && t.hoverable && t.shown
+}
+
+
+// Whether the pointer is on a hoverable tip, which then takes it from what is
+// under it
+tooltip_covers_pointer :: proc() -> bool {
+	t := &g.tooltip
+	return t.hoverable && t.placed && pointer_in(clay.ID("Tooltip"))
 }
 
 
@@ -565,7 +687,8 @@ tooltip_pending :: proc() -> bool {
 	}
 
 	waiting := sdl.GetTicksNS() - t.since < TOOLTIP_DELAY + 50_000_000
-	return waiting || (t.shown && !t.placed)
+	leaving := t.left_at != 0
+	return waiting || leaving || (t.shown && !t.placed)
 }
 
 

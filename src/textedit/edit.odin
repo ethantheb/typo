@@ -109,6 +109,20 @@ line_text :: proc(v: ^View, line: int) -> (text: string, start: int) {
 }
 
 
+// The content of the line holding `offset` (without its line ending), at most
+// MAX_LINE_SCAN bytes of it: on a longer line, a window centred on `offset`, so
+// `offset` is at the window's edge only at the line's
+line_text_at :: proc(v: ^View, offset: int) -> (text: string, start: int) {
+	line := buffer.offset_to_line(&v.buf, offset)
+	line_lo := buffer.line_start(&v.buf, line)
+	line_hi := buffer.line_end(&v.buf, line)
+
+	start = max(line_lo, min(offset, line_hi) - MAX_LINE_SCAN / 2)
+	end := min(line_hi, start + MAX_LINE_SCAN)
+	return string(buffer.read_alloc(&v.buf, start, end)), start
+}
+
+
 // [lo, hi) of a whole line including its line break
 line_span :: proc(v: ^View, line: int) -> (lo, hi: int) {
 	lo = buffer.line_start(&v.buf, line)
@@ -258,9 +272,8 @@ word_span :: proc(v: ^View, offset: int, max_len := 256) -> (lo, hi: int) {
 // Word boundary left/right of `offset`, staying within the line unless already
 // at its edge (then it moves to the adjacent line)
 word_boundary :: proc(v: ^View, offset: int, dir: int) -> int {
-	line := buffer.offset_to_line(&v.buf, offset)
-	text, start := line_text(v, line)
-	i := offset - start
+	text, start := line_text_at(v, offset)
+	i := clamp(offset - start, 0, len(text))
 
 	if dir < 0 {
 		if i <= 0 do return prev_boundary(v, offset)
@@ -293,8 +306,7 @@ word_boundary :: proc(v: ^View, offset: int, dir: int) -> int {
 
 // The word (or run of punctuation/space) around offset, for double-click
 word_at :: proc(v: ^View, offset: int) -> (lo, hi: int) {
-	line := buffer.offset_to_line(&v.buf, offset)
-	text, start := line_text(v, line)
+	text, start := line_text_at(v, offset)
 	i := offset - start
 	if len(text) == 0 do return offset, offset
 
@@ -313,17 +325,27 @@ word_at :: proc(v: ^View, offset: int) -> (lo, hi: int) {
 
 // --- Editing -----------------------------------------------------------------------
 
-// Replaces ranges[i] with texts[i] (or texts[0] for all) as one undo step and
-// leaves a caret after each insertion. Ranges must be sorted; overlapping ones
-// are merged first
+// Replaces ranges[i] (one per selection) with texts[i] (or texts[0] for all) as
+// one undo step and leaves a caret after each insertion. Overlapping ranges are
+// merged first
 apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []string) {
 	assert(len(ranges) == len(v.sels))
+
+	// In document order: a word delete can reach back past an earlier range
+	order := make([]Ordered_Range, len(ranges), context.temp_allocator)
+	for r, i in ranges {
+		order[i] = {r, i}
+	}
+	slice.stable_sort_by(order, proc(a, b: Ordered_Range) -> bool {
+		return a.r[0] < b.r[0]
+	})
 
 	// Merge overlapping ranges (e.g. word deletes from adjacent carets)
 	merged := make([dynamic][2]int, 0, len(ranges), context.temp_allocator)
 	merged_texts := make([dynamic]string, 0, len(ranges), context.temp_allocator)
 	primary := 0
-	for r, i in ranges {
+	for o in order {
+		r, i := o.r, o.index
 		t := texts[min(i, len(texts) - 1)]
 		if len(merged) > 0 && r[0] < merged[len(merged) - 1][1] {
 			merged[len(merged) - 1][1] = max(merged[len(merged) - 1][1], r[1])
@@ -351,6 +373,14 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 	normalize(v)
 	buffer.end(&v.buf, v.sels[:])
 	v.reveal = true
+}
+
+
+// A range of apply's, with the selection it is for
+@(private = "file")
+Ordered_Range :: struct {
+	r:     [2]int,
+	index: int,
 }
 
 

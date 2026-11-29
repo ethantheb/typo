@@ -64,7 +64,8 @@ python build.py            debug build -> build/typo.exe
 python build.py --run      build and launch
 python build.py --release  optimized build
 python build.py --install  release build, copied to %LOCALAPPDATA%\Programs\typo
-python build.py --test     unit tests for every package (TEST_PACKAGES), then the perf suite
+python build.py --test     the style check (whole files), unit tests for every package
+                           (TEST_PACKAGES), then the perf suite
 python build.py --perf     perf suite only
 odin check src -vet-unused -vet-unused-imports    quick type check (after one build.py run)
 ```
@@ -132,13 +133,14 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
 ## Architecture
 
 Packages import downward only: `editor` (src/) -> `mdview` -> `textedit` -> `gfx`, with
-`markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors). For
-language servers, `editor` -> `langs` -> `lsp`: `lsp` imports only core, `buffer` and
-`process`; `langs` (the app's servers, documents, problems and requests, no UI) imports
-`lsp`, `textedit`, `buffer`, `toml` and `uitime`, and reaches the app only through
-`langs.env` (lsp.odin). `git` imports `process`, `trash` and vendor/libgit2; `herdr`
-imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer` and
-`textedit`. `process`, `fuzzy`, `ipc`, `diff`, `trash` and `uitime` stand alone.
+`markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors; syntax
+imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `lsp`:
+`lsp` imports only core, `buffer`, `process` and `savefile`; `langs` (the app's
+servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
+`toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
+imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
+`term` imports `herdr`; `words` imports `buffer` and `textedit`. `process`, `fuzzy`,
+`ipc`, `diff`, `trash`, `savefile` and `uitime` stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
@@ -153,6 +155,21 @@ imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer`
   gfx/scrollbar.odin). TEXT_KIND scrolls as far as the widest line it has shown
   (`Widest_Line`), so a huge file costs no more than a small one. Rendered Markdown
   fits the pane; its code blocks scroll on their own (mdview/code.odin).
+- **Wheel and touchpad** (`wheel_event`, scrollbar.odin): `g.wheel` is in notches. A
+  touchpad sends fractions of a notch about every 16 ms, the system's momentum
+  included, so input with fractions (`g.wheel_precise`, held `WHEEL_PRECISE_HOLD`)
+  scrolls exactly as far: editors, diffs and lists move view and target together,
+  each frame taking its part of what is left (`glide_take`, `GLIDE_EASE`), so any
+  easing under way stays as it was; a notch eases (`SCROLL_EASE`). A terminal's
+  history scrolls smoothly too (`terminal_scroll`): whole rows scroll ghostty's
+  viewport and the rest shifts the grid up within its first row
+  (`Terminal.scroll_frac`), the render state capturing the row below (overscan);
+  at the bottom it rests on whole rows. A program reporting the mouse gets a wheel
+  button per notch (a touchpad's: per row's worth), a full-screen one without
+  arrow keys, its fractions added up (`Terminal.wheel_rest`). Settings: files,
+  diffs and lists have `smooth_scroll`, `scroll_lines` and `touchpad_speed`,
+  terminals their own (`terminal_smooth`, `terminal_lines`, `terminal_touchpad`);
+  `wheel_amount` scales a touchpad's input, `glide_take` takes the smooth one.
 - **Selections** are one padded, rounded shape each (`gfx.fill_selection`,
   `gfx.selection_look`). Both kinds draw what goes behind the text, then the
   selections, then the text.
@@ -183,11 +200,17 @@ imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer`
   Close works. A file over the `ask_above_mb` setting asks first (`Opening_Large`;
   Cancel puts back the file it replaced, `Load_State.replaced`); files over
   `LARGE_FILE_BYTES` aren't sent to language servers. `editor_save` queues a snapshot
-  as a `Write_Job` for one writer thread (writes land in order): temp file + rename,
-  hashing what it wrote and telling the watcher (`watch_file_synced`); `save_landed`
+  as a `Write_Job` for one writer thread (writes land in order), written by
+  `savefile.save` (a unique temp file, flushed, put in place with ReplaceFileW or
+  rename; symlinks followed, permissions and attributes kept, files with hard links or
+  held open by another program written in place), hashing what it wrote and telling
+  the watcher (`watch_file_synced`, which skips save's temp files); `save_landed`
   marks that text saved (`buffer.end_save`: edits since keep it modified). The writer
-  also patches a file no editor has open (`Patch_Job`, only if unchanged) and deletes
-  (`Delete_Job`: to the trash, or permanently once confirmed). The unsaved-changes flow
+  also patches a file no editor has open (`Patch_Job`, only if unchanged), deletes
+  (`Delete_Job`: to the trash, or permanently once confirmed) and renames
+  (`Rename_Job`, after the saves asked before it; open files take the new path when
+  it is asked, the rest follows in `rename_landed`). Every file typo writes (settings,
+  a server's edits) goes through `savefile.save`. The unsaved-changes flow
   waits for writes (`unsaved_frame`); `io_destroy` finishes queued writes. Without the
   threads (unit tests) a job runs at once on the calling thread.
 - **Panes** (panes.odin): each open file (`^Editor`), terminal (`^Terminal`), the Git
@@ -298,8 +321,13 @@ imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer`
   watcher can't: open files outside the workspace, the config thread's settings files
   (`CONFIG_POLL_MS`) and the Git worker's repository files (`git.POLL`).
 - **Terminal** (terminal*.odin, term/): a `term.Session` is libghostty-vt plus a
-  `Backend`: `Local` (a pty and its reader thread) or `Remote` (a herdr-core terminal
-  through a `herdr.Stream`); only session.odin's backend procs differ. On Windows a
+  `Backend`: `Local` (a pty, its reader thread and a writer thread for input) or
+  `Remote` (a herdr-core terminal through a `herdr.Stream`); only session.odin's
+  backend procs differ. Output is parsed on the UI thread within a budget per frame
+  (`terminal_frame`: the focused terminal's own, the others sharing one, shown before
+  shelved; `terminal_ui` is its share). A repaint after an attach is parsed over
+  several frames too, the rows of before staying on screen until it is whole
+  (`Pump.repainting`, at most `REPAINT_HOLD`). On Windows a
   local shell runs in ConPTY, which keeps its own copy of the screen, and the two must
   stay row for row the same or the shell draws on the wrong row: on resize ghostty
   doesn't pull scrollback down and its reflow trims trailing spaces (`pty_semantics`,
@@ -477,7 +505,9 @@ imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer`
   values: Setting_Values`, read as `g.settings.x`), the user's (`user`, settings.toml)
   and the project's (`project: Setting_Layer`); `settings_resolve` works out the first.
   Keybindings, servers' tables, `terminal.commands` and `user_only` settings are the
-  user's only; a project file setting one gets a problem. Files are parsed anywhere
+  user's only; a project file setting one gets a problem. A project's settings travel
+  with its repository, so anything naming a program or command line (the shell) is
+  `user_only` (settings_test.odin holds free-text settings to it). Files are parsed anywhere
   (`settings_parse`) and taken in on the UI thread (`settings_take_user`/`_project`).
   `settings_changed` saves settings.toml, `project_settings_changed` the project's
   file. The settings window's User/Project switch picks the layer shown and changed
@@ -514,7 +544,7 @@ imports `process` and `uitime`; `term` imports `herdr`; `words` imports `buffer`
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
   collapsible sections with stage/unstage/discard buttons on hover (discard asks
-  first); then HISTORY: the branch's commits (`g.git.log`, read again whenever HEAD
+  first); then HISTORY (collapsed when the pane opens): the branch's commits (`g.git.log`, read again whenever HEAD
   moves, `git_history_follow`), summaries cut with "…" (`fitted_text`), the full
   message in the tooltip; a click opens one to its files (`git_commit_toggle`,
   `g.git.detail`, applied next frame: the open commit's rows use its strings), a
@@ -605,7 +635,9 @@ src/mdview/          Rendered Markdown: kind, layout, tables, code blocks, drawi
                      editing keys, links and images, per-line heights
 src/markdown/        Incremental parser, inlines, HTML (spec suite), text view colors
 src/buffer/          Piece table (treap), stores that never move, undo, snapshots
-src/syntax/          Highlighter: tree-sitter (Odin, TOML), line lexer (others)
+src/syntax/          Highlighter: tree-sitter (Odin, TOML; re-parses on a thread, the
+                     frame waiting at most 1 ms for it, as in Zed; old trees freed on
+                     a thread), line lexer (others)
 src/term/            libghostty-vt bindings, Session and backends, programs under a shell
 src/herdr/           herdr-core client: framing, protocol, client threads, hc, sandboxes
                      (private sessions for tests; they set HC_SESSION process-wide)
@@ -616,6 +648,7 @@ src/git/             Repository (libgit2), worker thread, git command line
 src/process/         Child processes without a console window, job objects, PATH lookups
 src/ipc/             A typo's endpoint: messages, server, named pipe/socket, projects
 src/diff/            Line diffs (Myers), side-by-side rows, changed words
+src/savefile/        Writing a file without losing it (links, permissions, attributes)
 src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the
                      system's trash from any thread; a feature's UI-thread share
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
@@ -673,7 +706,9 @@ Parser (`markdown.Doc`):
 Rendered view (`mdview`):
 - Follows Obsidian Live Preview (lists edit like Obsidian), except: the caretless
   reading state stays (clicking the side margin hides the caret), links follow on
-  Ctrl+click only, and the selection grows on release to cover hidden syntax.
+  Ctrl+click only, and the selection grows on release to cover hidden syntax. Only
+  http, https and mailto links go to the system at once; a file: link opens in typo,
+  any other scheme asks first (`env.open_url`, `Opening_Link`).
 - Syntax is hidden except where a selection touches it (a line's block markers, a
   span's inline markers, a whole fence), and the caret line's whitespace is shown, so
   the caret is never in hidden text and typed text is always drawn. Exception:
@@ -826,9 +861,8 @@ The architecture should allow these without rewrites:
     refused (no resourceOperations); change annotations are ignored.
   - Snippets select only the first tabstop (Tab doesn't move on); commit characters
     aren't used.
-  - Completion closes when any caret leaves the word (multi-caret); re-filtering a
-    long list isn't timed in `langs.ui_share`; a crash isn't noticed while a child of
-    the server still holds its stdout.
+  - Completion closes when any caret leaves the word (multi-caret); a crash isn't
+    noticed while a child of the server still holds its stdout.
   - Still on the UI thread: a file's stat before saving (`changed_since_read`).
   - A program installed where PATH only reaches in new processes isn't found until
     typo restarts (Locate… covers it). Workspace settings and initialization options

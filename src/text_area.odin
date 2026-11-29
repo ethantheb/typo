@@ -211,7 +211,8 @@ text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focus
 @(private = "file")
 area_mouse :: proc(id: clay.ElementId, ta: ^Text_Area) {
 	if ui_interactive() && pointer_in(id) && g.wheel.y != 0 {
-		ta.target_y -= f64(g.wheel.y) * WHEEL_LINES * f64(text_area_line_height())
+		notches := f64(wheel_amount(g.settings.touchpad_speed).y)
+		ta.target_y -= notches * f64(g.settings.scroll_lines) * f64(text_area_line_height())
 	}
 
 	if clicked(id) {

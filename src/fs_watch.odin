@@ -10,6 +10,7 @@ import "core:time"
 
 import "buffer"
 import "diff"
+import "savefile"
 
 // Watching for changes other programs make to the workspace folder and to open
 // files. A thread waits on the system's notifications (fs_watch_windows.odin;
@@ -505,6 +506,9 @@ watch_ignored :: proc(root, path: string) -> bool {
 
 	slashed, _ := strings.replace_all(rel, "\\", "/", context.temp_allocator)
 	if strings.has_prefix(slashed, PROJECT_DIR + "/" + PROJECT_SESSION) do return true
+
+	// A save's temporary file comes and goes within the save
+	if savefile.is_temporary(path) do return true
 
 	// Every part but the last
 	start := 0

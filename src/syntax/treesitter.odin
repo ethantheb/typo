@@ -4,20 +4,64 @@ import "base:runtime"
 import "core:fmt"
 import "core:sync"
 import "core:text/regex"
+import "core:thread"
+import "core:time"
 
 import "../buffer"
+import "../uitime"
 
 // Tree-sitter backend. The parser reads straight from the piece tree through
 // TSInput (no contiguous copy of the document), re-parses incrementally after
-// each batch of edits, and highlight queries run only over the visible range
+// each batch of edits, and highlight queries run only over the visible range.
+//
+// As Zed does, a re-parse runs on a thread of its own, from a snapshot of the
+// text and a copy of the edited tree, and the UI thread waits for it at most
+// SYNC_PARSE_BUDGET: most are done by then and show in the same frame. A slower
+// one (an opened block comment or string near the top of a large file) lands
+// in a later frame; meanwhile highlighting uses the edited old tree (its nodes
+// moved by the edits). The new tree takes the edits made since it began, and
+// the loop is woken to show it. (Waiting bounds the UI thread's time where a
+// parse's own deadline can't: tree-sitter checks it only between operations,
+// never while lexing one long token)
 
 
 TS_State :: struct {
-	parser: ^TSParser,
+	parser: ^TSParser, // the job's while one runs
 	tree:   ^TSTree,
 	cursor: ^TSQueryCursor,
 	query:  ^Lang_Query,
+
+	job:    ^Parse_Job,           // a parse under way on another thread, or nil
+	since:  [dynamic]TSInputEdit, // edits made after the job's snapshot
 }
+
+// A parse on another thread. Its fields are the job's until `done`
+@(private = "file")
+Parse_Job :: struct {
+	text:   buffer.Snapshot,
+	old:    ^TSTree,   // a copy of the edited tree, to parse incrementally from
+	parser: ^TSParser, // the highlighter's
+	tree:   ^TSTree,   // the result; nil if cancelled or failed
+	done:   bool,      // atomic
+	cancel: bool,      // atomic: the parse stops early
+	thread: ^thread.Thread,
+}
+
+// How long the UI thread waits for a re-parse before going on without it
+SYNC_PARSE_BUDGET :: 1 * time.Millisecond
+
+// A budget in place of SYNC_PARSE_BUDGET on this thread (a test sets 0 to send
+// every parse to another thread)
+@(thread_local)
+parse_budget_override: Maybe(time.Duration)
+
+// Called (from the parse's thread) when a parse on another thread lands, so an
+// idle main loop runs a frame to take it
+wake: proc "contextless" (userdata: rawptr)
+
+// The highlighter's share of the UI thread: re-parsing and highlighting
+@(thread_local)
+ui_share: uitime.Share
 
 // A compiled highlights query plus everything needed to evaluate it. Shared by
 // all files of a language and kept for the lifetime of the program
@@ -90,14 +134,25 @@ ts_open :: proc(s: ^TS_State, b: ^buffer.Buffer, lang: Language) -> bool {
 
 
 ts_close :: proc(s: ^TS_State) {
-	if s.tree != nil do ts_tree_delete(s.tree)
+	// A parse under way stops at its next progress check
+	if j := s.job; j != nil {
+		sync.atomic_store(&j.cancel, true)
+		job_finish(j)
+	}
+	delete(s.since)
+
+	if s.tree != nil do delete_trees_later({s.tree, nil, nil})
 	if s.cursor != nil do ts_query_cursor_delete(s.cursor)
 	if s.parser != nil do ts_parser_delete(s.parser)
 	s^ = {}
 }
 
 
-ts_edit :: proc(s: ^TS_State, b: ^buffer.Buffer, changes: []buffer.Change) {
+// Applies the buffer's edits to the tree and re-parses (on another thread,
+// waiting for it a moment). Also takes a parse that landed
+ts_update :: proc(s: ^TS_State, b: ^buffer.Buffer, changes: []buffer.Change) {
+	uitime.timed(&ui_share)
+
 	for c in changes {
 		edit := TSInputEdit {
 			start_byte    = u32(c.offset),
@@ -108,11 +163,148 @@ ts_edit :: proc(s: ^TS_State, b: ^buffer.Buffer, changes: []buffer.Change) {
 			new_end_point = to_point(c.new_end),
 		}
 		ts_tree_edit(s.tree, &edit)
+		if s.job != nil do append(&s.since, edit)
 	}
 
-	new_tree := ts_parser_parse(s.parser, s.tree, buffer_input(b))
-	ts_tree_delete(s.tree)
-	s.tree = new_tree
+	// A parse that landed takes the edits made since it began, and needs a
+	// re-parse if there were any
+	edited := len(changes) > 0
+	if j := s.job; j != nil && sync.atomic_load(&j.done) {
+		edited = take_job(s) || edited
+	}
+	if edited && s.job == nil {
+		reparse(s, b)
+	}
+}
+
+
+// Whether a parse is under way on another thread
+ts_parsing :: proc(s: ^TS_State) -> bool {
+	return s.job != nil
+}
+
+
+// Re-parses the edited tree (incrementally) on another thread, from a snapshot,
+// and waits for it at most the budget: done by then, its tree is taken now
+@(private = "file")
+reparse :: proc(s: ^TS_State, b: ^buffer.Buffer) {
+	j := new(Parse_Job)
+	j.text = buffer.snapshot(b)
+	j.old = ts_tree_copy(s.tree)
+	j.parser = s.parser
+	j.thread = thread.create_and_start_with_poly_data(j, parse_job_proc)
+	s.job = j
+
+	// Polled, not a timed wait: those round up to the system's timer tick (about
+	// 16 ms on Windows). No edits can come meanwhile, so the tree taken is up
+	// to date
+	budget := parse_budget_override.? or_else SYNC_PARSE_BUDGET
+	start := time.tick_now()
+	for !sync.atomic_load(&j.done) {
+		if time.tick_since(start) >= budget do return
+		thread.yield()
+	}
+	_ = take_job(s)
+}
+
+
+// Takes a parse that landed: its tree, with the edits since applied, replaces
+// the tree. Returns whether the tree must be parsed again (edits since, or the
+// parse failed)
+@(private = "file")
+take_job :: proc(s: ^TS_State) -> (stale: bool) {
+	j := s.job
+	s.job = nil
+	tree := j.tree
+	j.tree = nil
+
+	// Failed: the edited tree stays, every edit already applied to it
+	if tree == nil {
+		job_finish(j)
+		clear(&s.since)
+		return true
+	}
+
+	for &edit in s.since do ts_tree_edit(tree, &edit)
+	stale = len(s.since) > 0
+	clear(&s.since)
+
+	old := s.tree
+	s.tree = tree
+	job_finish(j, also = old)
+	return stale
+}
+
+
+// Waits for the job's thread and frees what it holds, and `also`
+@(private = "file")
+job_finish :: proc(j: ^Parse_Job, also: ^TSTree = nil) {
+	thread.join(j.thread)
+	thread.destroy(j.thread)
+
+	delete_trees_later({j.old, j.tree, also})
+	buffer.snapshot_release(&j.text)
+	free(j)
+}
+
+
+// Trees to free on another thread (nil ones are skipped)
+@(private = "file")
+Old_Trees :: [3]^TSTree
+
+
+// Frees trees on another thread: one the new tree shares little with (after an
+// opened comment) holds a node for most of the file, and freeing them takes a
+// while. Trees share nodes through atomic reference counts, so any thread may
+// let go of one
+@(private = "file")
+delete_trees_later :: proc(trees: Old_Trees) {
+	// From the heap, not the caller's allocator: the thread may outlive a test
+	context.allocator = runtime.heap_allocator()
+	thread.create_and_start_with_poly_data(trees, delete_trees, self_cleanup = true)
+}
+
+
+@(private = "file")
+delete_trees :: proc(trees: Old_Trees) {
+	for tree in trees {
+		if tree != nil do ts_tree_delete(tree)
+	}
+}
+
+
+// The job's thread: parses the snapshot with the highlighter's parser (only
+// one job runs at a time, and nothing else uses the parser meanwhile)
+@(private = "file")
+parse_job_proc :: proc(j: ^Parse_Job) {
+	input := TSInput{payload = &j.text, read = read_snapshot_chunk, encoding = .UTF8}
+	options := TSParseOptions{payload = j, progress_callback = job_cancelled}
+	j.tree = ts_parser_parse_with_options(j.parser, j.old, input, options)
+
+	sync.atomic_store(&j.done, true)
+	if wake != nil do wake(nil)
+}
+
+
+@(private = "file")
+job_cancelled :: proc "c" (state: ^TSParseState) -> bool {
+	j := (^Parse_Job)(state.payload)
+	return sync.atomic_load(&j.cancel)
+}
+
+
+// TSInput's read for a snapshot: the span holding byte_index
+@(private = "file")
+read_snapshot_chunk :: proc "c" (
+	payload: rawptr,
+	byte_index: u32,
+	position: TSPoint,
+	bytes_read: ^u32,
+) -> [^]u8 {
+	context = runtime.default_context()
+	chunk := buffer.snapshot_chunk_at((^buffer.Snapshot)(payload), int(byte_index))
+	bytes_read^ = u32(len(chunk))
+	return raw_data(chunk)
 }
 
 
