@@ -66,6 +66,11 @@ test_history :: proc(t: ^testing.T) {
 	testing.expect_value(t, first.summary, "first")
 	testing.expect_value(t, len(newest.short), SHORT_ID)
 
+	// No upstream: nothing is marked unpushed
+	testing.expect_value(t, log.upstream, "")
+	testing.expect_value(t, log.upstream_at, -1)
+	testing.expect(t, !newest.unpushed && !first.unpushed)
+
 	// What the second commit changed
 	detail, detail_problem := read_commit(&r, newest.id)
 	defer commit_detail_destroy(&detail)
@@ -97,6 +102,59 @@ test_history :: proc(t: ^testing.T) {
 	testing.expect(t, parsed && back == newest.id)
 	_, bad := oid_from_hex("xyz")
 	testing.expect(t, !bad)
+}
+
+
+// With an upstream, the log marks the commits it doesn't have and finds the
+// upstream's commit; the status names that commit, so the log follows it
+@(test)
+test_log_marks_unpushed :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "unpushed")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// A remote of its own, the branch pushed to it
+	remote := fmt.tprintf("%s-remote", dir)
+	_ = os.remove_all(remote)
+	defer os.remove_all(remote)
+	git(t, dir, "init", "-q", "--bare", remote)
+	git(t, dir, "remote", "add", "origin", remote)
+	git(t, dir, "push", "-q", "-u", "origin", "main")
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+
+	// Pushed: the upstream is at HEAD
+	pushed, _ := read_log(&r, LOG_LIMIT)
+	testing.expect_value(t, pushed.upstream, "origin/main")
+	testing.expect_value(t, pushed.upstream_at, 0)
+	testing.expect(t, len(pushed.commits) == 1 && !pushed.commits[0].unpushed)
+	log_destroy(&pushed)
+
+	// Two commits more, not pushed
+	write(dir, "a.txt", "one\ntwo\n")
+	git(t, dir, "commit", "-q", "-am", "second")
+	write(dir, "a.txt", "one\n")
+	git(t, dir, "commit", "-q", "-am", "third")
+
+	log, _ := read_log(&r, LOG_LIMIT)
+	defer log_destroy(&log)
+	testing.expect_value(t, len(log.commits), 3)
+	if len(log.commits) != 3 do return
+
+	// Made within a second, they still list children first
+	summaries := [3]string{log.commits[0].summary, log.commits[1].summary, log.commits[2].summary}
+	testing.expect_value(t, summaries, [3]string{"third", "second", "first"})
+	testing.expect(t, log.commits[0].unpushed && log.commits[1].unpushed)
+	testing.expect(t, !log.commits[2].unpushed, "the pushed commit isn't marked")
+	testing.expect_value(t, log.upstream_at, 2)
+
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect_value(t, s.upstream_head, log.commits[2].short)
+	testing.expect_value(t, s.ahead, 2)
 }
 
 

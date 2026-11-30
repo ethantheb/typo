@@ -98,6 +98,7 @@ list_scrollbar :: proc(list: clay.ElementId, drag: ^Maybe(f32), layer: i16) {
 			offset = {r.x - area.x, r.y - area.y},
 			zIndex = layer + 1,
 			pointerCaptureMode = .Passthrough,
+			clipTo = .AttachedParent, // cut off with the list, as in a narrow pane
 		},
 	}) {}
 }

@@ -144,6 +144,20 @@ fill_rect :: proc(x, y, w, h: f32, c: clay.Color) {
 }
 
 
+// A filled triangle (small markers; its edges aren't smoothed)
+fill_triangle :: proc(a, b, d: [2]f32, c: clay.Color) {
+	flush_text()
+
+	fc := to_fcolor(c)
+	verts := [3]sdl.Vertex {
+		{position = sdl.FPoint(a), color = fc},
+		{position = sdl.FPoint(b), color = fc},
+		{position = sdl.FPoint(d), color = fc},
+	}
+	_ = sdl.RenderGeometry(renderer, nil, &verts[0], len(verts), nil, 0)
+}
+
+
 // A straight line `width` pixels thick, its sides fading out over a pixel
 fill_line :: proc(from, to: [2]f32, width: f32, c: clay.Color) {
 	d := to - from

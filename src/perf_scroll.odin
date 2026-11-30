@@ -2,6 +2,7 @@ package editor
 
 import "core:math"
 
+import "gfx"
 import "term"
 
 // Perf phases: a touchpad's scrolling, fractions of a notch many times a second
@@ -150,6 +151,73 @@ phase_touchpad_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		return true
 	}
 	return false
+}
+
+
+// A terminal's scroll bar: hidden at the bottom with the pointer away, shown
+// on hover; a press on its track's top takes the view up there and dragging to
+// its bottom brings it back, without selecting text. Needs the history the
+// touchpad phase scrolled through
+phase_terminal_scrollbar :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) mouse: [2]f32
+	@(static) track: gfx.Rect
+	t := focused_terminal()
+	if t == nil {
+		check(p, "a terminal is open for its scroll bar", false)
+		return true
+	}
+
+	switch frame {
+	case 0:
+		// The pointer away, the view at the bottom
+		mouse = g.mouse_pos
+		g.mouse_pos = {t.area.x - 40, t.area.y + t.area.h / 2}
+		term.terminal_scroll_viewport(t.session.vt, {tag = .Bottom})
+		t.scroll_to = 0
+
+	case 2:
+		total, _, shown := term.session_rows(&t.session)
+		check(p, "the terminal has history to scroll", total > shown + 10)
+		_, _, shown_away := terminal_scrollbar(t)
+		check(p, "the scroll bar hides at the bottom with the pointer away", !shown_away)
+		g.mouse_pos = {t.view.x + t.view.w / 2, t.view.y + t.view.h / 2}
+
+	case 4:
+		bar, _, hovered := terminal_scrollbar(t)
+		check(p, "and shows with the pointer over the terminal", hovered)
+		if !hovered do return finish_scrollbar(mouse)
+
+		// A press at the track's top
+		track = bar
+		g.mouse_pos = {track.x + track.w / 2, track.y + 1}
+		g.mouse_pressed, g.mouse_down = true, true
+
+	case 6:
+		_, offset, _ := term.session_rows(&t.session)
+		check(p, "a press on its track's top takes the view there", offset == 0)
+		check(p, "and selects nothing", !t.selecting)
+
+		// Dragged to the bottom
+		g.mouse_pos = {track.x + track.w / 2, track.y + track.h + 20}
+
+	case 8:
+		_, at_bottom := term.session_view_offset(&t.session)
+		check(p, "dragging it to the bottom brings the view back", at_bottom)
+		g.mouse_down = false
+
+	case 10:
+		check(p, "releasing ends the drag", t.bar_drag == nil && !t.selecting)
+		return finish_scrollbar(mouse)
+	}
+	return false
+}
+
+
+@(private = "file")
+finish_scrollbar :: proc(mouse: [2]f32) -> bool {
+	g.mouse_pos = mouse
+	g.mouse_down = false
+	return true
 }
 
 

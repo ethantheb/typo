@@ -61,17 +61,18 @@ Operation :: enum u8 {
 // A repository's state at one refresh. Its strings are slices of `text`, so a
 // status is two allocations however many files it lists, and may be copied
 Status :: struct {
-	entries:    []Entry, // owned; by area, then path
-	counts:     [Area]int,
-	branch:     string,  // "" when HEAD is detached
-	head:       string,  // HEAD's short id ("" before the first commit)
-	upstream:   string,  // the branch's upstream, e.g. "origin/main", or ""
-	ahead:      int,     // commits the branch has that the upstream hasn't
-	behind:     int,
-	unborn:     bool,    // no commit yet
-	operation:  Operation,
-	generation: u64,     // counts refreshes
-	text:       []u8,    // owned; the strings above
+	entries:       []Entry, // owned; by area, then path
+	counts:        [Area]int,
+	branch:        string,  // "" when HEAD is detached
+	head:          string,  // HEAD's short id ("" before the first commit)
+	upstream:      string,  // the branch's upstream, e.g. "origin/main", or ""
+	upstream_head: string,  // the upstream's short id, "" without one
+	ahead:         int,     // commits the branch has that the upstream hasn't
+	behind:        int,
+	unborn:        bool,    // no commit yet
+	operation:     Operation,
+	generation:    u64,     // counts refreshes
+	text:          []u8,    // owned; the strings above
 }
 
 // A repository found for a folder

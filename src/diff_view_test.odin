@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 
 import "buffer"
+import "gfx"
 import "git"
 import "process"
 import "textedit"
@@ -259,4 +260,34 @@ test_diff_view_stages_a_hunk :: proc(t: ^testing.T) {
 	settle()
 	staged = run_git(t, dir, "show", ":a.txt")
 	testing.expect_value(t, staged, "one\ntwo\nthree\nfour")
+}
+
+
+// A hunk mark is where the thumb is when its lines are in view: the middle of
+// the view on the thumb's middle, for a thumb as long as the share shown and
+// for one at its least length
+@(test)
+test_hunk_marks_follow_the_thumb :: proc(t: ^testing.T) {
+	area := gfx.Rect{0, 40, 300, 600}
+	line_h: f32 = 20
+
+	for rows in ([]int{60, 20_000}) {
+		max_scroll := f32(rows - 1) * line_h // the last row scrolls to the top
+		for part in ([]f32{0, 0.2, 0.5, 0.9, 1}) {
+			scroll := part * max_scroll
+			track, thumb, ok := scrollbar_geometry(area, .Vertical, f64(scroll), f64(max_scroll))
+			testing.expect(t, ok)
+
+			middle := track_place(track, thumb, max_scroll, scroll + area.h / 2)
+			testing.expectf(
+				t,
+				abs(middle - (thumb.y + thumb.h / 2)) < 0.5,
+				"%d rows, %v down: the view's middle at %v, the thumb's at %v",
+				rows,
+				part,
+				middle,
+				thumb.y + thumb.h / 2,
+			)
+		}
+	}
 }

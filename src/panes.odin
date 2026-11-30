@@ -24,8 +24,9 @@ PANE_GAP           :: 6   // between panes, and around them
 PANE_RADIUS        :: 8
 PANE_HEADER_HEIGHT :: 30
 PANE_ICON_SIZE     :: 14  // a pane's icon in its title and on the shelf
-PANE_MIN_SIZE      :: 100 // a divider keeps both sides at least this big
+PANE_MIN_SIZE      :: 100 // the least a pane is laid out, wide (or more: pane_min_width) and tall
 PANE_HEADER_MIN    :: 140 // a narrower pane cuts its header off at its edge
+PANE_SPLIT_MIN     :: 260 // a narrower pane's header leaves out the split buttons
 DRAG_THRESHOLD     :: 4   // how far a press on a title, shelf row or file moves before it drags
 EDGE_ZONE          :: 32  // a drop this close to the work area's edge takes half of the area
 CENTER_ZONE        :: 0.3 // a drop at least this far into a pane from each edge takes its place
@@ -391,11 +392,11 @@ panes_open_file :: proc(path: string) -> ^Pane {
 
 // Opens a file in a new pane, never in place of another (e.g. a log beside the
 // code), or focuses the pane it is in if shown. The new pane goes to the right
-// of `beside`, else of the editor in use, else above the rest
-panes_open_file_beside :: proc(path: string, beside: ^Pane = nil) -> ^Pane {
+// (or `side`) of `beside`, else of the editor in use, else above the rest
+panes_open_file_beside :: proc(path: string, beside: ^Pane = nil, side := Side.Right) -> ^Pane {
 	p := pane_for_file(path)
 	if !pane_shown(p) {
-		pane_move(p, place_beside(p, beside))
+		pane_move(p, place_beside(p, beside, side))
 	}
 
 	pane_focus(p)
@@ -405,13 +406,13 @@ panes_open_file_beside :: proc(path: string, beside: ^Pane = nil) -> ^Pane {
 
 
 // Where a file opened in a new pane goes (see panes_open_file_beside)
-place_beside :: proc(p, beside: ^Pane) -> Drop {
+place_beside :: proc(p, beside: ^Pane, side := Side.Right) -> Drop {
 	ps := &g.panes
 	if ps.root == nil do return {kind = .Fill}
 
 	for q in ([?]^Pane{beside, ps.last_editor}) {
 		if q != nil && q != p && pane_shown(q) {
-			return {kind = .Split, target = q, side = .Right}
+			return {kind = .Split, target = q, side = side}
 		}
 	}
 	return {kind = .Edge, side = .Top, share = 0.65}
@@ -660,6 +661,7 @@ pane_close :: proc(p: ^Pane, ask := true) -> bool {
 	if g.menu.pane == p do menu_close()
 	if g.find.pane == p do find_close()
 	if g.goto_line.pane == p do goto_line_close(restore = false)
+	finder_pane_closed(p)
 	if op, ok := g.pending.(Pane_Op); ok && op.pane == p {
 		g.pending = nil
 	}
@@ -819,6 +821,29 @@ pane_focus_next :: proc() {
 }
 
 
+// Split right or Split down on the focused pane. A terminal gets a new terminal
+// at that side; another pane opens the finder, and the file chosen opens there
+// (a file shows in one pane at a time, so the new pane can't repeat it). Esc
+// leaves the panes as they were
+pane_split :: proc(side: Side) -> bool {
+	p := g.panes.focused
+	if p == nil || !pane_shown(p) {
+		return false
+	}
+
+	if is_terminal(p) {
+		q := panes_add_terminal()
+		pane_move(q, {kind = .Split, target = p, side = side})
+		pane_focus(q)
+		return true
+	}
+
+	finder_open(.Files)
+	g.finder.split = Finder_Split{target = p, side = side}
+	return true
+}
+
+
 // The panes of a tree, in layout order
 @(private = "file")
 collect_shown :: proc(t: ^Tile, out: ^[dynamic]^Pane) {
@@ -880,19 +905,61 @@ layout_tile :: proc(t: ^Tile, r: gfx.Rect) {
 
 @(private = "file")
 split_rects :: proc(t: ^Tile, r: gfx.Rect) -> (a, b: gfx.Rect) {
-	if t.axis == .Row {
-		w := max(r.w - PANE_GAP, 0)
-		aw := math.round(w * t.ratio)
-		a = {r.x, r.y, aw, r.h}
-		b = {r.x + aw + PANE_GAP, r.y, w - aw, r.h}
+	horizontal := t.axis == .Row
+	span := max((horizontal ? r.w : r.h) - PANE_GAP, 0)
+	first := split_first(t, span)
+
+	if horizontal {
+		a = {r.x, r.y, first, r.h}
+		b = {r.x + first + PANE_GAP, r.y, span - first, r.h}
 		return
 	}
-
-	h := max(r.h - PANE_GAP, 0)
-	ah := math.round(h * t.ratio)
-	a = {r.x, r.y, r.w, ah}
-	b = {r.x, r.y + ah + PANE_GAP, r.w, h - ah}
+	a = {r.x, r.y, r.w, first}
+	b = {r.x, r.y + first + PANE_GAP, r.w, span - first}
 	return
+}
+
+
+// How much of `span` a split's first child gets: its share, each side keeping
+// its least size where both fit, else shared in proportion to them
+@(private = "file")
+split_first :: proc(t: ^Tile, span: f32) -> f32 {
+	least_a := tile_min(t.children[0], t.axis)
+	least_b := tile_min(t.children[1], t.axis)
+	if least_a + least_b > span {
+		return math.round(span * least_a / (least_a + least_b))
+	}
+	return clamp(math.round(span * t.ratio), least_a, span - least_b)
+}
+
+
+// The least a tile takes along `axis`: its panes' least sizes, with the gaps
+// between those side by side
+@(private)
+tile_min :: proc(t: ^Tile, axis: Axis) -> f32 {
+	if t == nil do return 0
+
+	if t.pane != nil {
+		return axis == .Row ? pane_min_width(t.pane) : PANE_MIN_SIZE
+	}
+	a := tile_min(t.children[0], axis)
+	b := tile_min(t.children[1], axis)
+	if t.axis == axis do return a + PANE_GAP + b
+	return max(a, b)
+}
+
+
+// The least width the panes in view take, side by side as they are
+panes_min_width :: proc() -> f32 {
+	return tile_min(g.panes.root, .Row)
+}
+
+
+// The narrowest a pane is laid out beside others: the Git and diff panes'
+// controls need room. Only a window too narrow for them all goes below it
+@(private = "file")
+pane_min_width :: proc(p: ^Pane) -> f32 {
+	return max(PANE_MIN_SIZE, pane_body_min(p))
 }
 
 
@@ -1024,31 +1091,41 @@ drop_rect :: proc(p: ^Pane, d: Drop) -> gfx.Rect {
 }
 
 
-// The area panes fill: the window above the status bar, right of the sidebar
+// The area panes fill: the window above the status bar, beside the sidebar
 // when it shows (the panes cover it otherwise)
 work_rect :: proc() -> gfx.Rect {
-	x: f32 = PANE_GAP
-	if g.sidebar_visible do x += SIDEBAR_WIDTH + PANE_GAP
+	left: f32 = PANE_GAP
+	right: f32 = PANE_GAP
+	if g.sidebar_visible {
+		beside := sidebar_width() + PANE_GAP
+		if sidebar_on_right() {
+			right += beside
+		} else {
+			left += beside
+		}
+	}
 
 	top := frame_top()
-	w := f32(g.window_w) - x - PANE_GAP
+	w := f32(g.window_w) - left - right
 	h := f32(g.window_h) - top - STATUSBAR_HEIGHT - 2 * PANE_GAP
-	return {x, top + PANE_GAP, max(w, 0), max(h, 0)}
+	return {left, top + PANE_GAP, max(w, 0), max(h, 0)}
 }
 
 
 // --- Per frame ---------------------------------------------------------------------
 
-// Before layout: divider and pane drags, then each pane's own frame. Terminals
-// on the shelf keep reading their shell's output
+// Before layout: the sidebar's edge, divider and pane drags, then each pane's
+// own frame. Terminals on the shelf keep reading their shell's output
 panes_frame :: proc() {
 	ps := &g.panes
 	interactive := ui_interactive()
 
-	divider_mouse(interactive)
-	drag_mouse(interactive)
+	sidebar_edge_frame(interactive)
+	resizing := g.sidebar_size.dragging
+	divider_mouse(interactive && !resizing)
+	drag_mouse(interactive && !resizing)
 
-	busy := ps.divider.tile != nil || ps.drag.active
+	busy := ps.divider.tile != nil || ps.drag.active || resizing
 	terminals_frame_begin()
 	for p in ps.open {
 		live := interactive && pane_live(p) && !busy
@@ -1099,11 +1176,12 @@ panes_busy :: proc() -> bool {
 }
 
 
-// A press in a pane focuses it
+// A press in a pane focuses it, but not one on the sidebar's edge reaching into it
 update_focus :: proc() {
 	if !g.mouse_pressed || !ui_interactive() {
 		return
 	}
+	if sidebar_edge_at(g.mouse_pos) do return
 
 	p := pane_under_pointer()
 	if p != nil do pane_focus(p)
@@ -1173,9 +1251,13 @@ divider_mouse :: proc(interactive: bool) {
 	span := (horizontal ? r.w : r.h) - PANE_GAP
 	if span <= 0 do return
 
+	// Each side keeps its least size (split_first)
+	least_a := tile_min(t.children[0], t.axis)
+	least_b := tile_min(t.children[1], t.axis)
+	if least_a + least_b > span do return
+
 	at := (horizontal ? g.mouse_pos.x - r.x : g.mouse_pos.y - r.y) - dv.grab
-	lo := min(PANE_MIN_SIZE / span, 0.5)
-	t.ratio = clamp(at / span, lo, 1 - lo)
+	t.ratio = clamp(at, least_a, span - least_b) / span
 }
 
 
@@ -1398,7 +1480,8 @@ panes_ui :: proc() {
 }
 
 
-// Panes ease to their places, except while a divider is dragged
+// Panes ease to their places, except while a divider or the sidebar's edge is
+// dragged
 @(private = "file")
 pane_transition :: proc(p: ^Pane) -> clay.TransitionElementConfig {
 	props := clay.TransitionPropertyBoundingBox + {.OverlayColor, .BorderColor}
@@ -1412,7 +1495,7 @@ pane_transition :: proc(p: ^Pane) -> clay.TransitionElementConfig {
 
 @(private = "file")
 pane_ease :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
-	if g.panes.divider.tile != nil {
+	if g.panes.divider.tile != nil || g.sidebar_size.dragging {
 		args.current^ = args.target
 		return true
 	}
@@ -1585,6 +1668,7 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 			}
 		}
 
+		split_buttons(p, focused)
 		maximize_button(p)
 
 		if is_terminal(p) {
@@ -1596,6 +1680,35 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 		close_id := clay.ID("PaneClose", p.id)
 		if icon_button(close_id, .Close, 22, 14, "Close", first_chord_label(.Close_Pane)) {
 			defer_action(Pane_Op{p, .Close})
+		}
+	}
+}
+
+
+// Split right and Split down, on the focused pane while its header has room
+// (VS Code and Zed show a pane's actions on the active one). Their slot eases
+// open and shut, so the buttons beside it slide
+@(private = "file")
+split_buttons :: proc(p: ^Pane, focused: bool) {
+	shown := focused && p.rect.w >= PANE_SPLIT_MIN
+
+	if clay.UI(clay.ID("PaneSplitSlot", p.id))({
+		layout = {sizing = {height = clay.SizingFixed(22)}, childGap = 2},
+		clip = {horizontal = true},
+		transition = transition({.Width}),
+	}) {
+		if shown {
+			right := clay.ID("PaneSplitRight", p.id)
+			right_key := first_chord_label(.Split_Right)
+			if icon_button(right, .Columns, 22, 14, "Split right", right_key) {
+				defer_action(Pane_Op{p, .Split_Right})
+			}
+
+			down := clay.ID("PaneSplitDown", p.id)
+			down_key := first_chord_label(.Split_Down)
+			if icon_button(down, .Rows, 22, 14, "Split down", down_key) {
+				defer_action(Pane_Op{p, .Split_Down})
+			}
 		}
 	}
 }

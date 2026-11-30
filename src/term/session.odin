@@ -767,6 +767,15 @@ session_view_offset :: proc(s: ^Session) -> (offset: u64, at_bottom: bool) {
 }
 
 
+// All rows (history and screen), the view's first row among them, and the
+// rows it shows
+session_rows :: proc(s: ^Session) -> (total, offset, shown: u64) {
+	bar: Terminal_Scrollbar
+	terminal_get(s.vt, .Scrollbar, &bar)
+	return bar.total, bar.offset, bar.len
+}
+
+
 session_mode :: proc(s: ^Session, mode: Mode) -> bool {
 	cfg := Mode_Config{mode = mode}
 	terminal_get(s.vt, .Mode, &cfg)

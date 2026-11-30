@@ -48,6 +48,7 @@ Setting_Values :: struct {
 	collapsed_sections:   string, // settings window sections shown collapsed: keys, ", "-separated
 	theme:                string,
 	ui_font:              string,
+	sidebar_side:         string, // "left" or "right" of the panes
 	font_family:          string,
 	font_size:            int,
 	font_weight:          int,
@@ -106,6 +107,7 @@ Setting :: enum {
 	Ui_Font,
 	Text_Antialiasing,
 	Text_Contrast,
+	Sidebar_Side,
 
 	// Editor font
 	Font_Family,
@@ -202,8 +204,9 @@ MOVED_SETTINGS := #partial [Setting]string {
 	.Terminal_Touchpad = "terminal.touchpad_speed",
 }
 
-// The small fields go last, together, which keeps SETTINGS under the size LLVM
-// warns about
+// SETTINGS is constant data, so it costs nothing at startup and LLVM doesn't
+// warn about its size: choices are slice literals and picks are `when`, as a
+// slice of a global array or a `?:` would make the whole table run at startup
 Setting_Info :: struct {
 	key:         string, // within the section in settings.toml
 	name:        string, // in the settings window; "" = only in settings.toml
@@ -218,12 +221,6 @@ Setting_Info :: struct {
 	user_only:   bool, // not set per project: it applies before or across projects
 }
 
-RENDERERS         := [?]string{"auto", "direct3d11", "direct3d12", "vulkan", "gpu", "opengl"}
-MARKDOWN_VIEWS    := [?]string{"rendered", "text"}
-WORDS_MODES       := [?]string{"fallback", "enabled", "disabled"}
-ANTIALIASING      := [?]string{"auto", "subpixel", "grayscale"}
-TERMINAL_BACKENDS := [?]string{"local", "herdr"}
-
 SETTINGS := [Setting]Setting_Info {
 	.Theme = {
 		section     = .Appearance,
@@ -232,7 +229,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Colors for the whole window.",
 		keywords    = "dark light mode colors color scheme",
 		default     = gfx.DEFAULT_THEME,
-		choices     = gfx.THEME_NAMES[:],
 		picker      = true,
 	},
 	.Ui_Font = {
@@ -334,7 +330,17 @@ SETTINGS := [Setting]Setting_Info {
 		              "\"auto\" follows ClearType below 200%.",
 		keywords    = "cleartype lcd subpixel grayscale smoothing sharp blurry font",
 		default     = "auto",
-		choices     = ANTIALIASING[:],
+		choices     = []string{"auto", "subpixel", "grayscale"},
+	},
+	.Sidebar_Side = {
+		section     = .Appearance,
+		key         = "sidebar_side",
+		name        = "Sidebar side",
+		description = "Show the sidebar left or right of the panes. Drag its edge to " +
+		              "resize it.",
+		keywords    = "sidebar explorer tree files position location left right",
+		default     = "left",
+		choices     = []string{"left", "right"},
 	},
 	.Font_Family = {
 		section     = .Font,
@@ -407,7 +413,7 @@ SETTINGS := [Setting]Setting_Info {
 		              "come back with their history; \"local\" ends them with typo.",
 		keywords    = "herdr persistent background session detach",
 		default     = "local",
-		choices     = TERMINAL_BACKENDS[:],
+		choices     = []string{"local", "herdr"},
 	},
 	.Terminal_Smooth = {
 		section     = .Scrolling,
@@ -442,7 +448,7 @@ SETTINGS := [Setting]Setting_Info {
 	.Bundled_Conpty = {
 		section     = .Terminal,
 		key         = "bundled_conpty",
-		name        = ODIN_OS == .Windows ? "Bundled console host" : "",
+		name        = "Bundled console host" when ODIN_OS == .Windows else "",
 		description = "Windows Terminal's faster console host, saved to %LOCALAPPDATA%\\typo " +
 		              "(off deletes it). Applies to new terminals.",
 		keywords    = "conpty openconsole windows terminal",
@@ -454,7 +460,7 @@ SETTINGS := [Setting]Setting_Info {
 		key         = "renderer",
 		description = "Graphics backend; \"auto\" lets SDL choose. Applies on restart.",
 		default     = "auto",
-		choices     = RENDERERS[:],
+		choices     = []string{"auto", "direct3d11", "direct3d12", "vulkan", "gpu", "opengl"},
 		user_only   = true,
 	},
 	.Show_Fps = {
@@ -473,7 +479,7 @@ SETTINGS := [Setting]Setting_Info {
 		              "eye in the status bar switches a file.",
 		keywords    = "markdown preview rendered source live",
 		default     = "rendered",
-		choices     = MARKDOWN_VIEWS[:],
+		choices     = []string{"rendered", "text"},
 	},
 	.Markdown_Font = {
 		section     = .Markdown,
@@ -525,7 +531,7 @@ SETTINGS := [Setting]Setting_Info {
 		              "nothing or is late, \"enabled\" alongside it, or \"disabled\".",
 		keywords    = "completion words buffer autocomplete suggestions",
 		default     = "fallback",
-		choices     = WORDS_MODES[:],
+		choices     = []string{"fallback", "enabled", "disabled"},
 	},
 	.Words_Min_Length = {
 		section     = .Completions,
@@ -581,6 +587,13 @@ SETTINGS := [Setting]Setting_Info {
 	},
 }
 
+
+// The theme setting's choices, the themes' keys, which gfx lists at startup
+@(init, private = "file")
+init_theme_choices :: proc "contextless" () {
+	SETTINGS[.Theme].choices = gfx.THEME_NAMES[:]
+}
+
 Setting_Value :: union {
 	^bool,
 	^int,
@@ -597,6 +610,7 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Collapsed_Sections:   return &s.collapsed_sections
 	case .Theme:                return &s.theme
 	case .Ui_Font:              return &s.ui_font
+	case .Sidebar_Side:         return &s.sidebar_side
 	case .Font_Family:          return &s.font_family
 	case .Font_Size:            return &s.font_size
 	case .Font_Weight:          return &s.font_weight

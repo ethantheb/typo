@@ -52,6 +52,8 @@ Icon :: enum u8 {
 	Chevron_Up,
 	Folder,
 	App_Window,
+	Columns,
+	Rows,
 }
 
 // Codepoints in assets/fonts/lucide.ttf (see lucide-static's font/codepoints.json)
@@ -105,6 +107,8 @@ ICON_GLYPHS := [Icon]string {
 	.Chevron_Up      = "\ue070", // chevron-up
 	.Folder          = "\ue0d7", // folder
 	.App_Window      = "\ue426", // app-window
+	.Columns         = "\ue098", // columns-2
+	.Rows            = "\ue439", // rows-2
 }
 
 // The color lives here rather than in backgroundColor, which Clay would draw

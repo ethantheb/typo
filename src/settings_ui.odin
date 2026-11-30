@@ -53,6 +53,7 @@ Settings_Window :: struct {
 	focus:           int,
 	items:           [dynamic]Setting_Item,
 	reveal:          bool, // scroll the focused row (or server field) into view
+	list_scroll:     f32,  // the list's scroll position, kept while another page shows
 	refocus:         Maybe(Setting_Item), // focused once listed (rows above it may come or go)
 	collapse_to:     Maybe(bit_set[Section]), // clicked; applied before the next frame's rows
 
@@ -271,6 +272,7 @@ settings_window_toggle :: proc() {
 	w.focus = -1
 	w.refocus = nil
 	w.collapse_to = nil
+	w.list_scroll = 0
 	line_edit_clear(&w.search)
 
 	if w.open {
@@ -581,11 +583,7 @@ reset_item :: proc(item: Setting_Item) {
 			project_settings_changed()
 		}
 	case Command:
-		g.settings.bindings[x] = default_bindings(x)
-		g.settings.terminal_commands -= {x}
-		g.settings.terminal_commands += DEFAULT_TERMINAL_COMMANDS & {x}
-		settings_changed()
-		set_bind_note(x, "")
+		settings_reset_bindings(x)
 	case Server_Item:
 		server_item_reset(x)
 	case Add_Server_Item, Section:
@@ -600,6 +598,65 @@ confirm_reset_all :: proc() {
 
 
 // --- Keybindings -------------------------------------------------------------------
+
+// A command's bindings, and whether it works in terminals, back to the defaults
+settings_reset_bindings :: proc(cmd: Command) {
+	g.settings.bindings[cmd] = default_bindings(cmd)
+	g.settings.terminal_commands -= {cmd}
+	g.settings.terminal_commands += DEFAULT_TERMINAL_COMMANDS & {cmd}
+	settings_changed()
+	set_bind_note(cmd, "")
+}
+
+
+// Whether a command's bindings, or whether it works in terminals, aren't the
+// defaults
+bindings_changed :: proc(cmd: Command) -> bool {
+	in_terminals := cmd in g.settings.terminal_commands
+	return g.settings.bindings[cmd] != default_bindings(cmd) ||
+	       in_terminals != (cmd in DEFAULT_TERMINAL_COMMANDS)
+}
+
+
+// Records one more binding for a command (the keybinding menu's Add binding)
+settings_add_binding :: proc(cmd: Command) {
+	if !g.settings_window.open do return
+	start_recording(cmd)
+}
+
+
+// A right-click in the settings list (from context_menu_frame, on last frame's
+// layout): a keybinding's or a language server's row takes the focus and opens
+// its menu
+settings_context_menu :: proc() {
+	w := &g.settings_window
+	on_list := pointer_in(clay.ID("SettingsList"))
+	if w.picking || w.server_page != "" || !on_list {
+		return
+	}
+
+	for item, i in w.items {
+		if !pointer_in(item_row_id(item)) do continue
+
+		#partial switch x in item {
+		case Command:
+			w.focus = i
+			full := bindings_count(g.settings.bindings[x]) >= MAX_CHORDS
+			open_binding_menu(x, bindings_changed(x), full)
+
+		case Server_Item:
+			rows := server_rows()
+			if int(x) >= len(rows) do return
+
+			w.focus = i
+			row := rows[x]
+			_, builtin := langs.builtin_server(row.name)
+			open_server_menu(row.name, builtin, row.override != nil)
+		}
+		return
+	}
+}
+
 
 // Waits for a chord to add to a command's bindings, unless it has all it can
 @(private = "file")
@@ -1224,7 +1281,8 @@ settings_window_ui :: proc() {
 		}
 	}
 
-	if !w.picking && clicked_outside(panel, w.opened_at) {
+	// A press on a context menu over it, where it may stick out, isn't outside
+	if !w.picking && !g.menu.open && clicked_outside(panel, w.opened_at) {
 		settings_window_toggle()
 	}
 }
@@ -1364,9 +1422,15 @@ error_banner :: proc(msg: string) {
 }
 
 
+// The list scrolls as the user left it: back from a server's page or a picker's
+// list (Clay forgets a scroll container not declared for a frame), it is laid
+// out where it was from its first frame
 @(private = "file")
 settings_list :: proc() {
+	w := &g.settings_window
 	list := clay.ID("SettingsList")
+	returning := !clay.GetScrollContainerData(list).found
+
 	if clay.UI(list)({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingGrow()},
@@ -1374,9 +1438,11 @@ settings_list :: proc() {
 			padding = {right = SCROLLBAR_GUTTER},
 			childGap = 18,
 		},
-		clip = {vertical = true, childOffset = clay.GetScrollOffset()},
+		clip = {
+			vertical = true,
+			childOffset = returning ? {0, w.list_scroll} : clay.GetScrollOffset(),
+		},
 	}) {
-		w := &g.settings_window
 		search := line_edit_string(&w.search)
 		query := strings.to_lower(search, context.temp_allocator)
 		collapsed := query == "" ? collapsed_set() : {} // a search shows what it finds
@@ -1451,7 +1517,13 @@ settings_list :: proc() {
 			}
 		}
 	}
-	list_scrollbar(list, &g.settings_window.scrollbar_drag, POPUP_LAYER)
+
+	// Where it is, or after a return where it was
+	if scroll := clay.GetScrollContainerData(list); scroll.found {
+		if returning do scroll.scrollPosition.y = w.list_scroll
+		w.list_scroll = scroll.scrollPosition.y
+	}
+	list_scrollbar(list, &w.scrollbar_drag, POPUP_LAYER)
 }
 
 
@@ -1858,8 +1930,7 @@ keybinding_control :: proc(cmd: Command, list: clay.ElementId) {
 	recording := w.recording == cmd
 	chords := g.settings.bindings[cmd] // a copy: a click below may change them
 	in_terminals := cmd in g.settings.terminal_commands
-	changed := chords != default_bindings(cmd) ||
-	           in_terminals != (cmd in DEFAULT_TERMINAL_COMMANDS)
+	changed := bindings_changed(cmd)
 
 	if clay.UI()({layout = {childGap = 6, childAlignment = {y = .Center}}}) {
 		// Reset, when changed

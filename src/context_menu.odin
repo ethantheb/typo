@@ -8,11 +8,13 @@ import "gfx"
 import "langs"
 import "textedit"
 
-// The right-click menu: on a file or folder in the tree, on a file under
-// RECENT, on a pane's title, on a terminal on the shelf, on an editor's text,
-// or on the shelf's + and the status bar's terminal button (what new terminals
-// are). A chosen item runs at the start of the next frame
-// (context_menu_frame). A press outside the menu, or Esc, closes it
+// The right-click menu: on a file or folder in the tree or the space under it,
+// on a file under RECENT, on a pane's title, on a terminal on the shelf, on an
+// editor's text, on an editor's change mark (a left press: git_marks.odin), on
+// the shelf's + and the status bar's terminal button (what new terminals are),
+// or on a keybinding's or a language server's row in the settings window. A
+// chosen item runs at the start of the next frame (context_menu_frame). A press
+// outside the menu, or Esc, closes it
 
 
 Menu_Command :: enum {
@@ -22,6 +24,12 @@ Menu_Command :: enum {
 	Delete_File,
 	Pin_File,
 	Unpin_File,
+	Reveal,           // in the system's file manager
+	Add_Binding,      // records one more for `binding`
+	Reset_Binding,    // `binding`'s bindings back to the defaults
+	Configure_Server, // opens `server`'s page
+	Remove_Server,    // asks first
+	Reset_Server,     // its table removed: as built in again
 	Rename_Terminal,
 	Restart_Terminal,
 	Pin_Terminal,   // restarts it in herdr-core
@@ -30,6 +38,9 @@ Menu_Command :: enum {
 	Default_Pinned, // new terminals run in herdr-core
 	Close_Pane,
 	Editor_Command, // runs the item's `command` in the editor
+	Open_Change_Diff, // the change's diff, beside the editor
+	Stage_Change,
+	Revert_Change,
 }
 
 Menu_Item :: struct {
@@ -50,11 +61,14 @@ Context_Menu :: struct {
 	count:  int,
 	path:   string,       // owned; the file or folder it is for
 	title:  string,       // a header in place of the path's name, or "" (static)
+	server: string,       // owned; the language server it is for, its header
+	binding: Command,     // the command whose keybindings it is for
 	pane:   ^Pane,        // the pane it is for
 	place:  Rename_Place, // where it was opened, where Rename edits the name
 	chosen: Maybe(Menu_Command),
 	chosen_index: int,    // the item chosen
 	opened: u64,          // frame
+	change: Change_Ref,   // the change mark it is for, in the pane's editor
 }
 
 MENU_WIDTH            :: 180
@@ -67,6 +81,7 @@ MENU_MAX_ITEMS        :: 9
 @(private = "file")
 FILE_ITEMS := [?]Menu_Item {
 	PIN_ITEM,
+	REVEAL_ITEM,
 	{separator = true},
 	{label = "Rename", icon = .Pencil, cmd = .Rename_File},
 	{label = "Delete", icon = .Trash,  cmd = .Delete_File, danger = true},
@@ -78,13 +93,34 @@ PIN_ITEM :: Menu_Item{label = "Pin", icon = .Pin, cmd = .Pin_File}
 @(private = "file")
 UNPIN_ITEM :: Menu_Item{label = "Unpin", icon = .Pin_Off, cmd = .Unpin_File}
 
-// A folder; with path the workspace root, the empty space under the tree
+@(private = "file")
+REVEAL_ITEM :: Menu_Item{label = REVEAL_LABEL, icon = .Folder_Open, cmd = .Reveal}
+
+// A folder in the tree
 @(private = "file")
 FOLDER_ITEMS := [?]Menu_Item {
 	{label = "New file",   icon = .File_Plus,   cmd = .New_File},
 	{label = "New folder", icon = .Folder_Plus, cmd = .New_Folder},
+	REVEAL_ITEM,
+	{separator = true},
 	{label = "Rename",     icon = .Pencil,      cmd = .Rename_File},
 	{label = "Delete",     icon = .Trash,       cmd = .Delete_File, danger = true},
+}
+
+// The empty space under the tree: the workspace root's
+@(private = "file")
+ROOT_ITEMS := [?]Menu_Item {
+	{label = "New file",   icon = .File_Plus,   cmd = .New_File},
+	{label = "New folder", icon = .Folder_Plus, cmd = .New_Folder},
+	REVEAL_ITEM,
+}
+
+// A keybinding's row in the settings window (open_binding_menu turns off what
+// doesn't apply)
+@(private = "file")
+BINDING_ITEMS := [?]Menu_Item {
+	{label = "Add binding",      icon = .Plus, cmd = .Add_Binding},
+	{label = "Reset to default", icon = .Undo, cmd = .Reset_Binding},
 }
 
 // A terminal's; its third item pins or unpins it (terminal_items)
@@ -102,6 +138,15 @@ TERMINAL_ITEMS := [?]Menu_Item {
 DEFAULT_ITEMS := [?]Menu_Item {
 	{label = "Local", icon = .Terminal, cmd = .Default_Local},
 	{label = "Pinned", icon = .Pin, cmd = .Default_Pinned},
+}
+
+// An editor's change mark
+@(private = "file")
+CHANGE_ITEMS := [?]Menu_Item {
+	{label = "Open diff",     icon = .Git_Compare, cmd = .Open_Change_Diff},
+	{label = "Stage change",  icon = .Plus,        cmd = .Stage_Change},
+	{separator = true},
+	{label = "Revert change", icon = .Undo,        cmd = .Revert_Change},
 }
 
 @(private = "file")
@@ -145,7 +190,43 @@ menu_open :: proc(items: []Menu_Item, path: string, pane: ^Pane, place: Rename_P
 menu_close :: proc() {
 	m := &g.menu
 	delete(m.path)
+	delete(m.server)
 	m^ = {}
+}
+
+
+// The menu on a keybinding's row in the settings window: Add unless it has all
+// the bindings it can, Reset while they aren't the defaults
+open_binding_menu :: proc(cmd: Command, changed, full: bool) {
+	items := BINDING_ITEMS
+	items[0].disabled = full
+	items[1].disabled = !changed
+
+	menu_open(items[:], "", nil, .Title)
+	g.menu.title = COMMANDS[cmd].name
+	g.menu.binding = cmd
+}
+
+
+// The menu on a language server's row in the settings window: its page, then
+// Remove for a server the settings added, else Reset while its table changes it
+open_server_menu :: proc(name: string, builtin, has_table: bool) {
+	items := [?]Menu_Item {
+		{label = "Configure", icon = .Settings, cmd = .Configure_Server},
+		{separator = true},
+		{label = "Remove server", icon = .Trash, cmd = .Remove_Server, danger = true},
+	}
+	if builtin {
+		items[2] = {
+			label    = "Reset to built-in",
+			icon     = .Undo,
+			cmd      = .Reset_Server,
+			disabled = !has_table,
+		}
+	}
+
+	menu_open(items[:], "", nil, .Title)
+	g.menu.server = strings.clone(name)
 }
 
 
@@ -167,9 +248,16 @@ context_menu_frame :: proc() {
 		g.mouse_pressed = false
 	}
 
-	if !g.right_pressed || !ui_interactive() || g.panes.drag.pane != nil {
+	if !g.right_pressed || g.panes.drag.pane != nil {
 		return
 	}
+
+	// A keybinding's or a language server's row in the settings window
+	if g.settings_window.open && !g.dialog.open && pointer_in(clay.ID("Settings")) {
+		settings_context_menu()
+		return
+	}
+	if !ui_interactive() do return
 
 	// What new terminals are: on the shelf's + or the status bar's button
 	on_new := pointer_on_sidebar() && pointer_in(clay.ID("NewTerminal"))
@@ -209,10 +297,10 @@ context_menu_frame :: proc() {
 		}
 	}
 
-	// A file under RECENT: pinning it or not
+	// A file under RECENT: pinning it or not, or showing it in the file manager
 	if path, ok := recent_file_under_pointer(); ok {
 		item := project_pinned(path) ? UNPIN_ITEM : PIN_ITEM
-		menu_open({item}, path, nil, .Tree)
+		menu_open({item, REVEAL_ITEM}, path, nil, .Tree)
 		return
 	}
 
@@ -222,7 +310,7 @@ context_menu_frame :: proc() {
 		items := node.is_dir ? FOLDER_ITEMS[:] : file_items(node.path)
 		menu_open(items, node.path, nil, .Tree)
 	} else if pointer_on_sidebar() && pointer_in(clay.ID("SidebarFiles")) {
-		menu_open(FOLDER_ITEMS[:2], g.workspace.root, nil, .Tree)
+		menu_open(ROOT_ITEMS[:], g.workspace.root, nil, .Tree)
 	}
 }
 
@@ -304,6 +392,18 @@ open_editor_menu :: proc(p: ^Pane, e: ^Editor) {
 }
 
 
+// The menu on an editor's change mark (hunk `hunk` of its change marks)
+open_change_menu :: proc(e: ^Editor, hunk: int) {
+	p := pane_of_editor(e)
+	if p == nil do return
+
+	pane_focus(p)
+	menu_open(CHANGE_ITEMS[:], "", p, .Title)
+	g.menu.title = change_title(e, hunk)
+	g.menu.change = {hunk, e.changes.generation}
+}
+
+
 @(private = "file")
 run_menu_command :: proc(cmd: Menu_Command) {
 	m := &g.menu
@@ -319,17 +419,41 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Delete_File:     ask_delete_file(m.path)
 	case .Pin_File:        project_pin(m.path)
 	case .Unpin_File:      project_unpin(m.path)
+	case .Reveal:          reveal_path(m.path)
+	case .Add_Binding:     settings_add_binding(m.binding)
+	case .Reset_Binding:   settings_reset_bindings(m.binding)
+	case .Remove_Server:   queue_server_op(.Remove, m.server)
+	case .Reset_Server:    queue_server_op(.Reset, m.server)
+	case .Configure_Server:
+		if g.settings_window.open do open_server_page(m.server)
 	case .Rename_Terminal: rename_start_terminal(m.pane, m.place)
 	case .Pin_Terminal:    terminal_ask_repin(m.pane, pinned = true)
 	case .Unpin_Terminal:  terminal_ask_repin(m.pane, pinned = false)
 	case .Default_Local:   persist_set_wanted(false)
 	case .Default_Pinned:  persist_set_wanted(true)
 	case .Close_Pane:      pane_close(m.pane)
+	case .Open_Change_Diff, .Stage_Change, .Revert_Change:
+		run_change_command(cmd)
 	case .Restart_Terminal:
 		if t, ok := m.pane.content.(^Terminal); ok {
 			terminal_restart(t)
 			pane_show(m.pane)
 		}
+	}
+}
+
+
+// A change mark's item, on the editor the menu is on
+@(private = "file")
+run_change_command :: proc(cmd: Menu_Command) {
+	m := &g.menu
+	e, is_editor := m.pane.content.(^Editor)
+	if !is_editor do return
+
+	#partial switch cmd {
+	case .Open_Change_Diff: git_change_open_diff(m.pane, e, m.change)
+	case .Stage_Change:     git_change_stage(e, m.change)
+	case .Revert_Change:    git_change_revert(e, m.change)
 	}
 }
 
@@ -362,6 +486,7 @@ context_menu_ui :: proc() {
 	if header == "" && m.path != "" {
 		header = filepath.base(m.path)
 	}
+	if header == "" do header = m.server
 	width: f32 = MENU_WIDTH
 	h: f32 = 8 + (header != "" ? 26 : 0)
 	for item in m.items[:m.count] {

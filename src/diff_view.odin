@@ -38,7 +38,7 @@ DIFF_TOOLBAR     :: 30
 DIFF_BUTTON      :: 20
 DIFF_EDIT_DELAY  :: 150 * time.Millisecond // typing rests this long before the diff follows
 DIFF_TEXT_MARGIN :: 8   // between the line numbers and the text
-DIFF_MIN_WIDTH   :: 280 // a narrower pane cuts the diff off at its edge
+DIFF_MIN_WIDTH   :: 280 // its least width; a window too narrow cuts the diff off at its edge
 
 Diff_Status :: enum u8 {
 	Loading,
@@ -98,6 +98,7 @@ Diff_View :: struct {
 	seen:        u64,       // the open editor's buffer version last looked at
 	edited_at:   time.Tick, // when it changed, until the load it causes
 	clicked:     Maybe(Hunk_Action),
+	reveal:      Maybe(int), // a line of the new side to scroll to once shown
 
 	// The view, in logical pixels
 	zoom:        int,
@@ -272,7 +273,28 @@ diff_views_frame :: proc() {
 		if dv.stale && dv.serial == 0 {
 			post_load(dv)
 		}
+		reveal_line(dv)
 	}
+}
+
+
+// Scrolls a view to the line it was opened at (a change mark's), once loaded:
+// its row a few rows below the top
+@(private = "file")
+reveal_line :: proc(dv: ^Diff_View) {
+	line, wanted := dv.reveal.?
+	settled := dv.status != .Loading && dv.serial == 0 && !dv.stale
+	if !wanted || !settled {
+		return
+	}
+
+	dv.reveal = nil
+	if dv.status != .Ready do return
+
+	row := diff.row_of_line(&dv.rows, line, new_side = true)
+	dv.target_y = f64(max(row - 3, 0) * diff_line_height(dv))
+	dv.scroll_y = dv.target_y
+	clamp_diff_scroll(dv)
 }
 
 
@@ -445,7 +467,7 @@ hunk_actions :: proc(dv: ^Diff_View) -> (revert, stage: bool) {
 // Bytes [lo, hi) of lines [first, last) of a side, as a hunk replaces them.
 // Lines that reach the text's end take the line break before them, as the
 // last line has none of its own
-@(private = "file")
+@(private)
 hunk_bytes :: proc(b: ^buffer.Buffer, first, last: int) -> (lo, hi: int) {
 	count := buffer.line_count(b)
 	lo = first < count ? buffer.line_start(b, first) : buffer.length(b)
@@ -487,7 +509,7 @@ hunk_action :: proc(dv: ^Diff_View, action: Hunk_Action) {
 
 // Text with "\r\n" line endings, or "\n" (temp): the side a revert writes to
 // keeps its own, as the diff doesn't count them
-@(private = "file")
+@(private)
 with_line_endings :: proc(text: string, crlf: bool) -> string {
 	lf, _ := strings.replace_all(text, "\r\n", "\n", context.temp_allocator)
 	if !crlf do return lf
@@ -1312,18 +1334,22 @@ draw_diff_scrollbars :: proc(dv: ^Diff_View, scale: f32) {
 
 // Where the hunks are, along the vertical scroll bar's track: added lines
 // green, removed red, changed yellow, as the Git pane colors files, so the
-// changes can be found at a glance in a long file
+// changes can be found at a glance in a long file. Each is where the thumb is
+// when the hunk is in view (track_place)
 @(private = "file")
 draw_hunk_marks :: proc(dv: ^Diff_View, scale: f32) {
-	track, _, ok := diff_scrollbar(dv, .Vertical)
-	if !ok || dv.rows.count == 0 {
+	track, thumb, ok := diff_scrollbar(dv, .Vertical)
+	max_scroll := f32(diff_max_scroll_y(dv))
+	if !ok || dv.rows.count == 0 || max_scroll <= 0 {
 		return
 	}
 
-	per_row := track.h / f32(dv.rows.count)
+	lh := f32(diff_line_height(dv))
 	for h, k in dv.rows.hunks {
-		y := track.y + f32(dv.rows.starts[k]) * per_row
-		height := max(f32(diff.hunk_rows(h)) * per_row, HUNK_MARK_MIN)
+		top := f32(dv.rows.starts[k]) * lh
+		bottom := top + f32(diff.hunk_rows(h)) * lh
+		y := track_place(track, thumb, max_scroll, top)
+		height := max(track_place(track, thumb, max_scroll, bottom) - y, HUNK_MARK_MIN)
 
 		color := gfx.theme.git_modified
 		if h.old_lo == h.old_hi do color = gfx.theme.git_added
@@ -1333,6 +1359,19 @@ draw_hunk_marks :: proc(dv: ^Diff_View, scale: f32) {
 		gfx.fill_rect(mark.x * scale, mark.y * scale, mark.w * scale, mark.h * scale, color)
 	}
 }
+
+
+// Where content `y` pixels down goes on a vertical scroll bar's track: as the
+// thumb moves, so a line in the middle of the view is in the middle of the
+// thumb, however long the thumb is (its least length, or a last line that
+// scrolls to the top)
+@(private)
+track_place :: proc(track, thumb: gfx.Rect, max_scroll, y: f32) -> f32 {
+	page := track.h
+	per_pixel := (track.h - thumb.h) / max_scroll
+	return track.y + thumb.h / 2 + (y - page / 2) * per_pixel
+}
+
 
 // The least height (logical pixels) of a hunk's mark, so one line shows
 @(private = "file")

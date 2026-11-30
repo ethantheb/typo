@@ -27,7 +27,7 @@ import "uitime"
 
 GIT_ROW_HEIGHT :: 24
 GIT_PADDING    :: 10
-GIT_MIN_WIDTH  :: 240          // a narrower pane cuts the Git pane off at its edge
+GIT_MIN_WIDTH  :: 240          // its least width; a window too narrow cuts it off at its edge
 COMMIT_CHORD   :: "Ctrl+Enter" // in the message box
 
 // The rows' insets and gaps: a section's chevron and name, then its files
@@ -174,9 +174,17 @@ git_view_frame :: proc(p: ^Pane, gv: ^Git_View) {
 
 
 // Opens a file's diff: in the diff pane shown (unless it shows that file
-// already), else a new one in place of the editor in use (which closes unless
-// it has unsaved changes), else right of the Git pane
-git_open_diff :: proc(rel: string, area: git.Area, focus: bool) {
+// already), else a new one right of `beside` if given (an editor's change
+// mark), else in place of the editor in use (which closes unless it has
+// unsaved changes), else right of the Git pane. With `line`, the diff scrolls
+// to that line of the new side once loaded
+git_open_diff :: proc(
+	rel: string,
+	area: git.Area,
+	focus: bool,
+	beside: ^Pane = nil,
+	line := -1,
+) {
 	uitime.timed(&git_ui)
 	path := git_full_path(rel)
 
@@ -188,14 +196,21 @@ git_open_diff :: proc(rel: string, area: git.Area, focus: bool) {
 		}
 
 		if !diff_view_is(dv, path, area) do diff_view_open(dv, path, area)
+		if line >= 0 do dv.reveal = line
 		if focus do pane_focus(p)
 		return
 	}
 
 	dv := new(Diff_View)
 	diff_view_open(dv, path, area)
+	if line >= 0 do dv.reveal = line
 	p := panes_add_diff(dv)
-	pane_move(p, place_for_diff(p))
+
+	place := place_for_diff(p)
+	if beside != nil && pane_shown(beside) {
+		place = {kind = .Split, target = beside, side = .Right}
+	}
+	pane_move(p, place)
 	if focus do pane_focus(p)
 }
 
@@ -924,17 +939,20 @@ history_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId)
 }
 
 
-// A commit: a chevron (open or not), its summary, its short id and how long
-// ago it was made; its id, author and message in a tooltip the pointer can move
-// onto to scroll it. A click opens or closes it
+// A commit: a chevron (open or not), its summary, the upstream's name on the
+// upstream's commit, an arrow on a commit not pushed yet, its short id and how
+// long ago it was made; its id, author and message in a tooltip the pointer can
+// move onto to scroll it. A click opens or closes it
 @(private = "file")
 commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	c := row.commit
+	log := &g.git.log
 	key := row_key(row)
 	id := clay.ID("GitLogCommit", row_hash(p, key))
 	selected := g.panes.focused == p && !gv.typing && same_row(gv.selected, key)
 	open, has_open := g.git.detail_id.?
 	is_open := has_open && open == c.id
+	at_upstream := log.upstream_at >= 0 && &log.commits[log.upstream_at] == c
 
 	if list_row(id, selected, GIT_ROW_HEIGHT, COMMIT_INSET, FILE_GAP) {
 		icon(is_open ? .Chevron_Down : .Chevron_Right, gfx.theme.text_faint, 11)
@@ -949,17 +967,54 @@ commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) 
 			summary := fitted_text(c.summary, room.w, FONT_SIZE_SIDEBAR)
 			label(summary, gfx.theme.text, FONT_SIZE_SIDEBAR)
 		}
+
+		if at_upstream do upstream_tag(p, log.upstream)
+		if c.unpushed {
+			if clay.UI(git_unpushed_id(p, c))({}) {
+				icon(.Arrow_Up, gfx.theme.accent, 11)
+			}
+		}
 		label(c.short, gfx.theme.text_faint, FONT_SIZE_SMALL)
 		label(ago(c.time), gfx.theme.text_faint, FONT_SIZE_SMALL)
 	}
 	if pointer_in(id) || tooltip_held(id) {
-		message := fmt.tprintf("%s · %s · %s\n\n%s", c.short, c.author, ago(c.time), c.message)
-		tooltip(id, message, hoverable = true)
+		when_made := fmt.tprintf("%s · %s · %s", c.short, c.author, ago(c.time))
+		switch {
+		case c.unpushed:
+			when_made = fmt.tprintf("%s · not pushed to %s", when_made, log.upstream)
+		case at_upstream:
+			when_made = fmt.tprintf("%s · %s is here", when_made, log.upstream)
+		}
+		tooltip(id, fmt.tprintf("%s\n\n%s", when_made, c.message), hoverable = true)
 	}
 
 	if clicked(id, list) {
 		set_selected(gv, key)
 		gv.toggled = c.id
+	}
+}
+
+
+// The arrow on a commit's row that says it isn't pushed (perf reads it)
+git_unpushed_id :: proc(p: ^Pane, c: ^git.Commit_Info) -> clay.ElementId {
+	key := Git_Row_Key{kind = .Commit, commit = c.id}
+	return clay.ID("GitUnpushed", row_hash(p, key))
+}
+
+
+// The upstream's name (e.g. "origin/main") in a small outlined tag, on the
+// row of the commit it is at
+@(private = "file")
+upstream_tag :: proc(p: ^Pane, name: string) {
+	if clay.UI(clay.ID("GitUpstreamTag", p.id))({
+		layout = {
+			padding = {left = 5, right = 5, top = 1, bottom = 1},
+			childAlignment = {y = .Center},
+		},
+		cornerRadius = clay.CornerRadiusAll(4),
+		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+	}) {
+		label(name, gfx.theme.text_dim, FONT_SIZE_SMALL)
 	}
 }
 

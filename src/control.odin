@@ -17,6 +17,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:thread"
 import "core:time"
 
 import "ipc"
@@ -647,6 +648,10 @@ restart_begin :: proc(job: ^Control_Job) {
 // thread starts the new typo, after which the window quits (restart_frame)
 restart_go :: proc(job: ^Control_Job) {
 	session_save()
+	if job == nil {
+		restart_app_launch()
+		return
+	}
 
 	exe := ipc.json_string(job.exe)
 	project := ipc.json_string(g.workspace.root)
@@ -657,6 +662,7 @@ restart_go :: proc(job: ^Control_Job) {
 
 // The unsaved-changes flow was cancelled or replaced
 restart_declined :: proc(job: ^Control_Job) {
+	if job == nil do return
 	job_reply(job, .Declined, ipc.error_json("the restart was cancelled"))
 }
 
@@ -714,6 +720,56 @@ restart_launch :: proc(call: ipc.Control_Call, reply: ipc.Control_Reply) -> ipc.
 	call.after^ = proc() {restart_result(.Launched)}
 	project := ipc.json_string(plan.project)
 	return {.Ok, strings.concatenate({`{"restarting":`, project, "}"}, context.temp_allocator)}
+}
+
+
+// Restart typo (the command): the unsaved-changes flow, as quitting has, then
+// restart_go saves the session and a new typo starts in this project
+restart_app :: proc() {
+	resolve_unsaved(g.panes.open[:], Restarting(nil))
+}
+
+
+@(private = "file")
+Restart_Plan :: struct {
+	project: string, // owned, on the heap
+	after:   int,    // this typo's pid, which the new one waits for
+}
+
+
+// Starts the new typo from a thread of its own; restart_frame quits once it did
+@(private = "file")
+restart_app_launch :: proc() {
+	heap := runtime.heap_allocator()
+	plan := new(Restart_Plan, heap)
+	plan.project = strings.clone(g.workspace.root, heap)
+	plan.after = os.get_pid()
+	thread.create_and_start_with_poly_data(plan, restart_app_proc, self_cleanup = true)
+}
+
+
+// On the restart's thread: this same program, waiting for this typo to end
+@(private = "file")
+restart_app_proc :: proc(plan: ^Restart_Plan) {
+	heap := runtime.heap_allocator()
+	defer free(plan, heap)
+	defer delete(plan.project, heap)
+
+	// The command: typo --after <pid> [project]
+	exe, exe_err := os.get_executable_path(heap)
+	defer delete(exe, heap)
+	after := fmt.aprintf("%d", plan.after, allocator = heap)
+	defer delete(after, heap)
+	command := [4]string{exe, "--after", after, plan.project}
+	count := plan.project != "" ? 4 : 3
+
+	// Its handle goes with this process, which quits next
+	ok := exe_err == nil
+	if ok {
+		_, err := os.process_start({command = command[:count]})
+		ok = err == nil
+	}
+	restart_result(.Launched if ok else .Failed)
 }
 
 

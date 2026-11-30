@@ -55,6 +55,10 @@ Command :: enum {
 	Reset_Zoom,
 	Open_Git,
 	Open_Project,
+	Split_Right,
+	Split_Down,
+	Command_Palette,
+	Restart_App,
 }
 
 Command_Info :: struct {
@@ -115,6 +119,10 @@ COMMANDS := [Command]Command_Info {
 	.Reset_Zoom           = {"reset_zoom", "Reset zoom", {"Ctrl+0", "Ctrl+Keypad 0"}},
 	.Open_Git             = {"open_git", "Open Git pane", {"Ctrl+Shift+G"}},
 	.Open_Project         = {"open_project", "Open project", {"Ctrl+R"}},
+	.Split_Right          = {"split_right", "Split right", {"Ctrl+\\"}},
+	.Split_Down           = {"split_down", "Split down", {"Ctrl+Shift+\\"}},
+	.Command_Palette      = {"command_palette", "Command palette", {"Ctrl+Shift+P"}},
+	.Restart_App          = {"restart_typo", "Restart typo", {}},
 }
 
 // The app commands that work while a terminal has focus, unless the user's
@@ -133,6 +141,9 @@ DEFAULT_TERMINAL_COMMANDS :: bit_set[Command]{
 	.Zoom_Out,
 	.Reset_Zoom,
 	.Open_Git,
+	.Split_Right,
+	.Split_Down,
+	.Command_Palette,
 }
 
 // Commands that act on an editor's text, which a terminal has no use for: their
@@ -241,6 +252,18 @@ run_command :: proc(cmd: Command) -> bool {
 
 	case .Open_Project:
 		project_picker_toggle()
+
+	case .Split_Right:
+		return pane_split(.Right)
+
+	case .Split_Down:
+		return pane_split(.Bottom)
+
+	case .Command_Palette:
+		command_palette_toggle()
+
+	case .Restart_App:
+		restart_app()
 
 	case .Find, .Find_Next, .Find_Previous, .Find_Match_Case, .Find_Whole_Word, .Find_Regex:
 		return find_run_command(cmd)

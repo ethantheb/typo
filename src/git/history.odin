@@ -14,18 +14,22 @@ import lg "../../vendor/libgit2"
 LOG_LIMIT :: 500
 
 Commit_Info :: struct {
-	id:      Oid,
-	short:   string,
-	summary: string, // the message's first paragraph, on one line
-	message: string, // all of it
-	author:  string,
-	time:    i64,    // seconds since the epoch
+	id:       Oid,
+	short:    string,
+	summary:  string, // the message's first paragraph, on one line
+	message:  string, // all of it
+	author:   string,
+	time:     i64,    // seconds since the epoch
+	unpushed: bool,   // the branch's upstream doesn't have it
 }
 
-// The branch's commits newest first. Its strings and list live in `arena`
+// The branch's commits newest first, with where its upstream is among them.
+// Its strings and list live in `arena`
 Log :: struct {
-	commits: []Commit_Info,
-	arena:   virtual.Arena,
+	commits:     []Commit_Info,
+	upstream:    string, // the branch's upstream, e.g. "origin/main", or ""
+	upstream_at: int,    // the upstream's commit in the list, -1 if not in it
+	arena:       virtual.Arena,
 }
 
 Commit_File :: struct {
@@ -45,11 +49,12 @@ Commit_Detail :: struct {
 }
 
 
-// The commits HEAD reaches, newest first, up to `limit`. By time only: a
-// topological order would walk the whole history before the first commit.
-// None before the first commit
+// The commits HEAD reaches, newest first, up to `limit`, those the upstream
+// doesn't have marked. By time only: a topological order would walk the whole
+// history before the first commit. None before the first commit
 read_log :: proc(r: ^Repo, limit: int) -> (log: Log, problem: string) {
 	a := virtual.arena_allocator(&log.arena)
+	log.upstream_at = -1
 
 	walk: ^lg.Revwalk
 	if lg.revwalk_new(&walk, r.handle) != lg.OK {
@@ -59,8 +64,9 @@ read_log :: proc(r: ^Repo, limit: int) -> (log: Log, problem: string) {
 	lg.revwalk_sorting(walk, lg.SORT_TIME)
 	if lg.revwalk_push_head(walk) != lg.OK do return
 
-	// Each commit's id, summary, author and time
+	// Each commit's id, summary, author and time, and its parents
 	commits := make([dynamic]Commit_Info, 0, 64, a)
+	parents := make([dynamic][]Oid, 0, 64, context.temp_allocator)
 	id: lg.Oid
 	for len(commits) < limit && lg.revwalk_next(&id, walk) == lg.OK {
 		c: ^lg.Commit
@@ -78,9 +84,125 @@ read_log :: proc(r: ^Repo, limit: int) -> (log: Log, problem: string) {
 			info.author = strings.clone(string(author.name), a)
 		}
 		append(&commits, info)
+		append(&parents, parent_ids(c))
 	}
 	log.commits = commits[:]
+
+	order_ties(log.commits, parents[:])
+	mark_unpushed(r, &log)
 	return
+}
+
+
+// A commit's parents' ids (temp)
+@(private = "file")
+parent_ids :: proc(c: ^lg.Commit) -> []Oid {
+	ids := make([]Oid, lg.commit_parentcount(c), context.temp_allocator)
+	for &id, i in ids {
+		p := lg.commit_parent_id(c, u32(i))
+		if p != nil do id = p^
+	}
+	return ids
+}
+
+
+// Commits made within the same second come from a walk by time in any order:
+// each run of them is put children first, as git log shows them. `parents`
+// are each commit's
+@(private = "file")
+order_ties :: proc(commits: []Commit_Info, parents: [][]Oid) {
+	lo := 0
+	for lo < len(commits) {
+		hi := lo + 1
+		for hi < len(commits) && commits[hi].time == commits[lo].time {
+			hi += 1
+		}
+		if hi - lo > 1 do order_run(commits[lo:hi], parents[lo:hi])
+		lo = hi
+	}
+}
+
+
+// Orders commits of the same time so that none comes after one of its
+// parents, keeping the walk's order otherwise
+@(private = "file")
+order_run :: proc(run: []Commit_Info, parents: [][]Oid) {
+	// How many commits of the run each one is a parent of
+	children := make([]int, len(run), context.temp_allocator)
+	for ids in parents {
+		count_parents(run, ids, children, 1)
+	}
+
+	// Each time, the first commit left that none left has as a parent (or the
+	// first left, should every one be)
+	sorted := make([]Commit_Info, len(run), context.temp_allocator)
+	taken := make([]bool, len(run), context.temp_allocator)
+	for &out in sorted {
+		next := -1
+		for j in 0 ..< len(run) {
+			if taken[j] || (children[j] > 0 && next >= 0) {
+				continue
+			}
+			next = j
+			if children[j] == 0 do break
+		}
+
+		taken[next] = true
+		out = run[next]
+		count_parents(run, parents[next], children, -1)
+	}
+	copy(run, sorted)
+}
+
+
+// Adds `delta` to the count of each commit of the run that is one of `ids`
+@(private = "file")
+count_parents :: proc(run: []Commit_Info, ids: []Oid, counts: []int, delta: int) {
+	for id in ids {
+		for c, j in run {
+			if c.id == id do counts[j] += delta
+		}
+	}
+}
+
+
+// Marks the log's commits the branch's upstream doesn't have, and finds the
+// upstream's own commit among them. Nothing without an upstream (a detached
+// HEAD has none)
+@(private = "file")
+mark_unpushed :: proc(r: ^Repo, log: ^Log) {
+	head: ^lg.Reference
+	if lg.repository_head(&head, r.handle) != lg.OK do return
+	defer lg.reference_free(head)
+
+	upstream: ^lg.Reference
+	if lg.branch_upstream(&upstream, head) != lg.OK do return
+	defer lg.reference_free(upstream)
+
+	target := lg.reference_target(upstream)
+	if target == nil do return
+	name := string(lg.reference_shorthand(upstream))
+	log.upstream = strings.clone(name, virtual.arena_allocator(&log.arena))
+
+	// What HEAD reaches and the upstream doesn't, as many as the log lists:
+	// both walks go by time, so those are the log's
+	walk: ^lg.Revwalk
+	if lg.revwalk_new(&walk, r.handle) != lg.OK do return
+	defer lg.revwalk_free(walk)
+	lg.revwalk_sorting(walk, lg.SORT_TIME)
+	if lg.revwalk_push_head(walk) != lg.OK do return
+	if lg.revwalk_hide(walk, target) != lg.OK do return
+
+	ahead := make(map[Oid]struct{}, context.temp_allocator)
+	id: lg.Oid
+	for len(ahead) < len(log.commits) && lg.revwalk_next(&id, walk) == lg.OK {
+		ahead[id] = {}
+	}
+
+	for &c, i in log.commits {
+		if c.id == target^ do log.upstream_at = i
+		c.unpushed = c.id in ahead
+	}
 }
 
 

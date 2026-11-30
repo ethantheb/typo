@@ -56,6 +56,7 @@ App :: struct {
 	panes:           Panes,
 	md_modes:        map[string]mdview.Mode, // Markdown files toggled this session, by path
 	sidebar_visible: bool,
+	sidebar_size:    Sidebar_Size, // its width, and dragging its edge
 	sidebar_search:  Sidebar_Search,
 	in_sidebar:      bool, // building the sidebar (see ui_interactive)
 	in_search_popup: bool, // building the sidebar search's popup (see ui_interactive)
@@ -429,6 +430,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	file_sync_frame()
 	git_frame()
 	diff_views_frame()
+	git_marks_frame()
 	context_menu_frame()
 	zoom_popup_frame()
 	settings_window_frame()
@@ -507,6 +509,7 @@ needs_continuous_frames :: proc() -> bool {
 	     find_busy(),
 	     panes_busy(),
 	     diff_views_busy(),
+	     git_marks_busy(),
 	     langs.busy(),
 	     lsp_hover_busy(),
 	     lsp_completion_busy(),
@@ -960,6 +963,8 @@ Pane_Op :: struct {
 		Close,
 		Hide,
 		Maximize,
+		Split_Right,
+		Split_Down,
 	},
 }
 
@@ -1058,6 +1063,12 @@ apply_pending_action :: proc() {
 		case .Maximize:
 			pane_focus(a.pane)
 			pane_toggle_maximized()
+		case .Split_Right:
+			pane_focus(a.pane)
+			pane_split(.Right)
+		case .Split_Down:
+			pane_focus(a.pane)
+			pane_split(.Bottom)
 		}
 	}
 	g.pending = nil

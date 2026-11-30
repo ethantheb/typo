@@ -76,6 +76,11 @@ Terminal :: struct {
 	scroll_frac:  f32,
 	scroll_to:    f64,  // pixels still to scroll, toward newer output when positive
 	scroll_glide: bool, // those are a touchpad's: they follow at GLIDE_EASE
+
+	// The history's scroll bar, over the right edge while the pointer is over
+	// the terminal or the view is scrolled up
+	area:     gfx.Rect,     // the element's rect from the last layout
+	bar_drag: Maybe(f32),   // the grab's place in the thumb while dragged
 }
 
 Term_Run :: struct {
@@ -371,6 +376,7 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 	if t.scroll_frac >= t.cell_h do t.scroll_frac = 0
 
 	if r, ok := element_rect(element); ok {
+		t.area = r
 		t.view = {
 			r.x + TERMINAL_PADDING,
 			r.y + TERMINAL_PADDING / 2,
@@ -449,6 +455,70 @@ terminal_scroll :: proc(t: ^Terminal) {
 		t.scroll_frac = 0
 		if t.scroll_to > 0 do t.scroll_to = 0
 	}
+}
+
+
+// --- Scroll bar --------------------------------------------------------------------
+
+// Track and thumb of the history's scroll bar, in pixels of rows: the view's
+// place is its first row's plus scroll_frac. ok = false when it doesn't show:
+// no history (a full-screen program's screen has none), or the pointer away
+// and the view at the bottom
+terminal_scrollbar :: proc(t: ^Terminal) -> (track, thumb: gfx.Rect, ok: bool) {
+	if t.cell_h <= 0 do return
+
+	total, offset, shown := term.session_rows(&t.session)
+	if total <= shown do return
+
+	at_bottom := offset + shown >= total
+	hovered := gfx.rect_contains(t.area, g.mouse_pos)
+	if at_bottom && !hovered && t.bar_drag == nil {
+		return
+	}
+
+	scroll := f64(offset) * f64(t.cell_h) + f64(t.scroll_frac)
+	max_scroll := f64(total - shown) * f64(t.cell_h)
+	area := t.area
+	area.y, area.h = t.view.y, f32(shown) * t.cell_h
+	return scrollbar_geometry(area, .Vertical, scroll, max_scroll)
+}
+
+
+// Pressing and dragging the scroll bar, which moves the view at once. Returns
+// true while it owns the mouse
+terminal_scrollbar_mouse :: proc(t: ^Terminal) -> bool {
+	track, thumb, ok := terminal_scrollbar(t)
+	if !ok {
+		t.bar_drag = nil
+		return false
+	}
+
+	total, offset, shown := term.session_rows(&t.session)
+	max_scroll := f64(total - shown) * f64(t.cell_h)
+	to, active := scrollbar_mouse(&t.bar_drag, track, thumb, .Vertical, max_scroll)
+	if !active do return false
+
+	// Whole rows scroll the grid, the rest shifts it within its first row
+	row := int(to / f64(t.cell_h))
+	term.session_scroll(&t.session, row - int(offset))
+	t.scroll_frac = f32(to - f64(row) * f64(t.cell_h))
+	t.scroll_to = 0
+	return true
+}
+
+
+// The thumb, brighter while hovered or dragged
+@(private = "file")
+draw_terminal_scrollbar :: proc(t: ^Terminal, scale: f32) {
+	track, thumb, ok := terminal_scrollbar(t)
+	if !ok do return
+
+	hot := t.bar_drag != nil || gfx.rect_contains(track, g.mouse_pos)
+	r, c := gfx.scrollbar_thumb_look(thumb, .Vertical, hot)
+
+	b := clay.BoundingBox{r.x * scale, r.y * scale, r.w * scale, r.h * scale}
+	radius := b.width / 2
+	gfx.fill_rounded_rect(b, {radius, radius, radius, radius}, c)
 }
 
 
@@ -708,6 +778,7 @@ draw_terminal :: proc(t: ^Terminal, b: clay.BoundingBox, scale: f32) {
 	}
 
 	draw_cursor(t, font, ox, oy, adv, lh, text_dy, line_w, box_line)
+	draw_terminal_scrollbar(t, scale)
 }
 
 

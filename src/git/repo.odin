@@ -122,7 +122,7 @@ read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 // Moves the status's strings into its text
 @(private = "file")
 own_strings :: proc(s: ^Status) {
-	total := len(s.branch) + len(s.head) + len(s.upstream)
+	total := len(s.branch) + len(s.head) + len(s.upstream) + len(s.upstream_head)
 	for e in s.entries do total += len(e.path) + len(e.old_path)
 	s.text = make([]u8, total)
 
@@ -134,6 +134,7 @@ own_strings :: proc(s: ^Status) {
 	move_into(s.text, &at, &s.branch)
 	move_into(s.text, &at, &s.head)
 	move_into(s.text, &at, &s.upstream)
+	move_into(s.text, &at, &s.upstream_head)
 }
 
 
@@ -254,6 +255,9 @@ read_head :: proc(r: ^Repo, s: ^Status) {
 	s.upstream = strings.clone(string(lg.reference_shorthand(upstream)), allocator)
 
 	local, remote := lg.reference_target(head), lg.reference_target(upstream)
+	if remote != nil {
+		s.upstream_head = short_id(remote^, allocator)
+	}
 	if local != nil && remote != nil {
 		ahead, behind: c.size_t
 		if lg.graph_ahead_behind(&ahead, &behind, r.handle, local, remote) == lg.OK {

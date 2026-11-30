@@ -11,3 +11,6 @@ frame_platform_init :: proc(window: ^sdl.Window) -> bool {
 
 
 frame_platform_border :: proc(color: clay.Color) {}
+
+
+frame_platform_gap :: proc() {}

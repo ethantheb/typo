@@ -51,10 +51,27 @@ frame_platform_border :: proc(color: clay.Color) {
 	hwnd := frame_hwnd(g.window)
 	if hwnd == nil do return
 
-	// COLORREF: 0x00BBGGRR
-	ref := u32(color.r) | u32(color.g) << 8 | u32(color.b) << 16
+	ref := colorref(color)
 	attribute := u32(win.DWMWINDOWATTRIBUTE.DWMWA_BORDER_COLOR)
 	win.DwmSetWindowAttribute(hwnd, attribute, &ref, size_of(ref))
+}
+
+
+// The gap left for an auto-hide taskbar, painted again in window_frame.gap
+frame_platform_gap :: proc() {
+	hwnd := frame_hwnd(g.window)
+	if hwnd == nil do return
+
+	frame := u32(win.RedrawWindowFlags.RDW_FRAME)
+	invalidate := u32(win.RedrawWindowFlags.RDW_INVALIDATE)
+	win.RedrawWindow(hwnd, nil, nil, win.RedrawWindowFlags(frame | invalidate))
+}
+
+
+// A color as a COLORREF: 0x00BBGGRR
+@(private = "file")
+colorref :: proc(color: clay.Color) -> win.COLORREF {
+	return u32(color.r) | u32(color.g) << 8 | u32(color.b) << 16
 }
 
 
@@ -84,6 +101,14 @@ frame_subclass :: proc "system" (
 			params := (^win.NCCALCSIZE_PARAMS)(rawptr(uintptr(lparam)))
 			leave_autohide_taskbar(hwnd, &params.rgrc[0])
 		}
+		return result
+
+	// The system paints the non-client area (activating paints it too), which
+	// is only the gap left for an auto-hide taskbar: white if the window was
+	// maximized before it was first shown. It takes the window's background
+	case win.WM_NCPAINT, win.WM_NCACTIVATE:
+		result := win.DefSubclassProc(hwnd, msg, wparam, lparam)
+		if win.IsZoomed(hwnd) do paint_gap(hwnd)
 		return result
 
 	case win.WM_NCHITTEST:
@@ -238,6 +263,42 @@ background_hit :: proc() -> win.LRESULT {
 		return win.HTCLIENT
 	}
 	return win.HTCAPTION
+}
+
+
+// Fills the window outside its client area (maximized, the gap left for an
+// auto-hide taskbar) with window_frame.gap
+@(private = "file")
+paint_gap :: proc(hwnd: win.HWND) {
+	window, client: win.RECT
+	win.GetWindowRect(hwnd, &window)
+	win.GetClientRect(hwnd, &client)
+	origin: win.POINT
+	win.ClientToScreen(hwnd, &origin)
+
+	// The client area in the window's coordinates, and the bands around it
+	w := window.right - window.left
+	h := window.bottom - window.top
+	left := origin.x - window.left
+	top := origin.y - window.top
+	right := left + client.right
+	bottom := top + client.bottom
+	bands := [4]win.RECT {
+		{0, 0, w, top},
+		{0, bottom, w, h},
+		{0, top, left, bottom},
+		{right, top, w, bottom},
+	}
+
+	brush := win.CreateSolidBrush(colorref(window_frame.gap))
+	dc := win.GetWindowDC(hwnd)
+	for &band in bands {
+		if band.right > band.left && band.bottom > band.top {
+			win.FillRect(dc, &band, brush)
+		}
+	}
+	win.ReleaseDC(hwnd, dc)
+	win.DeleteObject(win.HGDIOBJ(brush))
 }
 
 

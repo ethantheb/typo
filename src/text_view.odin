@@ -228,10 +228,15 @@ text_char_rect :: proc(v: ^textedit.View, offset: int) -> (r: gfx.Rect, ok: bool
 }
 
 
-// Ctrl+click goes to the definition of what was clicked
+// A press on a change mark opens its menu; Ctrl+click goes to the definition
+// of what was clicked
 @(private = "file")
 text_press :: proc(v: ^textedit.View, p: [2]f32, mods: sdl.Keymod, clicks: int) -> bool {
 	e := editor_of(v)
+	if hunk := change_at(e, p); hunk >= 0 {
+		open_change_menu(e, hunk)
+		return true
+	}
 	if mods & sdl.KMOD_CTRL == {} || clicks != 1 {
 		return false
 	}
@@ -245,10 +250,13 @@ text_press :: proc(v: ^textedit.View, p: [2]f32, mods: sdl.Keymod, clicks: int) 
 }
 
 
-// A hand over a symbol while Ctrl is held, where a click goes to its definition
+// A hand over a change mark, and over a symbol while Ctrl is held, where a
+// click goes to its definition
 @(private = "file")
 text_pointer :: proc(v: ^textedit.View, p: [2]f32, over_text: bool) -> textedit.Pointer {
 	e := editor_of(v)
+	if change_at(e, p) >= 0 do return .Hand
+
 	ctrl := sdl.GetModState() & sdl.KMOD_CTRL != {}
 	if ctrl && over_text {
 		_, _, on_symbol := definition_link(e, p)
@@ -644,6 +652,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 		y := math.round(y0 + f32(primary_line - first) * lh)
 		gfx.fill_rect(b.x, y, gutter, lh, gfx.theme.current_line)
 	}
+	draw_change_marks(e, b, gutter, first, last, y0, lh, scale)
 
 	// Line numbers use a smaller font, baseline-aligned with the text
 	num_font := gfx.text_get_font(&gfx.text_system, .Editor, gutter_font_size(zoom))

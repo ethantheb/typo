@@ -34,6 +34,7 @@ Editor :: struct {
 	lsp:      langs.Doc,       // the document on its language servers
 	disk:     Disk_State,      // the file on disk, as the watcher sees it (file_sync.odin)
 	words:    Word_State,      // its words, for word completions (word_completion.odin)
+	changes:  Change_Marks,    // its lines against the staged version (git_marks.odin)
 
 	// View state, in logical pixels. The scroll position is in tv; it eases
 	// toward its target (see editor_animate)
@@ -185,6 +186,7 @@ editor_close :: proc(e: ^Editor) {
 	langs.doc_close(&e.lsp)
 	words_close(e)
 	disk_closed(e)
+	change_marks_destroy(&e.changes)
 	if e.status == .Text {
 		syntax.highlighter_close(&e.hl)
 		buffer.buffer_destroy(&e.buf)

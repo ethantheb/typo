@@ -8,12 +8,13 @@ import sdl "../vendor/sdl3"
 import "fuzzy"
 import "gfx"
 
-// The sidebar is the window's background at its left edge: the folder's name,
-// a search field over its files, the file tree, the recent files
-// (sidebar_recent.odin) and the shelf, flat on the window's color and always
-// laid out. The panes sit beside it (work_rect). Hiding it moves their left
-// edge over it while it fades into the window, and showing it moves them back
-// as it fades in, so it seems to have been under them all along.
+// The sidebar is the window's background at its left edge (or right: its width
+// and side are in sidebar_size.odin): the folder's name, a search field over its
+// files, the file tree, the recent files (sidebar_recent.odin) and the shelf,
+// flat on the window's color and always laid out. The panes sit beside it
+// (work_rect). Hiding it moves their near edge over it while it fades into the
+// window, and showing it moves them back as it fades in, so it seems to have
+// been under them all along.
 //
 // The search field opens a popup as a browser's address bar does: a panel grows
 // out of the field, over the panes, with the field at its top and the files
@@ -22,10 +23,13 @@ import "gfx"
 
 
 FONT_SIZE_SIDEBAR :: 13
-SIDEBAR_WIDTH     :: 240 // its content, right of a PANE_GAP margin
 
 @(private = "file")
 TREE_ROW_HEIGHT :: 22
+@(private = "file")
+TREE_INDENT :: 12 // a level deeper in the tree
+@(private = "file")
+TREE_CHEVRON :: 16 // a folder's chevron, and the space a file leaves for it
 
 // The folder's name, a button whose highlight reaches NAME_PAD past its text
 @(private = "file")
@@ -38,8 +42,6 @@ NAME_HEIGHT :: 22
 FIELD_HEIGHT :: 26
 @(private = "file")
 FIELD_INSET :: 6
-@(private = "file")
-FIELD_WIDTH :: SIDEBAR_WIDTH - 2 * FIELD_INSET
 
 // The popup: around the field by POPUP_PAD, its rows under it
 @(private = "file")
@@ -163,8 +165,8 @@ sidebar_search_destroy :: proc() {
 }
 
 
-// Whether the pointer is on the sidebar while it shows, left of the panes'
-// area as last laid out (it eases with the panes: work_area), and not on the
+// Whether the pointer is on the sidebar while it shows, beside the panes' area
+// as last laid out (it eases with the panes: work_area), and not on the
 // search's popup over it
 pointer_on_sidebar :: proc() -> bool {
 	return g.sidebar_visible &&
@@ -337,23 +339,30 @@ sidebar_search_close :: proc() {
 
 // --- UI ----------------------------------------------------------------------------
 
-// The sidebar, at the window's left edge beside the panes, faded into the
-// window while they cover it
+// The sidebar, at the window's left (or right) edge beside the panes, faded
+// into the window while they cover it
 sidebar :: proc() {
 	g.in_sidebar = true
 	defer g.in_sidebar = false
 
+	// Its margin is at the window's edge
+	padding := clay.Padding{left = PANE_GAP, top = PANE_GAP, bottom = PANE_GAP + 4}
+	if sidebar_on_right() {
+		padding.left = 0
+		padding.right = PANE_GAP
+	}
+
 	if clay.UI(clay.ID("Sidebar"))({
 		layout = {
-			sizing = {clay.SizingFixed(PANE_GAP + SIDEBAR_WIDTH), clay.SizingGrow()},
+			sizing = {clay.SizingFixed(PANE_GAP + sidebar_width()), clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
-			padding = {left = PANE_GAP, top = PANE_GAP, bottom = PANE_GAP + 4},
+			padding = padding,
 		},
 		overlayColor = sidebar_fade(),
 		transition = sidebar_fade_transition(),
 	}) {
 		// With typo's own frame the folder's name is in its caption strip
-		if !window_frame.on do sidebar_header()
+		if !window_frame.on do sidebar_header(sidebar_width())
 		search_field()
 		tree()
 		recent_section(work_rect().h * 0.3)
@@ -363,25 +372,28 @@ sidebar :: proc() {
 
 
 // The folder's name, laid out like a pane's header, level with the panes'
-// titles (or in the caption strip, window_frame.odin). A press on it shows the
-// recent projects
-sidebar_header :: proc(height: f32 = PANE_HEADER_HEIGHT) {
+// titles (or in the caption strip, window_frame.odin), `width` wide. A press on
+// it shows the recent projects
+sidebar_header :: proc(width: f32, height: f32 = PANE_HEADER_HEIGHT) {
+	LEFT :: 12 - NAME_PAD
+	RIGHT :: 4
+
 	if clay.UI()({
 		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(height)},
-			padding = {left = 12 - NAME_PAD, right = 4},
+			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
+			padding = {left = LEFT, right = RIGHT},
 			childAlignment = {y = .Center},
 		},
 	}) {
-		folder_name_button()
+		folder_name_button(width - LEFT - RIGHT - 2 * NAME_PAD)
 	}
 }
 
 
 // The folder's name as a button, lit while hovered or while the recent projects
-// it opened show
+// it opened show, cut with "…" past `room`
 @(private = "file")
-folder_name_button :: proc() {
+folder_name_button :: proc(room: f32) {
 	id := clay.ID("FolderName")
 	hovered := ui_interactive() && pointer_in(id)
 	lit := hovered || g.project_picker.open
@@ -402,6 +414,7 @@ folder_name_button :: proc() {
 		cornerRadius = clay.CornerRadiusAll(5),
 	}) {
 		name := strings.to_upper(folder_name(g.workspace.root), context.temp_allocator)
+		name = fitted_text(name, max(room, 1), FONT_SIZE_SMALL, .Bold)
 		label(name, lit ? gfx.theme.text : gfx.theme.text_dim, FONT_SIZE_SMALL, .Bold)
 	}
 
@@ -554,18 +567,20 @@ tree_row :: proc(
 	list: clay.ElementId,
 ) -> bool {
 	id := tree_row_id(node.path)
+	indent := 2 + node.depth * TREE_INDENT
 
-	if list_row(id, selected, TREE_ROW_HEIGHT, u16(2 + node.depth * 12)) {
+	if list_row(id, selected, TREE_ROW_HEIGHT, u16(indent)) {
 		if node.is_dir {
 			icon(node.expanded ? .Chevron_Down : .Chevron_Right, gfx.theme.text_dim)
 		} else {
-			spacer_x(16)
+			spacer_x(TREE_CHEVRON)
 		}
 
 		if renaming(.Tree, node.path) {
 			rename_field(FONT_SIZE_SIDEBAR)
 		} else {
-			label(node.name, selected ? gfx.theme.text : gfx.theme.text_dim, FONT_SIZE_SIDEBAR)
+			name := tree_name(node.name, f32(indent), modified)
+			label(name, selected ? gfx.theme.text : gfx.theme.text_dim, FONT_SIZE_SIDEBAR)
 			if modified do label(" •", gfx.theme.text_dim, FONT_SIZE_SIDEBAR)
 		}
 	}
@@ -574,14 +589,33 @@ tree_row :: proc(
 }
 
 
+// A tree row's name, cut with "…" where the sidebar's width ends it (and its
+// dot after it)
+@(private = "file")
+tree_name :: proc(name: string, indent: f32, modified: bool) -> string {
+	// The row's inset (list_row) and padding, the chevron and the gap after it
+	room := sidebar_width() - 12 - indent - 4 - TREE_CHEVRON - 2
+
+	ts := &gfx.text_system
+	if modified {
+		room -= gfx.text_width(ts, .Body, FONT_SIZE_SIDEBAR, " •") + 2
+	}
+
+	// Measured widths are kept, so a name that fits costs a lookup
+	if gfx.text_width(ts, .Body, FONT_SIZE_SIDEBAR, name) <= room do return name
+	return fitted_text(name, max(room, 1), FONT_SIZE_SIDEBAR)
+}
+
+
 // The row a new file or folder is named in, at the top of its folder
 @(private = "file")
 new_entry_row :: proc(depth: int) {
-	if list_row(clay.ID("NewEntryRow"), false, TREE_ROW_HEIGHT, u16(2 + depth * 12)) {
+	indent := u16(2 + depth * TREE_INDENT)
+	if list_row(clay.ID("NewEntryRow"), false, TREE_ROW_HEIGHT, indent) {
 		if g.rename.create == .Folder {
 			icon(.Chevron_Right, gfx.theme.text_dim)
 		} else {
-			spacer_x(16)
+			spacer_x(TREE_CHEVRON)
 		}
 		rename_field(FONT_SIZE_SIDEBAR)
 	}
@@ -592,23 +626,41 @@ new_entry_row :: proc(depth: int) {
 
 
 // The search's popup: a panel grown out of the search field's place in the
-// sidebar, over the panes, with the field at its top (where it was) and the
-// files that match under it. Declared after the sidebar, as popups are
+// sidebar, over the panes, with the field at its top (its end away from the
+// panes where it was) and the files that match under it. Declared after the
+// sidebar, as popups are
 sidebar_search_popup :: proc() {
 	if !search_popup_shown() do return
 
 	g.in_search_popup = true
 	defer g.in_search_popup = false
 
-	// As wide as the window leaves room for, at least the field's place
+	// As wide as the window leaves room for toward the panes, at least the
+	// field's place
 	slot_id := clay.ID("SidebarSearchSlot")
 	slot, _ := element_rect(slot_id)
+	right := sidebar_on_right()
 	room := f32(g.window_w) - PANE_GAP - slot.x + POPUP_PAD
+	if right do room = slot.x + slot.w + POPUP_PAD - PANE_GAP
 	width := max(min(POPUP_WIDTH, room), slot.w + 2 * POPUP_PAD)
+
+	// Its field's corner rests on the field's, the rest over the panes
+	floating := clay.FloatingElementConfig {
+		attachTo = .ElementWithId,
+		parentId = slot_id.id,
+		offset   = {-POPUP_PAD, -POPUP_PAD},
+		zIndex   = POPUP_LAYER,
+	}
+	if right {
+		floating.attachment = {element = .RightTop, parent = .RightTop}
+		floating.offset.x = POPUP_PAD
+	}
 
 	// It grows out of the field, and eases as its rows come and go
 	grow := transition(clay.TransitionPropertyBoundingBox, duration = POPUP_SECONDS)
 	grow.enter.setInitialState = enter_from_field
+	popup_start = {slot.w + 2 * POPUP_PAD, FIELD_HEIGHT + 2 * POPUP_PAD}
+	popup_from_right = right
 
 	if clay.UI(clay.ID("SidebarSearchPopup"))({
 		layout = {
@@ -619,12 +671,7 @@ sidebar_search_popup :: proc() {
 		cornerRadius = clay.CornerRadiusAll(PANE_RADIUS),
 		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		clip = {horizontal = true, vertical = true},
-		floating = {
-			attachTo = .ElementWithId,
-			parentId = slot_id.id,
-			offset = {-POPUP_PAD, -POPUP_PAD},
-			zIndex = POPUP_LAYER,
-		},
+		floating = floating,
 		transition = grow,
 	}) {
 		// Sized to the panel: Clay grows a clipping element's children to their
@@ -644,14 +691,24 @@ sidebar_search_popup :: proc() {
 
 
 // Where the popup grows from: the field's place, around which it rests
+// (popup_start), growing away from the field's corner it shares
+@(private = "file")
+popup_start: [2]f32
+@(private = "file")
+popup_from_right: bool
+
+
 @(private = "file")
 enter_from_field :: proc "c" (
 	target: clay.TransitionData,
 	properties: clay.TransitionPropertyFlags,
 ) -> clay.TransitionData {
 	start := target
-	start.boundingBox.width = FIELD_WIDTH + 2 * POPUP_PAD
-	start.boundingBox.height = FIELD_HEIGHT + 2 * POPUP_PAD
+	start.boundingBox.width = popup_start.x
+	start.boundingBox.height = popup_start.y
+	if popup_from_right {
+		start.boundingBox.x = target.boundingBox.x + target.boundingBox.width - popup_start.x
+	}
 	return start
 }
 

@@ -8,10 +8,10 @@ import sdl "../vendor/sdl3"
 import "gfx"
 import "textedit"
 
-// The window layout: the sidebar (sidebar.odin) at the left of "Main" and the
-// panes (panes.odin) floating beside it, or over it while it is hidden, at rects
-// computed from the window size, with the status bar under them; and the mouse
-// cursor shape
+// The window layout: the sidebar (sidebar.odin) at the left or right of "Main"
+// and the panes (panes.odin) floating beside it, or over it while it is hidden,
+// at rects computed from the window size, with the status bar under them; and
+// the mouse cursor shape
 
 
 STATUSBAR_HEIGHT :: 24
@@ -29,7 +29,14 @@ build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
 		backgroundColor = gfx.theme.panel,
 	}) {
 		window_frame_ui()
-		if clay.UI(clay.ID("Main"))({layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}}}) {
+
+		// The sidebar at the side the setting picks
+		main := clay.LayoutConfig {
+			sizing = {clay.SizingGrow(), clay.SizingGrow()},
+		}
+		if sidebar_on_right() do main.childAlignment.x = .Right
+
+		if clay.UI(clay.ID("Main"))({layout = main}) {
 			sidebar()
 			panes_ui()
 		}
@@ -192,8 +199,9 @@ cursors: [sdl.SystemCursor]^sdl.Cursor // created on first use
 current_cursor := sdl.SystemCursor.DEFAULT
 
 
-// An I-beam over editable text, a resize arrow on a divider between panes, a
-// move arrow while dragging a pane, the normal arrow elsewhere. Call after layout
+// An I-beam over editable text, a resize arrow on a divider between panes or the
+// sidebar's edge, a move arrow while dragging a pane, the normal arrow
+// elsewhere. Call after layout
 update_mouse_cursor :: proc() {
 	want := sdl.SystemCursor.DEFAULT
 	ps := &g.panes
@@ -210,6 +218,8 @@ update_mouse_cursor :: proc() {
 	     lsp_hover_covers_pointer(),
 	     lsp_completion_covers_pointer():
 		// The arrow over popups that cover what is under them
+	case g.sidebar_size.dragging:
+		want = .EW_RESIZE
 	case g.over_text_field:
 		want = .TEXT
 	case lsp_rename_covers_pointer(),
@@ -223,7 +233,7 @@ update_mouse_cursor :: proc() {
 		want = .MOVE
 	case divider != nil:
 		want = divider.axis == .Row ? .EW_RESIZE : .NS_RESIZE
-	case diff_divider_hot():
+	case sidebar_edge_hot(), diff_divider_hot():
 		want = .EW_RESIZE
 	case:
 		want = editor_cursor()

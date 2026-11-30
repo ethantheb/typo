@@ -369,7 +369,8 @@ Repinning :: struct {
 	pinned: bool,
 }
 
-// typo restarting for a control request (control.odin), which the flow answers
+// typo restarting (control.odin): for a control request, which the flow
+// answers, or nil for the Restart typo command
 Restarting :: distinct ^Control_Job
 
 After_Unsaved :: union {

@@ -97,9 +97,34 @@ test_pane_rects :: proc(t: ^testing.T) {
 	drop_apply(&root, &a, {kind = .Fill})
 	drop_apply(&root, &b, {kind = .Edge, side = .Right})
 	drop_apply(&root, &c, {kind = .Edge, side = .Bottom, share = 0.25})
-	layout_tile(root, {0, 0, 206, 106})
+	layout_tile(root, {0, 0, 406, 406})
 
-	testing.expect_value(t, tile_find(root, &a).rect, gfx.Rect{0, 0, 100, 75})
-	testing.expect_value(t, tile_find(root, &b).rect, gfx.Rect{106, 0, 100, 75})
-	testing.expect_value(t, tile_find(root, &c).rect, gfx.Rect{0, 81, 206, 25})
+	testing.expect_value(t, tile_find(root, &a).rect, gfx.Rect{0, 0, 200, 300})
+	testing.expect_value(t, tile_find(root, &b).rect, gfx.Rect{206, 0, 200, 300})
+	testing.expect_value(t, tile_find(root, &c).rect, gfx.Rect{0, 306, 406, 100})
+}
+
+
+// A split keeps each side its least width where both fit, the Git pane's more
+// than an editor's; an area too narrow for both shares it in proportion
+@(test)
+test_pane_least_width :: proc(t: ^testing.T) {
+	view: Git_View
+	git_p, b := Pane{id = 1, content = &view}, Pane{id = 2}
+	root: ^Tile
+	defer free_tree(root)
+
+	drop_apply(&root, &b, {kind = .Fill})
+	drop_apply(&root, &git_p, {kind = .Edge, side = .Left, share = 0.1})
+	least := f32(GIT_MIN_WIDTH + PANE_GAP + PANE_MIN_SIZE)
+	testing.expect_value(t, panes_min_width(), 0) // g.panes isn't this tree
+	testing.expect_value(t, tile_min(root, .Row), least)
+
+	layout_tile(root, {0, 0, 1006, 400})
+	testing.expect_value(t, tile_find(root, &git_p).rect.w, GIT_MIN_WIDTH)
+
+	// 170 shared 240 : 100
+	layout_tile(root, {0, 0, 176, 400})
+	testing.expect_value(t, tile_find(root, &git_p).rect.w, 120)
+	testing.expect_value(t, tile_find(root, &b).rect.w, 50)
 }

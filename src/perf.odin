@@ -196,7 +196,10 @@ PHASES := [?]Phase {
 	{name = "settings sections collapsing", step = phase_settings_collapse, frame_limit = 8},
 	{name = "several bindings for a command", step = phase_settings_bindings},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
+	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
 	{name = "sidebar behind the panes, its search", step = phase_sidebar, frame_limit = 8},
+	// perf_sidebar_size.odin
+	{name = "sidebar width and side", step = phase_sidebar_size, frame_limit = 8},
 	{name = "recent and pinned files, project settings", step = phase_recent},
 	{name = "files changed on disk", step = phase_disk_changes}, // perf_watch.odin
 	{name = "Git pane on a repository", step = phase_git_pane, git_limit = 1}, // perf_git.odin
@@ -208,6 +211,7 @@ PHASES := [?]Phase {
 	},
 	{name = "reverting and staging hunks", step = phase_git_hunks, git_limit = 1},
 	{name = "narrow Git and diff panes", step = phase_git_narrow, git_limit = 1},
+	{name = "Git change marks in an editor", step = phase_git_marks, git_limit = 1},
 	{name = "Git history and a diff's divider", step = phase_git_history, git_limit = 1},
 	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 8},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
@@ -252,6 +256,7 @@ PHASES := [?]Phase {
 	},
 	{name = "find in the terminal", step = phase_find_terminal, frame_limit = 16},
 	{name = "touchpad scrolling in the terminal", step = phase_touchpad_terminal},
+	{name = "a terminal's scroll bar", step = phase_terminal_scrollbar}, // perf_scroll.odin
 	{
 		name        = "typing beside other panes (tree-sitter)",
 		step        = phase_panes_typing,
@@ -259,6 +264,8 @@ PHASES := [?]Phase {
 	},
 	{name = "moving panes", step = phase_panes_moving, frame_limit = 8},
 	{name = "pane title bar and mouse buttons", step = phase_pane_header},
+	// perf_split.odin
+	{name = "splitting panes, the command palette", step = phase_split_and_palette},
 	{name = "typo <file> in the terminal", step = phase_ipc_open},
 	// perf_control.odin
 	{name = "typo ctl in the terminal", step = phase_control, control_limit = 1},
@@ -418,11 +425,11 @@ perf_frame :: proc() -> (done, ok: bool) {
 	for share in shares do uitime.take(share)
 
 	// This frame's step, moving on to the next phase when one finishes. With
-	// TYPO_PERF_PHASES set, only the phases whose names contain it run (a
-	// phase may depend on those before it)
+	// TYPO_PERF_PHASES set, only the phases whose names contain it (or one of
+	// its parts between '|') run (a phase may depend on those before it)
 	only := os.get_env("TYPO_PERF_PHASES", context.temp_allocator)
 	for p.phase < len(PHASES) {
-		if p.frame == 0 && only != "" && !strings.contains(PHASES[p.phase].name, only) {
+		if p.frame == 0 && only != "" && !phase_chosen(PHASES[p.phase].name, only) {
 			p.phase += 1
 			continue
 		}
@@ -447,6 +454,19 @@ perf_frame :: proc() -> (done, ok: bool) {
 		for f in p.failures do fmt.printfln("  %s", f)
 	}
 	return true, len(p.failures) == 0
+}
+
+
+// Whether a phase runs under TYPO_PERF_PHASES: its name contains one of the
+// parts between '|'
+@(private = "file")
+phase_chosen :: proc(name, only: string) -> bool {
+	for part in strings.split(only, "|", context.temp_allocator) {
+		if part != "" && strings.contains(name, part) {
+			return true
+		}
+	}
+	return false
 }
 
 
@@ -2732,7 +2752,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(p, &step, frame)
 
 	case 2: // hidden: still laid out, covered, and a press there doesn't reach it
-		width: f32 = PANE_GAP + SIDEBAR_WIDTH
+		width := PANE_GAP + sidebar_width()
 		covered := laid_out && sidebar.x == 0 && sidebar.w == width && left == PANE_GAP
 		check(p, "hidden: laid out under the panes", covered)
 

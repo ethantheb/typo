@@ -24,7 +24,8 @@ import "textedit"
 // its place to the others. Paths inside the project are kept relative to it.
 //
 // What belongs to no project is kept in state.json beside settings.toml
-// (App_State): the project typo reopens when started with no arguments. An
+// (App_State): the project typo reopens when started with no arguments, the
+// recent projects, the commands run from the palette and the sidebar's width. An
 // older typo kept one session.json there, with every folder's recent files;
 // the first start without state.json takes them over, and each project gets
 // its part when it is next opened
@@ -47,6 +48,7 @@ Session :: struct {
 Session_Pane :: struct {
 	file:       string, // a file, or a diff's file; "" for a terminal or the Git pane
 	git:        bool,   // the Git pane
+	message:    string, // the Git pane's commit message, not yet committed
 	diff:       string, // a diff's area, as DIFF_AREA_NAMES calls it; "" for a file
 	commit:     string, // a commit diff's commit (40 hex digits); "" for an area's
 	from:       string, // a commit diff's renamed file: where it was (work tree)
@@ -70,13 +72,18 @@ Session_Tile :: struct {
 
 // state.json
 App_State :: struct {
-	project:  string,             // reopened when typo starts with no arguments
-	imported: []Imported_Project, // from an older typo's session.json, until opened
-	recent:   []string,           // projects opened, most recent first
+	project:       string,             // reopened when typo starts with no arguments
+	imported:      []Imported_Project, // from an older typo's session.json, until opened
+	recent:        []string,           // projects opened, most recent first
+	commands:      []string,           // run from the palette, most recent first, by key
+	sidebar_width: f32,                // as last dragged (Sidebar_Size); 0 for the default
 }
 
 // Projects state.json keeps, at most
 RECENT_PROJECTS_MAX :: 16
+
+// Commands run from the palette that state.json keeps, at most
+RECENT_COMMANDS_MAX :: 12
 
 Imported_Project :: struct {
 	root:    string,
@@ -98,6 +105,7 @@ state: struct {
 	project:  string, // owned
 	imported: [dynamic]Imported_Project, // in arena
 	recent:   [dynamic]string, // owned; projects opened, most recent first
+	commands: [dynamic]Command, // run from the palette, most recent first
 	arena:    virtual.Arena,
 }
 
@@ -338,7 +346,7 @@ session_pane :: proc(p: ^Pane) -> (sp: Session_Pane, kept: bool) {
 		sp.herdr, sp.herdr_core = persist_ids(c)
 
 	case ^Git_View:
-		sp = {git = true}
+		sp = {git = true, message = text_area_string(&c.message)}
 
 	case ^Diff_View:
 		sp = {file = c.path, diff = DIFF_AREA_NAMES[c.area]}
@@ -427,8 +435,8 @@ restore_window :: proc(w, h: i32, maximized: bool) {
 
 // Opens the saved panes: files with their caret, scroll and zoom, terminals
 // under their names with their zoom (a persistent one shows its herdr-core
-// terminal). A file that is gone, or listed twice,
-// leaves a nil
+// terminal), the Git pane with its message. A file that is gone, or listed
+// twice, leaves a nil
 restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 	panes := make([]^Pane, len(saved), context.temp_allocator)
 
@@ -439,6 +447,7 @@ restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 			if git_pane() == nil {
 				gv := new(Git_View)
 				git_view_init(gv)
+				if sp.message != "" do text_area_set(&gv.message, sp.message)
 				panes[i] = panes_add_git(gv)
 			}
 			continue
@@ -570,10 +579,17 @@ state_init :: proc() {
 		if json.unmarshal(data, &saved, allocator = arena) == nil {
 			state.project = strings.clone(saved.project)
 			append(&state.imported, ..saved.imported)
+			g.sidebar_size.width = saved.sidebar_width
 
 			// Folders still there (read once, at startup, as settings.toml)
 			for root in saved.recent {
 				if os.is_dir(root) do append(&state.recent, strings.clone(root))
+			}
+
+			// Commands this typo still has
+			for key in saved.commands {
+				cmd, known := command_from_key(key)
+				if known do append(&state.commands, cmd)
 			}
 		}
 		return
@@ -661,6 +677,29 @@ state_project_opened :: proc(root: string) {
 }
 
 
+// The commands run from the palette, most recent first
+state_recent_commands :: proc() -> []Command {
+	return state.commands[:]
+}
+
+
+// A command run from the palette: first among the recent ones, which
+// state.json keeps
+state_command_run :: proc(cmd: Command) {
+	for c, i in state.commands {
+		if c == cmd {
+			ordered_remove(&state.commands, i)
+			break
+		}
+	}
+	inject_at(&state.commands, 0, cmd)
+	if len(state.commands) > RECENT_COMMANDS_MAX {
+		resize(&state.commands, RECENT_COMMANDS_MAX)
+	}
+	state_save()
+}
+
+
 // What an older typo kept for a project, taken (once)
 state_take_imported :: proc(root: string) -> (s: Session, ok: bool) {
 	for imported, i in state.imported {
@@ -673,12 +712,27 @@ state_take_imported :: proc(root: string) -> (s: Session, ok: bool) {
 }
 
 
+// The sidebar's width changed: state.json keeps it
+state_save_sidebar :: proc() {
+	state_save()
+}
+
+
 // Writes state.json (on the config thread)
 @(private = "file")
 state_save :: proc() {
 	if g.settings.path == "" do return
 
-	saved := App_State{state.project, state.imported[:], state.recent[:]}
+	commands := make([]string, len(state.commands), context.temp_allocator)
+	for cmd, i in state.commands do commands[i] = COMMANDS[cmd].key
+
+	saved := App_State {
+		project       = state.project,
+		imported      = state.imported[:],
+		recent        = state.recent[:],
+		commands      = commands,
+		sidebar_width = g.sidebar_size.width,
+	}
 	data, err := json.marshal(saved, {pretty = true}, context.temp_allocator)
 	if err != nil do return
 
@@ -692,6 +746,7 @@ state_destroy :: proc() {
 	delete(state.imported)
 	for root in state.recent do delete(root)
 	delete(state.recent)
+	delete(state.commands)
 	virtual.arena_destroy(&state.arena)
 	state = {}
 }

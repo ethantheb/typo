@@ -15,8 +15,8 @@ import "lsp"
 
 
 // Commands `do` won't run: they need a person at the keys (a field waiting for
-// typing) or touch the clipboard (Paste into `self` would type it into the
-// agent)
+// typing), touch the clipboard (Paste into `self` would type it into the
+// agent) or restart typo (`restart` checks the agent's terminal outlives it)
 @(private = "file")
 DO_REFUSED :: bit_set[Command]{
 	.Copy,
@@ -31,6 +31,8 @@ DO_REFUSED :: bit_set[Command]{
 	.Go_To_File_Symbol,
 	.Go_To_Symbol,
 	.Find_References,
+	.Command_Palette,
+	.Restart_App,
 }
 
 
@@ -318,7 +320,8 @@ git_apply :: proc(job: ^Control_Job) -> string {
 	if !pane_shown(p) do pane_move(p, place_for_git(p))
 	if job.args.git == "open" do return ""
 
-	text_area_set(&p.content.(^Git_View).message, job.args.text)
+	// A byte order mark isn't part of a message, whichever client sent it
+	text_area_set(&p.content.(^Git_View).message, trim_bom(job.args.text))
 	return ""
 }
 

@@ -42,8 +42,11 @@ phase_window_frame :: proc(p: ^Perf, frame: int) -> bool {
 	w := f32(g.window_w)
 	h := f32(g.window_h)
 
-	// Between the sidebar and the panes, only the window's background
-	gap := [2]f32{work_rect().x - PANE_GAP / 2, h / 2}
+	// Below the panes, only the window's background; between them and the
+	// sidebar, its edge
+	work := work_rect()
+	gap := [2]f32{work.x + work.w / 2, work.y + work.h + PANE_GAP / 2}
+	edge := [2]f32{work.x - PANE_GAP / 2, h / 2}
 
 	switch fs.step {
 	case .Laid_Out:
@@ -80,7 +83,8 @@ phase_window_frame :: proc(p: ^Perf, frame: int) -> bool {
 		pane := g.panes.focused
 		pane_rect, shown := element_rect(clay.ID("Pane", pane.id if pane != nil else 0))
 		check(p, "a pane is typo's", shown && hit_middle(pane_rect) == .Client)
-		check(p, "the background between them drags the window", hit(gap) == .Background)
+		check(p, "the background below them drags the window", hit(gap) == .Background)
+		check(p, "the sidebar's edge beside them is typo's", hit(edge) == .Client)
 
 		// Maximized
 		maximized := hit({w / 2, 1}, true) == .Caption && hit({w - 1, h / 2}, true) != .Right

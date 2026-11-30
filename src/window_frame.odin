@@ -65,6 +65,7 @@ Window_Frame :: struct {
 
 	pending: Caption_Button, // clicked, applied next frame
 	border:  clay.Color,     // the border color last given to the system
+	gap:     clay.Color,     // what the gap for an auto-hide taskbar is painted
 }
 
 // Named elements whose empty space is the window's background, which drags
@@ -138,13 +139,17 @@ frame_top :: proc() -> f32 {
 
 
 // Before layout: a caption button clicked last frame acts, and the system's
-// border follows the theme
+// border and the gap for an auto-hide taskbar follow the theme
 window_frame_frame :: proc() {
 	if !window_frame.on do return
 
 	if window_frame.border != gfx.theme.border {
 		window_frame.border = gfx.theme.border
 		frame_platform_border(gfx.theme.border)
+	}
+	if window_frame.gap != gfx.theme.panel {
+		window_frame.gap = gfx.theme.panel
+		frame_platform_gap()
 	}
 
 	button := window_frame.pending
@@ -176,8 +181,8 @@ window_toggle_maximized :: proc() {
 // --- The strip ---------------------------------------------------------------------
 
 // The caption strip across the window's top: the sidebar's header (the folder's
-// name, which shows the recent projects) over the sidebar's column, and the minimize,
-// maximize and close buttons at the right. The rest drags the window
+// name, which shows the recent projects) over the sidebar's column, and the
+// minimize, maximize and close buttons at the right. The rest drags the window
 window_frame_ui :: proc() {
 	if !window_frame.on do return
 
@@ -193,21 +198,43 @@ window_frame_ui :: proc() {
 			childAlignment = {y = .Center},
 		},
 	}) {
-		// The strip looks as tall as the space above the panes, which takes the
-		// gap below it too: the header is centered there
-		if clay.UI()({
-			layout = {
-				sizing = {clay.SizingFixed(PANE_GAP + SIDEBAR_WIDTH), clay.SizingGrow()},
-				padding = {left = PANE_GAP, top = PANE_GAP},
-			},
-		}) {
-			sidebar_header(TITLE_BAR_HEIGHT - PANE_GAP)
+		if sidebar_on_right() {
+			push_right()
+			strip_header()
+		} else {
+			strip_header()
+			push_right()
 		}
-
-		push_right()
 		caption_button(.Minimize)
 		caption_button(.Maximize)
 		caption_button(.Close)
+	}
+}
+
+
+// The header over the sidebar's column, from where its content starts. On the
+// right it ends at the caption buttons, reaching left past the column when that
+// leaves the name too little room
+@(private = "file")
+strip_header :: proc() {
+	NAME_ROOM_MIN :: 96
+
+	width := sidebar_width()
+	margin: u16 = PANE_GAP
+	if sidebar_on_right() {
+		width = max(width + PANE_GAP - 3 * CAPTION_BUTTON_W, NAME_ROOM_MIN)
+		margin = 0
+	}
+
+	// The strip looks as tall as the space above the panes, which takes the
+	// gap below it too: the header is centered there
+	if clay.UI()({
+		layout = {
+			sizing = {clay.SizingFixed(f32(margin) + width), clay.SizingGrow()},
+			padding = {left = margin, top = PANE_GAP},
+		},
+	}) {
+		sidebar_header(width, TITLE_BAR_HEIGHT - PANE_GAP)
 	}
 }
 
@@ -402,10 +429,12 @@ closes_on_press_outside :: proc() -> bool {
 
 
 // Whether the point is on the window's background as last laid out: only
-// background elements and anonymous ones are under it, and no pane divider
+// background elements and anonymous ones are under it, and no pane divider or
+// the sidebar's edge
 @(private = "file")
 point_on_background :: proc(p: [2]f32) -> bool {
 	if divider_at(g.panes.root, p) != nil do return false
+	if sidebar_edge_at(p) do return false
 
 	// Clay hit-tests the last layout at the point; the pointer is put back after
 	clay.SetPointerState(p, g.mouse_down)

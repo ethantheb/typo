@@ -375,6 +375,7 @@ foreign lib {
 	revwalk_new       :: proc(out: ^^Revwalk, repo: ^Repository) -> c.int ---
 	revwalk_sorting   :: proc(walk: ^Revwalk, sort_mode: c.uint) -> c.int ---
 	revwalk_push_head :: proc(walk: ^Revwalk) -> c.int ---
+	revwalk_hide      :: proc(walk: ^Revwalk, commit_id: ^Oid) -> c.int ---
 	revwalk_next      :: proc(out: ^Oid, walk: ^Revwalk) -> c.int ---
 	revwalk_free      :: proc(walk: ^Revwalk) ---
 
@@ -386,6 +387,7 @@ foreign lib {
 	commit_time        :: proc(commit: ^Commit) -> i64 ---
 	commit_parentcount :: proc(commit: ^Commit) -> c.uint ---
 	commit_parent      :: proc(out: ^^Commit, commit: ^Commit, n: c.uint) -> c.int ---
+	commit_parent_id   :: proc(commit: ^Commit, n: c.uint) -> ^Oid ---
 	commit_tree        :: proc(out: ^^Tree, commit: ^Commit) -> c.int ---
 	tree_free          :: proc(tree: ^Tree) ---
 

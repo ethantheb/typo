@@ -5,7 +5,8 @@ package editor
 // opens, refreshes the status when the file watcher reports changes in the work
 // tree (git_workspace_changed) and on its own when the repository's files
 // change. Each frame git_frame takes its events: the status the Git pane
-// (git_pane.odin) and diff views (diff_view.odin) show, and how commands went.
+// (git_pane.odin), diff views (diff_view.odin) and editors' change marks
+// (git_marks.odin) follow, and how commands went.
 // Staging, unstaging and discarding are requests to the worker; commit, push,
 // pull and fetch run the git command line on its command thread
 
@@ -33,7 +34,7 @@ Git_State :: struct {
 
 	// History (the Git pane's HISTORY section)
 	log:       git.Log,           // the branch's commits, as of `log_head`
-	log_head:  string,            // owned; the HEAD the log was last asked for at
+	log_head:  string,            // owned; HEAD and the upstream when last asked for
 	detail:    git.Commit_Detail, // the open commit's message and files, once read
 	detail_id: Maybe(git.Oid),    // the commit open in the section
 	detail_at: int,               // where it is in the log; -1 for none
@@ -165,6 +166,7 @@ git_frame :: proc() {
 			gs.loaded = true
 			x.status = {}
 			diff_views_follow_status()
+			git_marks_follow_status()
 
 		case git.Op_Failed:
 			git_set_note(x.message, true)
@@ -235,17 +237,20 @@ note_expired :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u
 
 // --- History -----------------------------------------------------------------------
 
-// The Git pane shows its history: the log is asked for again whenever HEAD
-// moved since it was last asked for (a commit, a checkout, a pull)
+// The Git pane shows its history: the log is asked for again whenever HEAD or
+// the upstream moved since it was last asked for (a commit, a checkout, a
+// pull, a push, a fetch), which changes the commits marked unpushed
 git_history_follow :: proc() {
 	uitime.timed(&git_ui)
 	gs := &g.git
 	if !gs.running || !gs.loaded || gs.status.unborn {
 		return
 	}
-	if gs.log_head == gs.status.head do return
 
-	set_string(&gs.log_head, gs.status.head)
+	key := fmt.tprintf("%s %s %s", gs.status.head, gs.status.upstream, gs.status.upstream_head)
+	if gs.log_head == key do return
+
+	set_string(&gs.log_head, key)
 	git.worker_post(&gs.worker, git.Read_Log{git.LOG_LIMIT})
 }
 

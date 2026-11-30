@@ -7,7 +7,8 @@ package editor
 // (diff_load_post; a newer job for the same view replaces one still waiting)
 // and takes finished results (diff_load_take). A job carries what its view
 // shows (Diff_Signature): when nothing changed, the result says so without
-// reading or diffing anything
+// reading or diffing anything. The same thread computes editors' change marks
+// (git_marks.odin: marks_load_post, marks_load_take), the other kind of job
 
 import "base:runtime"
 import "core:slice"
@@ -113,6 +114,8 @@ loader: struct {
 	working: int, // jobs under way
 	results: [dynamic]Diff_Result,
 	retired: [dynamic]Diff_Result, // what views showed, to free
+	marks_jobs:    [dynamic]Marks_Job,
+	marks_results: [dynamic]Marks_Result,
 }
 
 
@@ -144,6 +147,10 @@ diff_load_destroy :: proc() {
 	delete(loader.results)
 	for &r in loader.retired do diff_result_destroy(&r)
 	delete(loader.retired)
+	for &job in loader.marks_jobs do marks_job_destroy(&job)
+	delete(loader.marks_jobs)
+	for &r in loader.marks_results do marks_result_destroy(&r)
+	delete(loader.marks_results)
 	loader = {}
 }
 
@@ -200,12 +207,48 @@ diff_load_take :: proc() -> []Diff_Result {
 }
 
 
+// Queues an editor's change marks job (taking it), in place of one for the
+// same editor still waiting. Without the thread it runs at once: `done`, with
+// its result
+marks_load_post :: proc(job: Marks_Job) -> (r: Marks_Result, done: bool) {
+	job := job
+	if !loader.running {
+		r = load_marks(&job)
+		marks_job_destroy(&job)
+		return r, true
+	}
+
+	if sync.guard(&loader.mutex) {
+		for i := len(loader.marks_jobs) - 1; i >= 0; i -= 1 {
+			if loader.marks_jobs[i].id != job.id do continue
+			marks_job_destroy(&loader.marks_jobs[i])
+			ordered_remove(&loader.marks_jobs, i)
+		}
+		append(&loader.marks_jobs, job)
+	}
+	sync.cond_signal(&loader.cond)
+	return
+}
+
+
+// Takes the change marks handed over since the last call (the caller owns
+// them), in the temp allocator
+marks_load_take :: proc() -> []Marks_Result {
+	if !loader.running do return nil
+
+	sync.guard(&loader.mutex)
+	results := slice.clone(loader.marks_results[:], context.temp_allocator)
+	clear(&loader.marks_results)
+	return results
+}
+
+
 // Whether jobs wait or run (tests and the perf suite wait for them)
 diff_load_busy :: proc() -> bool {
 	if !loader.running do return false
 
 	sync.guard(&loader.mutex)
-	return len(loader.jobs) > 0 || loader.working > 0
+	return len(loader.jobs) > 0 || len(loader.marks_jobs) > 0 || loader.working > 0
 }
 
 
@@ -251,43 +294,73 @@ loader_proc :: proc() {
 	}
 
 	for {
-		retired, job, has_job, ok := next_work()
+		work, ok := next_work()
 		if !ok do return
 
-		for &r in retired do diff_result_destroy(&r)
-		delete(retired)
-		if !has_job do continue
+		for &r in work.retired do diff_result_destroy(&r)
+		delete(work.retired)
 
-		r := load_diff(&job, &repo)
-		diff_job_destroy(&job)
-		if sync.guard(&loader.mutex) {
-			append(&loader.results, r)
-			loader.working -= 1
+		// An editor's change marks, which are quick, then a diff view's sides
+		if job, has_job := &work.marks.?; has_job {
+			r := load_marks(job, &repo)
+			marks_job_destroy(job)
+			if sync.guard(&loader.mutex) {
+				append(&loader.marks_results, r)
+				loader.working -= 1
+			}
+			wake_main_loop(nil)
 		}
-		wake_main_loop(nil)
+		if job, has_job := &work.diff.?; has_job {
+			r := load_diff(job, &repo)
+			diff_job_destroy(job)
+			if sync.guard(&loader.mutex) {
+				append(&loader.results, r)
+				loader.working -= 1
+			}
+			wake_main_loop(nil)
+		}
 		free_all(context.temp_allocator)
 	}
 }
 
 
-// Waits for something to do: what views showed to free (owned), and the next
-// job if there is one. False once stopping
+// What the loader takes at once: what views showed to free (owned), and the
+// next job of each kind, if any
 @(private = "file")
-next_work :: proc() -> (retired: []Diff_Result, job: Diff_Job, has_job, ok: bool) {
+Loader_Work :: struct {
+	retired: []Diff_Result,
+	diff:    Maybe(Diff_Job),
+	marks:   Maybe(Marks_Job),
+}
+
+
+// Waits for something to do. False once stopping
+@(private = "file")
+next_work :: proc() -> (work: Loader_Work, ok: bool) {
 	sync.guard(&loader.mutex)
-	for !loader.stop && len(loader.jobs) == 0 && len(loader.retired) == 0 {
+	for !loader.stop && !has_work() {
 		sync.cond_wait(&loader.cond, &loader.mutex)
 	}
 	if loader.stop do return
 
-	retired = slice.clone(loader.retired[:])
+	work.retired = slice.clone(loader.retired[:])
 	clear(&loader.retired)
 	if len(loader.jobs) > 0 {
-		job = pop_front(&loader.jobs)
-		has_job = true
+		work.diff = pop_front(&loader.jobs)
 		loader.working += 1
 	}
-	return retired, job, has_job, true
+	if len(loader.marks_jobs) > 0 {
+		work.marks = pop_front(&loader.marks_jobs)
+		loader.working += 1
+	}
+	return work, true
+}
+
+
+// Whether there is anything to do. Called under the mutex
+@(private = "file")
+has_work :: proc() -> bool {
+	return len(loader.jobs) > 0 || len(loader.marks_jobs) > 0 || len(loader.retired) > 0
 }
 
 
@@ -445,7 +518,7 @@ before_path :: proc(job: ^Diff_Job) -> string {
 }
 
 
-@(private = "file")
+@(private)
 is_binary :: proc(text: []u8) -> bool {
 	return slice.contains(text[:min(len(text), BINARY_SNIFF)], 0)
 }

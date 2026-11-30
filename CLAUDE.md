@@ -124,8 +124,8 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   `Perf.read_back` for the next step). Every phase checks Clay reported no error and
   no frame drew `CLIP_LIMIT` clipping elements. A feature with a per-frame or
   per-keystroke cost gets a result; a UI behavior gets a check.
-  `TYPO_PERF_PHASES=<text>` runs only the phases whose names contain it (a phase
-  may depend on those before it).
+  `TYPO_PERF_PHASES=<text>` runs only the phases whose names contain it, or one
+  of its parts between `|` (a phase may depend on those before it).
 - `TYPO_SETTINGS` points typo at another settings.toml (the perf suite uses a temp one);
   state.json (the project to reopen) is kept beside it. Tests and perf phases use temp
   folders as projects.
@@ -165,8 +165,9 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   viewport and the rest shifts the grid up within its first row
   (`Terminal.scroll_frac`), the render state capturing the row below (overscan);
   at the bottom it rests on whole rows. A program reporting the mouse gets a wheel
-  button per notch (a touchpad's: per row's worth), a full-screen one without
-  arrow keys, its fractions added up (`Terminal.wheel_rest`). Settings (the
+  button per notch, a touchpad's too (as Windows Terminal), a full-screen one
+  without arrow keys, its fractions added up (`program_wheel_steps`,
+  `Terminal.wheel_rest`). Settings (the
   `[scrolling]` section): files, diffs and lists have `smooth_scroll`,
   `scroll_lines` and `touchpad_speed`, terminals their own (`terminal_smooth`,
   `terminal_lines`, `terminal_touchpad`);
@@ -223,37 +224,56 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   (`drop_apply`, also run on a copy of the tree for the drag preview); a pane leaving
   fades out as an empty frame (`Leaving`). A pane clips what it holds: its header and
   body are laid out at least their minimum width (`PANE_HEADER_MIN`, `pane_body_min`)
-  and at most the pane's; while they are built (`g.in_pane`) `ui_interactive` refuses
+  and at most the pane's. Splits keep each side its least size (`tile_min`: a pane's
+  `pane_min_width`, the Git and diff panes' controls more than `PANE_MIN_SIZE`), for
+  dividers too, so only a window too narrow for them all cuts a pane off; while they are built (`g.in_pane`) `ui_interactive` refuses
   the pointer outside the pane or under the maximized one. Keys go to
   `g.panes.focused`, always a pane in view (`pane_focus` restores a maximized pane
   covering it); `pane_fill` says whether a pane is beside others, maximized or alone
   (the only pane shown is never maximized). Files from the tree or the finder open in
   place of the editor in use (`place_for`; the one replaced closes unless it has
   unsaved changes); files from the command line, `typo <file>` or a server's log open
-  beside it (`panes_open_file_beside`). Element ids carry `Pane.id`; tree rows are keyed
+  beside it (`panes_open_file_beside`). Split right and Split down (`pane_split`, Ctrl+\
+  and Ctrl+Shift+\, or the buttons the focused pane's header shows while at least
+  `PANE_SPLIT_MIN` wide, as VS Code and Zed show them on the active pane): a terminal
+  gets a new terminal at that side; another pane opens the finder with `Finder.split`,
+  and the file chosen opens there (a file shows in one pane only), Esc changing
+  nothing. Element ids carry `Pane.id`; tree rows are keyed
   by path (`tree_row_id`), so a press matched against last frame's layout finds the
   same file after a re-sort. Whatever holds a `^Pane` is cleared in `pane_close`.
 - **Window frame** (window_frame*.odin, `CUSTOM_FRAME`, on for Windows): SDL's
   borderless window, which on Windows keeps the caption and sizing styles, so snapping,
   animations, rounded corners and the system menu stay native. typo draws a caption
   strip (`TITLE_BAR_HEIGHT`, "TitleBar") above "Main": the sidebar's header over the
-  sidebar's column, and minimize, maximize and close (`Caption_Glyph`, drawn as
-  shapes); `work_rect` starts below it (`frame_top`). A subclass of SDL's window
-  procedure answers the hit test (`window_frame_hit`: edges resize; the strip and the
-  window's background drag, `BACKGROUND_IDS` naming the elements whose empty space
-  counts; the maximize button is the system's, for Snap Layouts, so its pointer comes
+  sidebar's column (`strip_header`; on the right it ends at the caption buttons, the
+  folder's name cut with "…"), and minimize, maximize and close (`Caption_Glyph`, drawn
+  as shapes) at the top right; `work_rect` starts below it (`frame_top`). A subclass of
+  SDL's window procedure answers the hit test (`window_frame_hit`: edges resize; the
+  strip and the window's background drag, `BACKGROUND_IDS` naming the elements whose
+  empty space counts, not pane dividers or the sidebar's edge; the maximize button is
+  the system's, for Snap Layouts, so its pointer comes
   as system messages), draws each new size during the system's size loop, sets DWM's
-  border to the theme's and keeps an auto-hide taskbar reachable when maximized. The
+  border to the theme's and keeps an auto-hide taskbar reachable when maximized (the
+  gap it leaves is non-client area, painted in the window's color: `paint_gap`). The
   system takes a press that drags, so typo never sees it: while something is open that
   a press outside closes (`closes_on_press_outside`: menus, popups, the finder, a
   rename; not a dialog) the background is typo's and only the strip drags. Caption
   buttons act next frame (`window_frame_frame`). Elsewhere, or if the platform side
   can't set up, the system's frame stays.
-- **Sidebar** (sidebar.odin): the window's background at its left edge, flat on the
-  window's color and always laid out; the panes are the only raised elements. Top to
-  bottom: the folder's name (in the caption strip with typo's frame; a press shows the
-  recent projects), the search field, the tree, RECENT and the shelf. Toggle sidebar
-  only moves `work_rect`'s left edge: the panes ease over the sidebar while it fades
+- **Sidebar** (sidebar.odin): the window's background at its left edge (or right: the
+  `sidebar_side` setting), flat on the window's color and always laid out; the panes
+  are the only raised elements. Top to bottom: the folder's name (in the caption strip
+  with typo's frame; a press shows the recent projects), the search field, the tree
+  (names cut with "…" to the width, `tree_name`), RECENT and the shelf. Its width
+  (sidebar_size.odin, `g.sidebar_size`, `sidebar_width()`: everything in it follows)
+  is dragged by its edge, the gap beside the panes reaching a little into both
+  (`sidebar_edge_rect`, `sidebar_edge_frame` before the panes' drags; a resize arrow,
+  nothing else reacts while held, panes snap as for a divider), between
+  `SIDEBAR_MIN_WIDTH` and what leaves the panes `SIDEBAR_PANES_ROOM` or their least
+  widths (`panes_min_width`); a double press
+  puts `SIDEBAR_WIDTH` back; state.json keeps it (`App_State.sidebar_width`, the
+  user's, not per project). Toggle sidebar
+  only moves `work_rect`'s near edge: the panes ease over the sidebar while it fades
   into the window (`sidebar_fade`, an overlay transitioned with the panes; its floating
   part, the search field's clear button, takes it too), and hiding it drops a rename
   in it. "WorkArea" (`work_area`: floating under the panes, easing as they do) marks
@@ -263,13 +283,18 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   ones up to the `recent_files` setting; rows act as tree rows, a right-click on one or
   on a file in the tree pins or unpins (`project_pin`), and it isn't laid out while
   empty. The tree marks open files with unsaved changes, and every folder they are in,
-  with a dot (`unsaved_marks`).
+  with a dot (`unsaved_marks`). The right-click menus of files, folders, RECENT rows
+  and the space under the tree (the project root) have Open in Explorer
+  (fs_reveal*.odin, `reveal_path`: on a thread, a file selected in its folder with
+  `SHOpenFolderAndSelectItems`, a folder opened; `open -R` or `xdg-open` elsewhere;
+  `reveal_hook` stands in for it in the perf suite).
 - **Sidebar search** (sidebar.odin, `g.sidebar_search`): a field above the tree that
   opens a popup as a browser's address bar does. Find file (Ctrl+E) or a press on the
   field opens it (`sidebar_search_open`) while the sidebar shows, else Find file opens
   the finder. The popup (`sidebar_search_popup`, floating on "SidebarSearchSlot" at the
-  popups' layer) grows out of the field over the panes, with the field at its top where
-  it was, and lists the finder's index scored by its own `Search` (stepped in
+  popups' layer) grows out of the field over the panes (leftward with the sidebar on
+  the right), with the field at its top, its end away from the panes where it was,
+  and lists the finder's index scored by its own `Search` (stepped in
   `sidebar_frame` within `SEARCH_BUDGET`), open and recent files first, as the finder
   does. It covers what is under it (`search_popup_covers_pointer`, `g.in_search_popup`).
   Enter or a click opens through `Open_File`; opening or Escape empties and closes it
@@ -304,7 +329,9 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   `text_field` takes the mouse and keeps the caret in view; positions come from
   `gfx.text_caret_x`/`text_caret_at`. Multi-line: `Text_Area` (text_area.odin, on
   `AREA_KIND`), growing to `TEXT_AREA_MAX_LINES`, its text as far from the box's sides
-  as its capitals are from the top.
+  as its capitals are from the top. It scrolls sideways no further than its widest
+  line needs (`text_area_scroll`); text set from outside (`text_area_set`) shows from
+  its start.
 - **Carets** and the terminal cursor don't blink. A press shows the caret at once; it
   hides only while a selection drag has moved (`Editor.drag_moved`).
 - **Changes on disk** (fs_watch*.odin, file_sync.odin): a watcher thread waits on the
@@ -335,7 +362,10 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   the ghostty patch). A herdr terminal resizes the same way (herdr-core passes on its
   ConPTY's output); only the repaint after an attach comes from herdr-core's own
   terminal, so after resizes while detached it can differ until the shell redraws.
-  The grid is resized only once panes stop animating.
+  The grid is resized only once panes stop animating. The history's scroll bar
+  (`terminal_scrollbar`, from libghostty's row counts, `term.session_rows`)
+  floats over the right edge while the pointer is over the terminal or the view
+  is scrolled up; dragging it moves the view at once.
 - **Persistent terminals** (terminal_persist*.odin, herdr/, docs/terminal_persistence.md):
   the `terminal.backend` setting ("local" or "herdr") picks where new terminals run; a
   terminal keeps its backend (`Terminal.persistent`). The UI calls them pinned: their
@@ -389,9 +419,12 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   `lsp_response`).
 - **Language servers in the settings** (settings_servers.odin): every server with its
   state, Install/Locate… when its program isn't found and an On/Off switch; its page
-  edits its `[lsp.<name>]` table, with Restart, Log, Reset or Remove. Changes are
+  edits its `[lsp.<name>]` table, with Restart, Log, Reset or Remove; a right-click
+  on its row has Configure and Remove (or Reset for a built-in one). Changes are
   queued (`Server_Op`) and applied next frame, as this frame's render commands may use
-  the strings they replace.
+  the strings they replace. Back from a server's page or a picker's list, the settings
+  list is laid out where it was scrolled (`Settings_Window.list_scroll`) from its
+  first frame, as Clay forgets a scroll container not declared for a frame.
 - **Installing servers** (lsp/install.odin): a server has several install commands
   (`Server_Spec.install`, or a table's `install`). Only commands whose program is found
   on PATH are offered, ordered by `lsp.INSTALLERS` weights (uv/pipx, pip, npm, then
@@ -468,7 +501,9 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   runs the unsaved-changes flow (`Restarting`), saves the session, and the
   connection's thread starts the new typo (`--after <pid>`: it waits for this one to
   end and restores the session whatever `restore_session` says; `--exe` runs a copy
-  from %LOCALAPPDATA%\typo\run so build/typo.exe stays free). `typo ctl --skill` is
+  from %LOCALAPPDATA%\typo\run so build/typo.exe stays free). The Restart typo
+  command (`restart_app`, `Restarting(nil)`) does the same from the UI, its
+  launch on a thread of its own; `do` refuses it. `typo ctl --skill` is
   the agents' manual (`CONTROL_SKILL`).
 - **The finder** (finder.odin) lists a `Finder_Source`: the workspace's files (Ctrl+E
   with the sidebar hidden), or a server's `Finder_Item`s (lsp_symbols.odin): a file's
@@ -479,6 +514,13 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   rows in view are laid out. Open files and recent ones come first, as in VS Code and
   Zed (`Search.ranked`; with a query `FINDER_BOOST`); with no query the focused file
   isn't listed, so Enter switches.
+- **Command palette** (command_palette.odin, Ctrl+Shift+P): the finder's `.Commands`
+  source, every command that applies to the focused pane (`command_applies`) by name
+  with its key; the ones run from it last first (state.json, `state_command_run`;
+  with a query `FINDER_BOOST`), then the rest by name. The palette never takes the
+  focus: Enter closes it and runs the command through `run_command` on the pane it
+  opened over. A new command shows up there by itself; one that needs a pane or an
+  editor goes in `PANE_COMMANDS` or `EDITOR_COMMANDS`.
 - **Recent projects** (project_picker.odin, `g.project_picker`): state.json keeps the
   projects opened (`state_project_opened`, at most `RECENT_PROJECTS_MAX`). Open project
   (Ctrl+R) or a press on the folder's name shows them, filtered as typed, under the name
@@ -521,7 +563,10 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   `MAX_CHORDS`) are chips; Add records one (a key or a side button), taking it from the
   command that had it (`bindings_add`, `bind_note`); Reset puts the defaults back.
   Enter on the row adds, ←→ move between the row and its chips, Delete or Backspace
-  removes a chip, Delete on the row resets. A terminal toggle at the row's right says
+  removes a chip, Delete on the row resets; a right-click on the row or a chip has Add
+  binding and Reset to default (`settings_context_menu`, from `context_menu_frame`,
+  which handles right-clicks over the settings window before `ui_interactive` would
+  refuse them). A terminal toggle at the row's right says
   whether the command works while a terminal has focus (`Settings.terminal_commands`,
   `DEFAULT_TERMINAL_COMMANDS`); other chords go to the shell. `EDITOR_COMMANDS` have no
   toggle.
@@ -530,7 +575,10 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   as checked out, staging, unstaging, discarding, untracked files to the trash,
   `splice_index` for a hunk; git/history.odin: the log, a commit's files and a file's
   versions in a commit and its parent, read as `Read_Log`/`Read_Commit` requests that
-  change nothing); the git command line commits (`--file=-`, so hooks and
+  change nothing; the log marks the commits the upstream doesn't have, from a revwalk
+  with the upstream hidden, `Commit_Info.unpushed`, and where the upstream's commit is,
+  `Log.upstream_at`; commits of the same second are put children first,
+  `order_ties`); the git command line commits (`--file=-`, so hooks and
   signing work), pushes, pulls and fetches (git/cli.odin: no console window,
   `GIT_TERMINAL_PROMPT=0`). `git.Worker` owns the repository for writes on its thread,
   takes requests in order, follows each change with a fresh status and hands events
@@ -545,9 +593,12 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
   collapsible sections with stage/unstage/discard buttons on hover (discard asks
-  first); then HISTORY (collapsed when the pane opens): the branch's commits (`g.git.log`, read again whenever HEAD
-  moves, `git_history_follow`), summaries cut with "…" (`fitted_text`), the full
-  message in the tooltip; a click opens one to its files (`git_commit_toggle`,
+  first); then HISTORY (collapsed when the pane opens): the branch's commits
+  (`g.git.log`, read again whenever HEAD or the upstream moves, `git_history_follow`
+  keyed on `Status.head` and `upstream_head`), summaries cut with "…" (`fitted_text`),
+  an accent arrow on commits not pushed and the upstream's name in a tag on its
+  commit's row (none without an upstream; a diverged upstream isn't in the list), the
+  full message in the tooltip; a click opens one to its files (`git_commit_toggle`,
   `g.git.detail`, applied next frame: the open commit's rows use its strings), a
   file's click opens its commit diff (a rename against where it was). Rows aren't
   stored: `row_at` finds one (a `Git_Row_Kind`) from the sections' sizes and the open
@@ -560,14 +611,31 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   | work tree), or a commit's (its parent | it; `Diff_View.commit`, nothing to stage or
   revert); the work tree side is the open editor's text when open. The strip between
   the sides drags the divider (`Diff_View.split`; a double press puts it back), and
-  the vertical scroll bar's track marks each hunk (`draw_hunk_marks`). The loader
+  the vertical scroll bar's track marks each hunk where the thumb is when it's in
+  view (`draw_hunk_marks`, `track_place`). The loader
   thread reads both, diffs by lines (line endings don't count), finds changed words and
   builds each side's buffer and highlighter; a job that would change nothing
   (`Diff_Signature`) costs nothing. Rows aren't stored (`diff.row_at`). Each hunk's
   buttons between the sides revert it (in the open editor, one undo step; else a
   `Patch_Job`), stage it (`git_splice_index`) or, staged, unstage it. A view reloads on
-  every new status and once an open editor's edits rest `DIFF_EDIT_DELAY`. Git and diff
-  panes close when they leave the layout (no shelf); the session keeps both.
+  every new status and once an open editor's edits rest `DIFF_EDIT_DELAY`; one opened
+  at a line (`Diff_View.reveal`) scrolls there once loaded. Git and diff panes close
+  when they leave the layout (no shelf); the session keeps both, the Git
+  pane with its unfinished commit message.
+- **Change marks** (git_marks.odin, `Editor.changes`): beside a text view's line
+  numbers, its lines against the file's staged version, as VS Code and Zed compare
+  (so they are the Git pane's diff of changes): a bar on lines added (`git_added`) or
+  changed (`git_modified`), a triangle where lines were removed (`git_deleted`),
+  wider under the pointer. The diff loader's thread computes them (`load_marks`,
+  `Marks_Job` from a buffer snapshot) when the editor opens, once edits rest
+  `MARKS_EDIT_DELAY` and after every new status; a job whose staged blob and buffer
+  version are those shown (`Marks_Signature`) costs a lookup. Untracked files, files
+  over `LARGE_FILE_BYTES` and rendered Markdown have none; only marks in view are
+  drawn. A press on a mark (`change_at`, from `text_press`) opens the context menu's
+  change items (`open_change_menu`): Open diff (the changes diff right of the editor,
+  at the change), Stage change (`git_splice_index`) and Revert change (one undo step,
+  left unsaved); each checks the marks are still those it was opened on
+  (`Change_Ref`) and, for staging and reverting, of the text as it is.
 
 ### A frame (`app_iterate`, main.odin)
 
@@ -604,7 +672,7 @@ src/                 package editor: the app
   ui.odin            Widgets, hit tests (clicked, pointer_in), transition, tooltips
   render.odin        Clay render commands -> gfx calls; text measurement
   scrollbar.odin     Scroll bars, list_scrollbar, wheel routing
-  sidebar*.odin      The sidebar, its search popup and RECENT
+  sidebar*.odin      The sidebar, its search popup, RECENT, its width and side
   panes.odin         Panes: split tree, shelf, drops, dragging, pane UI, focus
   editor*.odin       Editor state, keys and commands; its per-frame update and drawing
   text_view.odin     TEXT_KIND
@@ -614,9 +682,11 @@ src/                 package editor: the app
   context_menu.odin  Right-click menus
   rename.odin        Renaming in place, naming new files
   line_edit.odin     Single-line text fields; text_area.odin multi-line
-  fs_*.odin          File operations (to the trash), listing, the watcher thread
+  fs_*.odin          File operations (to the trash), listing, the watcher thread,
+                     showing a file in the system's file manager
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
+  command_palette.odin  The command palette (a finder source)
   workspace.odin     Lazy file tree, folder dialog
   recent.odin        Recent files; project_picker.odin recent projects
   ipc_open.odin      `typo <file>` from typo's terminals, both sides
@@ -625,7 +695,8 @@ src/                 package editor: the app
                      rename, workspace edits, hover, the status bar item
   word_completion.odin  Each editor's words for completion
   zoom.odin          Zoom per pane
-  git_*.odin         Git in the app, the Git pane; diff_*.odin the diff pane, its loader
+  git_*.odin         Git in the app, the Git pane, change marks; diff_*.odin the diff
+                     pane, its loader
   perf*.odin         Perf suite (phases in PHASES)
   *_test.odin        App tests, named after what they cover
 src/gfx/             Drawing: primitives, clips, overlays, selections, scroll bars, text
@@ -688,7 +759,7 @@ Use Clay before writing UI machinery; read `ref/clay_docs.md` and
   to line 6, popups (`modal`, finder, settings, sidebar search, recent projects) 100
   (`POPUP_LAYER`), hover 115, completion, signature and rename field 116, context menu
   and status bar popups 120, dialog 150, tooltips 300. A list's scroll bar thumb floats
-  one above the layer of what holds the list.
+  one above the layer of what holds the list, clipped with it (`clipTo`).
 
 ## Markdown
 
@@ -812,6 +883,9 @@ path_deleted :: proc(path: string) {
 - New command: a `Command` value, a `COMMANDS` entry, a case in `run_command` or
   `editor_run_command`. A chord may name a mouse side button (`MOUSE_BUTTONS`); its
   press runs the command next frame on the pane under the pointer (`button_chord_frame`).
+  The palette lists it by its name; if it needs a pane or an editor, put it in
+  `PANE_COMMANDS` (command_palette.odin) or `EDITOR_COMMANDS` so the palette hides it
+  where it can't run.
 - Tooltips (`tooltip`, right after their element, with the command's key as its
   shortcut) appear where the pointer rested. Keys are shown in tooltips, not in the
   controls themselves.

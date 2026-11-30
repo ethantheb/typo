@@ -370,7 +370,7 @@ size_text :: proc(size: i64) -> string {
 
 
 // The pane showing an editor, if any
-@(private = "file")
+@(private)
 pane_of_editor :: proc(e: ^Editor) -> ^Pane {
 	for p in g.panes.open {
 		if c, ok := p.content.(^Editor); ok && c == e {

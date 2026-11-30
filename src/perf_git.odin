@@ -2,6 +2,7 @@ package editor
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -11,12 +12,16 @@ import "diff"
 import "gfx"
 import "git"
 import "process"
+import "textedit"
 
 // Perf phases: the Git pane and diff views (git_pane.odin, diff_view.odin) on a
 // repository of their own in the workspace's temp folder, opened as the
 // workspace: its status, the pane's keys and message box, a diff of a large
-// file loaded, scrolled and its hunks reverted and staged with their buttons.
-// The workspace and the file open before come back at the end
+// file loaded, scrolled and its hunks reverted and staged with their buttons;
+// the large file's change marks in an editor, their menu opening the diff at a
+// change, reverting and staging it; the history, its unpushed commits and
+// where the upstream is. The workspace and the file open before come back at
+// the end
 
 
 @(private = "file")
@@ -28,9 +33,14 @@ BIG_LINES :: 200_000
 @(private = "file")
 BIG_EVERY :: 1000 // a line in this many is changed
 
+// A message as an agent sets it: a few lines, each narrower than the box
+@(private = "file")
+DRAFT_MESSAGE :: "Draft the commit message\n\nIts lines are narrower than\nthe message box"
+
 @(private = "file")
 git_perf: struct {
 	repo:   string, // owned; the repository's folder, "" when git isn't on PATH
+	remote: string, // owned; a bare repository it pushes to, once made
 	before: string, // owned; the file open before
 	since:  time.Tick,
 }
@@ -185,7 +195,7 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 
 		// A message set before the box was ever laid out (typo ctl git message)
 		if gv := perf_git_view(); gv != nil {
-			text_area_set(&gv.message, "A draft message")
+			text_area_set(&gv.message, DRAFT_MESSAGE)
 		}
 		p.mark_frame = frame
 		step = 1
@@ -205,7 +215,9 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		_, list := element_rect(clay.ID("GitFiles", gp_pane.id))
 		check(p, "the status bar shows the branch, the pane its files", bar && list)
 		check(p, "nothing to commit without a message", !git_can_commit(""))
+		fits := text_area_widest(&gv.message) <= gv.message.view.w - FIELD_CARET_WIDTH
 		in_view := gv.message.scroll_x == 0 && gv.message.view.w > 0
+		check(p, "the draft message's lines fit its box", fits)
 		check(p, "a message set before the box's first layout stays in view", in_view)
 		text_area_clear(&gv.message)
 
@@ -369,24 +381,34 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 NARROW :: 120 // narrower than either pane's content
 
 
-// The Git pane, then the diff pane, narrower than their content: each is cut
-// off at its edge, nothing of it shows beside it, and a button laid out past
-// the edge doesn't take a press there
+// The Git pane beside the diff pane: dragging the divider between them stops at
+// the Git pane's least width. In a window too narrow for both, each is cut off
+// at its edge, nothing of it (its scroll bar included) shows beside it, and a
+// button laid out past the edge doesn't take a press there
 phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) mouse: [2]f32
+	@(static) window: [2]i32
+	@(static) strip: gfx.Rect
+	@(static) with_bar: [][4]u8
 	git_p := git_pane()
 	diff_p, _ := perf_diff_view()
 
 	if frame == 0 {
 		step = 0
 		mouse = g.mouse_pos
-		laid_out := git_p != nil && diff_p != nil && narrow_pane(git_p, first = true)
+		window = {g.window_w, g.window_h}
+		laid_out := git_p != nil && diff_p != nil && git_left_of(git_p, diff_p)
 		check(p, "the Git and diff panes are side by side", laid_out)
 		if !laid_out {
 			git_perf_end()
 			return true
 		}
+
+		// A press on the divider between them
+		gap := gap_right_of(git_p)
+		g.mouse_pos = {gap.x + gap.w / 2, gap.y + gap.h / 2}
+		g.mouse_pressed, g.mouse_down = true, true
 		p.mark_frame = frame
 		return false
 	}
@@ -395,13 +417,32 @@ phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 	}
 
 	switch step {
-	case 0: // the Git pane narrow: the gap right of it read back
-		check(p, "the Git pane is narrower than its content", git_p.rect.w < GIT_MIN_WIDTH)
-		want_frame(p, gap_right_of(git_p))
+	case 0: // dragged to the Git pane's left edge
+		check(p, "the divider is held", g.panes.divider.tile != nil)
+		g.mouse_pos.x = git_p.rect.x + 20
 		p.mark_frame = frame
 		step = 1
 
-	case 1: // nothing beside it; a press on Fetch, laid out past its edge
+	case 1: // then the window too narrow for both
+		check(p, "the divider keeps the Git pane its least width", git_p.rect.w >= GIT_MIN_WIDTH)
+		g.mouse_down = false
+		g.mouse_pos = mouse
+		narrow_window(git_p)
+		git_p.content.(^Git_View).history_collapsed = false // rows enough to scroll
+		p.mark_frame = frame
+		step = 2
+
+	case 2: // the Git pane narrow: the gap right of it read back
+		check(p, "the Git pane is narrower than its content", git_p.rect.w < GIT_MIN_WIDTH)
+		list := clay.GetScrollContainerData(git_list(git_p))
+		room := list.scrollContainerDimensions.height
+		scrolls := list.found && list.contentDimensions.height > room
+		check(p, "its list scrolls, with a scroll bar at its edge", scrolls)
+		want_frame(p, gap_right_of(git_p))
+		p.mark_frame = frame
+		step = 3
+
+	case 3: // nothing beside it; a press on Fetch, laid out past its edge
 		check(p, "nothing of the Git pane shows beside it", read_back_clean(p))
 
 		fetch, found := element_rect(clay.ID("GitFetch"))
@@ -410,25 +451,242 @@ phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 		git_set_note("", false) // any command run sets it
 		click_element(clay.ID("GitFetch"))
 		p.mark_frame = frame
-		step = 2
+		step = 4
 
-	case 2: // the press went to the diff pane; then the diff pane narrow
+	case 4: // the press went to the diff pane, narrow too
 		ran := g.git.remote != nil || g.git.note.text != "" || g.dialog.open
 		missed := !ran && g.panes.focused == diff_p
 		check(p, "a button past the edge doesn't take a press there", missed)
 		g.mouse_pos = mouse
-		narrow_pane(diff_p, first = false)
-		p.mark_frame = frame
-		step = 3
-
-	case 3:
 		check(p, "the diff pane is narrower than its content", diff_p.rect.w < DIFF_MIN_WIDTH)
 		want_frame(p, gap_right_of(diff_p))
 		p.mark_frame = frame
+		step = 5
+
+	case 5: // the strip where the Git list's scroll bar is laid out, over the diff pane
+		check(p, "nothing of the diff pane shows beside it", read_back_clean(p))
+		list, _ := element_rect(git_list(git_p))
+		strip = {list.x + list.w - SCROLLBAR_GUTTER, list.y, SCROLLBAR_GUTTER, list.h}
+		git_list_scroll(git_p, top = true)
+		p.mark_frame = frame
+		step = 6
+
+	case 6: // read with the list at its top, then at its bottom
+		want_frame(p, strip)
+		p.mark_frame = frame
+		step = 7
+
+	case 7:
+		delete(with_bar)
+		with_bar = p.read_back
+		p.read_back = nil
+		git_list_scroll(git_p, top = false)
+		p.mark_frame = frame
+		step = 8
+
+	case 8:
+		want_frame(p, strip)
+		p.mark_frame = frame
+		step = 9
+
+	case 9:
+		same := len(with_bar) > 0 && slice.equal(with_bar, p.read_back)
+		check(p, "the Git list's scroll bar doesn't show over the diff pane", same)
+		delete(with_bar)
+		with_bar = nil
+		git_p.content.(^Git_View).history_collapsed = true
+		set_window_size(window)
+		return true
+	}
+	return false
+}
+
+
+// Where a change's mark is, in the middle of its first line
+@(private = "file")
+mark_point :: proc(e: ^Editor, hunk: int) -> [2]f32 {
+	h := e.changes.hunks[hunk]
+	lh := f32(text_line_height(e))
+	y := e.view.y + (f32(h.new_lo) + 0.5) * lh - f32(e.scroll_y)
+	return {e.view.x + e.gutter_w - MARK_RIGHT - 1, y}
+}
+
+
+// A press on a change's mark
+@(private = "file")
+press_mark :: proc(e: ^Editor, hunk: int) {
+	g.mouse_pos = mark_point(e, hunk)
+	g.mouse_pressed, g.mouse_clicks = true, 1
+}
+
+
+// Whether every change is the large file's changed line, `count` of them
+@(private = "file")
+big_marks :: proc(e: ^Editor, count: int) -> bool {
+	if len(e.changes.hunks) != count do return false
+
+	for h in e.changes.hunks {
+		if change_kind(h) != .Modified || h.new_hi - h.new_lo != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+
+// The text of a line of an editor (temp)
+@(private = "file")
+line_of :: proc(e: ^Editor, line: int) -> string {
+	text, _ := textedit.line_text(e, line)
+	return text
+}
+
+
+// The large file's change marks in an editor: loaded, following typing, under
+// the pointer; their menu opening the diff beside the editor at a change,
+// reverting one (undone again) and staging one
+phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) step: int
+	@(static) pane: ^Pane
+	gp := &git_perf
+	BIG_CHANGES :: BIG_LINES / BIG_EVERY - 2 // the hunks' phase reverted one and staged one
+
+	if frame == 0 {
+		step = 0
+		for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
+			_, is_diff := g.panes.open[i].content.(^Diff_View)
+			if is_diff do pane_close(g.panes.open[i], ask = false)
+		}
+		pane = open_loaded(repo_file("big.odin"))
+		pane_focus(pane)
+		gp.since = time.tick_now()
+		return false
+	}
+
+	e, is_editor := pane.content.(^Editor)
+	if !is_editor {
+		check(p, "the large file opens", false)
+		return true
+	}
+
+	switch step {
+	case 0: // its marks, then a line typed at the top
+		if git_waiting(e.changes.known) do return false
+
+		check(p, "each changed line of the large file is marked", big_marks(e, BIG_CHANGES))
+		result(p, "change marks of the large file after opening", ms_since(gp.since), "ms", 3000)
+
+		textedit.set_single_selection(e, {0, 0, -1})
+		event: sdl.Event
+		event.type = .TEXT_INPUT
+		event.text.text = "x"
+		handle_key_event(&event)
+		press_key(sdl.K_RETURN)
+		gp.since = time.tick_now()
+		step = 1
+
+	case 1: // the typed line marked once typing rests; the next change into view
+		hunks := e.changes.hunks
+		added := len(hunks) == BIG_CHANGES + 1 && change_kind(hunks[0]) == .Added
+		if git_waiting(added) do return false
+
+		check(p, "a line typed is marked as added", added)
+		result(p, "change marks after typing, the rest included", ms_since(gp.since), "ms", 2000)
+		if !added do return true
+
+		lh := f64(text_line_height(e))
+		e.scroll_y = f64(hunks[1].new_lo - 2) * lh
+		e.target_y = e.scroll_y
+		p.mark_frame = frame
+		step = 2
+
+	case 2: // a press on its mark
+		if frame < p.mark_frame + 2 do return false
+
+		check(p, "a change's mark is under the pointer", change_at(e, mark_point(e, 1)) == 1)
+		press_mark(e, 1)
+		step = 3
+
+	case 3: // its menu: Open diff
+		menu := g.menu.open && g.menu.count == 4 && g.menu.title == "Changed lines"
+		check(p, "a press on a change's mark opens its menu", menu)
+		check(p, "Open diff is the menu's first item", click_element(clay.ID("MenuItem", 0)))
+		gp.since = time.tick_now()
 		step = 4
 
-	case 4:
-		check(p, "nothing of the diff pane shows beside it", read_back_clean(p))
+	case 4: // the diff beside the editor, scrolled to the change
+		diff_pane, dv := perf_diff_view()
+		ready := dv != nil && dv.status == .Ready && dv.reveal == nil && dv.areas[.Right].h > 0
+		settled := ready && !g.animating
+		if git_waiting(settled) do return false
+
+		check(p, "Open diff opens the file's changes", ready)
+		if !ready do return true
+		result(p, "diff at a change shown after", ms_since(gp.since), "ms", 5000)
+
+		beside := diff_pane.rect.x > pane.rect.x && dv.area == .Changes
+		check(p, "the diff opens right of the editor", beside)
+		lh := f64(diff_line_height(dv))
+		row_y := f64(diff.row_of_line(&dv.rows, e.changes.hunks[1].new_lo, true)) * lh
+		in_view := row_y >= dv.target_y && row_y < dv.target_y + f64(dv.areas[.Right].h)
+		check(p, "the diff shows the change", in_view)
+
+		press_mark(e, 1)
+		step = 5
+
+	case 5: // the menu again: Revert change
+		check(p, "Revert change is the menu's last item", click_element(clay.ID("MenuItem", 3)))
+		p.mark_frame = frame
+		step = 6
+
+	case 6: // reverted in the editor (the item runs the frame after the click); then undone
+		if frame < p.mark_frame + 2 do return false
+
+		line := e.changes.hunks[1].new_lo
+		reverted := !strings.contains(line_of(e, line), "changed")
+		check(p, "Revert change puts the staged line back", reverted)
+		check(p, "the editor is left unsaved", editor_is_modified(e))
+		editor_run_command(e, .Undo)
+		check(p, "one undo brings the change back", strings.contains(line_of(e, line), "changed"))
+		gp.since = time.tick_now()
+		step = 7
+
+	case 7: // marked again, and in view again (the undo showed the caret)
+		marked := len(e.changes.hunks) == BIG_CHANGES + 1 && e.changes.serial == 0
+		marked &= e.changes.signature.version == e.buf.version
+		if git_waiting(marked) do return false
+
+		check(p, "the change undone is marked again", marked)
+		lh := f64(text_line_height(e))
+		e.scroll_y = f64(e.changes.hunks[1].new_lo - 2) * lh
+		e.target_y = e.scroll_y
+		p.mark_frame = frame
+		step = 8
+
+	case 8: // its menu
+		if frame < p.mark_frame + 2 do return false
+		press_mark(e, 1)
+		step = 9
+
+	case 9: // Stage change
+		check(p, "Stage change is the menu's second item", click_element(clay.ID("MenuItem", 1)))
+		gp.since = time.tick_now()
+		step = 10
+
+	case 10: // staged: its mark goes with the new status
+		staged := len(e.changes.hunks) == BIG_CHANGES
+		if git_waiting(staged) do return false
+
+		check(p, "Stage change takes the change's mark away", staged)
+		cached := perf_git(gp.repo, "diff", "--cached", "--unified=0", "--no-color", "big.odin")
+		check(p, "the index has the staged line", strings.contains(cached, "// line 2000 changed"))
+
+		// The editor closes unsaved, the diff with it
+		pane_close(pane, ask = false)
+		if diff_pane, _ := perf_diff_view(); diff_pane != nil {
+			pane_close(diff_pane, ask = false)
+		}
+		pane = nil
 		return true
 	}
 	return false
@@ -441,7 +699,9 @@ phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 // opened to its files, one file's commit diff opened (nothing in it stages or
 // reverts), the diff's divider dragged left; another commit clicked while one is open (its rows
 // were declared with the open one's strings); the open commit amended away,
-// which closes it. The workspace of before comes back at the end
+// which closes it. The first commit is pushed to an upstream of its own: the
+// second shows as unpushed, the upstream's name on the first. The workspace of
+// before comes back at the end
 phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) left_before: f32
@@ -451,6 +711,13 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == 0 {
 		step = 0
 		git_perf.since = time.tick_now()
+
+		// The first commit pushed to a bare repository, the branch's upstream
+		git_perf.remote = strings.clone(path_in_dir(p, "git-remote.git"))
+		_ = os.remove_all(git_perf.remote)
+		perf_git(git_perf.repo, "init", "-q", "--bare", git_perf.remote)
+		perf_git(git_perf.repo, "remote", "add", "origin", git_perf.remote)
+		perf_git(git_perf.repo, "push", "-q", "-u", "origin", "main")
 
 		// A second commit (what the Git pane's phase staged), with a long message;
 		// the panes wide again
@@ -465,7 +732,7 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch step {
 	case 0: // the log, read once the pane shows
-		listed := len(gs.log.commits) == 2
+		listed := len(gs.log.commits) == 2 && gs.log.upstream != ""
 		if git_waiting(listed) do return false
 
 		check(p, "the history lists the branch's commits", listed)
@@ -475,6 +742,10 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		summaries := gs.log.commits[0].summary == "second" && gs.log.commits[1].summary == "first"
 		check(p, "newest first, with each one's summary", summaries)
+		unpushed := gs.log.commits[0].unpushed && !gs.log.commits[1].unpushed
+		check(p, "the commit not pushed is marked", unpushed)
+		at := gs.log.upstream == "origin/main" && gs.log.upstream_at == 1
+		check(p, "the upstream is at the pushed commit", at)
 
 		// Collapsed at first: a press on its header opens it
 		gv := git_pane().content.(^Git_View)
@@ -489,6 +760,12 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 		if frame < p.mark_frame + 2 do return false
 		gv := git_pane().content.(^Git_View)
 		check(p, "a press on the history's header opens it", !gv.history_collapsed)
+
+		// The upstream's tag on the older commit's row, the arrow on the newer's
+		tag, tagged := element_rect(clay.ID("GitUpstreamTag", git_pane().id))
+		arrow, arrowed := element_rect(git_unpushed_id(git_pane(), &gs.log.commits[0]))
+		check(p, "the history shows the upstream and the unpushed commit", tagged && arrowed)
+		check(p, "the upstream's tag is below the unpushed commit", tag.y > arrow.y)
 
 		header, _ := element_rect(clay.ID("GitHistory", git_pane().id))
 		g.mouse_pos = {header.x + 60, header.y + GIT_ROW_HEIGHT * 1.5}
@@ -629,18 +906,55 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// Splits the pane's row so the pane is NARROW wide; false if it isn't in a row
+// Whether the Git pane is the first of a split side by side with the diff pane
 @(private = "file")
-narrow_pane :: proc(pane: ^Pane, first: bool) -> bool {
-	t := tile_find(g.panes.root, pane)
+git_left_of :: proc(git_p, diff_p: ^Pane) -> bool {
+	t := tile_find(g.panes.root, git_p)
 	if t == nil || t.parent == nil || t.parent.axis != .Row {
 		return false
 	}
-	if (t.parent.children[0] == t) != first do return false
+	return t.parent.children[0] == t && t.parent.children[1].pane == diff_p
+}
 
-	share := NARROW / t.parent.rect.w
-	t.parent.ratio = first ? share : 1 - share
-	return true
+
+// The Git pane's list of files and commits
+@(private = "file")
+git_list :: proc(git_p: ^Pane) -> clay.ElementId {
+	return clay.ID("GitFiles", git_p.id)
+}
+
+
+// Scrolls the Git pane's list to its top or bottom
+@(private = "file")
+git_list_scroll :: proc(git_p: ^Pane, top: bool) {
+	list := clay.GetScrollContainerData(git_list(git_p))
+	if !list.found do return
+
+	most := list.contentDimensions.height - list.scrollContainerDimensions.height
+	list.scrollPosition.y = top ? 0 : -most
+}
+
+
+// Narrows the window until the Git pane is at most NARROW wide, too narrow for
+// the panes' least widths (found by laying the tree out at narrower widths),
+// and shortens it so the Git pane's list scrolls
+@(private = "file")
+narrow_window :: proc(git_p: ^Pane) {
+	for g.window_w > 200 {
+		g.window_w -= 10
+		layout_tile(g.panes.root, work_rect())
+		if tile_find(g.panes.root, git_p).rect.w <= NARROW do break
+	}
+	set_window_size({g.window_w, max(g.window_h - 400, 300)})
+}
+
+
+// Resizes the window, in layout units
+@(private = "file")
+set_window_size :: proc(size: [2]i32) {
+	w := i32(f32(size.x) * g.coord_scale)
+	h := i32(f32(size.y) * g.coord_scale)
+	_ = sdl.SetWindowSize(g.window, w, h)
 }
 
 
@@ -682,9 +996,11 @@ git_perf_end :: proc() {
 	open_folder(g.perf.dir)
 	if gp.before != "" do open_loaded(gp.before)
 	if gp.repo != "" do _ = os.remove_all(gp.repo)
+	if gp.remote != "" do _ = os.remove_all(gp.remote)
 
 	delete(gp.before)
 	delete(gp.repo)
+	delete(gp.remote)
 	gp^ = {}
 }
 

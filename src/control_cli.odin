@@ -420,7 +420,21 @@ split_place :: proc(s: string) -> (path: string, line, col: int) {
 read_stdin :: proc() -> string {
 	data, err := os.read_entire_file(os.stdin, context.temp_allocator)
 	if err != nil do return ""
-	return strings.trim_right(string(data), "\r\n")
+	return piped_text(string(data))
+}
+
+
+// Piped text without a byte order mark before it (Windows PowerShell's UTF-8
+// sends one) or line breaks after it
+piped_text :: proc(data: string) -> string {
+	text := trim_bom(data)
+	return strings.trim_right(text, "\r\n")
+}
+
+
+// Text without a UTF-8 byte order mark before it
+trim_bom :: proc(text: string) -> string {
+	return strings.trim_prefix(text, "\xEF\xBB\xBF")
 }
 
 

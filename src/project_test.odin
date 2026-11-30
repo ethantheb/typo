@@ -320,3 +320,47 @@ expect_rows :: proc(t: ^testing.T, got, want: []Recent_Row, loc := #caller_locat
 		if i < len(got) do testing.expect_value(t, got[i], row, loc)
 	}
 }
+
+
+// The Git pane's commit message is kept with the project's state: leaving and
+// coming back brings it back, as restarting does
+@(test)
+test_commit_message_restored :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("message")
+	defer os.remove_all(root)
+
+	saved_restore := g.settings.user.restore_session
+	g.settings.user.restore_session = true
+	g.project.restored = true // the window keeps its size
+	defer {
+		g.settings.user.restore_session = saved_restore
+		settings_resolve(&g.settings)
+		panes_destroy()
+		project_destroy()
+		recent_destroy(&g.recent)
+		workspace_destroy(&g.workspace)
+		state_destroy()
+		config_destroy()
+		lsp_destroy()
+	}
+
+	// The Git pane with a message written
+	open_project(root)
+	gv := new(Git_View)
+	git_view_init(gv)
+	panes_add_git(gv)
+	message := "Fix the thing\n\n- one\n- two"
+	text_area_set(&gv.message, message)
+	project_leave()
+	testing.expect_value(t, git_pane(), nil)
+
+	// Back: the pane with its message
+	open_project(root)
+	p := git_pane()
+	testing.expect(t, p != nil, "the Git pane restored")
+	if p == nil do return
+
+	restored := text_area_string(&p.content.(^Git_View).message)
+	testing.expect_value(t, restored, message)
+}

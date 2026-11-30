@@ -14,7 +14,8 @@ import "gfx"
 // The finder: a list fuzzy-matched against a query as it is typed, and opened
 // at the row chosen. Its source is the workspace's files (Ctrl+E), or what a
 // language server listed (lsp_symbols.odin): a file's symbols, the project's
-// symbols, or places such as references.
+// symbols, or places such as references; or the commands (command_palette.odin).
+// Split right and down list the files to open one in a new pane (`split`).
 //
 // Files open in typo and recently used ones (recent.odin) come first, as in
 // VS Code's quick open and Zed's file finder: with no query, the open files
@@ -58,6 +59,16 @@ Finder_Source :: enum {
 	File_Symbols,      // the focused file's outline
 	Workspace_Symbols, // the project's, asked of the server as the query changes
 	Locations,         // places, e.g. references or several definitions
+	Commands,          // the command palette (command_palette.odin)
+}
+
+// What a server answers: the sources lsp_symbols.odin fills
+SERVER_SOURCES :: bit_set[Finder_Source]{.File_Symbols, .Workspace_Symbols, .Locations}
+
+// Files listed to open in a new pane at `side` of `target` (Split right or down)
+Finder_Split :: struct {
+	target: ^Pane, // nil once it closed: beside the editor in use then
+	side:   Side,
 }
 
 // A row of a source other than files
@@ -77,14 +88,22 @@ Finder :: struct {
 	query:     Line_Edit,
 	selected:  int,
 	reveal:    bool,       // scroll the selected row into view, once laid out
-	clicked:   Maybe(int), // a row clicked in the list (in `files` or `items`), opened next frame
+	clicked:   Maybe(int), // a row clicked in the list (an index into the rows), opened next frame
 
-	// What is listed (`source`: files, or a server's items), and the rows matched
+	// What is listed (`source`: files, a server's items or commands), and the
+	// rows matched
 	using search: Search,
 
 	items:     [dynamic]Finder_Item,
 	what:      string, // what the items are, for the query field ("references")
 	status:    string, // owned; e.g. "Asking ols…", or why nothing is listed
+
+	// The palette's rows: the recently run first (`recent` of them), then the
+	// others by name
+	commands:  [dynamic]Command,
+	recent:    int,
+
+	split:     Maybe(Finder_Split), // the file chosen opens in a new pane
 
 	// Index. `files` is only touched on the main thread; the indexer appends to
 	// `shared.pending`, which finder_frame moves over
@@ -188,9 +207,11 @@ finder_close :: proc() {
 	f := &g.finder
 	if !f.open do return
 
-	if f.source != .Files do lsp_finder_closed()
+	if f.source in SERVER_SOURCES do lsp_finder_closed()
 	f.open = false
 	f.clicked = nil
+	f.split = nil
+	clear(&f.commands)
 	clear_items()
 	clear_ranks(&f.search)
 	set_string(&f.status, "")
@@ -249,6 +270,7 @@ finder_destroy :: proc() {
 	clear_items()
 	search_destroy(&g.finder.search)
 	delete(g.finder.items)
+	delete(g.finder.commands)
 	delete(g.finder.status)
 	delete(g.finder.files)
 	line_edit_destroy(&g.finder.query)
@@ -293,8 +315,17 @@ finder_frame :: proc() {
 		return
 	}
 
-	if f.source != .Files do lsp_finder_frame()
+	if f.source in SERVER_SOURCES do lsp_finder_frame()
 	search_step(&f.search, line_edit_string(&f.query))
+}
+
+
+// A pane closed: files listed to open beside it open beside the editor in use
+finder_pane_closed :: proc(p: ^Pane) {
+	split, splitting := &g.finder.split.?
+	if splitting && split.target == p {
+		split.target = nil
+	}
 }
 
 
@@ -305,10 +336,13 @@ finder_busy :: proc() -> bool {
 	if !f.open do return false
 	if f.reveal do return true
 
-	if f.source == .Files {
-		return f.indexing || search_busy(&f.search)
+	switch f.source {
+	case .Files:    return f.indexing || search_busy(&f.search)
+	case .Commands: return search_busy(&f.search)
+	case .File_Symbols, .Workspace_Symbols, .Locations:
+		return search_busy(&f.search) || lsp_finder_busy()
 	}
-	return search_busy(&f.search) || lsp_finder_busy()
+	return false
 }
 
 
@@ -557,7 +591,11 @@ search_busy :: proc(s: ^Search) -> bool {
 // How many rows the source has
 @(private = "file")
 row_count :: proc(s: ^Search) -> int {
-	return s.source == .Files ? len(g.finder.files) : len(g.finder.items)
+	#partial switch s.source {
+	case .Files:    return len(g.finder.files)
+	case .Commands: return len(g.finder.commands)
+	}
+	return len(g.finder.items)
 }
 
 
@@ -597,6 +635,7 @@ search_step :: proc(s: ^Search, query: string) {
 @(private = "file")
 score_row :: proc(s: ^Search, query: string, i: int) -> (score: f32, ok: bool) {
 	if s.source == .Files do return score_file(s, query, i)
+	if s.source == .Commands do return command_palette_score(query, i)
 
 	item := g.finder.items[i]
 	score, ok = fuzzy.score(query, item.label)
@@ -725,16 +764,33 @@ finder_accept :: proc(index: int) {
 }
 
 
-// Opens a row of the source: a file, or the place an item is at; then closes
+// Opens a row of the source: a file (in a new pane when splitting), or the
+// place an item is at, then closes; or closes, then runs a command
 @(private = "file")
 open_row :: proc(row: int) {
 	f := &g.finder
-	if row >= 0 && row < row_count(&f.search) {
-		if f.source == .Files {
-			defer_action(Open_File(strings.clone(f.files[row])))
-		} else if item := f.items[row]; item.path != "" {
-			jump_to(item.path, item.target)
+	if row < 0 || row >= row_count(&f.search) {
+		finder_close()
+		return
+	}
+
+	// On the pane the palette was opened over, which still has the focus
+	if f.source == .Commands {
+		cmd := f.commands[row]
+		finder_close()
+		command_palette_run(cmd)
+		return
+	}
+
+	if f.source == .Files {
+		path := f.files[row]
+		if split, splitting := f.split.?; splitting {
+			panes_open_file_beside(path, split.target, split.side)
+		} else {
+			defer_action(Open_File(strings.clone(path)))
 		}
+	} else if item := f.items[row]; item.path != "" {
+		jump_to(item.path, item.target)
 	}
 	finder_close()
 }
@@ -790,8 +846,12 @@ finder_ui :: proc() {
 query_hint :: proc() -> string {
 	f := &g.finder
 	switch f.source {
-	case .Files:             return "Search files by name"
+	case .Commands:          return "Run a command"
 	case .File_Symbols:      return "Go to a symbol in this file"
+	case .Files:
+		split, splitting := f.split.?
+		if !splitting do return "Search files by name"
+		return split.side == .Bottom ? "Open a file below" : "Open a file to the right"
 	case .Workspace_Symbols: return "Search the project's symbols"
 	case .Locations:
 		if len(f.items) == 0 do return fmt.tprintf("Filter %s", f.what)
@@ -848,7 +908,9 @@ finder_results :: proc() {
 		for i in first ..< last {
 			m := f.results[i]
 			chosen: bool
-			if f.source == .Files {
+			if f.source == .Commands {
+				chosen = command_row(i, m.index, query, i == f.selected)
+			} else if f.source == .Files {
 				path := finder_display_path(m.index)
 				rank, ranked, _ := search_file_rank(&f.search, m.index)
 				mark := ""
@@ -889,6 +951,7 @@ empty_message :: proc() -> string {
 		}
 		return "No matching files"
 	}
+	if f.source == .Commands do return "No matching commands"
 
 	switch {
 	case f.status != "":   return f.status
@@ -1014,7 +1077,7 @@ item_row :: proc(index: int, item: Finder_Item, query: string, selected: bool) -
 
 // A row's background. Called in the row's declaration, where clay.Hovered()
 // is the row's
-@(private = "file")
+@(private)
 finder_row_color :: proc(selected: bool) -> clay.Color {
 	if selected do return gfx.theme.selected
 	return clay.Hovered() ? gfx.theme.hover : {}

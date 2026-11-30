@@ -169,6 +169,11 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 	report := s.running && mods & term.MOD_SHIFT == {} && term.session_mouse_tracking(s)
 	now := sdl.GetTicksNS()
 
+	// The scroll bar takes its presses and drags
+	if !t.selecting && !t.reporting && terminal_scrollbar_mouse(t) {
+		return
+	}
+
 	// A press selects, or is sent to the program
 	if g.mouse_pressed && inside {
 		if report {
@@ -218,17 +223,8 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 		return
 	}
 
-	// A full-screen program without the mouse (less, man) gets arrow keys, a
-	// row's worth each. A program reporting the mouse gets a wheel click per
-	// notch, a touchpad's a click per row's worth, so it moves in small steps
-	// as the fingers do. A touchpad's fractions add up across frames
-	if t.wheel_rest * notches < 0 do t.wheel_rest = 0
-	t.wheel_rest += notches
-
-	per_notch := report && !g.wheel_precise ? 1 : lines
-	steps := whole_steps(t.wheel_rest * per_notch)
+	steps := program_wheel_steps(&t.wheel_rest, notches, report, lines)
 	if steps == 0 do return
-	t.wheel_rest -= f32(steps) / per_notch
 
 	if report {
 		for _ in 0 ..< abs(steps) {
@@ -237,6 +233,22 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 	} else {
 		term.session_send_arrows(s, steps > 0, abs(steps))
 	}
+}
+
+
+// The steps a full-screen program gets for this frame's notches, toward newer
+// output when positive. One without the mouse (less, man) gets arrow keys,
+// `lines` a notch. One reporting the mouse gets a wheel click per notch, a
+// touchpad's too, as Windows Terminal sends them: the program decides how far
+// a click goes. A touchpad's fractions add up across frames in `rest`
+program_wheel_steps :: proc(rest: ^f32, notches: f32, report: bool, lines: f32) -> int {
+	if rest^ * notches < 0 do rest^ = 0
+	rest^ += notches
+
+	per_notch := report ? 1 : lines
+	steps := whole_steps(rest^ * per_notch)
+	rest^ -= f32(steps) / per_notch
+	return steps
 }
 
 

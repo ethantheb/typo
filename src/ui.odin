@@ -58,7 +58,7 @@ pointer_in :: proc(id: clay.ElementId) -> bool {
 // the window. The settings window's option list sits at the side and leaves the
 // window usable outside it. The find bar covers what is under it (it can reach
 // past a narrow pane). The sidebar reacts only while it shows, where the panes'
-// area doesn't cover it
+// area doesn't cover it. Nothing else reacts while the sidebar's edge is dragged
 ui_interactive :: proc() -> bool {
 	switch {
 	case g.dialog.open, g.menu.open, g.lsp.popup.open: return g.in_popup
@@ -69,6 +69,7 @@ ui_interactive :: proc() -> bool {
 	case tooltip_covers_pointer():                    return false
 	case search_popup_covers_pointer():               return g.in_search_popup
 	case project_picker_covers_pointer():             return g.in_project_picker
+	case g.sidebar_size.dragging:                     return false
 	case g.in_sidebar && !pointer_on_sidebar():       return false
 	case g.in_modal:                                  return true
 	case g.finder.open:                               return false

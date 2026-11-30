@@ -24,6 +24,11 @@ Text_Area :: struct {
 	placeholder: string, // shown dimmed while empty (set per frame; not owned)
 	dragging:    bool,
 	drag_from:   int,    // where the press was, for word and line drags
+
+	// The widest line's width, measured while scrolled sideways, and the buffer
+	// version it was measured in
+	widest:      f32,
+	widest_of:   Maybe(u64),
 	drag_mode:   enum {
 		Char,
 		Word,
@@ -80,12 +85,25 @@ text_area_clear :: proc(ta: ^Text_Area) {
 }
 
 
-// Replaces the text, as one undo step, the caret at its end
+// Replaces the text, as one undo step, the caret at its end and the view at
+// its start: text set from outside (typo ctl git message) reads from the top
 text_area_set :: proc(ta: ^Text_Area, text: string) {
 	textedit.select_all(ta)
 	textedit.apply(ta, .Other, textedit.selection_ranges(ta), {text})
+	ta.reveal = false
 	ta.scroll_x, ta.target_x = 0, 0
 	textedit.scroll_to(ta, 0)
+}
+
+
+// The widest line's width, to its end's caret
+text_area_widest :: proc(ta: ^Text_Area) -> f32 {
+	widest: f32
+	for line in 0 ..< buffer.line_count(&ta.buf) {
+		text, _ := textedit.line_text(ta, line)
+		widest = max(widest, area_x(text, len(text)))
+	}
+	return widest
 }
 
 
@@ -169,15 +187,7 @@ text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focus
 		ta.view = {r.x + inset, r.y + pad, max(r.w - 2 * inset, 0), max(r.h - 2 * pad, 0)}
 	}
 	if focused do area_mouse(id, ta)
-
-	// Not before the box has a size: an edit made before its first layout
-	// would scroll the text out of a box no wider than nothing
-	if ta.reveal && ta.view.w > 0 {
-		area_reveal(ta)
-		ta.reveal = false
-	}
-	ta.scroll_y = clamp(ta.target_y, 0, area_max_scroll(ta))
-	ta.target_y = ta.scroll_y
+	text_area_scroll(ta)
 
 	edge := focused ? gfx.theme.accent : gfx.theme.border
 	if clay.UI(id)({
@@ -203,6 +213,36 @@ text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focus
 	if hovered || (ta.dragging && g.mouse_down) {
 		g.over_text_field = true
 	}
+}
+
+
+// Scrolls to the caret when asked, within what the text needs in the box's
+// size from last frame's layout
+text_area_scroll :: proc(ta: ^Text_Area) {
+	// Not before the box has a size: an edit made before its first layout
+	// would scroll the text out of a box no wider than nothing
+	if ta.reveal && ta.view.w > 0 {
+		area_reveal(ta)
+		ta.reveal = false
+	}
+	ta.scroll_y = clamp(ta.target_y, 0, area_max_scroll(ta))
+	ta.target_y = ta.scroll_y
+
+	// Sideways no further than the widest line needs, so a box that widened
+	// since the caret was revealed, or text that got narrower, shows from the
+	// start again. Measured only while scrolled sideways
+	if ta.scroll_x <= 0 || ta.view.w <= 0 {
+		return
+	}
+
+	measured, ok := ta.widest_of.?
+	if !ok || measured != ta.buf.version {
+		ta.widest = text_area_widest(ta)
+		ta.widest_of = ta.buf.version
+	}
+	room := max(ta.view.w - FIELD_CARET_WIDTH, 0)
+	ta.scroll_x = clamp(ta.scroll_x, 0, max(ta.widest - room, 0))
+	ta.target_x = ta.scroll_x
 }
 
 
