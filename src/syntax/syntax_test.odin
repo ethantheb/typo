@@ -2,6 +2,7 @@ package syntax
 
 import "core:log"
 import "core:math/rand"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -277,6 +278,139 @@ test_lexer_checkpoints :: proc(t: ^testing.T) {
 	buffer.undo(&b)
 	highlighter_update(&h, &b, buffer.take_changes(&b))
 	testing.expect_value(t, line_hl(&h, &b, 2500), Highlight.None)
+}
+
+
+// A line is lexed up to LEX_LINE_MAX: the rest of it is unhighlighted, and a
+// block comment opening past the cut doesn't reach the next line
+@(test)
+test_lexer_long_line :: proc(t: ^testing.T) {
+	// A line of numbers longer than the cap, a block comment opening past it,
+	// then a short line
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for strings.builder_len(sb) < LEX_LINE_MAX + 100 do strings.write_string(&sb, "x := 1; ")
+	strings.write_string(&sb, "/* open\ny := 2\n")
+	text := strings.to_string(sb)
+
+	b := make_buffer(text)
+	defer buffer.buffer_destroy(&b)
+
+	h: Highlighter
+	h.lang = .Odin
+	h.backend = .Lexer
+	lexer_open(&h.lx, .Odin)
+	defer highlighter_close(&h)
+
+	// The whole text at once
+	out := make([]Highlight, len(text))
+	defer delete(out)
+	highlight_range(&h, &b, 0, out)
+
+	testing.expect_value(t, out[5], Highlight.Number) // the first "1"
+	cut := LEX_LINE_MAX + 5
+	testing.expect_value(t, out[cut], Highlight.None) // a "1" past the cut
+	second := strings.index_byte(text, '\n') + 1
+	testing.expect_value(t, out[second], Highlight.None) // "y", not a comment
+
+	// A range starting past the cut, inside the long line
+	tail: [16]Highlight
+	highlight_range(&h, &b, LEX_LINE_MAX + 50, tail[:])
+	for x in tail do testing.expect_value(t, x, Highlight.None)
+
+	// Bytes past the cut aren't known
+	testing.expect(t, highlight_covers(&h, &b, LEX_LINE_MAX - 1))
+	testing.expect(t, !highlight_covers(&h, &b, LEX_LINE_MAX))
+	testing.expect(t, highlight_covers(&h, &b, second))
+}
+
+
+// A string or block comment that opens before a long line's cut and closes past
+// it is drawn up to the cut, and the lines below start as the long line did,
+// whether lexed through checkpoints or from the line itself
+@(test)
+test_lexer_long_line_straddles :: proc(t: ^testing.T) {
+	Case :: struct {
+		lang:   Language,
+		open:   string,
+		close:  string,
+		inside: Highlight,
+	}
+	cases := []Case {
+		{.Go, "s := `", "`", .String},
+		{.Odin, "x := 1 /* ", " */", .Comment},
+	}
+
+	for c in cases {
+		// The long line, then more lines than a checkpoint covers
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, c.open)
+		for strings.builder_len(sb) < LEX_LINE_MAX + 100 do strings.write_string(&sb, "word ")
+		strings.write_string(&sb, c.close)
+		strings.write_string(&sb, "\n")
+		for _ in 0 ..< 3 * CHECKPOINT_LINES do strings.write_string(&sb, "y := 2\n")
+		text := strings.to_string(sb)
+
+		b := make_buffer(text)
+		defer buffer.buffer_destroy(&b)
+
+		h: Highlighter
+		h.lang = c.lang
+		h.backend = .Lexer
+		lexer_open(&h.lx, c.lang)
+		defer highlighter_close(&h)
+
+		// Inside up to the cut, nothing past it
+		out := make([]Highlight, buffer.line_start(&b, 2))
+		defer delete(out)
+		highlight_range(&h, &b, 0, out)
+		testing.expect_value(t, out[LEX_LINE_MAX - 1], c.inside)
+		testing.expect_value(t, out[LEX_LINE_MAX + 10], Highlight.None)
+
+		// The next lines start as the long line did
+		testing.expect_value(t, out[buffer.line_start(&b, 1)], Highlight.None)
+		testing.expect_value(t, line_hl(&h, &b, 1), Highlight.None)
+		testing.expect_value(t, line_hl(&h, &b, 2 * CHECKPOINT_LINES + 5), Highlight.None)
+		testing.expect_value(t, line_hl(&h, &b, 3 * CHECKPOINT_LINES - 1), Highlight.None)
+	}
+}
+
+
+// A long line costs its cut, not its length: highlighting lines below one of
+// several megabytes reads only its first LEX_LINE_MAX bytes
+@(test)
+test_lexer_long_line_read :: proc(t: ^testing.T) {
+	LONG :: 4 << 20
+
+	// The long line, then a few short ones
+	data := make([]u8, LONG + 64)
+	for &c in data do c = 'a'
+	copy(data[LONG:], "\nx := 1\ny := 2\nz := 3\n")
+	b: buffer.Buffer
+	buffer.buffer_init(&b, data)
+	defer buffer.buffer_destroy(&b)
+
+	h: Highlighter
+	h.lang = .Odin
+	h.backend = .Lexer
+	lexer_open(&h.lx, .Odin)
+	defer highlighter_close(&h)
+
+	// Highlight the short lines with a temp allocator that keeps count
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.temp_allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	temp := context.temp_allocator
+	context.temp_allocator = mem.tracking_allocator(&track)
+
+	first := buffer.line_start(&b, 1)
+	out: [16]Highlight
+	highlight_range(&h, &b, first, out[:])
+	context.temp_allocator = temp
+
+	testing.expect_value(t, out[5], Highlight.Number) // "1"
+	testing.expect(t, track.peak_memory_allocated < 2 * LEX_WINDOW)
 }
 
 

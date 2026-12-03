@@ -21,6 +21,16 @@ CHECKPOINT_LINES :: 256
 CATCH_UP_BUDGET  :: 2 * time.Millisecond
 MAX_LEAD_LINES   :: 4 * CHECKPOINT_LINES // lexed above the view to reach it exactly, at most
 
+// Bytes of a line that are lexed (and read), so a minified file's enormous line
+// costs a frame no more than a screenful of code. Past them the line is drawn
+// unhighlighted, and the next line starts in the state the long line started
+// in, as VS Code does past maxTokenizationLineLength: a comment or string
+// opened in it doesn't run on into the lines below
+LEX_LINE_MAX :: 20_000
+
+// Bytes read from the buffer at a time while lexing, more than a capped line
+LEX_WINDOW :: 64 << 10
+
 Lex_State :: struct {
 	comment_depth: u8,   // > 0 inside a block comment
 	raw_string:    u8,   // closing quote of a multi-line string, or 0
@@ -98,7 +108,8 @@ lexer_highlight :: proc(lx: ^Lexer_State, b: ^buffer.Buffer, start: int, out: []
 
 // Lexes lines [first, last) starting in `state` and returns the state after
 // them. Highlights for document bytes [out_start, out_start+len(out)) are
-// written to out; when there is an `out`, lexing stops at its end
+// written to out; when there is an `out`, lexing stops at its end. The text is
+// read a window at a time, and no more than LEX_LINE_MAX bytes of a line
 @(private = "file")
 lex_lines :: proc(
 	rules: ^Lang_Rules,
@@ -108,7 +119,7 @@ lex_lines :: proc(
 	out_start: int,
 	out: []Highlight,
 ) -> Lex_State {
-	// The text to lex
+	// The range to lex
 	n := buffer.line_count(b)
 	last := min(last, n)
 	if first >= last do return state
@@ -116,37 +127,75 @@ lex_lines :: proc(
 	lo := buffer.line_start(b, first)
 	hi := last >= n ? buffer.length(b) : buffer.line_start(b, last)
 	if out != nil do hi = min(hi, out_start + len(out))
-	text := buffer.read_alloc(b, lo, hi)
+
+	window := make([]u8, min(hi - lo, LEX_WINDOW), context.temp_allocator)
+	text: []u8
+	text_lo := lo
 
 	// Line by line
 	state := state
-	i := 0
-	for i < len(text) {
-		j := i
-		for j < len(text) && text[j] != '\n' {
-			j += 1
+	line := first
+	pos := lo
+	for pos < hi {
+		// The line's first bytes, reading on from its start when the window
+		// ends before its end or its cut (or before it starts, past a capped line)
+		rest := text[min(pos - text_lo, len(text)):]
+		nl := line_feed(rest)
+		if nl < 0 && len(rest) <= LEX_LINE_MAX && text_lo + len(text) < hi {
+			text = buffer.read(b, pos, min(hi, pos + len(window)), window)
+			text_lo = pos
+			rest = text
+			nl = line_feed(rest)
 		}
-		line := text[i:j]
-		line_lo := lo + i
+		capped := nl < 0 && len(rest) > LEX_LINE_MAX
+		bytes := rest[:nl >= 0 ? nl : min(len(rest), LEX_LINE_MAX)]
 
 		// Only produce highlights for lines overlapping the output range,
 		// straight into `out` unless the line starts before it
+		line_state := state
 		out_end := out_start + len(out)
 		switch {
-		case len(out) == 0 || line_lo + len(line) < out_start || line_lo >= out_end:
-			state = lex_line(rules, state, line, nil)
-		case line_lo >= out_start:
-			state = lex_line(rules, state, line, out[line_lo - out_start:][:len(line)])
+		case len(out) == 0 || pos + len(bytes) <= out_start || pos >= out_end:
+			state = lex_line(rules, state, bytes, nil)
+		case pos >= out_start:
+			state = lex_line(rules, state, bytes, out[pos - out_start:][:len(bytes)])
 		case:
-			hl := make([]Highlight, len(line), context.temp_allocator)
-			state = lex_line(rules, state, line, hl)
-			copy(out, hl[out_start - line_lo:])
+			hl := make([]Highlight, len(bytes), context.temp_allocator)
+			state = lex_line(rules, state, bytes, hl)
+			copy(out, hl[out_start - pos:])
 		}
 
-		i = j + 1
+		// The next line, past the unread rest of a capped one, which leaves
+		// the state as it found it
+		switch {
+		case nl >= 0:
+			pos += nl + 1
+		case capped:
+			state = line_state
+			pos = line + 1 < n ? min(hi, buffer.line_start(b, line + 1)) : hi
+		case:
+			pos = hi
+		}
+		line += 1
 	}
 
 	return state
+}
+
+
+// Where the line starting the text ends, looking no further than its cut, or -1
+@(private = "file")
+line_feed :: proc(text: []u8) -> int {
+	head := text[:min(len(text), LEX_LINE_MAX + 1)]
+	return strings.index_byte(string(head), '\n')
+}
+
+
+// Whether the lexer colors the byte at `offset`: not past a line's cut
+@(private)
+lexer_covers :: proc(b: ^buffer.Buffer, offset: int) -> bool {
+	line := buffer.offset_to_line(b, offset)
+	return offset - buffer.line_start(b, line) < LEX_LINE_MAX
 }
 
 

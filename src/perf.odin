@@ -1,5 +1,6 @@
 package editor
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math"
@@ -72,6 +73,7 @@ Perf :: struct {
 	window_size:      [2]i32, // before a resizing phase
 	clay_errors:      int,    // Clay's error count when the phase began
 	most_clips:       int,    // the most clipping elements a frame of the phase drew
+	most_temp:        uint,   // the most temp allocator bytes a frame of the phase used
 
 	// Terminal output phase
 	flood_parsed:     u64,
@@ -200,6 +202,8 @@ PHASES := [?]Phase {
 	{name = "sidebar behind the panes, its search", step = phase_sidebar, frame_limit = 8},
 	// perf_sidebar_size.odin
 	{name = "sidebar width and side", step = phase_sidebar_size, frame_limit = 8},
+	// perf_tree.odin
+	{name = "a folder of 2000 files in the tree", step = phase_long_tree, frame_limit = 8},
 	{name = "recent and pinned files, project settings", step = phase_recent},
 	{name = "files changed on disk", step = phase_disk_changes}, // perf_watch.odin
 	{name = "Git pane on a repository", step = phase_git_pane, git_limit = 1}, // perf_git.odin
@@ -385,6 +389,17 @@ perf_mark :: proc(part: Frame_Part) {
 		p.first_present_ns = process_age_ns()
 		if p.first_present_ns < 0 do p.first_present_ns = i64(time.tick_since(p.begin))
 	}
+
+	// The frame's temp memory, before it is freed: each block's (the arena's
+	// total forgets what was left unused in a block it outgrew)
+	if part == .Present {
+		temp := (^runtime.Default_Temp_Allocator)(context.temp_allocator.data)
+		used: uint
+		for block := temp.arena.curr_block; block != nil; block = block.prev {
+			used += block.used
+		}
+		p.most_temp = max(p.most_temp, used)
+	}
 }
 
 
@@ -484,6 +499,7 @@ start_phase :: proc(p: ^Perf) {
 
 	p.clay_errors = g.clay_errors.count
 	p.most_clips = 0
+	p.most_temp = 0
 	gpu_counter_start(&p.gpu) // first: querying the counters costs CPU time
 	p.phase_t0 = time.tick_now()
 	p.cpu0 = process_cpu_ns()
@@ -566,6 +582,7 @@ finish_phase :: proc(p: ^Perf) {
 	result(p, "frames p95 CPU", percentile(cpu, 0.95), "ms", limit)
 	result(p, "frames max CPU", cpu[len(cpu) - 1], "ms", phase.max_limit)
 	result(p, "frames p95 present", percentile(present, 0.95), "ms")
+	result(p, "temp memory, most in a frame", f64(p.most_temp) / (1 << 20), "MB")
 
 	gpu := gpu_counter_read(&p.gpu)
 	if gpu >= 0 do result(p, "GPU utilization", gpu, "%")

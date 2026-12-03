@@ -236,16 +236,32 @@ Pty :: struct {
 
 
 // The shell to run when none is configured: PowerShell 7, then Windows
-// PowerShell, then cmd
+// PowerShell, then cmd. Looked up on PATH once: the settings window shows it
+// every frame
 default_shell :: proc() -> string {
+	sync.once_do(&shell_once, find_default_shell)
+	return shell_found
+}
+
+
+@(private = "file")
+shell_once: sync.Once
+
+@(private = "file")
+shell_found: string
+
+
+@(private = "file")
+find_default_shell :: proc() {
+	shell_found = "cmd.exe"
 	for name in ([]string{"pwsh.exe", "powershell.exe"}) {
 		buf: [win.MAX_PATH]u16
 		wide := win.utf8_to_wstring(name, context.temp_allocator)
 		if SearchPathW(nil, wide, nil, len(buf), &buf[0], nil) > 0 {
-			return name
+			shell_found = name
+			return
 		}
 	}
-	return "cmd.exe"
 }
 
 

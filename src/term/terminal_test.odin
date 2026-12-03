@@ -257,6 +257,13 @@ encode :: proc(enc: Key_Encoder, ev: Key_Event, key: Key, mods: Mods) -> string 
 @(private = "file")
 screen_text :: proc(s: ^Session) -> []string {
 	render_state_update(s.render, s.vt)
+	return captured_text(s)
+}
+
+
+// The text the render state holds, one string per row
+@(private = "file")
+captured_text :: proc(s: ^Session) -> []string {
 	render_state_get(s.render, .Row_Iterator, &s.row_iter)
 
 	lines := make([dynamic]string, context.temp_allocator)
@@ -439,6 +446,55 @@ cursor_blinks :: proc(s: ^Session) -> bool {
 	c := init_sized(Render_Cursor)
 	render_state_get(s.render, .Cursor, &c)
 	return c.blinking
+}
+
+
+// A program drawing a frame in synchronized output (as Claude Code does: hide
+// the cursor, redraw, show it) shows only whole frames, even when its output is
+// parsed in pieces: the last frame and its cursor stay until the hold ends
+@(test)
+test_render_hold_keeps_last_frame :: proc(t: ^testing.T) {
+	s: Session
+	session_init(&s, 20, 4, noop, nil)
+	defer session_destroy(&s)
+
+	// A whole frame, cursor shown
+	write(&s, "old")
+	testing.expect(t, !session_capture(&s))
+
+	// The next frame, half parsed when the frame is drawn
+	write(&s, "\x1b[?2026h\x1b[?25l\x1b[2J\x1b[Hnew")
+	testing.expect(t, session_capture(&s), "the hold isn't under way")
+	testing.expect_value(t, captured_text(&s)[0], "old")
+	testing.expect(t, captured_cursor(&s).visible, "the cursor hid mid-frame")
+
+	// Its end shows it whole
+	write(&s, " frame\x1b[?25h\x1b[?2026l")
+	testing.expect(t, !session_capture(&s))
+	testing.expect_value(t, captured_text(&s)[0], "new frame")
+	testing.expect(t, captured_cursor(&s).visible)
+
+	// A hold that never ends runs out
+	write(&s, "\x1b[?2026h\x1b[2J\x1b[Hstuck")
+	testing.expect(t, session_capture(&s))
+	s.held_at._nsec -= i64(RENDER_HOLD_MAX)
+	testing.expect(t, !session_capture(&s), "the hold didn't run out")
+	testing.expect_value(t, captured_text(&s)[0], "stuck")
+	testing.expect(t, !session_mode(&s, MODE_SYNCHRONIZED_OUTPUT))
+}
+
+
+@(private = "file")
+write :: proc(s: ^Session, text: string) {
+	terminal_vt_write(s.vt, raw_data(text), len(text))
+}
+
+
+@(private = "file")
+captured_cursor :: proc(s: ^Session) -> Render_Cursor {
+	c := init_sized(Render_Cursor)
+	render_state_get(s.render, .Cursor, &c)
+	return c
 }
 
 

@@ -8,6 +8,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:thread"
 
 import clay "../vendor/clay-odin"
 import "gfx"
@@ -17,6 +18,7 @@ import sdl "../vendor/sdl3"
 import "langs"
 import "mdview"
 import "syntax"
+import "term"
 
 App :: struct {
 	ctx:             runtime.Context,
@@ -42,6 +44,7 @@ App :: struct {
 
 	frame:           u64,
 	window_shown:    bool,
+	background:      bool, // the window stays behind and unfocused (perf, TYPO_BACKGROUND)
 	last_ticks:      u64,
 	dt:              f32,
 	fps:             f32, // frames presented per second, measured over FPS_WINDOW
@@ -213,8 +216,10 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	_ = sdl.SetAppMetadata("typo", "0.1", "dev.typo")
 	// Without this, the click that focuses the window is swallowed
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
-	// The perf suite's window doesn't take the keys from what the user is doing
-	if args.perf do _ = sdl.SetHint(sdl.HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0")
+	// The perf suite's window, or a test instance's (TYPO_BACKGROUND=1), doesn't
+	// take the keys from what the user is doing
+	g.background = args.perf || os.get_env("TYPO_BACKGROUND", context.temp_allocator) == "1"
+	if g.background do _ = sdl.SetHint(sdl.HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0")
 	if !sdl.Init({.VIDEO}) {
 		sdl.Log("SDL_Init failed: %s", sdl.GetError())
 		return .FAILURE
@@ -259,6 +264,9 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	// Changes other programs make to files (fs_watch.odin)
 	watch_init()
 
+	// The default shell, looked up on PATH before the settings or a terminal need it
+	thread.run(prefetch_default_shell)
+
 	// Reading files to open and writing files to save (file_io.odin)
 	io_init()
 
@@ -295,6 +303,13 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	g.last_ticks = sdl.GetTicksNS()
 	return .CONTINUE
 }
+
+
+@(private = "file")
+prefetch_default_shell :: proc() {
+	_ = term.default_shell()
+}
+
 
 // The named SDL backend, or SDL's default when it can't be created
 @(private = "file")
@@ -478,7 +493,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	if !g.window_shown && !project_loading() && panes_ready() {
 		_ = sdl.ShowWindow(g.window)
 		g.window_shown = true
-		if g.perf != nil do send_window_to_back(window_handle())
+		if g.background do send_window_to_back(window_handle())
 	}
 	if g.perf != nil do perf_mark(.Present)
 
@@ -900,10 +915,10 @@ window_handle :: proc() -> rawptr {
 // Brings the window to the front, restoring it if minimized. Windows lets a
 // window come forward only while its process or the one that asked (typo in
 // a terminal allows it) is in front; otherwise its taskbar button flashes.
-// The perf suite's window stays behind
+// A background window (the perf suite's, a test instance's) stays behind
 @(private = "file")
 raise_window :: proc() {
-	if g.perf != nil do return
+	if g.background do return
 
 	if .MINIMIZED in sdl.GetWindowFlags(g.window) {
 		_ = sdl.RestoreWindow(g.window)

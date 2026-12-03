@@ -196,6 +196,13 @@ highlight_range :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []H
 }
 
 
+// Whether highlight_range colors the byte at `offset`. The lexer stops at a
+// long line's cut, and past it None means "not lexed" rather than plain text
+highlight_covers :: proc(h: ^Highlighter, b: ^buffer.Buffer, offset: int) -> bool {
+	return h.backend != .Lexer || lexer_covers(b, offset)
+}
+
+
 // Maps a tree-sitter capture name to a Highlight using the longest known
 // dotted prefix ("function.call" -> Function). Includes the older
 // nvim-treesitter names that grammar queries still use. ok=false means the

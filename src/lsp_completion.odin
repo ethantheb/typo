@@ -452,10 +452,13 @@ in_word :: proc(e: ^Editor, start, caret: int) -> bool {
 }
 
 
-// Whether the character before the caret is in a comment or a string
+// Whether the character before the caret is in a comment or a string. Past what
+// the highlighter colors it can't tell, and says so, so typing there doesn't
+// open completions
 @(private = "file")
 in_comment_or_string :: proc(e: ^Editor, caret: int) -> bool {
 	if caret == 0 do return false
+	if !syntax.highlight_covers(&e.hl, &e.buf, caret - 1) do return true
 
 	hl: [1]syntax.Highlight
 	syntax.highlight_range(&e.hl, &e.buf, caret - 1, hl[:])

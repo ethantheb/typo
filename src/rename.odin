@@ -12,7 +12,7 @@ import "gfx"
 // a pane in its title becomes a text field. Enter keeps the new name (a refused
 // one stays in the field with the reason under it), Esc puts the old one back,
 // a press elsewhere keeps it if it can. Creating a file or folder is the same
-// field, in a new row at the top of the folder's contents
+// field, in a new row after the folder's contents, scrolled into view
 
 
 Rename_Place :: enum {
@@ -35,6 +35,7 @@ Inline_Rename :: struct {
 	error:  string, // owned; why the name was refused
 	shown:  bool,   // the field was in the last layout
 	opened: u64,    // frame
+	reveal: bool,   // scroll a new entry's row into view when next laid out
 }
 
 
@@ -63,7 +64,8 @@ rename_start_file :: proc(path: string, place: Rename_Place, pane: ^Pane = nil) 
 }
 
 
-// Starts naming a new file or folder in `dir`, which opens in the tree
+// Starts naming a new file or folder in `dir`, which opens in the tree, in a
+// row after its contents
 create_start :: proc(dir: string, folder: bool) {
 	rename_end()
 
@@ -83,6 +85,7 @@ create_start :: proc(dir: string, folder: bool) {
 		path   = strings.clone(dir),
 		edit   = r.edit,
 		opened = g.frame,
+		reveal = true,
 	}
 }
 

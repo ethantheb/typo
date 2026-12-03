@@ -12,7 +12,8 @@ import clay "../vendor/clay-odin"
 // the window's background; dragging it widens the sidebar in the same frame,
 // the panes following without easing, between its least and what leaves the
 // panes their room; a long name in the tree is cut rather than widening it.
-// Letting go keeps the width in state.json and a double press puts the default
+// The search field keeps its width at the window's side, filling a narrow
+// sidebar. Letting go keeps the width in state.json and a double press puts the default
 // back. On the right the panes start at the window's left, the folder's name
 // sits left of the caption buttons, the search popup grows left over the
 // panes, dragging left widens it, and hiding it lets the panes cover it
@@ -46,6 +47,7 @@ ss: struct {
 	long_file:  string, // owned; a file whose name is wider than the sidebar
 	own_pane:   ^Pane,  // opened by the phase, with nothing else shown
 	edge_at:    [2]f32, // where the edge was pressed
+	field_w:    f32,    // the search field's width at the default width
 	read_tries: int,
 }
 
@@ -79,6 +81,13 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 	switch ss.step {
 	case .Hover:
 		check(p, "the sidebar starts at its default width", sidebar_width() == SIDEBAR_WIDTH)
+
+		// The search field leaves room toward the panes
+		field, _ := element_rect(clay.ID("SidebarSearch"))
+		ss.field_w = field.w
+		outer, inner := field_insets()
+		check(p, "the search field is narrower than the sidebar", inner > outer)
+
 		ss.edge_at = {work.x - PANE_GAP / 2, work.y + work.h / 2}
 		g.mouse_pos = ss.edge_at
 		next(.Press, frame)
@@ -115,6 +124,8 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a long name is cut there too", tree_fits())
 		name, _ := element_rect(clay.ID("FolderName"))
 		check(p, "the folder's name fits it", name.x + name.w <= sidebar.x + sidebar.w)
+		outer, inner := field_insets()
+		check(p, "the search field fills it", outer == inner && outer > 0)
 
 		g.mouse_pos.x = w - 10
 		next(.Most, frame)
@@ -123,6 +134,10 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		most := sidebar.w == w - 2 * PANE_GAP - SIDEBAR_PANES_ROOM
 		check(p, "it stops at its widest", most)
 		check(p, "which leaves the panes their room", work.w >= SIDEBAR_PANES_ROOM)
+		field, _ := element_rect(clay.ID("SidebarSearch"))
+		outer, inner := field_insets()
+		kept := field.w == ss.field_w && inner > outer
+		check(p, "the search field stays as wide, at the window's side", kept)
 
 		g.mouse_pos.x = PANE_GAP + DRAG_TO + ss.edge_at.x - (PANE_GAP + SIDEBAR_WIDTH)
 		g.mouse_down = false
@@ -155,6 +170,11 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the panes start at the window's left", panes_edge(.Left) == PANE_GAP)
 		check(p, "and end a gap left of it", panes_edge(.Right) + PANE_GAP == sidebar.x)
 		check(p, "its rows still react", sidebar_row_reacts())
+
+		field, _ := element_rect(clay.ID("SidebarSearch"))
+		outer, inner := field_insets()
+		at_edge := field.w == ss.field_w && inner > outer
+		check(p, "its search field is at the window's side", at_edge)
 
 		if window_frame.on {
 			name, _ := element_rect(clay.ID("FolderName"))
@@ -295,6 +315,20 @@ tree_fits :: proc() -> bool {
 		return false
 	}
 	return tree.contentDimensions.width <= tree.scrollContainerDimensions.width
+}
+
+
+// How far the search field is from the tree's side at the window's edge
+// (`outer`) and from its side by the panes (`inner`), as last laid out
+@(private = "file")
+field_insets :: proc() -> (outer, inner: f32) {
+	field, _ := element_rect(clay.ID("SidebarSearch"))
+	tree, _ := element_rect(clay.ID("SidebarFiles"))
+
+	left := field.x - tree.x
+	right := tree.x + tree.w - (field.x + field.w)
+	if sidebar_on_right() do return right, left
+	return left, right
 }
 
 

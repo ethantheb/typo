@@ -1,0 +1,283 @@
+package editor
+
+import "core:fmt"
+import "core:os"
+
+import clay "../vendor/clay-odin"
+import sdl "../vendor/sdl3"
+import "gfx"
+
+// Perf phase: a folder of TREE_FILES files open in the sidebar's tree. Only
+// the rows in view are laid out, so scrolling it costs a frame what a short
+// tree does; scrolled to its end, the last file's row is there and reacts to
+// the pointer. A rename started at the top stays while scrolled out of view.
+// A new entry's row goes after its folder's contents (a collapsed folder
+// opens, the project's after the whole tree), scrolled into view, and stays
+// while scrolled out of it. The folder is closed and deleted at the end
+
+
+@(private = "file")
+TREE_FILES :: 2000
+
+@(private = "file")
+Tree_Step :: enum {
+	Listed,    // the folder's files are in the tree
+	Scroll,    // scrolled down a notch a frame, renaming the first file
+	End,       // put at the end
+	Create,    // naming a new file in the folder, from the tree's top
+	Away,      // scrolled back to the top
+	Collapsed, // naming a new folder in the folder collapsed
+	Named,     // Enter on a name
+	Root,      // naming a new file in the project
+	Done,
+}
+
+@(private = "file")
+ts: struct {
+	step:  Tree_Step,
+	mark:  int, // the frame the step began
+	mouse: [2]f32,
+}
+
+
+@(private)
+phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
+	folder := path_in_dir(p, "long_tree")
+	first := tree_file(p, 0)
+	last := tree_file(p, TREE_FILES - 1)
+
+	if frame == 0 {
+		tree_begin(p, folder)
+		tree_next(.Listed, frame)
+		return false
+	}
+	if frame < ts.mark + 2 || (g.animating && ts.step != .Scroll) {
+		return false
+	}
+
+	list := clay.ID("SidebarFiles")
+	area, _ := element_rect(list)
+
+	switch ts.step {
+	case .Listed: // only the rows at the top are laid out
+		listed := len(g.workspace.visible) > TREE_FILES
+		if !listed && frame - ts.mark < 300 {
+			return false
+		}
+		check(p, "the folder's files are listed", listed)
+
+		_, last_laid_out := element_rect(tree_row_id(last))
+		check(p, "rows out of view aren't laid out", !last_laid_out)
+
+		// Rename the first file, typing a new name
+		rename_start_file(first, .Tree)
+		tree_type("renamed")
+
+		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
+		tree_next(.Scroll, frame)
+
+	case .Scroll: // a notch down every frame, timed
+		g.wheel = {0, -1}
+		if frame - ts.mark < 120 do return false
+
+		// Then to the end
+		scroll := clay.GetScrollContainerData(list)
+		if scroll.found {
+			end := scroll.contentDimensions.height - scroll.scrollContainerDimensions.height
+			scroll.scrollPosition.y = -max(end, 0)
+		}
+		tree_next(.End, frame)
+
+	case .End: // the last file's row is laid out in the list, and reacts
+		row, laid_out := element_rect(tree_row_id(last))
+		check(p, "scrolled to the end, the last file's row shows", laid_out && in_list(row, area))
+
+		g.mouse_pos = {row.x + row.w / 2, row.y + row.h / 2}
+		index, on_row := tree_row_under_pointer()
+		reacts := on_row && g.workspace.nodes[index].path == last
+		check(p, "and reacts to the pointer", reacts)
+
+		// The rename, its row far out of view, is still under way
+		r := &g.rename
+		renaming_first := r.active && r.shown && r.place == .Tree && r.path == first
+		kept := renaming_first && line_edit_string(&r.edit) == "renamed.txt"
+		check(p, "a rename survives its row scrolling out of view", kept)
+		tree_press(sdl.K_ESCAPE)
+		check(p, "Esc ends it", !g.rename.active && os.exists(first))
+
+		// A new file in the folder, from the tree's top
+		tree_scroll_top()
+		create_start(folder, folder = false)
+		g.mouse_pos = ts.mouse
+		tree_next(.Create, frame)
+
+	case .Create: // after the folder's last file, scrolled into view
+		row, below := new_entry_below(last)
+		check(p, "a new file's row is after its folder's files", below)
+		check(p, "and scrolled into view", in_list(row, area))
+
+		tree_scroll_top()
+		tree_next(.Away, frame)
+
+	case .Away:
+		r := &g.rename
+		row, _ := element_rect(clay.ID("NewEntryRow"))
+		naming := r.active && r.shown && creating_in(folder)
+		check(p, "a new entry's row out of view stays", naming && row.y >= area.y + area.h)
+		tree_press(sdl.K_ESCAPE)
+		check(p, "Esc drops it", !g.rename.active)
+
+		// A new folder in the folder collapsed
+		folder_toggle(folder)
+		create_start(folder, folder = true)
+		tree_next(.Collapsed, frame)
+
+	case .Collapsed: // the folder opens, the row after its files; Enter on no name
+		check(p, "naming in a collapsed folder opens it", folder_expanded(folder))
+		row, below := new_entry_below(last)
+		check(p, "its row is after the folder's files, in view", below && in_list(row, area))
+
+		tree_press(sdl.K_RETURN)
+		refused := g.rename.active && g.rename.error != ""
+		check(p, "Enter on no name keeps the field", refused)
+
+		tree_type("new_folder")
+		tree_press(sdl.K_RETURN)
+		tree_next(.Named, frame)
+
+	case .Named:
+		made := os.is_dir(path_in_dir(p, fmt.tprintf("long_tree%cnew_folder", os.Path_Separator)))
+		check(p, "Enter on a name creates it", made && !g.rename.active)
+
+		// A new file in the project, from the tree's top
+		tree_scroll_top()
+		create_start(g.workspace.root, folder = false)
+		tree_next(.Root, frame)
+
+	case .Root: // after the whole tree, in view
+		visible := g.workspace.visible
+		bottom := g.workspace.nodes[visible[len(visible) - 1]].path
+		row, below := new_entry_below(bottom)
+		check(p, "a new file in the project goes after the whole tree", below)
+		check(p, "in view", in_list(row, area))
+		tree_press(sdl.K_ESCAPE)
+
+		tree_end(folder)
+		check(p, "the folder is deleted at the end", !os.exists(folder))
+		tree_next(.Done, frame)
+
+	case .Done:
+		return true
+	}
+	return false
+}
+
+
+@(private = "file")
+tree_file :: proc(p: ^Perf, i: int) -> string {
+	return path_in_dir(p, fmt.tprintf("long_tree%cfile_%04d.txt", os.Path_Separator, i))
+}
+
+
+// Writes the folder's files and opens it in the tree, at the top
+@(private = "file")
+tree_begin :: proc(p: ^Perf, folder: string) {
+	ts = {mouse = g.mouse_pos}
+
+	_ = os.make_directory_all(folder)
+	for i in 0 ..< TREE_FILES {
+		_ = os.write_entire_file(tree_file(p, i), transmute([]u8)string("x\n"))
+	}
+
+	g.sidebar_visible = true
+	workspace_refresh(&g.workspace)
+	workspace_expand(&g.workspace, {folder})
+	finder_invalidate()
+	tree_scroll_top()
+}
+
+
+// Closes the folder in the tree and deletes it, back at the top, the pointer
+// where it was
+@(private = "file")
+tree_end :: proc(folder: string) {
+	if folder_expanded(folder) do folder_toggle(folder)
+
+	// Its files would stay in the project for the phases after
+	_ = os.remove_all(folder)
+	workspace_refresh(&g.workspace)
+	finder_invalidate()
+
+	tree_scroll_top()
+	g.mouse_pos = ts.mouse
+}
+
+
+// The new entry's row and whether it is laid out below the row of `path`, as
+// last laid out
+@(private = "file")
+new_entry_below :: proc(path: string) -> (row: gfx.Rect, below: bool) {
+	entry, entry_shown := element_rect(clay.ID("NewEntryRow"))
+	above, above_shown := element_rect(tree_row_id(path))
+	return entry, entry_shown && above_shown && entry.y >= above.y + above.h
+}
+
+
+// Whether a row is wholly in the list's area
+@(private = "file")
+in_list :: proc(row, area: gfx.Rect) -> bool {
+	return row.h > 0 && row.y >= area.y && row.y + row.h <= area.y + area.h + 1
+}
+
+
+@(private = "file")
+tree_scroll_top :: proc() {
+	scroll := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
+	if scroll.found do scroll.scrollPosition^ = {}
+}
+
+
+@(private = "file")
+folder_toggle :: proc(folder: string) {
+	for node, i in g.workspace.nodes {
+		if node.path == folder {
+			workspace_toggle(&g.workspace, i)
+			return
+		}
+	}
+}
+
+
+@(private = "file")
+folder_expanded :: proc(folder: string) -> bool {
+	for node in g.workspace.nodes {
+		if node.path == folder do return node.expanded
+	}
+	return false
+}
+
+
+@(private = "file")
+tree_next :: proc(step: Tree_Step, frame: int) {
+	ts.step = step
+	ts.mark = frame
+}
+
+
+// Text typed, as one event
+@(private = "file")
+tree_type :: proc(text: cstring) {
+	event: sdl.Event
+	event.type = .TEXT_INPUT
+	event.text.text = text
+	handle_key_event(&event)
+}
+
+
+@(private = "file")
+tree_press :: proc(key: sdl.Keycode) {
+	event: sdl.Event
+	event.type = .KEY_DOWN
+	event.key.key = key
+	handle_key_event(&event)
+}

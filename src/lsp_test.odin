@@ -14,6 +14,7 @@ import "fuzzy"
 import "langs"
 import "lsp"
 import "markdown"
+import "syntax"
 import "textedit"
 import sdl "../vendor/sdl3"
 
@@ -555,10 +556,17 @@ reset_words :: proc() {
 // pane, with the words thread running, the caret on the last line. Close with
 // close_words_file
 @(private = "file")
-open_words_file :: proc(t: ^testing.T, ext: string) -> (e: ^Editor, path: string) {
+open_words_file :: proc(
+	t: ^testing.T,
+	ext: string,
+	text := WORDS_TEXT,
+) -> (
+	e: ^Editor,
+	path: string,
+) {
 	dir := os.temp_directory(context.temp_allocator) or_else "."
 	path = fmt.tprintf("%s/typo-words-%d.%s", dir, os.get_pid(), ext)
-	_ = os.write_entire_file(path, WORDS_TEXT)
+	_ = os.write_entire_file(path, text)
 
 	words_init()
 	e = new(Editor)
@@ -568,7 +576,7 @@ open_words_file :: proc(t: ^testing.T, ext: string) -> (e: ^Editor, path: string
 	g.panes.focused = pane
 	editor_open(e, path)
 
-	at := len(WORDS_TEXT) - 1
+	at := len(text) - 1
 	textedit.set_single_selection(e, {at, at, -1})
 	testing.expect(t, completion_frames(e, words_collected))
 	return e, path
@@ -684,6 +692,35 @@ test_words_without_server :: proc(t: ^testing.T) {
 	textedit.undo(e)
 	first, _ = textedit.line_text(e, 1)
 	testing.expect_value(t, first, "alp")
+}
+
+
+// Past a long line's cut the lexer doesn't color, so whether typing is in a
+// string or comment isn't known there: it opens no completions
+@(test)
+test_words_not_past_lex_cut :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_words("fallback")
+	defer reset_words()
+
+	// Words, a line of code longer than the cut, and an empty line
+	long := strings.repeat("1 + ", syntax.LEX_LINE_MAX / 4 + 100, context.temp_allocator)
+	text := fmt.tprintf("alpha_one alpha_two\nx := %s\n\n", long)
+	e, path := open_words_file(t, "go", text)
+	defer close_words_file(e, path)
+
+	// At the end of the long line
+	end := buffer.line_end(&e.buf, 1)
+	textedit.set_single_selection(e, {end, end, -1})
+	type_text(e, "alp")
+	settle(e)
+	testing.expect(t, !shows_word("alpha_one"))
+
+	// On the empty line below
+	below := buffer.line_start(&e.buf, 2)
+	textedit.set_single_selection(e, {below, below, -1})
+	type_text(e, "alp")
+	testing.expect(t, completion_frames(e, alpha_listed))
 }
 
 

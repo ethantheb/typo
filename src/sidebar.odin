@@ -37,11 +37,14 @@ NAME_PAD :: 6
 @(private = "file")
 NAME_HEIGHT :: 22
 
-// The search field, inset from the sidebar's sides
+// The search field, inset from the sidebar's sides, at most FIELD_MAX_WIDTH wide
+// from the side away from the panes
 @(private = "file")
 FIELD_HEIGHT :: 26
 @(private = "file")
 FIELD_INSET :: 6
+@(private = "file")
+FIELD_MAX_WIDTH :: 180
 
 // The popup: around the field by POPUP_PAD, its rows under it
 @(private = "file")
@@ -423,8 +426,9 @@ folder_name_button :: proc(room: f32) {
 }
 
 
-// The search field's place. The field is in it while the popup is closed, and
-// at the popup's top, over it, while open. A press on it opens the popup
+// The search field's place, no wider than a query needs, at the side away from
+// the panes. The field is in it while the popup is closed, and at the popup's
+// top, over it, while open. A press on it opens the popup
 @(private = "file")
 search_field :: proc() {
 	s := &g.sidebar_search
@@ -434,10 +438,12 @@ search_field :: proc() {
 		layout = {
 			sizing = {width = clay.SizingGrow()},
 			padding = {left = FIELD_INSET, right = FIELD_INSET, bottom = 6},
+			childAlignment = {x = sidebar_on_right() ? .Right : .Left},
 		},
 	}) {
+		width := clay.SizingGrow({max = FIELD_MAX_WIDTH})
 		slot := clay.ElementDeclaration {
-			layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(FIELD_HEIGHT)}},
+			layout = {sizing = {width, clay.SizingFixed(FIELD_HEIGHT)}},
 		}
 		if clay.UI(clay.ID("SidebarSearchSlot"))(slot) {
 			if !s.open do search_box(in_popup = false)
@@ -526,6 +532,20 @@ tree :: proc() {
 	}
 	marks := unsaved_marks(g.workspace.root, modified[:])
 
+	// A new entry's row, after what its folder shows, scrolled into view once
+	// it starts
+	new_at, new_depth, creating := new_entry_place()
+	if creating && g.rename.reveal {
+		g.rename.reveal = false
+		list_reveal_row(clay.GetScrollContainerData(files_id), new_at, TREE_ROW_HEIGHT)
+	}
+
+	// Only the rows in view (and one more) are laid out, with spacers for the
+	// rest. Rows count a new entry's, all TREE_ROW_HEIGHT. A row being renamed
+	// or a new entry is laid out wherever it is, as its field ends once it
+	// isn't declared
+	first, last := tree_rows_in_view(files_id, creating)
+
 	if clay.UI(files_id)({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingGrow()},
@@ -534,25 +554,105 @@ tree :: proc() {
 		},
 		clip = {horizontal = true, vertical = true, childOffset = clay.GetScrollOffset()},
 	}) {
-		if creating_in(g.workspace.root) do new_entry_row(0)
+		row := 0
+		gap := 0 // rows passed over since the last one laid out
 
 		buf: [512]u8
-		for index in g.workspace.visible {
+		for index, i in g.workspace.visible {
+			if creating && i == new_at {
+				tree_spacer(&gap)
+				new_entry_row(new_depth)
+				row += 1
+			}
+
 			node := g.workspace.nodes[index]
-			selected := selected_file != "" && node.path == selected_file
-			changed := len(marks) > 0 && path_key_ascii(node.path, buf[:]) in marks
+			in_view := row >= first && row < last
+			if in_view || renaming(.Tree, node.path) {
+				tree_spacer(&gap)
+				selected := selected_file != "" && node.path == selected_file
+				changed := len(marks) > 0 && path_key_ascii(node.path, buf[:]) in marks
 
-			// Files open on release, or drag into a pane (see drag_mouse)
-			pressed := tree_row(index, node, selected, changed, files_id)
-			if pressed && node.is_dir && !renaming(.Tree, node.path) {
-				defer_action(Toggle_Node(index))
+				// Files open on release, or drag into a pane (see drag_mouse)
+				pressed := tree_row(index, node, selected, changed, files_id)
+				if pressed && node.is_dir && !renaming(.Tree, node.path) {
+					defer_action(Toggle_Node(index))
+				}
+			} else {
+				gap += 1
 			}
-
-			if node.is_dir && creating_in(node.path) {
-				new_entry_row(node.depth + 1)
-			}
+			row += 1
 		}
+
+		// After the last row
+		if creating && new_at == len(g.workspace.visible) {
+			tree_spacer(&gap)
+			new_entry_row(new_depth)
+		}
+		tree_spacer(&gap)
 	}
+}
+
+
+// Where the row naming a new file or folder goes: among the tree's rows at
+// `at`, after the folder's own and every row under it, `depth` deep
+@(private = "file")
+new_entry_place :: proc() -> (at, depth: int, ok: bool) {
+	r := &g.rename
+	if !r.active || r.create == .None {
+		return
+	}
+
+	ws := &g.workspace
+	if r.path == ws.root {
+		return len(ws.visible), 0, true
+	}
+
+	// The folder's row, then the first row not under it
+	found := false
+	for index, i in ws.visible {
+		node := ws.nodes[index]
+		if !found {
+			found = node.is_dir && node.path == r.path
+			depth = node.depth + 1
+			continue
+		}
+
+		if node.depth < depth do return i, depth, true
+	}
+
+	if !found do return
+	return len(ws.visible), depth, true
+}
+
+
+// The tree's rows in view, [first, last): one more than fit, from where the
+// list is scrolled to (before it is laid out, as many as the window's height
+// holds), clamped to the rows there are (with a new entry's when `creating`)
+@(private = "file")
+tree_rows_in_view :: proc(list: clay.ElementId, creating: bool) -> (first, last: int) {
+	total := len(g.workspace.visible)
+	if creating do total += 1
+
+	height := f32(g.window_h)
+	if scroll := clay.GetScrollContainerData(list); scroll.found {
+		first = int(-scroll.scrollPosition.y / TREE_ROW_HEIGHT)
+		height = scroll.scrollContainerDimensions.height
+	}
+
+	first = clamp(first, 0, total)
+	last = min(first + int(height / TREE_ROW_HEIGHT) + 2, total)
+	return
+}
+
+
+// Room for the tree rows passed over, which it counts back to none
+@(private = "file")
+tree_spacer :: proc(gap: ^int) {
+	if gap^ <= 0 do return
+
+	height := f32(gap^) * TREE_ROW_HEIGHT
+	gap^ = 0
+	if clay.UI()({layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(height)}}}) {}
 }
 
 
@@ -607,7 +707,7 @@ tree_name :: proc(name: string, indent: f32, modified: bool) -> string {
 }
 
 
-// The row a new file or folder is named in, at the top of its folder
+// The row a new file or folder is named in, after its folder's contents
 @(private = "file")
 new_entry_row :: proc(depth: int) {
 	indent := u16(2 + depth * TREE_INDENT)

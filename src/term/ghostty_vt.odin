@@ -120,6 +120,7 @@ Terminal_Option :: enum c.int {
 	Mode_Default           = 34,
 	Mode                   = 35,
 	Resize_Pull_Scrollback = 41,
+	Render_Hold            = 42,
 }
 
 Terminal_Data :: enum c.int {
@@ -160,9 +161,10 @@ Scroll_Viewport :: struct {
 // A DEC private mode number (ANSI modes set bit 15), as in modes.h
 Mode :: distinct u16
 
-MODE_CURSOR_KEYS     :: Mode(1) // DECCKM: application cursor keys
-MODE_CURSOR_BLINKING :: Mode(12)
-MODE_BRACKETED_PASTE :: Mode(2004)
+MODE_CURSOR_KEYS         :: Mode(1) // DECCKM: application cursor keys
+MODE_CURSOR_BLINKING     :: Mode(12)
+MODE_BRACKETED_PASTE     :: Mode(2004)
+MODE_SYNCHRONIZED_OUTPUT :: Mode(2026)
 
 Mode_Config :: struct {
 	mode:  Mode,
@@ -170,6 +172,9 @@ Mode_Config :: struct {
 }
 
 Write_Pty_Fn :: #type proc "c" (t: Terminal, userdata: rawptr, data: [^]u8, len: c.size_t)
+
+// A render hold begins (`held`) or ends: see the Render_Hold option
+Render_Hold_Fn :: #type proc "c" (t: Terminal, userdata: rawptr, held: bool)
 
 
 // --- Render state ------------------------------------------------------------------

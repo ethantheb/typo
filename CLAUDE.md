@@ -29,14 +29,23 @@ Developed on Windows.
 
 ### Testing the running app
 
+- **Never open typo in the foreground.** A test instance always runs with
+  `TYPO_BACKGROUND=1` set (`g.background`: shown without activating, sent behind other
+  windows, never raised, as the perf suite's window is), so it never takes the
+  focus from the user. No plain `build.py --run` or launch without it. A debug build is
+  a console program, so launch it into your own console, never a new one:
+  `Start-Process <exe> -NoNewWindow -PassThru -RedirectStandardOutput <log>
+  -RedirectStandardError <log>` (a new console window would come to the front).
 - The user usually has their own typo open. Launch test instances with
   `Start-Process -PassThru` and target only that PID (screenshots, Stop-Process).
 - Synthetic keys (SendKeys) and posted mouse messages don't reach SDL. Show states
   through launch arguments (`typo -t <folder>`, `typo <file>`), a project's
   `.typo/session.json` (it can restore a Git pane) or perf phases. From a shell inside
   typo (`TYPO_IPC` set), `typo <file>` opens in that window: add `--new`.
-- Screenshots: user32 `PrintWindow(hwnd, dc, 2)` on the test window's handle, bitmap
-  sized from `GetWindowRect`, not `CopyFromScreen` (it grabs whatever is on top).
+- Screenshots: user32 `PrintWindow(hwnd, dc, 2)` on the test window's handle (it works
+  on a window behind others), bitmap sized from `GetWindowRect` in a DPI-aware process
+  (`SetProcessDpiAwarenessContext(-4)` first), not `CopyFromScreen` (it grabs whatever
+  is on top).
   Check new UI with a copy of the user's settings.toml too.
 - Never modify the user's real settings.toml (%APPDATA%\typo\settings.toml); point
   `TYPO_SETTINGS` at a scratch file (with `[lsp.<name>] path = ...` entries for servers).
@@ -61,7 +70,7 @@ Developed on Windows.
 
 ```
 python build.py            debug build -> build/typo.exe
-python build.py --run      build and launch
+python build.py --run      build and launch (the user's; agents launch with TYPO_BACKGROUND=1)
 python build.py --release  optimized build
 python build.py --install  release build, copied to %LOCALAPPDATA%\Programs\typo
 python build.py --test     the style check (whole files), unit tests for every package

@@ -63,6 +63,8 @@ Session :: struct {
 	parsed:     u64, // bytes of program output fed to the terminal so far
 	repainting: bool,      // a repaint is being parsed: the screen isn't whole yet
 	repaint_at: time.Tick, // when it began
+	held:       bool,      // the program holds the screen (synchronized output)
+	held_at:    time.Tick, // when the hold began
 	wake:       Notify_Proc,
 	wake_data:  rawptr,
 }
@@ -107,6 +109,10 @@ Pump :: struct {
 // busy program right after an attach): then it shows as it is
 REPAINT_HOLD :: 300 * time.Millisecond
 
+// The longest a program may hold the screen with synchronized output before it
+// shows as it is, as in Ghostty
+RENDER_HOLD_MAX :: time.Second
+
 
 // Creates the terminal state. No shell runs until session_spawn.
 // `s` must not move afterwards: callbacks hold its address
@@ -128,6 +134,7 @@ session_init :: proc(
 
 	terminal_set(s.vt, .Userdata, s)
 	terminal_set(s.vt, .Write_Pty, rawptr(Write_Pty_Fn(on_write_pty)))
+	terminal_set(s.vt, .Render_Hold, rawptr(Render_Hold_Fn(on_render_hold)))
 
 	// The cursor blinks unless a program asks for a steady one
 	blink := true
@@ -443,6 +450,36 @@ reader_proc :: proc(s: ^Session, l: ^Local) {
 			sync.unlock(&l.mutex)
 		}
 	}
+}
+
+
+// A program starting synchronized output draws its next frame in steps (clear,
+// text, cursor), so the frame it leaves on screen is captured now, before any
+// of them is parsed, and kept until the hold ends (session_capture)
+@(private = "file")
+on_render_hold :: proc "c" (t: Terminal, userdata: rawptr, held: bool) {
+	s := (^Session)(userdata)
+	if held {
+		render_state_update(s.render, s.vt)
+		s.held_at = time.tick_now()
+	}
+	s.held = held
+}
+
+
+// Brings the render state up to date with the terminal, unless a program holds
+// the screen: then it keeps the frame captured when the hold began, for at most
+// RENDER_HOLD_MAX. Returns whether a hold is still under way
+session_capture :: proc(s: ^Session) -> (held: bool) {
+	// A program that never ends its hold (it crashed) shows as it is
+	if s.held && time.tick_since(s.held_at) >= RENDER_HOLD_MAX {
+		mode := Mode_Config{mode = MODE_SYNCHRONIZED_OUTPUT, value = false}
+		terminal_set(s.vt, .Mode, &mode)
+		s.held = false
+	}
+
+	if !s.held do render_state_update(s.render, s.vt)
+	return s.held
 }
 
 

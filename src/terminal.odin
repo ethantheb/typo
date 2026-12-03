@@ -54,7 +54,7 @@ Terminal :: struct {
 	shell_name:  [32]u8,
 	shell_len:   int,
 
-	busy:        bool, // output is still waiting to be parsed
+	busy:        bool, // output is waiting to be parsed, or a hold to end
 	full_redraw: bool, // colors changed: rebuild every row
 	rows:        [dynamic]Term_Row, // the grid's, then the row below it while scrolled up
 	grid_rows:   int,               // the grid's rows
@@ -525,7 +525,11 @@ draw_terminal_scrollbar :: proc(t: ^Terminal, scale: f32) {
 @(private = "file")
 update_rows :: proc(t: ^Terminal) {
 	s := &t.session
-	term.render_state_update(s.render, s.vt)
+
+	// While a program holds the screen its last whole frame stays; frames keep
+	// coming so a hold that never ends runs out
+	if term.session_capture(s) do t.busy = true
+
 	t.cursor = term.init_sized(term.Render_Cursor)
 	term.render_state_get(s.render, .Cursor, &t.cursor)
 	t.colors = term.init_sized(term.Render_Colors)
