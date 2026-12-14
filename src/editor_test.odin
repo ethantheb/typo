@@ -76,15 +76,18 @@ test_multi_cursor_edits :: proc(t: ^testing.T) {
 }
 
 
+// Enter keeps the line's indentation, and adds a level after an opening bracket
 @(test)
 test_newline_keeps_indent :: proc(t: ^testing.T) {
-	e := make_editor("\tif x {")
+	e := make_editor("\tx = 1")
 	defer destroy_editor(&e)
 
 	textedit.move(&e, .Doc_End, false)
 	editor_handle_key(&e, {key = sdl.K_RETURN})
+	textedit.insert(&e, "if x {")
+	editor_handle_key(&e, {key = sdl.K_RETURN})
 	textedit.insert(&e, "y")
-	testing.expect_value(t, contents(&e), "\tif x {\n\ty")
+	testing.expect_value(t, contents(&e), "\tx = 1\n\tif x {\n\t\ty")
 }
 
 

@@ -197,7 +197,9 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		if search_busy(&f.search) do return false
 
 		_, row_shown := element_rect(clay.ID("FinderRow", 0))
-		first := len(f.results) > 0 && f.commands[f.results[0].index] == .Maximize_Pane
+		// The top row's index past typo's commands is a plugin's command
+		top := len(f.results) > 0 ? f.results[0].index : -1
+		first := top >= 0 && top < len(f.commands) && f.commands[top] == .Maximize_Pane
 		check(p, "typing finds the command", row_shown && first)
 
 		// "Maximize" in bold, then " pane", with nothing between them
@@ -322,18 +324,6 @@ press_key :: proc(key: sdl.Keycode) {
 	event: sdl.Event
 	event.type = .KEY_DOWN
 	event.key.key = key
-	handle_key_event(&event)
-}
-
-
-// A shortcut pressed, with the scancode chords match on
-@(private = "file")
-press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
 	handle_key_event(&event)
 }
 

@@ -131,7 +131,7 @@ close_all :: proc() {
 			delete(c.path)
 			delete(c.sels)
 			free(c)
-		case ^Terminal, ^Git_View:
+		case ^Terminal, ^Git_View, ^Plugin_View:
 		}
 	}
 	clear(&g.panes.open)
@@ -289,5 +289,27 @@ test_hunk_marks_follow_the_thumb :: proc(t: ^testing.T) {
 				thumb.y + thumb.h / 2,
 			)
 		}
+	}
+}
+
+
+// The hunk gutter scrolls as far as the sides are drawn: whole pixels, not
+// the scroll's fraction
+@(test)
+test_diff_gutter_whole_pixels :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := gfx.scale
+	defer gfx.scale = saved
+
+	for scale in ([]f32{1, 1.5}) {
+		gfx.scale = scale
+		dv: Diff_View
+		dv.areas[.Right] = {0, 40, 300, 400}
+		dv.scroll_y = 10.3
+
+		offset := gutter_offset(&dv, 0)
+		pixels := offset * scale
+		testing.expectf(t, pixels == f32(int(pixels)), "at %v, %v px", scale, pixels)
+		testing.expect(t, abs(offset - 10.3) < 1 / scale)
 	}
 }

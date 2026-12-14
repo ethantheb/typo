@@ -31,7 +31,7 @@ pane_zoom :: proc(p: ^Pane) -> (step: int, ok: bool) {
 	case ^Editor:    return c.zoom, c.status == .Text
 	case ^Terminal:  return c.zoom, true
 	case ^Diff_View: return c.zoom, true
-	case ^Git_View:
+	case ^Git_View, ^Plugin_View:
 	}
 	return
 }
@@ -48,7 +48,7 @@ pane_set_zoom :: proc(p: ^Pane, step: int) {
 		c.zoom = textedit.clamp_zoom(step)
 	case ^Diff_View:
 		diff_view_set_zoom(c, step)
-	case ^Git_View:
+	case ^Git_View, ^Plugin_View:
 	}
 }
 
@@ -59,7 +59,7 @@ pane_init_zoom :: proc(p: ^Pane, step: int) {
 	case ^Editor:    c.zoom = textedit.clamp_zoom(step)
 	case ^Terminal:  c.zoom = textedit.clamp_zoom(step)
 	case ^Diff_View: c.zoom = textedit.clamp_zoom(step)
-	case ^Git_View:
+	case ^Git_View, ^Plugin_View:
 	}
 }
 

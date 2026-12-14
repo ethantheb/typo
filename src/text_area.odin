@@ -2,6 +2,7 @@ package editor
 
 import "core:math"
 import "core:strings"
+import "core:unicode/utf8"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -9,11 +10,12 @@ import "buffer"
 import "gfx"
 import "textedit"
 
-// A text field of several lines (the Git pane's commit message): a
-// textedit.View in the interface font, with its own kind (AREA_KIND), so caret
-// movement, selections, words, undo and the clipboard are the editor's. It
-// grows with its lines up to a limit, then scrolls; a line wider than the box
-// scrolls sideways to keep the caret in view. Its owner decides focus (before
+// A text field of several lines (the Git pane's commit message, a plugin's
+// text area): a textedit.View in the interface font, with its own kind
+// (AREA_KIND), so caret movement, selections, words, undo and the clipboard
+// are the editor's. It grows with its rows up to a limit, then scrolls. A line
+// wider than the box scrolls sideways to keep the caret in view, or with
+// `wrap` breaks onto more rows (`area_rows`). Its owner decides focus (before
 // calling text_area, so the press that focuses it places the caret) and takes
 // the keys it wants first (Esc, Ctrl+Enter); text_area_event does the rest
 
@@ -24,6 +26,7 @@ Text_Area :: struct {
 	placeholder: string, // shown dimmed while empty (set per frame; not owned)
 	dragging:    bool,
 	drag_from:   int,    // where the press was, for word and line drags
+	wrap:        bool,   // long lines break at the box's width instead of scrolling sideways
 
 	// The widest line's width, measured while scrolled sideways, and the buffer
 	// version it was measured in
@@ -34,6 +37,28 @@ Text_Area :: struct {
 		Word,
 		Line,
 	},
+
+	// The rows shown, as laid out for `rows_key` (area_rows)
+	rows:        [dynamic]Area_Row,
+	rows_key:    Rows_Key,
+}
+
+// A row of the box: bytes [start, end) of the text, a whole line or, wrapped,
+// the part of it on one row
+Area_Row :: struct {
+	line:       int,
+	start, end: int,
+	last:       bool, // its line's last row
+}
+
+// What the rows were laid out for
+@(private = "file")
+Rows_Key :: struct {
+	version: u64,
+	width:   f32, // the wrapping width, 0 without wrapping
+	fonts:   u64, // the fonts' generation: other fonts measure otherwise
+	wrap:    bool,
+	valid:   bool,
 }
 
 // How a text area looks
@@ -69,6 +94,7 @@ text_area_init :: proc(ta: ^Text_Area) {
 text_area_destroy :: proc(ta: ^Text_Area) {
 	buffer.buffer_destroy(&ta.buf)
 	delete(ta.sels)
+	delete(ta.rows)
 	ta^ = {}
 }
 
@@ -114,10 +140,104 @@ text_area_line_height :: proc() -> f32 {
 }
 
 
-// The box's height for its lines, within its limits
+// The box's height for its rows, within its limits
 text_area_height :: proc(ta: ^Text_Area) -> f32 {
-	lines := clamp(buffer.line_count(&ta.buf), TEXT_AREA_MIN_LINES, TEXT_AREA_MAX_LINES)
-	return f32(lines) * text_area_line_height() + 2 * TEXT_AREA_PADDING
+	rows := clamp(len(area_rows(ta)), TEXT_AREA_MIN_LINES, TEXT_AREA_MAX_LINES)
+	return f32(rows) * text_area_line_height() + 2 * TEXT_AREA_PADDING
+}
+
+
+// The rows the text shows: a line each, or with `wrap` its lines broken at
+// the box's width (from last frame's layout), after a space where one fits
+area_rows :: proc(ta: ^Text_Area) -> []Area_Row {
+	width := ta.wrap ? max(ta.view.w - FIELD_CARET_WIDTH, 0) : 0
+	key := Rows_Key{ta.buf.version, width, gfx.text_system.generation, ta.wrap, true}
+	if key == ta.rows_key do return ta.rows[:]
+
+	ta.rows_key = key
+	clear(&ta.rows)
+	for line in 0 ..< buffer.line_count(&ta.buf) {
+		text, start := textedit.line_text(ta, line)
+		wrap_line(&ta.rows, line, text, start, width)
+	}
+	return ta.rows[:]
+}
+
+
+// A line's rows: as many as it takes at `width` (0: one)
+@(private = "file")
+wrap_line :: proc(rows: ^[dynamic]Area_Row, line: int, text: string, start: int, width: f32) {
+	from := 0
+	for width > 0 && from < len(text) {
+		rest := text[from:]
+		fits := gfx.text_fit(&gfx.text_system, .Body, TEXT_AREA_SIZE, rest, width)
+		if fits >= len(rest) do break
+
+		// After the last space that fits (or the space just past them), else
+		// at the edge, a character at least
+		cut := strings.last_index_byte(rest[:fits], ' ') + 1
+		if rest[fits] == ' ' do cut = fits + 1
+		if cut <= 0 {
+			_, first := utf8.decode_rune_in_string(rest)
+			cut = max(fits, first)
+		}
+
+		append(rows, Area_Row{line, start + from, start + from + cut, false})
+		from += cut
+	}
+	append(rows, Area_Row{line, start + from, start + len(text), true})
+}
+
+
+// Whether the primary caret is on the first row, and on the last
+text_area_caret_ends :: proc(ta: ^Text_Area) -> (first, last: bool) {
+	rows := area_rows(ta)
+	if len(rows) == 0 || len(ta.sels) == 0 {
+		return true, true
+	}
+
+	head := ta.sels[clamp(ta.primary, 0, len(ta.sels) - 1)].head
+	row := row_of(rows, head)
+	return row == 0, row == len(rows) - 1
+}
+
+
+// The row an offset is on: at a wrapped row's end, the next one's start
+@(private = "file")
+row_of :: proc(rows: []Area_Row, offset: int) -> int {
+	lo, hi := 0, len(rows) - 1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if rows[mid].start <= offset {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
+}
+
+
+// A row's text (temp)
+@(private = "file")
+row_text :: proc(v: ^textedit.View, r: Area_Row) -> string {
+	text, start := textedit.line_text(v, r.line)
+	lo := clamp(r.start - start, 0, len(text))
+	hi := clamp(r.end - start, lo, len(text))
+	return text[lo:hi]
+}
+
+
+// The byte of a row's text at x, kept before a wrapped row's end (that place
+// is the next row's start)
+@(private = "file")
+row_caret_at :: proc(r: Area_Row, text: string, x: f32) -> int {
+	at := gfx.text_caret_at(&gfx.text_system, .Body, TEXT_AREA_SIZE, text, x)
+	if !r.last && at >= len(text) && len(text) > 0 {
+		_, size := utf8.decode_last_rune_in_string(text)
+		at = len(text) - size
+	}
+	return at
 }
 
 
@@ -230,7 +350,11 @@ text_area_scroll :: proc(ta: ^Text_Area) {
 
 	// Sideways no further than the widest line needs, so a box that widened
 	// since the caret was revealed, or text that got narrower, shows from the
-	// start again. Measured only while scrolled sideways
+	// start again. Measured only while scrolled sideways; wrapped text never is
+	if ta.wrap {
+		ta.scroll_x, ta.target_x = 0, 0
+		return
+	}
 	if ta.scroll_x <= 0 || ta.view.w <= 0 {
 		return
 	}
@@ -335,13 +459,13 @@ area_x :: proc(text: string, i: int) -> f32 {
 
 @(private = "file")
 area_offset_at :: proc(v: ^textedit.View, p: [2]f32) -> int {
+	rows := area_rows(area_of(v))
 	lh := f64(text_area_line_height())
 	y := f64(p.y - v.view.y) + v.scroll_y
-	line := clamp(int(y / lh), 0, buffer.line_count(&v.buf) - 1)
+	r := rows[clamp(int(y / lh), 0, len(rows) - 1)]
 
-	text, start := textedit.line_text(v, line)
 	x := p.x - v.view.x + v.scroll_x
-	return start + gfx.text_caret_at(&gfx.text_system, .Body, TEXT_AREA_SIZE, text, x)
+	return r.start + row_caret_at(r, row_text(v, r), x)
 }
 
 
@@ -353,7 +477,7 @@ area_over_text :: proc(v: ^textedit.View, p: [2]f32) -> bool {
 
 @(private = "file")
 area_max_scroll :: proc(v: ^textedit.View) -> f64 {
-	content := f64(buffer.line_count(&v.buf)) * f64(text_area_line_height())
+	content := f64(len(area_rows(area_of(v)))) * f64(text_area_line_height())
 	return max(content - f64(v.view.h), 0)
 }
 
@@ -364,23 +488,26 @@ area_scroll_step :: proc(v: ^textedit.View) -> f64 {
 }
 
 
-// Scrolls so the primary caret's line and column show
+// Scrolls so the primary caret's row and column show
 @(private = "file")
 area_reveal :: proc(v: ^textedit.View) {
+	ta := area_of(v)
+	rows := area_rows(ta)
 	lh := f64(text_area_line_height())
 	head := v.sels[v.primary].head
-	line := buffer.offset_to_line(&v.buf, head)
+	row := row_of(rows, head)
 
 	// Vertically
-	top := f64(line) * lh
+	top := f64(row) * lh
 	if top < v.target_y do v.target_y = top
 	if top + lh > v.target_y + f64(v.view.h) {
 		v.target_y = top + lh - f64(v.view.h)
 	}
 
-	// Sideways, keeping room for the caret
-	text, start := textedit.line_text(v, line)
-	x := area_x(text, head - start)
+	// Sideways, keeping room for the caret (wrapped text fits)
+	if ta.wrap do return
+	r := rows[row]
+	x := area_x(row_text(v, r), head - r.start)
 	room := max(v.view.w - FIELD_CARET_WIDTH, 0)
 	if x < v.scroll_x do v.scroll_x = x
 	if x > v.scroll_x + room do v.scroll_x = x - room
@@ -390,7 +517,8 @@ area_reveal :: proc(v: ^textedit.View) {
 
 @(private = "file")
 area_same_row :: proc(v: ^textedit.View, a, b: int) -> bool {
-	return buffer.offset_to_line(&v.buf, a) == buffer.offset_to_line(&v.buf, b)
+	rows := area_rows(area_of(v))
+	return row_of(rows, a) == row_of(rows, b)
 }
 
 
@@ -401,38 +529,70 @@ area_page_height :: proc(v: ^textedit.View) -> f64 {
 
 
 // Left and Right by character, Up and Down by row keeping the caret's x (the
-// selection's goal, in pixels), Home and End within the line
+// selection's goal, in pixels), Home and End to the row's ends, then the line's
 @(private = "file")
 area_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, col: int) {
 	line := buffer.offset_to_line(&v.buf, s.head)
-	rows := 0
+	step := 0
 
 	#partial switch m {
 	case .Left:      return textedit.prev_boundary(v, s.head), -1
 	case .Right:     return textedit.next_boundary(v, s.head), -1
-	case .Home:      return buffer.line_start(&v.buf, line), -1
-	case .End:       return buffer.line_end(&v.buf, line), -1
-	case .Up:        rows = -1
-	case .Down:      rows = 1
-	case .Page_Up:   rows = -page_rows(v)
-	case .Page_Down: rows = page_rows(v)
+	case .Home:      return row_home(v, s.head, buffer.line_start(&v.buf, line)), -1
+	case .End:       return row_end(v, s.head, buffer.line_end(&v.buf, line)), -1
+	case .Up:        step = -1
+	case .Down:      step = 1
+	case .Page_Up:   step = -page_rows(v)
+	case .Page_Down: step = page_rows(v)
 	case:            return s.head, -1
 	}
 
 	// The goal x, kept across rows
+	rows := area_rows(area_of(v))
+	row := row_of(rows, s.head)
 	goal := s.col
 	if goal < 0 {
-		text, start := textedit.line_text(v, line)
-		goal = int(area_x(text, s.head - start))
+		r := rows[row]
+		goal = int(area_x(row_text(v, r), s.head - r.start))
 	}
 
-	target := line + rows
+	target := row + step
 	if target < 0 do return 0, goal
-	if target >= buffer.line_count(&v.buf) do return buffer.length(&v.buf), goal
+	if target >= len(rows) do return buffer.length(&v.buf), goal
 
-	text, start := textedit.line_text(v, target)
-	at := gfx.text_caret_at(&gfx.text_system, .Body, TEXT_AREA_SIZE, text, f32(goal))
-	return start + at, goal
+	r := rows[target]
+	return r.start + row_caret_at(r, row_text(v, r), f32(goal)), goal
+}
+
+
+// Home on a wrapped line: its row's start, or from there the line's
+@(private = "file")
+row_home :: proc(v: ^textedit.View, head, line_start: int) -> int {
+	rows := area_rows(area_of(v))
+	if len(rows) == 0 do return line_start
+
+	start := rows[row_of(rows, head)].start
+	return head == start ? line_start : start
+}
+
+
+// End on a wrapped line: its row's end (before the space it broke after, so
+// the caret stays on the row), or from there the line's
+@(private = "file")
+row_end :: proc(v: ^textedit.View, head, line_end: int) -> int {
+	rows := area_rows(area_of(v))
+	if len(rows) == 0 do return line_end
+
+	r := rows[row_of(rows, head)]
+	if r.last do return line_end
+
+	text := row_text(v, r)
+	end := r.end
+	if len(text) > 0 {
+		_, size := utf8.decode_last_rune_in_string(text)
+		end -= size
+	}
+	return head == end ? line_end : end
 }
 
 
@@ -495,31 +655,37 @@ draw_area :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: bool) {
 		return
 	}
 
-	// The lines in view
-	count := buffer.line_count(&ta.buf)
+	// The rows in view
+	rows := area_rows(ta)
 	first := int(ta.scroll_y / f64(text_area_line_height()))
-	last := min(first + int(b.h / lh) + 2, count)
+	last := min(first + int(b.h / lh) + 2, len(rows))
 	y0 := b.y - f32(ta.scroll_y) * scale + f32(first) * lh
 
-	for line in first ..< last {
-		text, start := textedit.line_text(ta, line)
-		end := start + len(text)
-		y := math.round(y0 + f32(line - first) * lh)
+	for i in first ..< last {
+		r := rows[i]
+		text := row_text(ta, r)
+		start, end := r.start, r.end
+		y := math.round(y0 + f32(i - first) * lh)
 
-		// Selections on this line, a little past its end when they continue
+		// Selections on this row, a little past its line's end when they
+		// continue (a wrapped row's end is the next row's)
 		if caret_on {
 			for s in ta.sels {
 				lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
-				if hi < start || lo > end || lo == hi {
+				starts_after := lo > end || (!r.last && lo == end)
+				if hi < start || starts_after || lo == hi {
 					continue
 				}
 
 				x1 := area_x(text, max(lo, start) - start) * scale
 				x2 := area_x(text, min(hi, end) - start) * scale
-				if hi > end do x2 += math.round(4 * scale)
-				r := 2 * scale
+				if hi > end && r.last {
+					x2 += math.round(4 * scale)
+				}
+				radius := 2 * scale
 				box := clay.BoundingBox{x0 + x1, y, x2 - x1, lh}
-				gfx.fill_rounded_rect(box, {r, r, r, r}, gfx.theme.selection)
+				corners := clay.CornerRadius{radius, radius, radius, radius}
+				gfx.fill_rounded_rect(box, corners, gfx.theme.selection)
 			}
 		}
 
@@ -528,10 +694,11 @@ draw_area :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: bool) {
 			gfx.draw_text(t, math.round(x0), y + text_dy, gfx.theme.text_bright)
 		}
 
-		// Carets
+		// Carets (one at a wrapped row's end is drawn at the next row's start)
 		if !caret_on do continue
 		for s in ta.sels {
-			if s.head < start || s.head > end {
+			on_row := s.head < end || (s.head == end && r.last)
+			if s.head < start || !on_row {
 				continue
 			}
 

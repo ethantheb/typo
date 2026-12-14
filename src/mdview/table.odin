@@ -131,35 +131,39 @@ fit_table :: proc(e: ^View, t: ^Table) {
 	t.x = width <= mv.col_w ? 0 : math.round((mv.col_w - width) / 2)
 
 	// Narrowing: columns narrower than an equal share of what is left keep
-	// their width, the others share the rest. Widening: in proportion
+	// their width, the others share the rest in proportion. Widening: columns
+	// wider than an equal share keep their width, the others share the rest
+	// equally, so a column's width changes only once its text needs more
 	fitted := make([]f32, len(t.widths), context.temp_allocator)
 	copy(fitted, t.widths)
-	if natural > width {
-		fixed := make([]bool, len(t.widths), context.temp_allocator)
-		left := width
-		flex := len(t.widths)
-		for flex > 0 {
-			changed := false
-			for w, k in t.widths {
-				if !fixed[k] && w <= left / f32(flex) {
-					fixed[k] = true
-					changed = true
-					left -= w
-					flex -= 1
-				}
+	narrowing := natural > width
+	fixed := make([]bool, len(t.widths), context.temp_allocator)
+	left := width
+	flex := len(t.widths)
+	for flex > 0 {
+		changed := false
+		for w, k in t.widths {
+			share := left / f32(flex)
+			keeps := narrowing ? w <= share : w > share
+			if !fixed[k] && keeps {
+				fixed[k] = true
+				changed = true
+				left -= w
+				flex -= 1
 			}
-			if !changed do break
 		}
+		if !changed do break
+	}
 
-		flex_total: f32
-		for w, k in t.widths {
-			if !fixed[k] do flex_total += w
-		}
-		for w, k in t.widths {
-			if !fixed[k] do fitted[k] = max(w * left / flex_total, 3 * CELL_PAD)
-		}
-	} else if natural > 0 {
-		for &w in fitted do w *= width / natural
+	flex_total: f32
+	for w, k in t.widths {
+		if !fixed[k] do flex_total += w
+	}
+	for w, k in t.widths {
+		if fixed[k] do continue
+
+		share := narrowing ? w * left / max(flex_total, 1) : left / f32(flex)
+		fitted[k] = max(share, 3 * CELL_PAD)
 	}
 
 	// Column edges, on whole pixels
@@ -251,6 +255,9 @@ table_items :: proc(
 	}
 
 	p.table = t
+	// The bottom line: the last row, or the header of a table without rows (its
+	// delimiter row then draws nothing)
+	p.table_end = i == t.last || (i == t.first && t.last == t.first + 1)
 	if kind == .Table_Delim {
 		p.kind = .Thin
 		p.thin_h = 1

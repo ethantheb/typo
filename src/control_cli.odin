@@ -36,7 +36,8 @@ RESTART_WAIT :: 20 * time.Second
 CONTROL_SKILL :: `# typo ctl: control the typo window you run in
 
 You run in a terminal of typo, a code editor. "typo ctl <command>" controls that
-window. It works only from typo's own terminals and never opens a window.
+window. It works only from typo's own terminals (and what a plugin pane with
+the control capability runs, as that pane) and never opens a window.
 Output is JSON on stdout; a problem is one line on stderr.
 
 ## The window
@@ -52,6 +53,11 @@ Output is JSON on stdout; a problem is one line on stderr.
   typo ctl rename P <name>            a terminal's name
   typo ctl diff <file> [--staged] [--focus]
   typo ctl git open | git message (<text> | -)    the Git pane, its message box
+  typo ctl plugin [--timeout S] P [<command> [<arg>...]]
+                                      a plugin pane's own commands; without one,
+                                      the commands it has. An argument "-" is the
+                                      text piped in (the Agent pane: send, ask,
+                                      read, status, wait, permit, cancel, new)
   typo ctl restart [--exe <path>]     saves, quits and starts typo again in this
                                       project (this typo, or --exe); pinned
                                       terminals (yours) come back
@@ -75,6 +81,9 @@ yourself.
   typo ctl type <text>                typed as text into what has the keys
   typo ctl ui <element id>...         where the last layout put elements
   typo ctl log [--lines N]            recent log lines and dialogs shown
+
+From Git Bash, an argument starting with "/" (typo ctl type /help) becomes a
+Windows path unless MSYS_NO_PATHCONV=1 is set.
 
 Coordinates are the layout's units (ls rects). Element ids are Clay's ("Main",
 "TitleBar", or "Name:index"). Keys and clicks act on the window as a person's
@@ -277,6 +286,9 @@ control_parse :: proc(args: []string) -> (request: Control_Args, problem: string
 	     "git":
 		return parse_pane_command(request, rest)
 
+	case "plugin":
+		return parse_plugin_command(request, rest)
+
 	case:
 		return {}, fmt.tprintf("unknown command %q", request.cmd)
 	}
@@ -376,6 +388,58 @@ parse_pane_command :: proc(
 	r.pane = pane_arg(r.pane)
 	r.at = pane_arg(r.at)
 	r.of = pane_arg(r.of)
+	return r, ""
+}
+
+
+// `plugin [--timeout S] <pane> [<command> [<arg>...]]`: what follows the command
+// goes to the plugin as it is, but "-", which is the text piped in (`stdin`,
+// read once however many there are). Without a command, the pane lists the
+// ones it has
+@(private)
+parse_plugin_command :: proc(
+	request: Control_Args,
+	rest: []string,
+	stdin: proc() -> string = read_stdin,
+) -> (
+	r: Control_Args,
+	problem: string,
+) {
+	r = request
+	rest := rest
+
+	// Its own flags come before the pane
+	for len(rest) > 0 && strings.has_prefix(rest[0], "--") {
+		if rest[0] != "--timeout" {
+			return {}, fmt.tprintf("plugin doesn't take %q before the pane", rest[0])
+		}
+
+		if len(rest) < 2 do return {}, "--timeout takes seconds"
+		seconds, ok := strconv.parse_f64(rest[1])
+		if !ok || seconds <= 0 {
+			return {}, "--timeout takes seconds"
+		}
+		r.timeout = seconds
+		rest = rest[2:]
+	}
+	if len(rest) == 0 do return {}, "plugin needs a plugin's pane, such as p2"
+
+	r.pane = pane_arg(rest[0])
+	if len(rest) > 1 do r.plugin = rest[1]
+
+	// The command's arguments
+	words := make([dynamic]string, context.temp_allocator)
+	piped: Maybe(string)
+	for arg in rest[min(2, len(rest)):] {
+		if arg != "-" {
+			append(&words, arg)
+			continue
+		}
+
+		if piped == nil do piped = stdin()
+		append(&words, piped.?)
+	}
+	r.words = words[:]
 	return r, ""
 }
 

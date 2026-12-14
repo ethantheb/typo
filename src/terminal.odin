@@ -44,9 +44,11 @@ Terminal :: struct {
 	initialized: bool,
 	spawned:     bool,   // a shell has been started at least once
 	command:     string, // owned; run in the shell when it first starts
+	cwd:         string, // owned; where its shell starts, "" for the project's folder
 	persistent:  bool,   // runs in herdr-core, and outlives typo; kept on restart
 	address:     string, // owned; the herdr-core terminal to show when first shown
 	core_id:     string, // owned; the core that address is on
+	let_go_at:   [2]u16, // that terminal's columns and rows when typo let go of it
 	has_focus:   bool,   // as the program was last told
 
 	// Shown in titles, e.g. "PowerShell". A fixed buffer: restarting sets it
@@ -134,6 +136,7 @@ terminal_destroy :: proc(t: ^Terminal) {
 	delete(t.rows)
 	delete(t.marks)
 	delete(t.command)
+	delete(t.cwd)
 	delete(t.address)
 	delete(t.core_id)
 	t^ = {}
@@ -179,7 +182,7 @@ terminal_start_shell :: proc(t: ^Terminal) {
 		spawned = term.session_spawn(
 			&t.session,
 			line,
-			g.workspace.root,
+			terminal_cwd(t),
 			g.settings.bundled_conpty,
 			ipc_shell_env(),
 		)
@@ -189,6 +192,12 @@ terminal_start_shell :: proc(t: ^Terminal) {
 		term.session_print_notice(&t.session, notice)
 	}
 	t.spawned = true
+}
+
+
+// Where a terminal's shell starts: its own folder, else the project's
+terminal_cwd :: proc(t: ^Terminal) -> string {
+	return t.cwd != "" ? t.cwd : g.workspace.root
 }
 
 
@@ -391,6 +400,9 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 			rows := u16(max(t.view.h / t.cell_h, 1))
 			term.session_resize(s, cols, rows, u32(t.cell_w * gfx.scale), u32(t.cell_h * gfx.scale))
 		}
+
+		// A size waiting for a pinned terminal's repaint is taken with time
+		if term.session_settling(s) do t.busy = true
 
 		// The shell starts once the real size is known, so it never sees 80x24.
 		// A pinned one waits for its pane to settle too (the same grid two

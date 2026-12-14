@@ -96,6 +96,9 @@ Kind :: struct {
 	drag_x:       proc(v: ^View, p: [2]f32),
 	release:      proc(v: ^View),
 	pointer:      proc(v: ^View, p: [2]f32, over_text: bool) -> Pointer,
+	// The line and visual column at a point, past a line's end too, for column
+	// selections. Optional: without it a view has none by the mouse
+	grid_at:      proc(v: ^View, p: [2]f32) -> [2]int,
 }
 
 Pointer :: enum {
@@ -146,6 +149,8 @@ Move :: enum {
 	Right,
 	Word_Left,
 	Word_Right,
+	Subword_Left,
+	Subword_Right,
 	Up,
 	Down,
 	Page_Up,
@@ -159,6 +164,7 @@ Move :: enum {
 
 // Moves every selection's head (and its anchor too unless `extend`)
 move :: proc(v: ^View, m: Move, extend: bool) {
+	forget_closers(v)
 	for &s in v.sels {
 		// Left/Right on a selection without Shift collapses it to that side
 		if !extend && s.anchor != s.head && (m == .Left || m == .Right) {
@@ -172,6 +178,8 @@ move :: proc(v: ^View, m: Move, extend: bool) {
 		switch m {
 		case .Word_Left:  head = word_boundary(v, head, -1)
 		case .Word_Right: head = word_boundary(v, head, +1)
+		case .Subword_Left:  head = subword_boundary(v, head, -1)
+		case .Subword_Right: head = subword_boundary(v, head, +1)
 		case .Doc_Start:  head = 0
 		case .Doc_End:    head = buffer.length(&v.buf)
 		case .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Home, .End:
@@ -270,9 +278,28 @@ add_cursor_vertical :: proc(v: ^View, dir: int) {
 // --- Moving lines ------------------------------------------------------------------
 
 // A run of whole lines moved together: the lines one or more selections cover
-@(private = "file")
 Line_Block :: struct {
 	first, last: int,
+}
+
+
+// The runs of lines the selections cover, selections on the same or touching
+// lines in one, and the run each selection is in
+line_blocks :: proc(v: ^View) -> (blocks: []Line_Block, block_of: []int) {
+	out := make([dynamic]Line_Block, 0, len(v.sels), context.temp_allocator)
+	block_of = make([]int, len(v.sels), context.temp_allocator)
+	for s, i in v.sels {
+		first, last := selected_lines(v, s)
+
+		n := len(out)
+		if n > 0 && first <= out[n - 1].last + 1 {
+			out[n - 1].last = max(out[n - 1].last, last)
+		} else {
+			append(&out, Line_Block{first, last})
+		}
+		block_of[i] = len(out) - 1
+	}
+	return out[:], block_of
 }
 
 
@@ -282,21 +309,7 @@ Line_Block :: struct {
 // bottom
 move_lines :: proc(v: ^View, dir: int) {
 	b := &v.buf
-
-	// Blocks of lines, and the block each selection is in
-	blocks := make([dynamic]Line_Block, 0, len(v.sels), context.temp_allocator)
-	block_of := make([]int, len(v.sels), context.temp_allocator)
-	for s, i in v.sels {
-		first, last := selected_lines(v, s)
-
-		n := len(blocks)
-		if n > 0 && first <= blocks[n - 1].last + 1 {
-			blocks[n - 1].last = max(blocks[n - 1].last, last)
-		} else {
-			append(&blocks, Line_Block{first, last})
-		}
-		block_of[i] = len(blocks) - 1
-	}
+	blocks, block_of := line_blocks(v)
 
 	at_top := dir < 0 && blocks[0].first == 0
 	at_bottom := dir > 0 && blocks[len(blocks) - 1].last == buffer.line_count(b) - 1
@@ -328,7 +341,6 @@ move_lines :: proc(v: ^View, dir: int) {
 
 // The lines a selection covers. One ending at the start of a line doesn't take
 // that line
-@(private = "file")
 selected_lines :: proc(v: ^View, s: Selection) -> (first, last: int) {
 	lo, hi := sel_lo(s), sel_hi(s)
 	first = buffer.offset_to_line(&v.buf, lo)
@@ -389,13 +401,14 @@ selection_spans_lines :: proc(v: ^View) -> bool {
 }
 
 
-// Indents the lines the selections cover a level (dir = 1: a tab before each
+// Indents the lines the selections cover a level (dir = 1: a level before each
 // line that isn't empty) or outdents them (dir = -1: each line's indentation
-// goes back to the tab stop before where it ends, so a line with less than a
-// level loses all of it), as one undo step. The selections stay on their text
+// goes back to the level's stop before where it ends, so a line with less than
+// a level loses all of it), as one undo step. The selections stay on their text
 indent_lines :: proc(v: ^View, dir: int) {
 	edits := make([dynamic]Text_Edit, 0, len(v.sels), context.temp_allocator)
 	done := -1 // the last line edited, as selections can share one
+	unit := indent_unit(v)
 
 	for s in v.sels {
 		first, last := selected_lines(v, s)
@@ -403,13 +416,16 @@ indent_lines :: proc(v: ^View, dir: int) {
 			text, start := line_text(v, line)
 			if dir > 0 {
 				if len(text) > 0 {
-					append(&edits, Text_Edit{lo = start, hi = start, text = "\t"})
+					append(&edits, Text_Edit{lo = start, hi = start, text = unit})
 				}
 				continue
 			}
 
-			keep, n := outdent_keep(text)
-			if keep < n do append(&edits, Text_Edit{lo = start + keep, hi = start + n})
+			keep, pad, n := outdent_keep(text, indent_width(v))
+			if keep < n {
+				spaces := strings.repeat(" ", pad, context.temp_allocator)
+				append(&edits, Text_Edit{lo = start + keep, hi = start + n, text = spaces})
+			}
 		}
 		done = max(done, last)
 	}
@@ -418,22 +434,25 @@ indent_lines :: proc(v: ^View, dir: int) {
 }
 
 
-// How much of a line's indentation (n bytes) it keeps when outdented: the bytes
-// up to the tab stop before the indentation's end
+// How a line's indentation (n bytes) is outdented: the bytes it keeps, up to
+// the stop (every `width` columns) before the indentation's end, and the spaces
+// that reach the stop when a tab kept would pass it (a level narrower than a
+// tab)
 @(private = "file")
-outdent_keep :: proc(text: string) -> (keep, n: int) {
+outdent_keep :: proc(text: string, width: int) -> (keep, pad, n: int) {
 	n = indent_len(text)
-	if n == 0 do return 0, 0
+	if n == 0 do return 0, 0, 0
 
-	// A space moves a column and a tab to the next stop, so the columns reach
-	// the stop exactly
-	target := (visual_col(text, n) - 1) / TAB_WIDTH * TAB_WIDTH
+	target := (visual_col(text, n) - 1) / width * width
 	col := 0
-	for keep < n && col < target {
-		col = next_col(col, rune(text[keep]))
+	for keep < n {
+		next := next_col(col, rune(text[keep]))
+		if next > target do break
+
+		col = next
 		keep += 1
 	}
-	return keep, n
+	return keep, target - col, n
 }
 
 

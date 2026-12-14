@@ -88,6 +88,11 @@ BUNDLED_MD_FACES := [?]Font_Face {
 		500,
 		false,
 	},
+	{
+		{data = #load("../../assets/fonts/Instrument_Sans/static/InstrumentSans-MediumItalic.ttf")},
+		500,
+		true,
+	},
 }
 
 BUNDLED_PLEX_SANS_FACES := [?]Font_Face {
@@ -354,12 +359,13 @@ markdown_family_sources :: proc(
 
 
 // The faces to draw the interface with, from `family` or the bundled one: its
-// regular (Medium where there is one), semibold and bold weights
+// regular (Medium where there is one), semibold and bold weights, and the
+// regular and bold italics
 ui_family_sources :: proc(
 	sf: ^System_Fonts,
 	family: string,
 ) -> (
-	regular, semibold, bold: Font_Source,
+	regular, semibold, bold, italic, bold_italic: Font_Source,
 	found: bool,
 ) {
 	faces: []Font_Face
@@ -370,6 +376,8 @@ ui_family_sources :: proc(
 	regular = r.source
 	semibold = nearest_face(faces, 600, heavier_than = r.weight).source
 	bold = nearest_face(faces, 700, heavier_than = r.weight).source
+	italic = nearest_face(faces, r.weight, italic = true).source
+	bold_italic = nearest_face(faces, 700, heavier_than = r.weight, italic = true).source
 	return
 }
 

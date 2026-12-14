@@ -43,7 +43,12 @@ FAKE_DELAY :: "1500" // ms
 // Sets g.lsp up with the fake server for ".fake" files, answering completion
 // requests as `completion` says
 @(private = "file")
-use_fake_server :: proc(t: ^testing.T, utf16: bool, completion := Fake_Completion.Words) {
+use_fake_server :: proc(
+	t: ^testing.T,
+	utf16: bool,
+	completion := Fake_Completion.Words,
+	go_files := false, // .go files too, which the lexer highlights
+) {
 	if !os.exists(FAKE_SERVER) {
 		testing.fail_now(t, "build/fake_lsp missing; build.py --test builds it")
 	}
@@ -60,9 +65,11 @@ use_fake_server :: proc(t: ^testing.T, utf16: bool, completion := Fake_Completio
 	}
 	@(static) languages := []string{"fake"}
 	@(static) extensions := []string{"fake"}
+	@(static) with_go := []string{"fake", "go"}
 
 	command := utf16 ? utf16_command : utf8_command
 	if completion != .Words do command = completion_commands[completion]
+	exts := go_files ? with_go : extensions
 
 	server := langs.Server {
 		spec = {
@@ -74,7 +81,7 @@ use_fake_server :: proc(t: ^testing.T, utf16: bool, completion := Fake_Completio
 		path = FAKE_SERVER,
 	}
 	append(&langs.state.servers, server)
-	append(&langs.state.languages, lsp.Language{id = "fake", extensions = extensions})
+	append(&langs.state.languages, lsp.Language{id = "fake", extensions = exts})
 	langs.state.active = true
 	g.settings.lsp_enabled = true
 }
@@ -470,6 +477,128 @@ test_lsp_completion_while_typing :: proc(t: ^testing.T) {
 }
 
 
+// A trigger character typed in a string asks the server (an include path, a
+// key), its list without words; in a comment it asks nothing
+@(test)
+test_lsp_trigger_in_string :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, false)
+	defer stop_fake_server()
+	use_words("fallback")
+	defer reset_words()
+
+	// A Go file (highlighted, so strings and comments are known) on the fake server
+	@(static) go_extensions := []string{"go"}
+	append(&langs.state.languages, lsp.Language{id = "fake", extensions = go_extensions})
+	dir := os.temp_directory(context.temp_allocator) or_else "."
+	path := fmt.tprintf("%s/typo-trigger-%d.go", dir, os.get_pid())
+	text := "package main\n\n// see a\nvar x = \"a\"\nvar alpha_one = 1\nvar y = \"b\"\n"
+	_ = os.write_entire_file(path, text)
+	defer os.remove(path)
+
+	words_init()
+	e := new(Editor)
+	pane := Pane{content = e}
+	append(&g.panes.open, &pane)
+	g.panes.focused = &pane
+	defer {
+		lsp_completion_destroy()
+		editor_destroy(e)
+		free(e)
+		delete(g.panes.open)
+		g.panes.open = {}
+		g.panes.focused = nil
+		fuzzy.destroy()
+		words_destroy()
+	}
+	editor_open(e, path)
+	testing.expect(t, attach_when_found(e))
+	testing.expect(t, completion_frames(e, completes))
+	cs := &g.lsp.completion
+
+	// In the comment: nothing is asked
+	after_comment := strings.index(text, "see a") + len("see a")
+	textedit.set_single_selection(e, {after_comment, after_comment, -1})
+	editor_text_input(e, ".")
+	completion_frame(e)
+	testing.expect(t, cs.request == 0 && !cs.open)
+
+	// In the string: the server's items, and no words
+	in_string := strings.index(text, "\"a\"") + len("\"a") + 1 // after the "." typed above
+	textedit.set_single_selection(e, {in_string, in_string, -1})
+	editor_text_input(e, ".")
+	testing.expect(t, completion_frames(e, completion_listed))
+	testing.expect(t, shows_completion("alpha_one"))
+	testing.expect_value(t, cs.words_mode, Words_Mode.Disabled)
+
+	// Typing an escape in a string ("\n") asks nothing: the escape is the
+	// string's
+	lsp_completion_close()
+	now := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	in_b := strings.index(now, "\"b\"") + len("\"b")
+	textedit.set_single_selection(e, {in_b, in_b, -1})
+	editor_text_input(e, "\\")
+	completion_frame(e)
+	editor_text_input(e, "n")
+	settle(e, 500 * time.Millisecond)
+	testing.expect(t, !cs.open, "typing an escape in a string opened completions")
+}
+
+
+// A member reached through a pointer, as clangd offers it after ".": the item
+// replaces the "." too, and typing after the "." filters it
+@(test)
+test_lsp_completion_edits_before_word :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, false)
+	defer stop_fake_server()
+
+	dir := os.temp_directory(context.temp_allocator) or_else "."
+	path := fmt.tprintf("%s/typo-near-cursor-%d.fake", dir, os.get_pid())
+	text := "first\n\n"
+	_ = os.write_entire_file(path, text)
+	defer os.remove(path)
+
+	words_init()
+	e := new(Editor)
+	pane := Pane{content = e}
+	append(&g.panes.open, &pane)
+	g.panes.focused = &pane
+	defer {
+		lsp_completion_destroy()
+		editor_destroy(e)
+		free(e)
+		delete(g.panes.open)
+		g.panes.open = {}
+		g.panes.focused = nil
+		fuzzy.destroy()
+		words_destroy()
+	}
+	editor_open(e, path)
+	testing.expect(t, attach_when_found(e))
+	testing.expect(t, completion_frames(e, completes))
+	at := len(text) - 1
+	textedit.set_single_selection(e, {at, at, -1})
+
+	// "ptr." lists the member, "me" keeps it
+	type_text(e, "ptr.")
+	testing.expect(t, completion_frames(e, member_listed))
+	type_text(e, "me")
+	testing.expect(t, completion_frames(e, member_listed))
+
+	// Enter puts it in place of ".me"
+	testing.expect(t, press_key(sdl.K_RETURN))
+	line, _ := textedit.line_text(e, 1)
+	testing.expect_value(t, line, "ptr->member")
+}
+
+
+@(private = "file")
+member_listed :: proc() -> bool {
+	return g.lsp.completion.request == 0 && shows_completion("member")
+}
+
+
 // A frame of what completion depends on: answers, the editor's edits going
 // out, its words, then asking and filtering
 @(private = "file")
@@ -696,7 +825,7 @@ test_words_without_server :: proc(t: ^testing.T) {
 
 
 // Past a long line's cut the lexer doesn't color, so whether typing is in a
-// string or comment isn't known there: it opens no completions
+// string or comment isn't known there: a typed word opens no word completions
 @(test)
 test_words_not_past_lex_cut :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
@@ -721,6 +850,46 @@ test_words_not_past_lex_cut :: proc(t: ^testing.T) {
 	textedit.set_single_selection(e, {below, below, -1})
 	type_text(e, "alp")
 	testing.expect(t, completion_frames(e, alpha_listed))
+}
+
+
+// Past a long line's cut a trigger character still asks the server, which
+// decides; the list has no words there. A typed word asks nothing
+@(test)
+test_trigger_past_lex_cut :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, false, go_files = true)
+	defer stop_fake_server()
+	use_words("enabled")
+	defer reset_words()
+
+	// Words, a line of code longer than the cut, and an empty line
+	long := strings.repeat("1 + ", syntax.LEX_LINE_MAX / 4 + 100, context.temp_allocator)
+	text := fmt.tprintf("alpha_one alpha_two\nx := %s\n\n", long)
+	e, path := open_words_file(t, "go", text)
+	defer close_words_file(e, path)
+	testing.expect(t, attach_when_found(e))
+	testing.expect(t, completion_frames(e, completes))
+
+	// A typed word at the end of the long line
+	end := buffer.line_end(&e.buf, 1)
+	textedit.set_single_selection(e, {end, end, -1})
+	type_text(e, "alp")
+	settle(e)
+	cs := &g.lsp.completion
+	testing.expect(t, !cs.open && cs.request == 0, "a word past the cut asked")
+
+	// A trigger character: the server's items, no words
+	type_text(e, ".")
+	testing.expect(t, completion_frames(e, server_listed))
+	testing.expect(t, !shows_word("alpha_one"))
+}
+
+
+// The list shows the fake server's own item, no answer on its way
+@(private = "file")
+server_listed :: proc() -> bool {
+	return g.lsp.completion.request == 0 && shows_completion("fake_import")
 }
 
 

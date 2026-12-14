@@ -56,6 +56,52 @@ test_bindings_add_remove :: proc(t: ^testing.T) {
 }
 
 
+// A Markdown command shares its chord with another command: in a Markdown file
+// it runs, elsewhere the other; taking a chord takes it only from commands of
+// the same scope
+@(test)
+test_markdown_bindings_scoped :: proc(t: ^testing.T) {
+	b: Bindings
+	for cmd in Command do b[cmd] = default_bindings(cmd)
+
+	ctrl_b, _ := parse_chord("Ctrl+B")
+	ctrl_k, _ := parse_chord("Ctrl+K")
+	ctrl_g, _ := parse_chord("Ctrl+G")
+	f6, _ := parse_chord("F6")
+
+	// Both of Ctrl+B's commands, by where it is pressed
+	cmd, ok := bindings_command(&b, ctrl_b, in_markdown = true)
+	testing.expect(t, ok && cmd == .Markdown_Bold, "Ctrl+B doesn't bold in Markdown")
+	cmd, ok = bindings_command(&b, ctrl_b, in_markdown = false)
+	testing.expect(t, ok && cmd == .Toggle_Sidebar, "Ctrl+B doesn't toggle the sidebar")
+	cmd, ok = bindings_command(&b, ctrl_k, in_markdown = true)
+	testing.expect(t, ok && cmd == .Markdown_Link, "Ctrl+K doesn't insert a link in Markdown")
+	cmd, ok = bindings_command(&b, ctrl_k, in_markdown = false)
+	testing.expect(t, ok && cmd == .Show_Hover, "Ctrl+K doesn't show hover")
+
+	// A chord only another command has runs it in Markdown too
+	cmd, ok = bindings_command(&b, ctrl_g, in_markdown = true)
+	testing.expect(t, ok && cmd == .Go_To_Line, "Ctrl+G doesn't go to a line in Markdown")
+
+	// A Markdown command taking Ctrl+B takes it from bold, not the sidebar
+	result, from, taken := bindings_add(&b, .Markdown_Italic, ctrl_b)
+	testing.expect_value(t, result, Binding_Added.Added)
+	testing.expect(t, taken && from == .Markdown_Bold, "Ctrl+B wasn't taken from bold")
+	testing.expect_value(t, bindings_label(b[.Toggle_Sidebar], " "), "Ctrl+B")
+	cmd, _ = bindings_command(&b, ctrl_b, in_markdown = true)
+	testing.expect_value(t, cmd, Command.Markdown_Italic)
+
+	// Another command taking F6 from a Markdown command leaves it there
+	bindings_add(&b, .Markdown_Table, f6)
+	result, _, taken = bindings_add(&b, .Save, f6)
+	testing.expect(t, result == .Added && !taken, "F6 was taken from a Markdown command")
+	cmd, _ = bindings_command(&b, f6, in_markdown = true)
+	testing.expect_value(t, cmd, Command.Markdown_Table)
+	cmd, _ = bindings_command(&b, f6, in_markdown = false)
+	testing.expect_value(t, cmd, Command.Save)
+}
+
+
 // Several bindings are saved as a list and read back the same
 @(test)
 test_bindings_saved :: proc(t: ^testing.T) {

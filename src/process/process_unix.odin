@@ -154,6 +154,13 @@ process_kill :: proc(p: ^Process) {
 }
 
 
+// Its process id, 0 if it isn't running
+process_pid :: proc(p: ^Process) -> int {
+	if !p.started do return 0
+	return p.process.pid
+}
+
+
 process_exit_code :: proc(p: ^Process) -> int {
 	return p.exited ? p.code : -1
 }

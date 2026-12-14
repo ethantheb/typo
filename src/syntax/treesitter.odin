@@ -2,6 +2,7 @@ package syntax
 
 import "base:runtime"
 import "core:fmt"
+import "core:slice"
 import "core:sync"
 import "core:text/regex"
 import "core:thread"
@@ -23,6 +24,13 @@ import "../uitime"
 // the loop is woken to show it. (Waiting bounds the UI thread's time where a
 // parse's own deadline can't: tree-sitter checks it only between operations,
 // never while lexing one long token)
+//
+// What typing decides by (is the caret in a string or a comment?) mustn't come
+// from an old tree: ts_highlight_exact lexes the text the tree is behind on,
+// from a line the tree still has right, instead of waiting for the parse. The
+// lexer's states are kept while the text and the tree stay as they are
+// (Exact_Lex), so the carets of one keystroke, asked about in order, lex the
+// text between them once
 
 
 TS_State :: struct {
@@ -33,7 +41,34 @@ TS_State :: struct {
 
 	job:    ^Parse_Job,           // a parse under way on another thread, or nil
 	since:  [dynamic]TSInputEdit, // edits made after the job's snapshot
+	// The tree may be wrong from this byte on (edits it hasn't been parsed
+	// for); max(int) when it is a parse of the text
+	dirty:  int,
+	exact:  Exact_Lex, // what ts_highlight_exact lexed past `dirty`
 }
+
+// The lexer's states over the text the tree is behind on, for one version of
+// the text and one tree
+@(private)
+Exact_Lex :: struct {
+	valid:   bool,
+	version: u64,                // the buffer's
+	from:    int,                // the line lexing starts at (clean_line_before)
+	from_at: int,                // where that line starts
+	states:  [dynamic]Lex_State, // [k]: the state where line from + k * EXACT_STEP starts
+	lexed:   int,                // lines lexed, in all (the tests read it)
+}
+
+// Lines between the lexer states ts_highlight_exact keeps
+@(private)
+EXACT_STEP :: 64
+
+// Bytes past the line it starts at ts_highlight_exact lexes to, at most, so a
+// keystroke at carets far apart in a large file costs a frame a millisecond or
+// so: past them the tree's highlights stay, as they do past a long line's cut,
+// until the parse lands
+@(private)
+EXACT_MAX_BYTES :: 128 << 10
 
 // A parse on another thread. Its fields are the job's until `done`
 @(private = "file")
@@ -128,6 +163,7 @@ ts_open :: proc(s: ^TS_State, b: ^buffer.Buffer, lang: Language) -> bool {
 	}
 	s.cursor = ts_query_cursor_new()
 	s.tree = ts_parser_parse(s.parser, nil, buffer_input(b))
+	s.dirty = max(int)
 
 	return s.tree != nil
 }
@@ -140,6 +176,7 @@ ts_close :: proc(s: ^TS_State) {
 		job_finish(j)
 	}
 	delete(s.since)
+	delete(s.exact.states)
 
 	if s.tree != nil do delete_trees_later({s.tree, nil, nil})
 	if s.cursor != nil do ts_query_cursor_delete(s.cursor)
@@ -152,6 +189,7 @@ ts_close :: proc(s: ^TS_State) {
 // waiting for it a moment). Also takes a parse that landed
 ts_update :: proc(s: ^TS_State, b: ^buffer.Buffer, changes: []buffer.Change) {
 	uitime.timed(&ui_share)
+	if len(changes) > 0 do s.exact.valid = false
 
 	for c in changes {
 		edit := TSInputEdit {
@@ -164,6 +202,7 @@ ts_update :: proc(s: ^TS_State, b: ^buffer.Buffer, changes: []buffer.Change) {
 		}
 		ts_tree_edit(s.tree, &edit)
 		if s.job != nil do append(&s.since, edit)
+		s.dirty = min(s.dirty, c.offset)
 	}
 
 	// A parse that landed takes the edits made since it began, and needs a
@@ -225,7 +264,13 @@ take_job :: proc(s: ^TS_State) -> (stale: bool) {
 		return true
 	}
 
-	for &edit in s.since do ts_tree_edit(tree, &edit)
+	// The parse is of the text as the job began; the edits since are ahead of it
+	s.dirty = max(int)
+	s.exact.valid = false
+	for &edit in s.since {
+		ts_tree_edit(tree, &edit)
+		s.dirty = min(s.dirty, int(edit.start_byte))
+	}
 	stale = len(s.since) > 0
 	clear(&s.since)
 
@@ -340,6 +385,111 @@ ts_highlight :: proc(s: ^TS_State, b: ^buffer.Buffer, start: int, out: []Highlig
 		lo := max(int(ts_node_start_byte(cap.node)), start)
 		hi := min(int(ts_node_end_byte(cap.node)), end)
 		for i in lo ..< hi do out[i - start] = hl
+	}
+}
+
+
+// Fills out (all None) as ts_highlight does, right about comments and strings
+// while the tree is behind the text: from the first edit it hasn't been parsed
+// for, the text is lexed with `rules`, from a line the tree puts outside any
+// comment or string, on from the nearest lexer state kept (Exact_Lex). Past a
+// long line's cut, where the lexer stops, and past EXACT_MAX_BYTES, the tree's
+// highlights stay
+ts_highlight_exact :: proc(
+	s: ^TS_State,
+	b: ^buffer.Buffer,
+	rules: ^Lang_Rules,
+	start: int,
+	out: []Highlight,
+) {
+	ts_highlight(s, b, start, out)
+	end := start + len(out)
+	if s.dirty >= end do return
+
+	// The lexer's states from the clean line, kept for this text and tree
+	x := &s.exact
+	if !x.valid || x.version != b.version {
+		clear(&x.states)
+		append(&x.states, Lex_State{})
+		x.from = clean_line_before(s, b, min(s.dirty, buffer.length(b)))
+		x.from_at = buffer.line_start(b, x.from)
+		x.version = b.version
+		x.valid = true
+	}
+	if start - x.from_at > EXACT_MAX_BYTES do return
+
+	// The state kept at or above the range's first line
+	k := max(buffer.offset_to_line(b, start) - x.from, 0) / EXACT_STEP
+	state := exact_state(x, rules, b, k)
+	line := x.from + k * EXACT_STEP
+
+	// What the lexer redoes: from that line's start (or `start`) on
+	lo := max(start, buffer.line_start(b, line))
+	redone := out[lo - start:]
+	tree := slice.clone(redone, context.temp_allocator)
+	for &h in redone do h = .None
+
+	last := buffer.offset_to_line(b, end - 1)
+	lex_lines(rules, state, b, line, last + 1, start, out)
+	x.lexed += last + 1 - line
+	keep_past_cut(b, lo, redone, tree)
+}
+
+
+// The lexer's state where line from + k * EXACT_STEP starts: kept, or lexed on
+// from the furthest state kept
+@(private = "file")
+exact_state :: proc(x: ^Exact_Lex, rules: ^Lang_Rules, b: ^buffer.Buffer, k: int) -> Lex_State {
+	for len(x.states) <= k {
+		j := len(x.states) - 1
+		first := x.from + j * EXACT_STEP
+		state := lex_lines(rules, x.states[j], b, first, first + EXACT_STEP, 0, nil)
+		append(&x.states, state)
+		x.lexed += EXACT_STEP
+	}
+	return x.states[k]
+}
+
+
+// The line holding `offset`, or the nearest above it, that starts outside any
+// comment or string by the tree, which is right about the text before `offset`
+@(private = "file")
+clean_line_before :: proc(s: ^TS_State, b: ^buffer.Buffer, offset: int) -> int {
+	line := buffer.offset_to_line(b, offset)
+	for line > 0 {
+		// The line break before it
+		at := buffer.line_start(b, line) - 1
+		hl: [1]Highlight
+		ts_highlight(s, b, at, hl[:])
+		if hl[0] != .Comment && hl[0] != .String && hl[0] != .Escape {
+			break
+		}
+
+		// Inside a comment or string: on to the line where it starts
+		root := ts_tree_root_node(s.tree)
+		node := ts_node_descendant_for_byte_range(root, u32(at), u32(at + 1))
+		token := min(int(ts_node_start_byte(node)), at)
+		line = min(buffer.offset_to_line(b, token), line - 1)
+	}
+	return line
+}
+
+
+// Puts back the tree's highlights (`tree`, for the bytes from `lo`) past each
+// line's cut in `out`, which the lexer left None
+@(private = "file")
+keep_past_cut :: proc(b: ^buffer.Buffer, lo: int, out, tree: []Highlight) {
+	end := lo + len(out)
+	n := buffer.line_count(b)
+	for line := buffer.offset_to_line(b, lo); line < n; line += 1 {
+		line_lo := buffer.line_start(b, line)
+		if line_lo >= end do break
+
+		line_hi := line + 1 < n ? buffer.line_start(b, line + 1) : buffer.length(b)
+		cut := line_lo + LEX_LINE_MAX
+		for i in max(cut, lo) ..< min(line_hi, end) {
+			out[i - lo] = tree[i - lo]
+		}
 	}
 }
 

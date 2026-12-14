@@ -44,6 +44,9 @@ typo ctl focus P | close P | maximize P | maximize --off
 typo ctl rename P <name>             a terminal's name
 typo ctl diff <path> [--staged] [--focus]
 typo ctl git open | git message (<text> | -)
+typo ctl plugin [--timeout S] P [<command> [<arg>...]]
+                                     a plugin pane's own commands (docs/plugins.md,
+                                     Control); "-" is stdin's text
 typo ctl restart [--exe <path>]      saves, relaunches in this project
 ```
 
@@ -133,6 +136,12 @@ parents from `/proc` or `sysctl`.
 - The list (pane id, shell pid) of terminals whose shell is alive is published
   under a mutex by the UI thread when it changes; the connection's thread does all
   the process lookups.
+- A plugin with the `control` capability (the Agent pane) may start a process with
+  `control = <view>` (`typo.process.spawn`): it gets `TYPO_IPC`, and it and what it
+  runs control the window as that view's pane (`self`), as a terminal's shell does.
+  The plugins package lists them (`plugins.control_roots`), each process's handle
+  open until it is taken off, so its id isn't reused meanwhile; `publish_roots`
+  adds those whose view's pane is open. `restart` still needs a pinned terminal.
 - A program that fully detaches from its shell has no chain back and is refused.
 - Everything started from a window's local terminal runs under its shell, another
   typo window too (`typo -n`), whose own terminals then pass this window's check if

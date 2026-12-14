@@ -409,6 +409,13 @@ process_kill :: proc(p: ^Process) {
 }
 
 
+// Its process id, 0 if it isn't running
+process_pid :: proc(p: ^Process) -> int {
+	if p.handle == nil do return 0
+	return int(win.GetProcessId(p.handle))
+}
+
+
 process_exit_code :: proc(p: ^Process) -> int {
 	if p.handle == nil do return -1
 

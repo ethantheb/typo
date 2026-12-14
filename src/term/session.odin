@@ -63,6 +63,9 @@ Session :: struct {
 	parsed:     u64, // bytes of program output fed to the terminal so far
 	repainting: bool,      // a repaint is being parsed: the screen isn't whole yet
 	repaint_at: time.Tick, // when it began
+	painting:   bool,      // a remote repaint may still be coming (see session_resize)
+	painted_at: time.Tick, // when output of it last came
+	wanted:     Maybe(Grid_Size), // a size asked for while it came, applied after
 	held:       bool,      // the program holds the screen (synchronized output)
 	held_at:    time.Tick, // when the hold began
 	wake:       Notify_Proc,
@@ -105,9 +108,24 @@ Pump :: struct {
 	repainting: bool,   // a repaint is half parsed: keep showing the screen of before
 }
 
+// The grid's size in cells, and a cell's in pixels
+Grid_Size :: struct {
+	cols, rows:     u16,
+	cell_w, cell_h: u32,
+}
+
 // The longest a repaint's screen is held back while output keeps coming (a
 // busy program right after an attach): then it shows as it is
 REPAINT_HOLD :: 300 * time.Millisecond
+
+// A remote repaint counts as whole once no output came for this long: it
+// arrives in frames with nothing to mark its end. A busy program's output keeps
+// coming after it, so it counts as whole after REPAINT_SETTLE_MAX at most
+@(private = "file")
+REPAINT_QUIET :: 150 * time.Millisecond
+
+@(private = "file")
+REPAINT_SETTLE_MAX :: time.Second
 
 // The longest a program may hold the screen with synchronized output before it
 // shows as it is, as in Ghostty
@@ -244,20 +262,30 @@ session_start_remote :: proc(
 
 
 // Shows the herdr-core terminal at `address` (on the core `core_id`, if
-// given), with `history` lines of its scrollback
+// given), with `history` lines of its scrollback. `size` is the size it was
+// let go at, if known: attached at that size, its repaint is what its ConPTY
+// has (herdr-core's own terminal resizes otherwise), and the grid takes its
+// own size once it is parsed
 session_attach_remote :: proc(
 	s: ^Session,
 	client: ^herdr.Client,
 	address, core_id: string,
 	display: herdr.Display,
 	history: int,
+	size := herdr.Size{},
 ) {
 	session_detach(s)
 	pty_semantics(s)
 
-	size := herdr.Size{s.cols, s.rows}
+	if size.cols > 0 && size.rows > 0 && size != {s.cols, s.rows} {
+		s.wanted = Grid_Size{s.cols, s.rows, s.cell_w, s.cell_h}
+		s.cols, s.rows = size.cols, size.rows
+		terminal_resize(s.vt, s.cols, s.rows, s.cell_w, s.cell_h)
+	}
+
 	cell := with_cell(s, display)
-	stream := herdr.stream_attach(client, address, core_id, size, cell, history)
+	at := herdr.Size{s.cols, s.rows}
+	stream := herdr.stream_attach(client, address, core_id, at, cell, history)
 	s.backend = Remote{client = client, stream = stream, state = .Starting}
 	s.running = true
 }
@@ -345,6 +373,8 @@ session_kill :: proc(s: ^Session) {
 	}
 	s.backend = nil
 	s.running = false
+	s.painting = false
+	settle_repaint(s)
 }
 
 
@@ -359,6 +389,8 @@ session_detach :: proc(s: ^Session) {
 	}
 	s.backend = nil
 	s.running = false
+	s.painting = false
+	settle_repaint(s)
 }
 
 
@@ -473,13 +505,23 @@ on_render_hold :: proc "c" (t: Terminal, userdata: rawptr, held: bool) {
 session_capture :: proc(s: ^Session) -> (held: bool) {
 	// A program that never ends its hold (it crashed) shows as it is
 	if s.held && time.tick_since(s.held_at) >= RENDER_HOLD_MAX {
-		mode := Mode_Config{mode = MODE_SYNCHRONIZED_OUTPUT, value = false}
-		terminal_set(s.vt, .Mode, &mode)
-		s.held = false
+		end_hold(s)
 	}
 
 	if !s.held do render_state_update(s.render, s.vt)
 	return s.held
+}
+
+
+// Ends a program's hold on the screen early: it shows as it is from the next
+// capture
+@(private = "file")
+end_hold :: proc(s: ^Session) {
+	if !s.held do return
+
+	mode := Mode_Config{mode = MODE_SYNCHRONIZED_OUTPUT, value = false}
+	terminal_set(s.vt, .Mode, &mode)
+	s.held = false
 }
 
 
@@ -523,18 +565,78 @@ session_focus :: proc(s: ^Session, focused: bool) {
 
 
 // Moves output the backend received to `s.work`. `reset`: it is a repaint of
-// a remote terminal, so the terminal must be reset first
+// a remote terminal, painted at `painted` ({} for plain text), so the terminal
+// must be reset first
 @(private = "file")
-take_output :: proc(s: ^Session) -> (reset: bool) {
+take_output :: proc(s: ^Session) -> (reset: bool, painted: herdr.Size) {
 	switch &b in s.backend {
 	case Local:
 		sync.lock(&b.mutex)
 		s.work, b.incoming = b.incoming, s.work
 		sync.unlock(&b.mutex)
 	case Remote:
-		reset = herdr.stream_take(b.stream, b.client, &s.work)
+		reset, painted = herdr.stream_take(b.stream, b.client, &s.work)
 	}
 	return
+}
+
+
+// A remote terminal's repaint begins: the terminal is reset, and takes the
+// size the repaint is painted at until it is whole (settle_repaint)
+@(private = "file")
+begin_repaint :: proc(s: ^Session, painted: herdr.Size) {
+	terminal_reset(s.vt)
+	s.repainting = true
+	s.repaint_at = time.tick_now()
+	s.painting = true
+	s.painted_at = s.repaint_at
+
+	if painted.cols == 0 || painted.rows == 0 || painted == {s.cols, s.rows} {
+		return
+	}
+	if s.wanted == nil {
+		s.wanted = Grid_Size{s.cols, s.rows, s.cell_w, s.cell_h}
+	}
+	s.cols, s.rows = painted.cols, painted.rows
+	terminal_resize(s.vt, s.cols, s.rows, s.cell_w, s.cell_h)
+}
+
+
+// Once a remote repaint is whole (all of it parsed, and no output for
+// REPAINT_QUIET, or REPAINT_SETTLE_MAX after it began), the grid takes the size
+// asked for meanwhile, and so does herdr-core's terminal
+@(private = "file")
+settle_repaint :: proc(s: ^Session) {
+	parsed := s.work_pos >= len(s.work)
+	quiet := parsed && time.tick_since(s.painted_at) > REPAINT_QUIET
+	if s.painting && (quiet || time.tick_since(s.repaint_at) > REPAINT_SETTLE_MAX) {
+		s.painting = false
+	}
+
+	wanted, ok := s.wanted.?
+	if !ok || remote_waiting(s) {
+		return
+	}
+	s.wanted = nil
+	session_resize(s, wanted.cols, wanted.rows, wanted.cell_w, wanted.cell_h)
+}
+
+
+// Whether a remote terminal's repaint is on its way or still coming in, or
+// herdr-core was lost (it is attached again at the size it had): the grid keeps
+// the size it is painted at until the repaint is whole
+@(private = "file")
+remote_waiting :: proc(s: ^Session) -> bool {
+	r, is_remote := s.backend.(Remote)
+	if !is_remote do return false
+	return s.painting || r.state == .Starting || r.state == .Lost
+}
+
+
+// Whether a size waits for a repaint to be whole: frames keep coming until it
+// is taken, as that happens with time
+session_settling :: proc(s: ^Session) -> bool {
+	return s.painting && s.wanted != nil
 }
 
 
@@ -600,6 +702,7 @@ remote_notice :: proc(info: herdr.Stream_Info) -> Pump {
 session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 	p = check_backend(s)
 	defer p.repainting = s.repainting
+	defer settle_repaint(s)
 
 	start := time.tick_now()
 	unlimited := p.ended
@@ -608,11 +711,8 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 		if s.work_pos >= len(s.work) {
 			clear(&s.work)
 			s.work_pos = 0
-			if take_output(s) {
-				terminal_reset(s.vt)
-				s.repainting = true
-				s.repaint_at = time.tick_now()
-			}
+			reset, painted := take_output(s)
+			if reset do begin_repaint(s, painted)
 
 			// Nothing more: a repaint is whole
 			if len(s.work) == 0 {
@@ -621,6 +721,7 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 				return
 			}
 		}
+		if s.painting do s.painted_at = time.tick_now()
 
 		// Feed the terminal a chunk of it, small enough not to overrun the budget
 		// by much
@@ -649,6 +750,9 @@ session_input :: proc(s: ^Session, data: []u8) {
 		return
 	}
 
+	// Moving the view ends a hold, as scrolling does
+	_, at_bottom := session_view_offset(s)
+	if !at_bottom do end_hold(s)
 	terminal_scroll_viewport(s.vt, {tag = .Bottom})
 	session_clear_selection(s)
 	session_write(s, data)
@@ -763,8 +867,18 @@ session_full_screen :: proc(s: ^Session) -> bool {
 }
 
 
+// Sizes the grid, and the program's terminal with it. A remote terminal's
+// repaint is parsed at the size it is painted at: a size asked for while it is
+// on its way or coming in waits until it is whole (settle_repaint), so the
+// grid and herdr-core's ConPTY never differ under it
 session_resize :: proc(s: ^Session, cols, rows: u16, cell_w, cell_h: u32) {
 	cols, rows := max(cols, 1), max(rows, 1)
+	if remote_waiting(s) {
+		s.wanted = Grid_Size{cols, rows, cell_w, cell_h}
+		return
+	}
+	s.wanted = nil
+
 	if cols == s.cols &&
 	   rows == s.rows &&
 	   cell_w == s.cell_w &&
@@ -789,8 +903,13 @@ session_print_notice :: proc(s: ^Session, msg: string) {
 }
 
 
-// Scrolls the view by rows, toward newer output when positive
+// Scrolls the view by rows, toward newer output when positive. A program's
+// hold on the screen ends: the captured frame is of the view before, and would
+// stay while the view and its scroll bar moved, then jump
 session_scroll :: proc(s: ^Session, rows: int) {
+	if rows == 0 do return
+
+	end_hold(s)
 	terminal_scroll_viewport(s.vt, {tag = .Delta, value = {delta = rows}})
 }
 

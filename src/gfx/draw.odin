@@ -123,8 +123,19 @@ flush_text :: proc() {
 }
 
 
+// Where a text was drawn, in pixels (see text_log)
+Drawn_Text :: struct {
+	text: ^ttf.Text,
+	x, y: f32,
+}
+
+// When set, every text drawn is added to it (the perf suite's checks)
+text_log: ^[dynamic]Drawn_Text
+
+
 draw_text :: proc(text: ^ttf.Text, x, y: f32, c: clay.Color) {
 	if text == nil do return
+	if text_log != nil do append(text_log, Drawn_Text{text, x, y})
 
 	c := apply_overlays(c)
 	_ = ttf.SetTextColor(text, u8(c.r), u8(c.g), u8(c.b), u8(c.a))
@@ -439,6 +450,9 @@ draw_caret :: proc(x, y, h, scale: f32, c: clay.Color) {
 }
 
 
+// A border inside a box (pixels), its widths logical. Sides are whole pixels
+// thick, so on a box on whole pixels they are crisp and meet the smoothed
+// corners where those are as thick
 draw_border :: proc(
 	b: clay.BoundingBox,
 	r: clay.CornerRadius,
@@ -446,12 +460,21 @@ draw_border :: proc(
 	c: clay.Color,
 	scale: f32,
 ) {
-	left := f32(w.left) * scale
-	right := f32(w.right) * scale
-	top := f32(w.top) * scale
-	bottom := f32(w.bottom) * scale
+	left := border_pixels(w.left, scale)
+	right := border_pixels(w.right, scale)
+	top := border_pixels(w.top, scale)
+	bottom := border_pixels(w.bottom, scale)
 	x_end := b.x + b.width
 	y_end := b.y + b.height
+
+	// Corners no larger than the box has room for, as fill_rounded_rect's
+	max_r := min(b.width, b.height) / 2
+	r := clay.CornerRadius {
+		min(r.topLeft, max_r),
+		min(r.topRight, max_r),
+		min(r.bottomLeft, max_r),
+		min(r.bottomRight, max_r),
+	}
 
 	// The straight sides, between the corners
 	if left > 0 {
@@ -484,6 +507,14 @@ draw_border :: proc(
 	if r.bottomLeft > 0 {
 		draw_arc(b.x + r.bottomLeft, y_end - r.bottomLeft, r.bottomLeft, bottom, math.PI / 2, c)
 	}
+}
+
+
+// A border's width in pixels: at least one, and whole, unless it has none
+@(private = "file")
+border_pixels :: proc(width: u16, scale: f32) -> f32 {
+	if width == 0 do return 0
+	return max(math.round(f32(width) * scale), 1)
 }
 
 

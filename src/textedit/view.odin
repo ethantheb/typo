@@ -2,6 +2,7 @@ package textedit
 
 import "../buffer"
 import "../gfx"
+import "../syntax"
 
 // The editing core shared by the text view and the rendered Markdown view:
 // a buffer, its selections and scroll position, and the operations on them.
@@ -50,6 +51,25 @@ View :: struct {
 	kind_data: rawptr, // the kind's own state
 	// Run by `take_changes` with the edits since the last call. May be nil
 	on_edit:   proc(v: ^View, changes: []buffer.Change),
+	// Fills out[i] with the highlight of byte start+i, which tells typing what
+	// is a string or a comment (scopes_at). May be nil
+	highlight: proc(v: ^View, start: int, out: []syntax.Highlight),
+
+	// What Tab, Enter and indenting lines put in: tabs, or this many spaces
+	indent:    Indent,
+	// Closers typing put after the caret, which typing the same character
+	// types over (offsets, unordered; see pairs.odin)
+	closers:   Closers,
+	// What expand_selection grew from, for shrink_selection (selections.odin)
+	expanded:  Expanded,
+	// The rectangle of a column selection, while the selections are its rows
+	box:       Box,
+}
+
+
+// A level of indentation: a tab, or `spaces` spaces
+Indent :: struct {
+	spaces: int, // 0 for a tab
 }
 
 

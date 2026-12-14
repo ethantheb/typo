@@ -6,13 +6,17 @@ import "core:strings"
 import clay "../vendor/clay-odin"
 import "gfx"
 import "langs"
+import "mdview"
+import "plugins"
 import "textedit"
 
 // The right-click menu: on a file or folder in the tree or the space under it,
 // on a file under RECENT, on a pane's title, on a terminal on the shelf, on an
 // editor's text, on an editor's change mark (a left press: git_marks.odin), on
 // the shelf's + and the status bar's terminal button (what new terminals are),
-// or on a keybinding's or a language server's row in the settings window. A
+// on a keybinding's or a language server's row in the settings window, a
+// plugin's select (its options, plugin_view.odin) or a rendered table's row or
+// column handle (a left press: mdview/table_controls.odin). A
 // chosen item runs at the start of the next frame (context_menu_frame). A press
 // outside the menu, or Esc, closes it
 
@@ -41,6 +45,8 @@ Menu_Command :: enum {
 	Open_Change_Diff, // the change's diff, beside the editor
 	Stage_Change,
 	Revert_Change,
+	Plugin_Choice,  // an option of a plugin's select: the plugin hears the change
+	Table_Edit,     // the item's `table_op` on `table`, in the pane's editor
 }
 
 Menu_Item :: struct {
@@ -49,6 +55,7 @@ Menu_Item :: struct {
 	cmd:       Menu_Command,
 	danger:    bool,
 	command:   Command, // of an Editor_Command item, its shortcut shown beside it
+	table_op:  mdview.Table_Op, // of a Table_Edit item
 	disabled:  bool,
 	separator: bool, // a line between groups, not an item
 	checked:   bool, // a check at its right: the choice in effect
@@ -69,13 +76,27 @@ Context_Menu :: struct {
 	chosen_index: int,    // the item chosen
 	opened: u64,          // frame
 	change: Change_Ref,   // the change mark it is for, in the pane's editor
+	choice: Plugin_Choice, // the plugin's select it is for
+	table:  mdview.Table_Ref, // the table row or column it is for, in the pane's editor
+}
+
+// A plugin's select the menu lists the options of; its strings are its own,
+// as the plugin's tree may be replaced while it is open
+Plugin_Choice :: struct {
+	plugin: ^plugins.Plugin,
+	view:   u32,
+	node:   string,                     // owned
+	values: [MENU_MAX_ITEMS]string,     // owned
+	labels: [MENU_MAX_ITEMS]string,     // owned
+	tips:   [MENU_MAX_ITEMS]string,     // owned
 }
 
 MENU_WIDTH            :: 180
 MENU_WIDTH_SHORTCUTS  :: 240 // with shortcuts beside the items
 MENU_ROW_HEIGHT       :: 28
 MENU_SEPARATOR_HEIGHT :: 9
-MENU_MAX_ITEMS        :: 9
+MENU_MAX_ITEMS        :: plugins.SELECT_MAX_OPTIONS // a plugin's select's options
+MENU_WIDTH_CHOICES    :: 220 // a plugin's select
 
 // A file in the tree; its first item pins or unpins it (file_items)
 @(private = "file")
@@ -149,6 +170,31 @@ CHANGE_ITEMS := [?]Menu_Item {
 	{label = "Revert change", icon = .Undo,        cmd = .Revert_Change},
 }
 
+// A rendered table's row handle, each running its `table_op` (open_table_menu
+// sets them up and turns off what doesn't apply)
+@(private = "file")
+TABLE_ROW_ITEMS := [?]Menu_Item {
+	{label = "Insert row above", icon = .Plus,         table_op = .Insert_Before},
+	{label = "Insert row below", icon = .Plus,         table_op = .Insert_After},
+	{separator = true},
+	{label = "Move up",          icon = .Chevron_Up,   table_op = .Move_Before},
+	{label = "Move down",        icon = .Chevron_Down, table_op = .Move_After},
+	{separator = true},
+	{label = "Delete row",       icon = .Trash,        table_op = .Delete, danger = true},
+}
+
+// ... and its column handle
+@(private = "file")
+TABLE_COLUMN_ITEMS := [?]Menu_Item {
+	{label = "Insert column left",  icon = .Plus,          table_op = .Insert_Before},
+	{label = "Insert column right", icon = .Plus,          table_op = .Insert_After},
+	{separator = true},
+	{label = "Move left",           icon = .Chevron_Left,  table_op = .Move_Before},
+	{label = "Move right",          icon = .Chevron_Right, table_op = .Move_After},
+	{separator = true},
+	{label = "Delete column",       icon = .Trash,         table_op = .Delete, danger = true},
+}
+
 @(private = "file")
 FILE_PANE_ITEMS := [?]Menu_Item {
 	{label = "Rename", icon = .Pencil, cmd = .Rename_File},
@@ -191,7 +237,53 @@ menu_close :: proc() {
 	m := &g.menu
 	delete(m.path)
 	delete(m.server)
+	delete(m.choice.node)
+	for i in 0 ..< MENU_MAX_ITEMS {
+		delete(m.choice.values[i])
+		delete(m.choice.labels[i])
+		delete(m.choice.tips[i])
+	}
 	m^ = {}
+}
+
+
+// The menu of a plugin's select, at `at` (under it): its options, the chosen
+// one checked, each with its tooltip
+open_plugin_menu :: proc(v: ^Plugin_View, n: ^plugins.Node, at: [2]f32) {
+	menu_close()
+
+	m := &g.menu
+	m.open = true
+	m.at = at
+	m.opened = g.frame
+	m.choice.plugin = v.plugin
+	m.choice.view = v.id
+	m.choice.node = strings.clone(n.id)
+
+	m.count = min(len(n.options), MENU_MAX_ITEMS)
+	for o, i in n.options[:m.count] {
+		m.choice.values[i] = strings.clone(o.value)
+		m.choice.labels[i] = strings.clone(o.label)
+		m.choice.tips[i] = strings.clone(o.tip)
+		m.items[i] = {
+			label   = m.choice.labels[i],
+			cmd     = .Plugin_Choice,
+			checked = o.value == n.value,
+		}
+	}
+}
+
+
+// A plugin's select's option was chosen: its plugin hears it, if the view is
+// still open
+@(private = "file")
+run_plugin_choice :: proc() {
+	m := &g.menu
+	c := &m.choice
+	v := plugin_view_by_id(c.plugin, c.view)
+	if v == nil do return
+
+	plugins.post_ui(v.plugin, v.id, c.node, .Change, c.values[m.chosen_index])
 }
 
 
@@ -273,7 +365,7 @@ context_menu_frame :: proc() {
 			switch c in p.content {
 			case ^Editor:               menu_open(FILE_PANE_ITEMS[:], c.path, p, .Title)
 			case ^Terminal:             menu_open(terminal_items(c), "", p, .Title)
-			case ^Git_View, ^Diff_View: // no menu
+			case ^Git_View, ^Diff_View, ^Plugin_View: // no menu
 			}
 			return
 		}
@@ -404,6 +496,31 @@ open_change_menu :: proc(e: ^Editor, hunk: int) {
 }
 
 
+// The menu of a rendered table's row or column handle, at `at` (under it)
+open_table_menu :: proc(e: ^Editor, ref: mdview.Table_Ref, at: [2]f32) {
+	p := pane_of_editor(e)
+	if p == nil do return
+
+	items := ref.axis == .Row ? TABLE_ROW_ITEMS : TABLE_COLUMN_ITEMS
+	for &item in items {
+		if item.separator do continue
+
+		item.cmd = .Table_Edit
+		item.disabled = !mdview.table_op_applies(ref, item.table_op)
+	}
+
+	pane_focus(p)
+	menu_open(items[:], "", p, .Title)
+	g.menu.at = at
+	g.menu.table = ref
+	switch {
+	case ref.axis == .Column: g.menu.title = "Column"
+	case ref.index == 0:      g.menu.title = "Header row"
+	case:                     g.menu.title = "Row"
+	}
+}
+
+
 @(private = "file")
 run_menu_command :: proc(cmd: Menu_Command) {
 	m := &g.menu
@@ -434,6 +551,16 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Close_Pane:      pane_close(m.pane)
 	case .Open_Change_Diff, .Stage_Change, .Revert_Change:
 		run_change_command(cmd)
+	case .Plugin_Choice:
+		run_plugin_choice()
+	case .Table_Edit:
+		// On the table as it was when the menu opened (table_edit refuses
+		// another text)
+		e, is_editor := m.pane.content.(^Editor)
+		if is_editor && e.status == .Text {
+			op := m.items[m.chosen_index].table_op
+			mdview.table_edit(&e.md_view, m.table, op)
+		}
 	case .Restart_Terminal:
 		if t, ok := m.pane.content.(^Terminal); ok {
 			terminal_restart(t)
@@ -488,11 +615,19 @@ context_menu_ui :: proc() {
 	}
 	if header == "" do header = m.server
 	width: f32 = MENU_WIDTH
-	h: f32 = 8 + (header != "" ? 26 : 0)
+	items_h: f32 = 0
 	for item in m.items[:m.count] {
 		if item.cmd == .Editor_Command do width = MENU_WIDTH_SHORTCUTS
-		h += item.separator ? MENU_SEPARATOR_HEIGHT : MENU_ROW_HEIGHT
+		if item.cmd == .Plugin_Choice do width = MENU_WIDTH_CHOICES
+		items_h += item.separator ? MENU_SEPARATOR_HEIGHT : MENU_ROW_HEIGHT
 	}
+
+	// Items past the window's height scroll (a plugin's long select)
+	header_h: f32 = header != "" ? 26 : 0
+	room := f32(g.window_h) - 16 - header_h
+	scrolls := items_h > room
+	list_h := scrolls ? max(room, MENU_ROW_HEIGHT) : items_h
+	h := 8 + header_h + list_h
 
 	// Below the pointer, or above it where there is no room below
 	x := clamp(m.at.x, 4, f32(g.window_w) - width - 4)
@@ -511,7 +646,7 @@ context_menu_ui :: proc() {
 		overlayColor = clear_overlay(gfx.theme.panel),
 		cornerRadius = clay.CornerRadiusAll(8),
 		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-		floating = {attachTo = .Root, offset = {x, y}, zIndex = 120},
+		floating = {attachTo = .Root, offset = {x, y}, zIndex = MENU_LAYER},
 		transition = transition({.OverlayColor}, .Fade, 0.12),
 	}) {
 		// The name of what it is for
@@ -527,46 +662,92 @@ context_menu_ui :: proc() {
 			}
 		}
 
-		for item, i in m.items[:m.count] {
-			if item.separator {
-				menu_separator()
-				continue
-			}
+		list := clay.ID("ContextMenuList")
+		if scrolls && g.frame <= m.opened + 1 {
+			reveal_checked(list) // once the list is laid out
+		}
+		if clay.UI(list)({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(list_h)},
+				layoutDirection = .TopToBottom,
+				padding = {right = scrolls ? SCROLLBAR_GUTTER : 0},
+			},
+			clip = scrolls ? {vertical = true, childOffset = clay.GetScrollOffset()} : {},
+		}) {
+			menu_items_ui()
+		}
+		if scrolls do list_scrollbar(list, &menu_list_drag, MENU_LAYER)
+	}
+}
 
-			// Its colors: red for a danger, faint while it doesn't apply
-			id := clay.ID("MenuItem", u32(i))
-			text_color := item.danger ? gfx.theme.error : gfx.theme.text
-			icon_color := item.danger ? gfx.theme.error : gfx.theme.text_dim
-			if item.disabled {
-				text_color, icon_color = gfx.theme.text_faint, gfx.theme.text_faint
-			}
 
-			if clay.UI(id)({
-				layout = {
-					sizing = {clay.SizingGrow(), clay.SizingFixed(MENU_ROW_HEIGHT)},
-					padding = {left = 8, right = 8},
-					childGap = 9,
-					childAlignment = {y = .Center},
-				},
-				backgroundColor = clay.Hovered() && !item.disabled ? gfx.theme.hover : {},
-				cornerRadius = clay.CornerRadiusAll(5),
-			}) {
-				icon(item.icon, icon_color, 14)
-				label(item.label, text_color, FONT_SIZE_SIDEBAR)
-				if item.cmd == .Editor_Command {
-					push_right()
-					label(first_chord_label(item.command), gfx.theme.text_faint, FONT_SIZE_SMALL)
-				}
-				if item.checked {
-					push_right()
-					icon(.Check, gfx.theme.accent, 14)
-				}
-			}
+// The menu's layer, above popups and below dialogs
+@(private = "file")
+MENU_LAYER :: 120
 
-			if clicked(id) && !item.disabled {
-				m.chosen = item.cmd
-				m.chosen_index = i
+// The drag of the scroll bar of a menu too long for the window
+@(private = "file")
+menu_list_drag: Maybe(f32)
+
+
+// Scrolls a long menu to its checked item (all of its rows are items)
+@(private = "file")
+reveal_checked :: proc(list: clay.ElementId) {
+	m := &g.menu
+	for item, i in m.items[:m.count] {
+		if item.checked {
+			list_reveal_row(clay.GetScrollContainerData(list), i, MENU_ROW_HEIGHT)
+		}
+	}
+}
+
+
+// The menu's items
+@(private = "file")
+menu_items_ui :: proc() {
+	m := &g.menu
+	for item, i in m.items[:m.count] {
+		if item.separator {
+			menu_separator()
+			continue
+		}
+
+		// Its colors: red for a danger, faint while it doesn't apply
+		id := clay.ID("MenuItem", u32(i))
+		text_color := item.danger ? gfx.theme.error : gfx.theme.text
+		icon_color := item.danger ? gfx.theme.error : gfx.theme.text_dim
+		if item.disabled {
+			text_color, icon_color = gfx.theme.text_faint, gfx.theme.text_faint
+		}
+
+		if clay.UI(id)({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(MENU_ROW_HEIGHT)},
+				padding = {left = 8, right = 8},
+				childGap = 9,
+				childAlignment = {y = .Center},
+			},
+			backgroundColor = clay.Hovered() && !item.disabled ? gfx.theme.hover : {},
+			cornerRadius = clay.CornerRadiusAll(5),
+		}) {
+			if item.cmd != .Plugin_Choice do icon(item.icon, icon_color, 14)
+			label(item.label, text_color, FONT_SIZE_SIDEBAR)
+			if item.cmd == .Editor_Command {
+				push_right()
+				label(first_chord_label(item.command), gfx.theme.text_faint, FONT_SIZE_SMALL)
 			}
+			if item.checked {
+				push_right()
+				icon(.Check, gfx.theme.accent_text, 14)
+			}
+		}
+
+		if item.cmd == .Plugin_Choice && m.choice.tips[i] != "" {
+			tooltip(id, m.choice.tips[i])
+		}
+		if clicked(id) && !item.disabled {
+			m.chosen = item.cmd
+			m.chosen_index = i
 		}
 	}
 }

@@ -66,6 +66,9 @@ App :: struct {
 	project_picker:  Project_Picker,
 	in_project_picker: bool, // building the recent projects popup (see ui_interactive)
 	row_clips:       int,    // row_clip's taken this frame
+	plugin_drawn:    struct {
+		elements, words: int, // of Clay's, by plugin panes this frame
+	},
 	frame_clips:     int,    // clipping elements the last frame drew (perf)
 	clay_errors:     struct {
 		count:    int,              // errors Clay reported, ever
@@ -116,6 +119,11 @@ MULTI_CLICK_DISTANCE :: 4
 // Frames drawn after each input event before going idle. More than one, since
 // some UI reactions (e.g. a click's action) land on the following frame
 WAKE_FRAMES :: 3
+
+// Clay's elements and measured words for typo's own UI (Clay's defaults);
+// plugin panes get room of their own on top (PLUGIN_FRAME_ELEMENTS)
+CLAY_ELEMENTS :: 8192
+CLAY_WORDS    :: 16_384
 
 
 main :: proc() {
@@ -217,7 +225,8 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	// Without this, the click that focuses the window is swallowed
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
 	// The perf suite's window, or a test instance's (TYPO_BACKGROUND=1), doesn't
-	// take the keys from what the user is doing
+	// take the keys from what the user is doing. Children inherit the variable on
+	// purpose: windows a test instance launches stay in the background too
 	g.background = args.perf || os.get_env("TYPO_BACKGROUND", context.temp_allocator) == "1"
 	if g.background do _ = sdl.SetHint(sdl.HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0")
 	if !sdl.Init({.VIDEO}) {
@@ -278,7 +287,14 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	git_init()
 	diff_load_init()
 
-	// Clay
+	// Plugins, each on a thread of its own (plugin_host.odin)
+	plugins_init()
+
+	// Clay, with room for typo's own UI and plugin panes' (a measured word
+	// stays cached two frames after its text was last drawn: a plugin
+	// rendering every frame has three trees' words cached)
+	clay.SetMaxElementCount(CLAY_ELEMENTS + PLUGIN_FRAME_ELEMENTS)
+	clay.SetMaxMeasureTextCacheWordCount(CLAY_WORDS + 3 * PLUGIN_FRAME_WORDS)
 	min_memory := uint(clay.MinMemorySize())
 	g.clay_memory = make([]u8, min_memory)
 	arena := clay.CreateArenaWithCapacityAndMemory(min_memory, raw_data(g.clay_memory))
@@ -445,11 +461,13 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	file_sync_frame()
 	git_frame()
 	diff_views_frame()
+	plugins_frame()
 	git_marks_frame()
 	context_menu_frame()
 	zoom_popup_frame()
 	settings_window_frame()
 	settings_servers_frame()
+	settings_plugins_frame()
 	lsp_frame()
 	lsp_edits_frame()
 	lsp_rename_frame()
@@ -529,6 +547,8 @@ needs_continuous_frames :: proc() -> bool {
 	     lsp_hover_busy(),
 	     lsp_completion_busy(),
 	     words_busy(),
+	     plugins_busy(),
+	     plugins_restoring(),
 	     smooth_scrolling(),
 	     g.settings.show_fps, // measure the real frame rate
 	     tooltip_pending(),
@@ -715,10 +735,11 @@ button_chord_frame :: proc() {
 	if settings_window_record(chord) do return
 	if !ui_interactive() do return
 
-	cmd, bound := command_for_chord(chord)
+	// The command for the pane under the pointer (a Markdown file has its own)
+	p := pane_under_pointer()
+	cmd, bound := command_for_chord_on(chord, p != nil ? p : g.panes.focused)
 	if !bound do return
 
-	p := pane_under_pointer()
 	if p != nil do pane_focus(p)
 	run_command(cmd)
 }
@@ -774,6 +795,8 @@ handle_key_event :: proc(event: ^sdl.Event) {
 			if git_view_handle_event(p, c, event) do return
 		case ^Diff_View:
 			if diff_view_handle_key(c, event) do return
+		case ^Plugin_View:
+			if plugin_view_handle_event(p, c, event) do return
 		}
 	}
 	e := focused_editor()
@@ -831,6 +854,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	rename_destroy()
 	dialog_destroy()
 	panes_destroy()
+	plugins_destroy()
 	persist_destroy()
 	file_load_destroy()
 	words_destroy()

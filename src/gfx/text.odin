@@ -32,6 +32,8 @@ Font_Id :: enum u16 {
 	Md_SemiBold,
 	Md_Bold,
 	Md_Bold_Italic,
+	Italic,      // the interface's, for emphasis in plugins' text
+	Bold_Italic,
 }
 
 // The font id of each Markdown face
@@ -207,6 +209,8 @@ text_init :: proc(ts: ^Text_System) -> bool {
 		.Md_Bold        = bundled_sans(700),
 		.Md_Italic      = bundled_sans(400, italic = true),
 		.Md_Bold_Italic = bundled_sans(700, italic = true),
+		.Italic         = bundled_sans(500, italic = true),
+		.Bold_Italic    = bundled_sans(700, italic = true),
 	}
 	return true
 }
@@ -516,6 +520,43 @@ text_get_font :: proc(ts: ^Text_System, id: Font_Id, size: u16) -> ^ttf.Font {
 
 	ts.fonts[key] = font
 	return font
+}
+
+
+// How far a cell font's text advances, in device pixels: whole cells, as
+// SDL_ttf lays them out (a glyph's advance rounded to cells, at least one; a
+// mark none). The inked extent (TTF_GetStringSize) is wider by a glyph's
+// overhang, which would push the next piece of a highlighted line away
+cell_text_width :: proc(ts: ^Text_System, font: ^ttf.Font, size: u16, s: string) -> f32 {
+	cell := cell_pixels(ts, size, nil)
+	if cell <= 0 do return 0
+
+	cells := 0
+	for i := 0; i < len(s); {
+		// ASCII is a cell a byte
+		if s[i] < 0x80 {
+			cells += 1
+			i += 1
+			continue
+		}
+
+		r, n := utf8.decode_rune_in_string(s[i:])
+		i += n
+		cells += rune_cells(font, r, cell)
+	}
+	return f32(cells) * cell
+}
+
+
+// The cells a character takes in a cell font: its glyph's advance rounded
+@(private = "file")
+rune_cells :: proc(font: ^ttf.Font, r: rune, cell: f32) -> int {
+	minx, maxx, miny, maxy, advance: c.int
+	if !ttf.GetGlyphMetrics(font, u32(r), &minx, &maxx, &miny, &maxy, &advance) {
+		return 1
+	}
+	if advance <= 0 do return 0
+	return max(int(math.round(f32(advance) / cell)), 1)
 }
 
 

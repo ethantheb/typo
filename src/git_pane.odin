@@ -40,6 +40,15 @@ SECTION_GAP :: 4
 FILE_INSET :: 18
 @(private = "file")
 FILE_GAP :: 6
+// A file's change letter, and the room its stage and discard buttons take
+@(private = "file")
+LETTER_WIDTH :: 16
+@(private = "file")
+ROW_BUTTON :: 18
+@(private = "file")
+ROW_BUTTON_GAP :: 2
+@(private = "file")
+ROW_BUTTONS_WIDTH :: 2 * ROW_BUTTON + ROW_BUTTON_GAP
 // History: commits with a small chevron, their files indented under them
 @(private = "file")
 COMMIT_INSET :: 14
@@ -592,9 +601,9 @@ commit_button :: proc(gv: ^Git_View) {
 	enabled := git_can_commit(message)
 	hovered := enabled && ui_interactive() && pointer_in(id)
 
-	bg, fg := gfx.theme.accent, gfx.theme.bg
+	bg, fg := gfx.theme.accent, gfx.theme.on_accent
 	if !enabled do bg, fg = gfx.theme.hover, gfx.theme.text_faint
-	if hovered do bg = gfx.mix(bg, gfx.theme.text_bright, 0.12)
+	if hovered do bg = gfx.theme.accent_hover
 
 	if clay.UI(id)({
 		layout = {
@@ -833,7 +842,7 @@ section_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId)
 		label(fmt.tprintf("%d", count), gfx.theme.text_faint, FONT_SIZE_SMALL)
 		push_right()
 
-		if hovered do row_buttons(p, row, list)
+		row_buttons(p, row, list, hovered)
 	}
 
 	if clicked(id, list) && !on_row_button(p, key) {
@@ -866,29 +875,19 @@ file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	if list_row(id, selected && focused, GIT_ROW_HEIGHT, FILE_INSET, FILE_GAP) {
 		hovered := clay.Hovered()
 		name_color := e.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
-		icon(file_icon(e.path), selected ? gfx.theme.accent : gfx.theme.text_dim, 14)
+		icon(file_icon(e.path), selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
 
-		// The name and folder, clipped together
-		if clay.UI()({
-			layout = {
-				sizing = {width = clay.SizingGrow()},
-				childGap = 6,
-				childAlignment = {y = .Center},
-			},
-			clip = row_clip(),
-		}) {
-			label(git_file_name(e.path), name_color, FONT_SIZE_SIDEBAR)
-			folder := git_file_folder(e.path)
-			if e.old_path != "" do folder = fmt.tprintf("from %s", e.old_path)
-			if folder != "" do label(folder, gfx.theme.text_faint, FONT_SIZE_SMALL)
-		}
+		folder := git_file_folder(e.path)
+		if e.old_path != "" do folder = fmt.tprintf("from %s", e.old_path)
+		file_names(p, git_file_name(e.path), folder, name_color)
 
-		if hovered do row_buttons(p, row, list)
+		row_buttons(p, row, list, hovered)
 
 		// The change's letter, in a cell of its own so they line up
-		if clay.UI()({
+		_, letter := git_file_row_ids(p, row.area, e.path)
+		if clay.UI(letter)({
 			layout = {
-				sizing = {clay.SizingFixed(16), clay.SizingGrow()},
+				sizing = {clay.SizingFixed(LETTER_WIDTH), clay.SizingGrow()},
 				childAlignment = {x = .Center, y = .Center},
 			},
 		}) {
@@ -901,6 +900,45 @@ file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 		choose_row(gv, key)
 	}
 }
+
+
+// A file's name and folder, cut with "…" to the room the row leaves them, so a
+// long one never widens the list
+@(private = "file")
+file_names :: proc(p: ^Pane, name, folder: string, color: clay.Color) {
+	// The list's width (the pane's body is at least GIT_MIN_WIDTH), less the
+	// row's inset and padding, its icon, buttons, letter and the gaps between
+	list_w := max(p.rect.w - 2, GIT_MIN_WIDTH) - 2 * GIT_PADDING - (SCROLLBAR_GUTTER - 6)
+	row_w := list_w - 12 - FILE_INSET - 4
+	room := row_w - 14 - ROW_BUTTONS_WIDTH - LETTER_WIDTH - 3 * FILE_GAP
+
+	// The name first, then the folder in what is left
+	ts := &gfx.text_system
+	shown := fitted_text(name, max(room, 1), FONT_SIZE_SIDEBAR)
+	left := room - gfx.text_width(ts, .Body, FONT_SIZE_SIDEBAR, shown) - NAMES_GAP
+	folder_shown := ""
+	if folder != "" && shown == name && left >= FOLDER_LEAST {
+		folder_shown = fitted_text(folder, left, FONT_SIZE_SMALL)
+	}
+
+	if clay.UI()({
+		layout = {
+			sizing = {width = clay.SizingGrow()},
+			childGap = NAMES_GAP,
+			childAlignment = {y = .Center},
+		},
+		clip = row_clip(),
+	}) {
+		label(shown, color, FONT_SIZE_SIDEBAR)
+		if folder_shown != "" do label(folder_shown, gfx.theme.text_faint, FONT_SIZE_SMALL)
+	}
+}
+
+
+@(private = "file")
+NAMES_GAP :: 6
+@(private = "file")
+FOLDER_LEAST :: 24 // a folder with less room than this is left out
 
 
 // A file row clicked: selected, and its diff opened next frame
@@ -971,7 +1009,7 @@ commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) 
 		if at_upstream do upstream_tag(p, log.upstream)
 		if c.unpushed {
 			if clay.UI(git_unpushed_id(p, c))({}) {
-				icon(.Arrow_Up, gfx.theme.accent, 11)
+				icon(.Arrow_Up, gfx.theme.accent_text, 11)
 			}
 		}
 		label(c.short, gfx.theme.text_faint, FONT_SIZE_SMALL)
@@ -992,6 +1030,19 @@ commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) 
 		set_selected(gv, key)
 		gv.toggled = c.id
 	}
+}
+
+
+// A file's row and the cell of its change's letter (perf reads them)
+git_file_row_ids :: proc(
+	p: ^Pane,
+	area: git.Area,
+	path: string,
+) -> (
+	row, letter: clay.ElementId,
+) {
+	h := row_hash(p, {kind = .File, area = area, path = path})
+	return clay.ID("GitFile", h), clay.ID("GitFileLetter", h)
 }
 
 
@@ -1031,7 +1082,7 @@ commit_file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.Elemen
 
 	if list_row(id, selected && focused, GIT_ROW_HEIGHT, COMMIT_FILE_INSET, FILE_GAP) {
 		name_color := f.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
-		icon(file_icon(f.path), selected ? gfx.theme.accent : gfx.theme.text_dim, 14)
+		icon(file_icon(f.path), selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
 
 		if clay.UI()({
 			layout = {
@@ -1089,9 +1140,24 @@ ago :: proc(at: i64) -> string {
 }
 
 
-// Stage, unstage and discard, as the row's area allows
+// Stage, unstage and discard, as the row's area allows, shown on hover. Their
+// room is kept on every row, so a row laid out the same either way
 @(private = "file")
-row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId) {
+row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId, shown: bool) {
+	if clay.UI()({
+		layout = {
+			sizing = {clay.SizingFixed(ROW_BUTTONS_WIDTH), clay.SizingGrow()},
+			childGap = ROW_BUTTON_GAP,
+			childAlignment = {x = .Right, y = .Center},
+		},
+	}) {
+		if shown do row_button_icons(p, row)
+	}
+}
+
+
+@(private = "file")
+row_button_icons :: proc(p: ^Pane, row: Git_Row) {
 	h := row_hash(p, row_key(row))
 	file := row.entry != nil
 
@@ -1100,14 +1166,14 @@ row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId) {
 		if row.area == .Untracked {
 			tip = file ? "Delete file" : "Delete all untracked files"
 		}
-		if icon_button(clay.ID("GitDiscard", h), .Undo, 18, 13, tip) {
+		if icon_button(clay.ID("GitDiscard", h), .Undo, ROW_BUTTON, 13, tip) {
 			discard_row(row)
 		}
 	}
 
 	if row.area == .Staged {
 		tip := file ? "Unstage" : "Unstage all"
-		if icon_button(clay.ID("GitUnstage", h), .Minus, 18, 13, tip) {
+		if icon_button(clay.ID("GitUnstage", h), .Minus, ROW_BUTTON, 13, tip) {
 			stage_or_unstage(row)
 		}
 	} else {
@@ -1115,7 +1181,7 @@ row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId) {
 		if row.area == .Conflicts {
 			tip = file ? "Mark resolved" : "Mark all resolved"
 		}
-		if icon_button(clay.ID("GitStage", h), .Plus, 18, 13, tip) {
+		if icon_button(clay.ID("GitStage", h), .Plus, ROW_BUTTON, 13, tip) {
 			stage_or_unstage(row)
 		}
 	}

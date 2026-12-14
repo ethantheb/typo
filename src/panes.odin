@@ -36,6 +36,7 @@ Pane_Content :: union {
 	^Terminal,
 	^Git_View,  // the Git pane (git_pane.odin), one at most
 	^Diff_View, // a file's diff (diff_view.odin)
+	^Plugin_View, // a plugin's pane (plugin_view.odin)
 }
 
 Pane :: struct {
@@ -239,6 +240,24 @@ pane_with_file :: proc(path: string) -> ^Pane {
 }
 
 
+// The editor's pane for a path real_path resolved: by its path, or by where
+// an editor's path really leads (a project opened through a link, a junction
+// or a subst drive)
+pane_with_real_file :: proc(real: string) -> ^Pane {
+	if p := pane_with_file(real); p != nil {
+		return p
+	}
+
+	for p in g.panes.open {
+		e, is_file := p.content.(^Editor)
+		if is_file && e.real != "" && same_path(e.real, real) {
+			return p
+		}
+	}
+	return nil
+}
+
+
 pane_title :: proc(p: ^Pane) -> string {
 	switch c in p.content {
 	case ^Editor:
@@ -258,6 +277,9 @@ pane_title :: proc(p: ^Pane) -> string {
 
 	case ^Diff_View:
 		return diff_view_title(c)
+
+	case ^Plugin_View:
+		return plugin_view_title(c)
 	}
 	return ""
 }
@@ -269,6 +291,7 @@ pane_icon :: proc(p: ^Pane) -> gfx.Icon {
 	case ^Terminal:  return .Terminal
 	case ^Git_View:  return .Git_Branch
 	case ^Diff_View: return .Git_Compare
+	case ^Plugin_View: return .App_Window
 	}
 	return .File_Text
 }
@@ -281,7 +304,7 @@ pane_badge :: proc(p: ^Pane) -> Maybe(gfx.Icon_Badge) {
 	if !is_terminal || !t.persistent {
 		return nil
 	}
-	return gfx.Icon_Badge{.Pin, gfx.theme.accent}
+	return gfx.Icon_Badge{.Pin, gfx.theme.accent_text}
 }
 
 
@@ -443,6 +466,12 @@ panes_add_diff :: proc(dv: ^Diff_View) -> ^Pane {
 }
 
 
+// A plugin's pane, not shown yet (taking the view)
+panes_add_plugin :: proc(v: ^Plugin_View) -> ^Pane {
+	return pane_add(v)
+}
+
+
 // Where the Git pane goes: a column left of the editor in use, else of the
 // pane in use, else the whole work area
 place_for_git :: proc(p: ^Pane) -> Drop {
@@ -481,8 +510,8 @@ place_for_diff :: proc(p: ^Pane) -> Drop {
 closes_when_hidden :: proc(p: ^Pane) -> bool {
 	switch _ in p.content {
 	case ^Editor:               return !pane_modified(p)
-	case ^Git_View, ^Diff_View: return true
-	case ^Terminal:             return false
+	case ^Git_View, ^Diff_View, ^Plugin_View: return true
+	case ^Terminal:                           return false
 	}
 	return false
 }
@@ -505,11 +534,12 @@ panes_new_terminal :: proc() -> ^Pane {
 
 
 // Starts a terminal whose shell runs `command` and stays open, shown and
-// focused
-panes_run_in_terminal :: proc(command: string) -> ^Pane {
+// focused; in `cwd` if given, else the project's folder
+panes_run_in_terminal :: proc(command: string, cwd := "") -> ^Pane {
 	p := panes_add_terminal()
 	t := p.content.(^Terminal)
 	t.command = strings.clone(command)
+	t.cwd = strings.clone(cwd)
 
 	pane_show(p)
 	pane_focus(p)
@@ -687,6 +717,9 @@ pane_close :: proc(p: ^Pane, ask := true) -> bool {
 		free(c)
 	case ^Diff_View:
 		diff_view_close(c)
+		free(c)
+	case ^Plugin_View:
+		plugin_view_destroy(c)
 		free(c)
 	}
 	delete(p.name)
@@ -1140,6 +1173,8 @@ panes_frame :: proc() {
 			if p.visible {
 				diff_view_frame(c, diff_side_id(p, .Left), diff_side_id(p, .Right), live)
 			}
+		case ^Plugin_View:
+			if p.visible do plugin_view_frame(p, c)
 		}
 	}
 }
@@ -1169,7 +1204,7 @@ panes_busy :: proc() -> bool {
 
 			scrolling := p.visible && c.scroll_to != 0
 			if scrolling do return true
-		case ^Git_View, ^Diff_View:
+		case ^Git_View, ^Diff_View, ^Plugin_View:
 		}
 	}
 	return false
@@ -1585,6 +1620,7 @@ pane_body_min :: proc(p: ^Pane) -> f32 {
 	case ^Editor, ^Terminal: return 0
 	case ^Git_View:          return GIT_MIN_WIDTH
 	case ^Diff_View:         return DIFF_MIN_WIDTH
+	case ^Plugin_View:       return PLUGIN_MIN_WIDTH
 	}
 	return 0
 }
@@ -1608,6 +1644,8 @@ pane_body :: proc(p: ^Pane) {
 		git_view_ui(p, c)
 	case ^Diff_View:
 		diff_view_ui(p, c, diff_side_id(p, .Left), diff_side_id(p, .Right))
+	case ^Plugin_View:
+		plugin_view_ui(p, c)
 	}
 }
 
@@ -1657,7 +1695,7 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 		switch c in p.content {
 		case ^Editor:    tooltip(title, relative_to_root(c.path))
 		case ^Diff_View: tooltip(title, c.rel)
-		case ^Terminal, ^Git_View:
+		case ^Terminal, ^Git_View, ^Plugin_View:
 		}
 
 		// Buttons
@@ -1921,7 +1959,7 @@ shelf_row :: proc(p: ^Pane, list: clay.ElementId) {
 
 	if list_row(id, p == g.panes.focused, SHELF_ROW_HEIGHT, 8, 7) {
 		hovered := clay.Hovered()
-		pane_icon_ui(p, shown ? gfx.theme.accent : gfx.theme.text_faint, .Shelf)
+		pane_icon_ui(p, shown ? gfx.theme.accent_text : gfx.theme.text_faint, .Shelf)
 
 		if renaming(.Shelf, pane = p) {
 			rename_field(FONT_SIZE_SIDEBAR)

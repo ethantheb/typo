@@ -4,7 +4,6 @@ package langs
 // change a built-in server (lsp.SERVERS) or add one, and the server list that
 // results from merging them
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
@@ -340,9 +339,9 @@ set_override_field :: proc(o: ^Server_Override, key: string, value: toml.Value) 
 		// One command line, or a list of them
 		o.install = toml_strings(value) or_return
 	case "settings":
-		o.settings = toml_to_json(value)
+		o.settings = toml.to_json(value)
 	case "init_options":
-		o.init_options = toml_to_json(value)
+		o.init_options = toml.to_json(value)
 	case:
 		return false
 	}
@@ -375,45 +374,6 @@ toml_strings :: proc(value: toml.Value) -> (out: []string, ok: bool) {
 }
 
 
-// A TOML value as JSON text (owned)
-@(private = "file")
-toml_to_json :: proc(value: toml.Value) -> string {
-	sb := strings.builder_make()
-	write_json(&sb, value)
-	return strings.to_string(sb)
-}
-
-
-@(private = "file")
-write_json :: proc(sb: ^strings.Builder, value: toml.Value) {
-	switch v in value {
-	case string: strings.write_string(sb, lsp.to_json(v))
-	case i64:    fmt.sbprintf(sb, "%d", v)
-	case f64:    fmt.sbprintf(sb, "%v", v)
-	case bool:   fmt.sbprintf(sb, "%v", v)
-	case []toml.Value:
-		strings.write_byte(sb, '[')
-		for item, i in v {
-			if i > 0 do strings.write_byte(sb, ',')
-			write_json(sb, item)
-		}
-		strings.write_byte(sb, ']')
-	case ^toml.Table:
-		keys := make([dynamic]string, context.temp_allocator)
-		for key in v do append(&keys, key)
-		slice.sort(keys[:])
-
-		strings.write_byte(sb, '{')
-		for key, i in keys {
-			if i > 0 do strings.write_byte(sb, ',')
-			fmt.sbprintf(sb, "%s:", lsp.to_json(key))
-			write_json(sb, v[key])
-		}
-		strings.write_byte(sb, '}')
-	}
-}
-
-
 // --- Saving ------------------------------------------------------------------------
 
 // The [lsp.<name>] tables, as written to settings.toml
@@ -439,16 +399,18 @@ write_server_overrides :: proc(sb: ^strings.Builder, list: []Server_Override) {
 			value := len(install) == 1 ? toml.quote(install[0]) : toml_list(install)
 			append(&lines, Line{"install", value})
 		}
-		if o.settings != "" do append(&lines, Line{"settings", json_to_toml(o.settings)})
+		if o.settings != "" {
+			append(&lines, Line{"settings", toml.from_json(o.settings)})
+		}
 		if o.init_options != "" {
-			append(&lines, Line{"init_options", json_to_toml(o.init_options)})
+			append(&lines, Line{"init_options", toml.from_json(o.init_options)})
 		}
 		if len(lines) == 0 do continue
 
 		width := 0
 		for line in lines do width = max(width, len(line.key))
 
-		fmt.sbprintf(sb, "\n[lsp.%s]\n", toml_key(o.name))
+		fmt.sbprintf(sb, "\n[lsp.%s]\n", toml.key(o.name))
 		for line in lines do fmt.sbprintf(sb, "%-*s = %s\n", width, line.key, line.value)
 	}
 }
@@ -459,62 +421,6 @@ toml_list :: proc(list: []string) -> string {
 	quoted := make([]string, len(list), context.temp_allocator)
 	for s, i in list do quoted[i] = toml.quote(s)
 	return fmt.tprintf("[%s]", strings.join(quoted, ", ", context.temp_allocator))
-}
-
-
-// A bare key if it can be one, else quoted
-@(private = "file")
-toml_key :: proc(key: string) -> string {
-	bare := key != ""
-	for c in key {
-		is_bare := c == '-' || c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		           (c >= '0' && c <= '9')
-		if !is_bare do bare = false
-	}
-	return bare ? key : toml.quote(key)
-}
-
-
-// JSON text as a TOML inline value (null values are left out)
-@(private = "file")
-json_to_toml :: proc(text: string) -> string {
-	sb := strings.builder_make(context.temp_allocator)
-	write_toml(&sb, lsp.parse_json(text))
-	return strings.to_string(sb)
-}
-
-
-@(private = "file")
-write_toml :: proc(sb: ^strings.Builder, value: json.Value) {
-	#partial switch v in value {
-	case json.String:  strings.write_string(sb, toml.quote(v))
-	case json.Integer: fmt.sbprintf(sb, "%d", v)
-	case json.Float:   fmt.sbprintf(sb, "%v", v)
-	case json.Boolean: fmt.sbprintf(sb, "%v", v)
-	case json.Array:
-		strings.write_byte(sb, '[')
-		for item, i in v {
-			if i > 0 do strings.write_string(sb, ", ")
-			write_toml(sb, item)
-		}
-		strings.write_byte(sb, ']')
-	case json.Object:
-		keys := make([dynamic]string, context.temp_allocator)
-		for key, item in v {
-			if item != nil do append(&keys, key)
-		}
-		slice.sort(keys[:])
-
-		strings.write_string(sb, "{")
-		for key, i in keys {
-			strings.write_string(sb, i > 0 ? ", " : " ")
-			fmt.sbprintf(sb, "%s = ", toml_key(key))
-			write_toml(sb, v[key])
-		}
-		strings.write_string(sb, len(keys) > 0 ? " }" : "}")
-	case:
-		strings.write_string(sb, `""`)
-	}
 }
 
 

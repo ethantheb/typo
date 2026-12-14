@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:unicode/utf8"
 
 import "gfx"
 
@@ -55,6 +56,23 @@ test_break_long_words_breaks_paths :: proc(t: ^testing.T) {
 		got_joined, _ := strings.replace_all(got, "\n", "", context.temp_allocator)
 		text_joined, _ := strings.replace_all(c.text, "\n", "", context.temp_allocator)
 		testing.expectf(t, got_joined == text_joined, "%q: text changed", c.text)
+	}
+	free_all(context.temp_allocator)
+}
+
+
+// Narrower than one character: a piece a character, each kept whole
+@(test)
+test_break_long_words_keeps_characters_whole :: proc(t: ^testing.T) {
+	cases := [?]string{"日本語", "€a€", "ab"}
+	for s in cases {
+		got := break_long_words(s, 1, FONT_SIZE_SMALL)
+		testing.expectf(t, utf8.valid_string(got), "%q: broke a character: %q", s, got)
+
+		joined, _ := strings.replace_all(got, "\n", "", context.temp_allocator)
+		testing.expectf(t, joined == s, "%q: text changed: %q", s, got)
+		pieces := strings.count(got, "\n") + 1
+		testing.expectf(t, pieces == utf8.rune_count(s), "%q: %d pieces", s, pieces)
 	}
 	free_all(context.temp_allocator)
 }

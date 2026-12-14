@@ -8,7 +8,9 @@ package fake_server
 // inside them; references are the word wherever it is in the open documents.
 // Completion offers every word of the open documents (but the one typed), a
 // snippet ("fake_snippet") and an item that adds a line at the top
-// ("fake_import"); resolving adds documentation; `--incomplete` makes it list
+// ("fake_import"), and after "ptr." an item replacing the "." with
+// "->member" if the client takes edits before the word (clangd's
+// editsNearCursor); resolving adds documentation; `--incomplete` makes it list
 // only the first few words starting with the one typed, as an incomplete list.
 // `--complete-empty` makes completion answer an empty list, `--complete-error`
 // an error, and `--complete-delay <ms>` wait that long before answering.
@@ -33,19 +35,20 @@ import lsp ".."
 
 
 Server :: struct {
-	encoding:   lsp.Encoding,
-	incomplete: bool,              // completion lists a few words starting with the typed one
-	completion: enum {
+	encoding:    lsp.Encoding,
+	incomplete:  bool,              // completion lists a few words starting with the typed one
+	completion:  enum {
 		Words,
 		Empty,
 		Error,
 	},
-	delay:      time.Duration,     // before answering completion
-	root:       string,            // owned; the folder from initialize
-	docs:       map[string]string, // by URI, owned
-	versions:   map[string]int,    // by URI (keys are the docs' keys)
-	applying:   json.Value,        // the id of a fake/apply waiting for the client
-	out:        [dynamic]u8,
+	delay:       time.Duration,     // before answering completion
+	near_cursor: bool,              // the client takes edits before the word (editsNearCursor)
+	root:        string,            // owned; the folder from initialize
+	docs:        map[string]string, // by URI, owned
+	versions:    map[string]int,    // by URI (keys are the docs' keys)
+	applying:    json.Value,        // the id of a fake/apply waiting for the client
+	out:         [dynamic]u8,
 }
 
 // The most words listed with --incomplete
@@ -122,6 +125,8 @@ handle :: proc(s: ^Server, body: string) {
 	case "initialize":
 		root, _ := lsp.path_from_uri(lsp.get_string(params, "rootUri"))
 		s.root = root
+		completion_caps := lsp.get(params, "capabilities", "textDocument", "completion")
+		s.near_cursor = lsp.get_bool(completion_caps, "editsNearCursor")
 		reply(s, id, initialize_result(s))
 
 	case "shutdown":
@@ -642,6 +647,7 @@ Completion_Item :: struct {
 	label:                 string `json:"label"`,
 	kind:                  int `json:"kind"`,
 	detail:                string `json:"detail"`,
+	filter_text:           string `json:"filterText,omitempty"`,
 	insert_text:           string `json:"insertText,omitempty"`,
 	insert_text_format:    int `json:"insertTextFormat,omitempty"`,
 	text_edit:             Maybe(Text_Edit) `json:"textEdit,omitempty"`,
@@ -702,6 +708,18 @@ completions :: proc(s: ^Server, uri: string, p: lsp.Position) -> Completion_List
 	for label in labels {
 		edit := Text_Edit{replaced, label}
 		append(&items, Completion_Item{label = label, kind = 6, detail = "fake", text_edit = edit})
+	}
+
+	// After "ptr.", a member reached through the pointer: the item replaces the
+	// "." too, as clangd's do for a client that takes edits before the word
+	if s.near_cursor && strings.has_suffix(doc[:lo], "ptr.") {
+		dot := lsp.Range{position_of(doc, lo - 1, s.encoding), p}
+		append(&items, Completion_Item {
+			label       = "member",
+			kind        = 5,
+			filter_text = "member",
+			text_edit   = Text_Edit{dot, "->member"},
+		})
 	}
 	if s.incomplete do return incomplete_list(items[:], doc[lo:at])
 	append(&items, Completion_Item {

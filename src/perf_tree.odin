@@ -1,6 +1,7 @@
 package editor
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 
 import clay "../vendor/clay-odin"
@@ -10,7 +11,8 @@ import "gfx"
 // Perf phase: a folder of TREE_FILES files open in the sidebar's tree. Only
 // the rows in view are laid out, so scrolling it costs a frame what a short
 // tree does; scrolled to its end, the last file's row is there and reacts to
-// the pointer. A rename started at the top stays while scrolled out of view.
+// the pointer. On the frame the window grows taller, the rows fill the list.
+// A rename started at the top stays while scrolled out of view.
 // A new entry's row goes after its folder's contents (a collapsed folder
 // opens, the project's after the whole tree), scrolled into view, and stays
 // while scrolled out of it. The folder is closed and deleted at the end
@@ -22,6 +24,8 @@ TREE_FILES :: 2000
 @(private = "file")
 Tree_Step :: enum {
 	Listed,    // the folder's files are in the tree
+	Shrunk,    // the window made shorter, then the list scrolled
+	Grown,     // the window its height again
 	Scroll,    // scrolled down a notch a frame, renaming the first file
 	End,       // put at the end
 	Create,    // naming a new file in the folder, from the tree's top
@@ -34,10 +38,17 @@ Tree_Step :: enum {
 
 @(private = "file")
 ts: struct {
-	step:  Tree_Step,
-	mark:  int, // the frame the step began
-	mouse: [2]f32,
+	step:     Tree_Step,
+	mark:     int,  // the frame the step began
+	mouse:    [2]f32,
+	height:   i32,  // the window's, before it was made shorter
+	scrolled: bool, // the list was scrolled while the window was shorter
 }
+
+// Rows the list is scrolled down while the window is shorter, so the rows
+// shown once it grows were never laid out before
+@(private = "file")
+SHRUNK_SCROLL_ROWS :: 100
 
 
 @(private)
@@ -51,12 +62,32 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		tree_next(.Listed, frame)
 		return false
 	}
-	if frame < ts.mark + 2 || (g.animating && ts.step != .Scroll) {
-		return false
-	}
 
 	list := clay.ID("SidebarFiles")
 	area, _ := element_rect(list)
+
+	// The first frame laid out at the window's height again, whatever else waits
+	if ts.step == .Grown {
+		grown := g.window_h == ts.height
+		if !grown && frame - ts.mark < 600 {
+			return false
+		}
+		check(p, "the window grows back", grown)
+		check(p, "on the frame the list grows, its rows in view are laid out", rows_laid_out(area))
+
+		// Rename the first file, typing a new name
+		tree_scroll_top()
+		rename_start_file(first, .Tree)
+		tree_type("renamed")
+
+		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
+		tree_next(.Scroll, frame)
+		return false
+	}
+
+	if frame < ts.mark + 2 || (g.animating && ts.step != .Scroll) {
+		return false
+	}
 
 	switch ts.step {
 	case .Listed: // only the rows at the top are laid out
@@ -69,12 +100,29 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		_, last_laid_out := element_rect(tree_row_id(last))
 		check(p, "rows out of view aren't laid out", !last_laid_out)
 
-		// Rename the first file, typing a new name
-		rename_start_file(first, .Tree)
-		tree_type("renamed")
+		// A shorter window
+		ts.height = g.window_h
+		set_window_height(max(ts.height - 300, 360))
+		tree_next(.Shrunk, frame)
 
-		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
-		tree_next(.Scroll, frame)
+	case .Shrunk: // scrolled down while shorter, then the window grows back
+		shrunk := g.window_h < ts.height
+		if !shrunk && frame - ts.mark < 600 {
+			return false
+		}
+		if !ts.scrolled {
+			check(p, "the window gets shorter", shrunk)
+			scroll := clay.GetScrollContainerData(list)
+			if scroll.found do scroll.scrollPosition.y = -SHRUNK_SCROLL_ROWS * TREE_ROW_HEIGHT
+			ts.scrolled = true
+			ts.mark = frame
+			return false
+		}
+
+		set_window_height(ts.height)
+		tree_next(.Grown, frame)
+
+	case .Grown: // above, on its first frame
 
 	case .Scroll: // a notch down every frame, timed
 		g.wheel = {0, -1}
@@ -227,6 +275,33 @@ new_entry_below :: proc(path: string) -> (row: gfx.Rect, below: bool) {
 @(private = "file")
 in_list :: proc(row, area: gfx.Rect) -> bool {
 	return row.h > 0 && row.y >= area.y && row.y + row.h <= area.y + area.h + 1
+}
+
+
+// Whether every tree row in the list's area, as last laid out, was laid out
+@(private = "file")
+rows_laid_out :: proc(area: gfx.Rect) -> bool {
+	scroll := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
+	if !scroll.found do return false
+
+	for index, i in g.workspace.visible {
+		top := area.y + scroll.scrollPosition.y + f32(i) * TREE_ROW_HEIGHT
+		if top + TREE_ROW_HEIGHT <= area.y do continue
+		if top >= area.y + area.h do break
+
+		_, laid_out := element_rect(tree_row_id(g.workspace.nodes[index].path))
+		if !laid_out do return false
+	}
+	return true
+}
+
+
+// Sets the window's height in the layout's units, keeping its width
+@(private = "file")
+set_window_height :: proc(height: i32) {
+	w := i32(math.round(f32(g.window_w) * g.coord_scale))
+	h := i32(math.round(f32(height) * g.coord_scale))
+	_ = sdl.SetWindowSize(g.window, w, h)
 }
 
 

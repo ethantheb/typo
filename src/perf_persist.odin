@@ -8,12 +8,15 @@ import clay "../vendor/clay-odin"
 import "gfx"
 import "herdr"
 import "term"
+import "textedit"
 
 // Perf phase: a persistent terminal in a private herdr-core session
-// (terminal_persist.odin). A terminal started in herdr-core prints rows; typo
-// lets go of it, as when quitting, and a pane from the session shows it again:
-// the screen and its history come back, read back from a real frame. Skipped
-// when herdr-core isn't installed
+// (terminal_persist.odin). A terminal started in herdr-core prints rows, its
+// text zoomed in; typo lets go of it, as when quitting, and a pane from the
+// session shows it at 100%, with more rows than it had: the screen and its
+// history come back (read back from a real frame), the cursor on the prompt,
+// and a command typed then has its output right under it. Skipped when
+// herdr-core isn't installed
 
 
 @(private = "file")
@@ -23,10 +26,14 @@ PERSIST_LIMIT :: 20 * time.Second // for each step to show what it waits for
 PERSIST_ROWS :: 200
 
 @(private = "file")
+PRINT_ZOOM :: 150 // percent, while it prints
+
+@(private = "file")
 Persist_Step :: enum {
 	Starting, // the new terminal's prompt
 	Printing, // the rows
 	Reopened, // the screen, from the pane the session would open
+	Typed,    // a command typed after, and its output
 	Drawn,    // read back from a frame; its icon has a pin; then unpinned
 	Unpinned, // restarted here, the pin gone; then the status bar's menu
 	Menu,     // what new terminals are, from a right-click; Pinned chosen
@@ -42,6 +49,7 @@ pp: struct {
 	pane:     ^Pane,
 	address:  string, // owned
 	core_id:  string, // owned
+	let_go:   [2]u16, // its columns and rows when let go of
 	reopened: time.Tick,
 }
 
@@ -80,8 +88,10 @@ phase_persistent_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "its output is drawn", terminal_shows(t, last))
 		if waited do return persist_phase_end()
 
-		// Let go of it, as quitting does, and open it as the session would
+		// Let go of it, as quitting does, and open it as the session would, in a
+		// maximized pane
 		address, core_id := persist_ids(t)
+		pp.let_go = persist_size(t)
 		pp.address = strings.clone(address)
 		pp.core_id = strings.clone(core_id)
 		check(p, "the session keeps its herdr-core address", pp.address != "")
@@ -89,15 +99,17 @@ phase_persistent_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		pane_close(pp.pane, ask = false)
 
 		pp.pane = panes_add_terminal()
-		persist_restore(pp.pane.content.(^Terminal), pp.address, pp.core_id)
+		persist_restore(pp.pane.content.(^Terminal), pp.address, pp.core_id, pp.let_go)
 		pane_show(pp.pane)
 		pane_focus(pp.pane)
+		pane_toggle_maximized()
 		pp.reopened = time.tick_now()
 		next_step(.Reopened)
 
 	case .Reopened:
 		last := fmt.tprintf("persisted %d", PERSIST_ROWS)
-		if (!terminal_shows(t, last) || g.animating) && !waited {
+		grid_settled := t.session.wanted == nil && !t.session.painting
+		if (!terminal_shows(t, last) || g.animating || !grid_settled) && !waited {
 			return false
 		}
 
@@ -109,11 +121,31 @@ phase_persistent_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "and its history", bar.total > u64(PERSIST_ROWS / 2))
 		if !shown do return persist_phase_end()
 
-		// Attached once its pane had settled: herdr-core painted it at the size
-		// it keeps, as a repaint reflowed to another width splits long lines
-		grid := herdr.Size{t.session.cols, t.session.rows}
+		// Attached at the size it was let go at, where its repaint is what its
+		// ConPTY has, then sized to its pane at 100%
 		painted := term.session_remote_size(&t.session)
-		check(p, "it is attached at its settled size", painted == grid)
+		let_go := herdr.Size{pp.let_go.x, pp.let_go.y}
+		check(p, "it is attached at the size it was let go at", painted == let_go)
+		pane_rows := u16(max(t.view.h / t.cell_h, 1))
+		check(p, "its pane has more rows than then", pane_rows > pp.let_go.y)
+		check(p, "its grid takes its pane's size after", t.session.rows == pane_rows)
+		check(p, "the cursor is on the prompt", cursor_on_last_text(t))
+
+		// A command, whose output goes right under it
+		command := "echo typed-after\r"
+		term.session_input(&t.session, transmute([]u8)command)
+		next_step(.Typed)
+
+	case .Typed:
+		output := terminal_row(t, "typed-after", whole = true)
+		prompted := output >= 0 && last_text_row(t) > output
+		if !prompted && !waited {
+			return false
+		}
+
+		typed := terminal_row(t, "echo typed-after", whole = false)
+		check(p, "a command typed after has its output right under it", typed + 1 == output)
+		check(p, "and the cursor on the next prompt", cursor_on_last_text(t))
 
 		want_frame(p, t.view)
 		next_step(.Drawn)
@@ -183,6 +215,10 @@ persist_phase_start :: proc(p: ^Perf) -> bool {
 	pp.pane = panes_new_terminal()
 	set_string(&g.settings.terminal_backend, "local")
 	pane_focus(pp.pane)
+
+	// Maximized, its text larger: fewer rows than the pane shows it again with
+	pane_toggle_maximized()
+	pane_init_zoom(pp.pane, textedit.zoom_step(PRINT_ZOOM))
 	next_step(.Starting)
 	return false
 }
@@ -215,6 +251,38 @@ terminal_shows :: proc(t: ^Terminal, text: string) -> bool {
 		if strings.contains(string(row.text[:]), text) do return true
 	}
 	return false
+}
+
+
+// The first row the terminal shows that contains `text` (or is it, `whole`,
+// but for spaces), -1 if none
+@(private = "file")
+terminal_row :: proc(t: ^Terminal, text: string, whole: bool) -> int {
+	for row, i in t.rows[:min(t.grid_rows, len(t.rows))] {
+		line := string(row.text[:])
+		found := whole ? strings.trim_space(line) == text : strings.contains(line, text)
+		if found do return i
+	}
+	return -1
+}
+
+
+// The last row the terminal shows with text on it, -1 if none
+@(private = "file")
+last_text_row :: proc(t: ^Terminal) -> int {
+	rows := t.rows[:min(t.grid_rows, len(t.rows))]
+	#reverse for row, i in rows {
+		if strings.trim_space(string(row.text[:])) != "" do return i
+	}
+	return -1
+}
+
+
+// Whether the cursor is on the last row with text (a prompt waiting)
+@(private = "file")
+cursor_on_last_text :: proc(t: ^Terminal) -> bool {
+	row := last_text_row(t)
+	return row >= 0 && int(t.cursor.viewport_y) == row
 }
 
 

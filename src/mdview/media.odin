@@ -434,37 +434,55 @@ is_scheme_char :: proc(c: u8) -> bool {
 }
 
 
-// Opens a link's destination, at the heading its "#..." names
-@(private)
-open_link :: proc(e: ^View, target: string, wiki: bool) {
-	// Web and mail addresses open at once; a file: link opens in typo; any
-	// other scheme (one the system hands to some program) asks first
-	path := target
+// What following a link's destination does
+Link_Action :: enum u8 {
+	Web,  // the system opens it at once
+	File, // typo opens the file, at its heading
+	Ask,  // the system opens it once the user agrees
+}
+
+
+// How a link's destination is followed: web and mail addresses open at once;
+// a file: link or a path (its "#heading" apart, percent-decoded, temp) opens
+// in typo; any other scheme (one the system hands to some program) and paths
+// to another machine ask first
+link_action :: proc(target: string) -> (action: Link_Action, path, heading: string) {
+	path = target
 	if has_scheme(target) {
 		file, is_file := file_url_path(target)
 		switch {
 		case is_file:
 			path = file
 		case is_web_or_mail(target):
-			_ = sdl.OpenURL(strings.clone_to_cstring(target, context.temp_allocator))
-			return
+			return .Web, "", ""
 		case:
-			env.open_url(target)
-			return
+			return .Ask, "", ""
 		}
 	}
 
 	// The file and the heading
-	heading := ""
 	if hash := strings.index_byte(path, '#'); hash >= 0 {
 		path, heading = path[:hash], path[hash + 1:]
 	}
 	path, heading = percent_decode(path), percent_decode(heading)
 
-	// On another machine: asks, as other schemes do
-	if is_remote_path(path) {
+	if is_remote_path(path) do return .Ask, "", ""
+	return .File, path, heading
+}
+
+
+// Opens a link's destination, at the heading its "#..." names
+@(private)
+open_link :: proc(e: ^View, target: string, wiki: bool) {
+	action, path, heading := link_action(target)
+	switch action {
+	case .Web:
+		_ = sdl.OpenURL(strings.clone_to_cstring(target, context.temp_allocator))
+		return
+	case .Ask:
 		env.open_url(target)
 		return
+	case .File:
 	}
 
 	// The file's full path; no path is this document

@@ -173,7 +173,7 @@ kind_text_input :: proc(v: ^textedit.View, text: string) {
 	e := md(v)
 	text := typed_text(e, text)
 
-	if !replace_cells(e, text, .Typing) do textedit.insert(e, text)
+	if !replace_cells(e, text, .Typing) do textedit.type_text(e, text)
 	close_fence(e, text)
 }
 
@@ -263,7 +263,8 @@ kind_press :: proc(v: ^textedit.View, p: [2]f32, mods: sdl.Keymod, clicks: int) 
 
 @(private = "file")
 kind_capture :: proc(v: ^textedit.View) -> bool {
-	return code_bar_mouse(md(v))
+	e := md(v)
+	return table_mouse(e) || code_bar_mouse(e)
 }
 
 
@@ -317,6 +318,7 @@ kind_release :: proc(v: ^textedit.View) {
 @(private = "file")
 kind_pointer :: proc(v: ^textedit.View, p: [2]f32, over_text: bool) -> textedit.Pointer {
 	e := md(v)
+	if table_pointer(e, p) do return .Hand
 
 	_, _, _, _, on_bar := code_bar_at(e, p)
 	if on_bar || e.mdv.code_drag.grab != nil {

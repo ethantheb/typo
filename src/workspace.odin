@@ -82,8 +82,11 @@ workspace_destroy :: proc(ws: ^Workspace) {
 }
 
 
-// Reads the tree again after files changed, keeping open folders open
+// Reads the tree again after files changed, keeping open folders open. With no
+// folder open there is no tree to read
 workspace_refresh :: proc(ws: ^Workspace) {
+	if ws.root == "" do return
+
 	expanded := make([dynamic]string, context.temp_allocator)
 	for n, i in ws.nodes {
 		if i > 0 && n.expanded {

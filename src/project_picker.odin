@@ -362,7 +362,8 @@ picker_row :: proc(row: int, path: string, list: clay.ElementId) {
 		backgroundColor = background,
 		cornerRadius = clay.CornerRadiusAll(5),
 	}) {
-		icon(dialog ? .Folder_Open : .Folder, selected ? gfx.theme.accent : gfx.theme.text_dim, 14)
+		folder_icon: gfx.Icon = dialog ? .Folder_Open : .Folder
+		icon(folder_icon, selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
 
 		// The name and folder, cut off before what is at the right
 		if clay.UI()({

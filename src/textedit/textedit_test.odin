@@ -91,6 +91,21 @@ test_apply_edits :: proc(t: ^testing.T) {
 		testing.expect_value(t, v.sels[0], Selection{1, 1, -1})
 		testing.expect_value(t, v.sels[1], Selection{7, 7, -1})
 	}
+
+	// Fewer selections than before, none marked primary: the primary is the
+	// one nearest the primary caret
+	v.primary = 1
+	one := []Text_Edit{{lo = 4, hi = 4, text = "x", selects = true, sel = {1, 1}}}
+	apply_edits(&v, .Other, one)
+	testing.expect_value(t, contents(&v), "bar\nxbar")
+	testing.expect_value(t, len(v.sels), 1)
+	testing.expect_value(t, v.primary, 0)
+
+	// Selections given for the text after the edits
+	moved := []Selection{{0, 3, -1}}
+	apply_edits(&v, .Other, {{lo = 0, hi = 0, text = "a"}}, moved = moved)
+	testing.expect_value(t, contents(&v), "abar\nxbar")
+	testing.expect_value(t, v.sels[0], Selection{0, 3, -1})
 }
 
 
@@ -193,4 +208,32 @@ test_move_lines_crlf :: proc(t: ^testing.T) {
 	move_lines(&v, +1)
 	testing.expect_value(t, contents(&v), "a\r\nc\r\nbb")
 	testing.expect_value(t, v.sels[0].head, 6)
+}
+
+
+// A file indents by tabs when more lines start with one, else by the commonest
+// step between lines' indentation; nothing indented says nothing
+@(test)
+test_detect_indent :: proc(t: ^testing.T) {
+	Case :: struct {
+		text:   string,
+		indent: Indent,
+		found:  bool,
+	}
+	cases := [?]Case {
+		{"a\nb\n", {}, false},
+		{"", {}, false},
+		{"f {\n\tx\n\t\ty\n}\n", {}, true},
+		{"def f():\n    x\n    if y:\n        z\n", {spaces = 4}, true},
+		{"a:\n  b:\n    c: 1\n  d: 2\n", {spaces = 2}, true},
+		{"x\n        deep\n", {spaces = 8}, true},
+		{"/*\n * doc\n */\nf {\n\tx\n}\n", {}, true},
+		{"a {\r\n   b\r\n      c\r\n}\r\n", {spaces = 3}, true},
+		{"\tone\n  two\n  three\n", {spaces = 2}, true},
+	}
+	for c in cases {
+		indent, found := detect_indent(transmute([]u8)c.text)
+		right := found == c.found && indent == c.indent
+		testing.expectf(t, right, "%q: %v %v", c.text, indent, found)
+	}
 }

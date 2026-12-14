@@ -1,6 +1,7 @@
 package editor
 
 import "core:math"
+import "core:strings"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -23,7 +24,8 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 		#partial switch cmd.commandType {
 		case .Rectangle:
 			data := cmd.renderData.rectangle
-			gfx.fill_rounded_rect(b, scale_radius(data.cornerRadius, scale), data.backgroundColor)
+			radius := scale_radius(data.cornerRadius, scale)
+			gfx.fill_rounded_rect(snap_box(b), radius, data.backgroundColor)
 
 		case .Text:
 			data := cmd.renderData.text
@@ -37,7 +39,7 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 		case .Border:
 			data := cmd.renderData.border
 			radius := scale_radius(data.cornerRadius, scale)
-			gfx.draw_border(b, radius, data.width, data.color, scale)
+			gfx.draw_border(snap_box(b), radius, data.width, data.color, scale)
 
 		case .ScissorStart:
 			g.frame_clips += 1
@@ -96,9 +98,90 @@ scale_box :: proc(b: clay.BoundingBox, s: f32) -> clay.BoundingBox {
 }
 
 
+// A shape's box on whole device pixels, each edge rounded: its straight edges
+// are crisp and the smoothing of its corners lines up with them. Neighbors
+// that touch still touch
+@(private = "file")
+snap_box :: proc(b: clay.BoundingBox) -> clay.BoundingBox {
+	x := math.round(b.x)
+	y := math.round(b.y)
+	return {x, y, math.round(b.x + b.width) - x, math.round(b.y + b.height) - y}
+}
+
+
+// Corner radii in whole pixels, so a corner's curve meets the straight sides
+// of a box on whole pixels at a pixel's edge
 @(private = "file")
 scale_radius :: proc(r: clay.CornerRadius, s: f32) -> clay.CornerRadius {
-	return {r.topLeft * s, r.topRight * s, r.bottomLeft * s, r.bottomRight * s}
+	return {
+		math.round(r.topLeft * s),
+		math.round(r.topRight * s),
+		math.round(r.bottomLeft * s),
+		math.round(r.bottomRight * s),
+	}
+}
+
+
+// A text's width as Clay lays it out: Clay measures each word on its own
+// (whole device pixels each, through measure_text) and adds the spaces
+// between them; the widest of its lines
+clay_text_width :: proc(s: string, font: gfx.Font_Id, size: u16) -> f32 {
+	ts := &gfx.text_system
+	f := gfx.text_get_font(ts, font, size)
+	widest: f32
+	lines := s
+
+	// Without a text engine (unit tests): gfx's stand-in widths
+	if f == nil {
+		for line in strings.split_lines_iterator(&lines) {
+			widest = max(widest, gfx.text_width(ts, font, size, line))
+		}
+		return widest
+	}
+
+	gfx.ensure_fallbacks(ts, f, s)
+	space := device_width(f, font, size, " ")
+	for line in strings.split_lines_iterator(&lines) {
+		w: f32
+		words := 0
+		rest := line
+		for word in strings.split_iterator(&rest, " ") {
+			w += device_width(f, font, size, word)
+			words += 1
+		}
+		w += f32(max(words - 1, 0)) * space
+		widest = max(widest, w)
+	}
+	return widest
+}
+
+
+// A word's width (no spaces or line breaks in it) as clay_text_width measures
+// it; cached, so text laid out every frame doesn't measure it again
+clay_word_width :: proc(word: string, font: gfx.Font_Id, size: u16) -> f32 {
+	ts := &gfx.text_system
+	if font in gfx.CELL_FONTS {
+		f := gfx.text_get_font(ts, font, size)
+		if f != nil {
+			gfx.ensure_fallbacks(ts, f, word)
+			return device_width(f, font, size, word)
+		}
+	}
+	return gfx.text_width(ts, font, size, word)
+}
+
+
+// A string's width as measure_text gives it
+@(private = "file")
+device_width :: proc(f: ^ttf.Font, font: gfx.Font_Id, size: u16, s: string) -> f32 {
+	if len(s) == 0 do return 0
+	if font in gfx.CELL_FONTS {
+		return gfx.cell_text_width(&gfx.text_system, f, size, s) / gfx.scale
+	}
+
+	w, h: i32
+	_ = ttf.GetStringSize(f, cstring(raw_data(s)), uint(len(s)), &w, &h)
+	return f32(w) / gfx.scale
 }
 
 
@@ -119,5 +202,14 @@ measure_text :: proc "c" (
 
 	w, h: i32
 	_ = ttf.GetStringSize(font, cstring(text.chars), uint(text.length), &w, &h)
-	return {f32(w) / gfx.scale, f32(h) / gfx.scale}
+	width := f32(w)
+
+	// A cell font's pieces sit side by side at their advance
+	id := gfx.Font_Id(config.fontId)
+	if id in gfx.CELL_FONTS {
+		s := string(text.chars[:text.length])
+		width = gfx.cell_text_width(ts, font, config.fontSize, s)
+	}
+	return {width / gfx.scale, f32(h) / gfx.scale}
 }
+

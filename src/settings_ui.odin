@@ -2,6 +2,7 @@ package editor
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:strings"
 
 import clay "../vendor/clay-odin"
@@ -106,6 +107,7 @@ Setting_Item :: union {
 	Command,
 	Server_Item,
 	Add_Server_Item,
+	Plugin_Item,
 	Section, // its header, which collapses it
 }
 
@@ -226,7 +228,7 @@ scope_note :: proc(x: Setting) -> (note: string, color: clay.Color) {
 	switch g.settings_window.scope {
 	case .Project:
 		yours := setting_display(&s.user, x)
-		return fmt.tprintf("Set for this project · yours is %s", yours), gfx.theme.accent
+		return fmt.tprintf("Set for this project · yours is %s", yours), gfx.theme.accent_text
 
 	case .User:
 		theirs := setting_display(&s.project.values, x)
@@ -292,6 +294,7 @@ settings_window_destroy :: proc() {
 	delete(w.original)
 	delete(w.bind_note)
 	delete(w.server_page)
+	settings_plugins_destroy()
 	for op in w.server_ops {
 		delete(op.name)
 		delete(op.value)
@@ -402,6 +405,8 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 			}
 		case Server_Item:
 			server_item_step(x, dir)
+		case Plugin_Item:
+			plugin_item_toggle(x, dir > 0)
 		case Section:
 			set_collapsed(x, dir < 0)
 		case Command:
@@ -562,6 +567,9 @@ activate_item :: proc(item: Setting_Item) {
 	case Server_Item, Add_Server_Item:
 		server_item_activate(item)
 
+	case Plugin_Item:
+		plugin_item_toggle(x)
+
 	case Section:
 		set_collapsed(x, x not_in collapsed_set())
 	}
@@ -586,6 +594,8 @@ reset_item :: proc(item: Setting_Item) {
 		settings_reset_bindings(x)
 	case Server_Item:
 		server_item_reset(x)
+	case Plugin_Item:
+		plugin_item_toggle(x, true)
 	case Add_Server_Item, Section:
 	}
 }
@@ -684,18 +694,8 @@ settings_window_record :: proc(chord: Chord) -> bool {
 	w.recording = nil
 
 	result, from, taken := bindings_add(&g.settings.bindings, cmd, chord)
-	switch result {
-	case .Added:
-		settings_changed()
-		if taken {
-			note := fmt.tprintf("%s was taken from %s", format_chord(chord), COMMANDS[from].name)
-			set_bind_note(cmd, note)
-		}
-	case .Already_Bound:
-		set_bind_note(cmd, fmt.tprintf("%s is bound to this already", format_chord(chord)))
-	case .Full:
-		set_bind_note(cmd, full_note())
-	}
+	if result == .Added do settings_changed()
+	set_bind_note(cmd, binding_note(&g.settings.bindings, cmd, chord, result, from, taken))
 	return true
 }
 
@@ -703,6 +703,41 @@ settings_window_record :: proc(chord: Chord) -> bool {
 @(private = "file")
 full_note :: proc() -> string {
 	return fmt.tprintf("At most %d bindings: remove one first", MAX_CHORDS)
+}
+
+
+// What a keybinding's row says after adding `chord` to cmd's bindings (see
+// bindings_add): where it was taken from, or which command it shares the
+// chord with, Markdown files having their own
+binding_note :: proc(
+	b: ^Bindings,
+	cmd: Command,
+	chord: Chord,
+	result: Binding_Added,
+	from: Command,
+	taken: bool,
+) -> string {
+	name := format_chord(chord)
+	switch result {
+	case .Already_Bound: return fmt.tprintf("%s is bound to this already", name)
+	case .Full:          return full_note()
+	case .Added:
+	}
+	if taken do return fmt.tprintf("%s was taken from %s", name, COMMANDS[from].name)
+
+	// A command of the other kind keeps it
+	markdown := cmd in MARKDOWN_COMMANDS
+	for &chords, other in b {
+		same_kind := (other in MARKDOWN_COMMANDS) == markdown
+		if same_kind do continue
+		if !slice.contains(chords[:], chord) do continue
+
+		if markdown {
+			return fmt.tprintf("In Markdown files %s runs this, not %s", name, COMMANDS[other].name)
+		}
+		return fmt.tprintf("In Markdown files %s runs %s instead", name, COMMANDS[other].name)
+	}
+	return ""
 }
 
 
@@ -798,6 +833,7 @@ item_row_id :: proc(item: Setting_Item) -> clay.ElementId {
 	case Command:         return clay.ID("BindingRow", u32(x))
 	case Server_Item:     return clay.ID("ServerRow", u32(x))
 	case Add_Server_Item: return clay.ID("AddServerRow")
+	case Plugin_Item:     return clay.ID("PluginRow", u32(x))
 	case Section:         return clay.ID("SectionHeader", u32(x))
 	}
 	return {}
@@ -892,6 +928,7 @@ item_section :: proc(item: Setting_Item) -> Section {
 	case Setting:                      return SETTINGS[x].section
 	case Command:                      return .Keybindings
 	case Server_Item, Add_Server_Item: return .Language_Servers
+	case Plugin_Item:                  return .Plugins
 	case Section:                      return x
 	}
 	return .General
@@ -1465,7 +1502,8 @@ settings_list :: proc() {
 				}
 			}
 			servers := user && section == .Language_Servers && servers_match(query)
-			if len(rows) == 0 && !servers {
+			plugins_shown := user && section == .Plugins && plugins_match(query)
+			if len(rows) == 0 && !servers && !plugins_shown {
 				continue
 			}
 
@@ -1473,6 +1511,7 @@ settings_list :: proc() {
 			shown += 1
 			count := len(rows)
 			if servers do count += len(server_rows())
+			if plugins_shown do count += plugins_count(query)
 			header := Section_Header {
 				section   = section,
 				title     = SECTION_TITLES[section],
@@ -1508,6 +1547,7 @@ settings_list :: proc() {
 					}
 				}
 				if servers do servers_list(query, list)
+				if plugins_shown do plugins_list(query, list)
 			}
 		}
 
@@ -1898,7 +1938,7 @@ picker_button :: proc(x: Setting, value: string) {
 @(private = "file")
 text_setting_field :: proc(x: Setting, value: string) {
 	w := &g.settings_window
-	id := clay.ID("SettingField")
+	id := clay.ID("SettingField", u32(x))
 	editing := w.editing == x
 
 	list := clay.ID("SettingsList")
@@ -2096,7 +2136,7 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 	}) {
 		switch {
 		case recording:
-			label(RECORDING_PROMPT, gfx.theme.accent, FONT_SIZE_SMALL)
+			label(RECORDING_PROMPT, gfx.theme.accent_text, FONT_SIZE_SMALL)
 		case count == 0:
 			icon(.Plus, gfx.theme.text_dim, 13)
 			label("Add binding", gfx.theme.text_dim, FONT_SIZE_SMALL)
@@ -2144,6 +2184,8 @@ footer_hint :: proc() -> string {
 		return "↑↓ select  ←→ off/on  Enter configure  Del reset"
 	case Add_Server_Item:
 		return "↑↓ select  Enter add a server"
+	case Plugin_Item:
+		return "↑↓ select  ←→ off/on  Enter switch  Del turn on"
 	case Command:
 		if _, _, on_chip := focused_chip(); on_chip {
 			return "←→ choose  Del remove  Enter add a binding"

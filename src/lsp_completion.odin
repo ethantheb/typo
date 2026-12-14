@@ -383,8 +383,11 @@ completion_step :: proc() {
 
 
 // Asks for completions at the caret, unless it is on a number, or (when not
-// asked for) there is no word or it is in a comment or string. With no server
-// that completes, the list opens with the words
+// asked for) there is no word or it is in a comment, or in a string other than
+// right after a trigger character (an include path, a key: the server decides,
+// and that list has no words); past the lexer's cut, only on a trigger
+// character, without words. With no server that completes, the list opens with
+// the words
 @(private = "file")
 ask_completions :: proc(
 	e: ^Editor,
@@ -407,12 +410,26 @@ ask_completions :: proc(
 		word := string(buffer.read_alloc(&e.buf, start, caret))
 		number := len(word) > 0 && word[0] >= '0' && word[0] <= '9'
 		no_word := reason == .Invoked && word == ""
-		if number || (!invoked && (no_word || in_comment_or_string(e, caret))) {
+
+		scope := scope_before(e, caret)
+		in_string := scope == .String
+		quiet := scope == .Comment || (in_string && reason != .Character)
+		if number || (!invoked && (no_word || quiet)) {
 			return
 		}
+
+		// Past what the highlighter colors, a comment or a string can't be told
+		// from code: only a trigger character asks there, the server alone
+		// answering
+		unknown := !invoked && caret > 0 && !syntax.highlight_covers(&e.hl, &e.buf, caret - 1)
+		if unknown && (reason != .Character || c == nil) {
+			return
+		}
+
 		cs.start = start
 		cs.invoked = invoked
-		cs.words_mode = mode
+		no_words := unknown || (in_string && !invoked)
+		cs.words_mode = no_words ? .Disabled : mode
 		cs.navigated = false
 	}
 	cs.asked_at = caret
@@ -452,17 +469,20 @@ in_word :: proc(e: ^Editor, start, caret: int) -> bool {
 }
 
 
-// Whether the character before the caret is in a comment or a string. Past what
-// the highlighter colors it can't tell, and says so, so typing there doesn't
-// open completions
+// What the character before the caret is in, as far as the highlighter knows
+// (see syntax.highlight_covers): .Comment, .String (an escape in one too) or
+// neither
 @(private = "file")
-in_comment_or_string :: proc(e: ^Editor, caret: int) -> bool {
-	if caret == 0 do return false
-	if !syntax.highlight_covers(&e.hl, &e.buf, caret - 1) do return true
+scope_before :: proc(e: ^Editor, caret: int) -> syntax.Highlight {
+	if caret == 0 do return .None
 
 	hl: [1]syntax.Highlight
-	syntax.highlight_range(&e.hl, &e.buf, caret - 1, hl[:])
-	return hl[0] == .Comment || hl[0] == .String
+	syntax.highlight_exact(&e.hl, &e.buf, caret - 1, hl[:])
+	#partial switch hl[0] {
+	case .Comment:         return .Comment
+	case .String, .Escape: return .String
+	}
+	return .None
 }
 
 
@@ -1249,7 +1269,7 @@ signature_label :: proc(help: lsp.Signature_Help) {
 
 	if clay.UI()({layout = {childAlignment = {y = .Center}}}) {
 		if lo > 0 do label(text[:lo], gfx.theme.text, FONT_SIZE_UI, .Editor)
-		if hi > lo do label(text[lo:hi], gfx.theme.accent, FONT_SIZE_UI, .Editor_Bold)
+		if hi > lo do label(text[lo:hi], gfx.theme.accent_text, FONT_SIZE_UI, .Editor_Bold)
 		if hi < len(text) do label(text[hi:], gfx.theme.text, FONT_SIZE_UI, .Editor)
 	}
 }

@@ -12,6 +12,7 @@ import "core:thread"
 import "buffer"
 import "savefile"
 import "syntax"
+import "textedit"
 import "trash"
 
 // Reading files to open and writing files to save, off the UI thread. Loads go
@@ -52,6 +53,8 @@ Load_Result :: struct {
 	hash:   u64,                // of the text read
 	buf:    buffer.Buffer,      // Text, New_File: owned, newline index built
 	hl:     syntax.Highlighter, // Text, New_File: owned, tree-sitter's first parse done
+	indent: Maybe(textedit.Indent), // how the text indents, if any line is indented
+	real:   string,             // owned; where the path really leads (resolved_path)
 }
 
 // A file's size, known before it is read (for the loading message)
@@ -76,6 +79,19 @@ Write_Result :: struct {
 	stamp:      File_Stamp, // the file's after the write
 	generation: u32,        // the watcher's, told of the write before this was handed over
 	problem:    string,     // owned; why it failed
+}
+
+// Asks for the spaces and tabs at the ends of a snapshot's lines, which a save
+// trims before it writes
+Trim_Job :: struct {
+	id:   u64,             // the save (Save_State.id)
+	text: buffer.Snapshot, // owned
+}
+
+Trim_Result :: struct {
+	id:      u64,
+	version: u64,      // the buffer's when the snapshot was taken
+	ranges:  [][2]int, // owned; [lo, hi) of each line's, in order
 }
 
 // Asks for bytes [lo, hi) of a file no editor has open to be replaced with
@@ -122,6 +138,7 @@ IO_Result :: union {
 	Load_Result,
 	Load_Sized,
 	Write_Result,
+	Trim_Result,
 	Patch_Result,
 	Delete_Result,
 	Rename_Result,
@@ -131,6 +148,7 @@ IO_Result :: union {
 @(private = "file")
 Write_Request :: union {
 	Write_Job,
+	Trim_Job,
 	Patch_Job,
 	Delete_Job,
 	Rename_Job,
@@ -139,6 +157,7 @@ Write_Request :: union {
 @(private = "file")
 io: struct {
 	running:    bool, // UI thread only
+	owner:      int,  // the thread that started them
 	loaders:    [LOAD_THREADS]^thread.Thread,
 	writer:     ^thread.Thread,
 
@@ -162,6 +181,7 @@ io: struct {
 io_init :: proc() {
 	if io.running do return
 	io.running = true
+	io.owner = sync.current_thread_id()
 
 	ctx := runtime.default_context()
 	ctx.allocator = context.allocator
@@ -175,7 +195,7 @@ io_init :: proc() {
 // Stops the threads: loads not started are dropped, writes are all finished
 // first
 io_destroy :: proc() {
-	if !io.running do return
+	if !io_here() do return
 
 	if sync.guard(&io.mutex) {
 		io.stop = true
@@ -204,14 +224,23 @@ io_destroy :: proc() {
 
 
 io_running :: proc() -> bool {
-	return io.running
+	return io_here()
+}
+
+
+// Whether the threads run for the calling thread. Only the thread that started
+// them (the UI thread, or a test's own) posts to them and takes their results;
+// any other runs its jobs at once, as without the threads
+@(private = "file")
+io_here :: proc() -> bool {
+	return io.running && io.owner == sync.current_thread_id()
 }
 
 
 // Queues a load (taking the job). Without the threads it runs at once: `done`,
 // with its result
 io_post_load :: proc(job: Load_Job) -> (r: Load_Result, done: bool) {
-	if !io.running {
+	if !io_here() {
 		r, _ = load_file(job, report = false)
 		delete(job.path)
 		return r, true
@@ -228,7 +257,7 @@ io_post_load :: proc(job: Load_Job) -> (r: Load_Result, done: bool) {
 // Nobody waits for the load anymore: a waiting one is dropped, one under way
 // stops at its next step and its result is freed
 io_cancel_load :: proc(id: u64) {
-	if !io.running do return
+	if !io_here() do return
 
 	sync.guard(&io.mutex)
 	for job, i in io.loads {
@@ -247,7 +276,7 @@ io_cancel_load :: proc(id: u64) {
 // Queues a write (taking the job). Without the threads it runs at once: `done`,
 // with its result
 io_post_write :: proc(job: Write_Job) -> (r: Write_Result, done: bool) {
-	if !io.running {
+	if !io_here() {
 		job := job
 		r = write_file(&job)
 		write_job_destroy(&job)
@@ -263,10 +292,29 @@ io_post_write :: proc(job: Write_Job) -> (r: Write_Result, done: bool) {
 }
 
 
+// Queues a search for a save's spaces to trim (taking the job). Without the
+// threads it runs at once: `done`, with its result
+io_post_trim :: proc(job: Trim_Job) -> (r: Trim_Result, done: bool) {
+	if !io_here() {
+		job := job
+		r = trailing_spaces(&job)
+		buffer.snapshot_release(&job.text)
+		return r, true
+	}
+
+	if sync.guard(&io.mutex) {
+		append(&io.writes, job)
+		io.writing += 1
+	}
+	sync.cond_signal(&io.write_cond)
+	return
+}
+
+
 // Queues a patch (taking the job), after the writes asked for before it.
 // Without the threads it runs at once: `done`, with its result
 io_post_patch :: proc(job: Patch_Job) -> (r: Patch_Result, done: bool) {
-	if !io.running {
+	if !io_here() {
 		job := job
 		r = patch_file(&job)
 		patch_job_destroy(&job)
@@ -283,7 +331,7 @@ io_post_patch :: proc(job: Patch_Job) -> (r: Patch_Result, done: bool) {
 
 
 io_post_delete :: proc(job: Delete_Job) -> (r: Delete_Result, done: bool) {
-	if !io.running {
+	if !io_here() {
 		job := job
 		r = delete_item(&job)
 		delete(job.path)
@@ -300,7 +348,7 @@ io_post_delete :: proc(job: Delete_Job) -> (r: Delete_Result, done: bool) {
 
 
 io_post_rename :: proc(job: Rename_Job) -> (r: Rename_Result, done: bool) {
-	if !io.running {
+	if !io_here() {
 		job := job
 		r = rename_item(&job)
 		delete(job.from)
@@ -319,7 +367,7 @@ io_post_rename :: proc(job: Rename_Job) -> (r: Rename_Result, done: bool) {
 
 // Whether writes are waiting or under way
 io_writing :: proc() -> bool {
-	if !io.running do return false
+	if !io_here() do return false
 
 	sync.guard(&io.mutex)
 	return io.writing > 0
@@ -336,7 +384,7 @@ io_loads_done :: proc() -> bool {
 // Takes the results handed over since the last call (the caller owns them),
 // in the temp allocator
 io_take :: proc() -> []IO_Result {
-	if !io.running do return nil
+	if !io_here() do return nil
 
 	sync.guard(&io.mutex)
 	results := slice.clone(io.results[:], context.temp_allocator)
@@ -354,6 +402,8 @@ io_result_destroy :: proc(r: IO_Result) {
 	case Write_Result:
 		delete(r.path)
 		delete(r.problem)
+	case Trim_Result:
+		delete(r.ranges)
 	case Patch_Result:
 		delete(r.path)
 		delete(r.problem)
@@ -372,6 +422,7 @@ load_result_destroy :: proc(r: ^Load_Result) {
 		syntax.highlighter_close(&r.hl)
 		buffer.buffer_destroy(&r.buf)
 	}
+	delete(r.real)
 	r^ = {}
 }
 
@@ -454,6 +505,9 @@ remove_id :: proc(ids: ^[dynamic]u64, id: u64) -> bool {
 @(private = "file")
 load_file :: proc(job: Load_Job, report: bool) -> (r: Load_Result, done: bool) {
 	r.id = job.id
+	real := strings.clone(resolved_path(job.path))
+	r.real = real
+	defer if !done do delete(real) // a cancelled load hands nothing over
 
 	// A path that doesn't exist opens as an empty, new file
 	stamp, exists := file_stamp(job.path)
@@ -494,6 +548,9 @@ load_file :: proc(job: Load_Job, report: bool) -> (r: Load_Result, done: bool) {
 
 	// The document
 	r.hash = file_hash(data)
+	if indent, found := textedit.detect_indent(data); found {
+		r.indent = indent
+	}
 	buffer.buffer_init(&r.buf, data)
 	syntax.highlighter_open(&r.hl, &r.buf, job.path)
 	r.status = .Text
@@ -521,6 +578,7 @@ writer_proc :: proc() {
 		r: IO_Result
 		switch &job in request {
 		case Write_Job:  r = write_file(&job)
+		case Trim_Job:   r = trailing_spaces(&job)
 		case Patch_Job:  r = patch_file(&job)
 		case Delete_Job: r = delete_item(&job)
 		case Rename_Job: r = rename_item(&job)
@@ -584,6 +642,41 @@ write_file :: proc(job: ^Write_Job) -> (r: Write_Result) {
 }
 
 
+// The spaces and tabs at the ends of a snapshot's lines (before a \r\n's \r),
+// for a save to trim (trim_landed). On the writer thread: it reads the whole
+// text
+@(private = "file")
+trailing_spaces :: proc(job: ^Trim_Job) -> (r: Trim_Result) {
+	r.id = job.id
+	r.version = job.text.version
+	text := buffer.snapshot_read_alloc(&job.text, 0, job.text.length, context.temp_allocator)
+
+	ranges := make([dynamic][2]int)
+	i := 0
+	for i <= len(text) {
+		// The line's end, before its line break
+		end := i
+		for end < len(text) && text[end] != '\n' {
+			end += 1
+		}
+		next := end + 1
+		if end > i && text[end - 1] == '\r' {
+			end -= 1
+		}
+
+		lo := end
+		for lo > i && (text[lo - 1] == ' ' || text[lo - 1] == '\t') {
+			lo -= 1
+		}
+		if lo < end do append(&ranges, [2]int{lo, end})
+		i = next
+	}
+
+	r.ranges = ranges[:]
+	return
+}
+
+
 @(private = "file")
 write_job_destroy :: proc(job: ^Write_Job) {
 	delete(job.path)
@@ -604,6 +697,7 @@ patch_job_destroy :: proc(job: ^Patch_Job) {
 write_request_destroy :: proc(r: ^Write_Request) {
 	switch &job in r {
 	case Write_Job:  write_job_destroy(&job)
+	case Trim_Job:   buffer.snapshot_release(&job.text)
 	case Patch_Job:  patch_job_destroy(&job)
 	case Delete_Job: delete(job.path)
 	case Rename_Job:

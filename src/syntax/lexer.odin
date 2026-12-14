@@ -110,7 +110,7 @@ lexer_highlight :: proc(lx: ^Lexer_State, b: ^buffer.Buffer, start: int, out: []
 // them. Highlights for document bytes [out_start, out_start+len(out)) are
 // written to out; when there is an `out`, lexing stops at its end. The text is
 // read a window at a time, and no more than LEX_LINE_MAX bytes of a line
-@(private = "file")
+@(private)
 lex_lines :: proc(
 	rules: ^Lang_Rules,
 	state: Lex_State,
@@ -169,6 +169,7 @@ lex_lines :: proc(
 		// the state as it found it
 		switch {
 		case nl >= 0:
+			paint_line_break(state, pos + nl, out_start, out)
 			pos += nl + 1
 		case capped:
 			state = line_state
@@ -180,6 +181,21 @@ lex_lines :: proc(
 	}
 
 	return state
+}
+
+
+// Colors the line break at document byte `at` as what the line ends inside (a
+// block comment or a multi-line string continues past it), as tree-sitter does
+@(private = "file")
+paint_line_break :: proc(state: Lex_State, at, out_start: int, out: []Highlight) {
+	if at < out_start || at >= out_start + len(out) {
+		return
+	}
+
+	switch {
+	case state.comment_depth > 0: out[at - out_start] = .Comment
+	case state.raw_string != 0:   out[at - out_start] = .String
+	}
 }
 
 
@@ -231,9 +247,10 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 		if state.raw_string != 0 {
 			start := i
 			q := state.raw_string
+			escapes := q != r.literal_quote
 			if state.triple {
 				for i < n {
-					if line[i] == '\\' {
+					if line[i] == '\\' && escapes {
 						i += 2
 					} else if i + 2 < n && line[i] == q && line[i + 1] == q && line[i + 2] == q {
 						i += 3
@@ -280,9 +297,10 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 			paint(out, start, i, .String)
 
 		case c == '"' || (c == '\'' && r.char_quote):
+			escapes := c != r.literal_quote
 			i += 1
 			for i < n && line[i] != c {
-				if line[i] == '\\' && i + 1 < n {
+				if line[i] == '\\' && escapes && i + 1 < n {
 					paint(out, start, i, .String)
 					paint(out, i, i + 2, .Escape)
 					i += 2
@@ -322,7 +340,10 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 			for i < n && is_ident(line[i]) {
 				i += 1
 			}
-			paint(out, start, i, classify_ident(r, string(line[start:i]), line[i:]))
+			// Only lexed for its state: words needn't be looked up
+			if out != nil {
+				paint(out, start, i, classify_ident(r, string(line[start:i]), line[i:]))
+			}
 
 		case c == '#' && r.directives:
 			i += 1

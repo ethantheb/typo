@@ -165,7 +165,7 @@ find_frame :: proc() {
 	switch c in f.pane.content {
 	case ^Editor:   find_editor_frame(f, c)
 	case ^Terminal: find_term_frame(f, c)
-	case ^Git_View, ^Diff_View: // find_open refuses them
+	case ^Git_View, ^Diff_View, ^Plugin_View: // find_open refuses them
 	}
 }
 
@@ -178,7 +178,7 @@ find_busy :: proc() -> bool {
 	switch c in f.pane.content {
 	case ^Editor:   return !f.done && !f.invalid && f.query != ""
 	case ^Terminal: return find_term_busy(f)
-	case ^Git_View, ^Diff_View:
+	case ^Git_View, ^Diff_View, ^Plugin_View:
 	}
 	return false
 }
@@ -233,7 +233,7 @@ find_restart :: proc(f: ^Find, jump: bool) {
 	case ^Terminal:
 		find_term_restart(f, c)
 
-	case ^Git_View, ^Diff_View:
+	case ^Git_View, ^Diff_View, ^Plugin_View:
 	}
 }
 
@@ -465,7 +465,7 @@ find_step :: proc(dir: int) -> bool {
 		find_editor_step(f, c, dir)
 	case ^Terminal:
 		find_term_step(f, c, dir)
-	case ^Git_View, ^Diff_View:
+	case ^Git_View, ^Diff_View, ^Plugin_View:
 	}
 	return true
 }
@@ -748,7 +748,7 @@ find_counts :: proc(f: ^Find) -> (total, current: int, complete: bool) {
 		return len(f.matches), f.current, f.done && !f.capped
 	case ^Terminal:
 		return find_term_counts(f)
-	case ^Git_View, ^Diff_View:
+	case ^Git_View, ^Diff_View, ^Plugin_View:
 	}
 	return
 }

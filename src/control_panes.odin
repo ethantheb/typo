@@ -16,8 +16,9 @@ import "lsp"
 
 // Commands `do` won't run: they need a person at the keys (a field waiting for
 // typing), touch the clipboard (Paste into `self` would type it into the
-// agent) or restart typo (`restart` checks the agent's terminal outlives it)
-@(private = "file")
+// agent) or restart typo (`restart` checks the agent's terminal outlives it).
+// Plugins' commands.run refuses them too (plugin_api.odin)
+@(private)
 DO_REFUSED :: bit_set[Command]{
 	.Copy,
 	.Cut,

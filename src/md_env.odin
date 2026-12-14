@@ -5,6 +5,7 @@ import "core:strings"
 
 import sdl "../vendor/sdl3"
 import "mdview"
+import "textedit"
 
 // Connects the rendered Markdown view (package mdview) to the app's state
 
@@ -19,7 +20,14 @@ md_env_init :: proc() {
 		ensure_index     = finder_ensure_index,
 		open_file        = md_open_file,
 		open_url         = md_open_url,
+		table_menu       = md_table_menu,
 	}
+}
+
+
+@(private = "file")
+md_table_menu :: proc(v: ^textedit.View, ref: mdview.Table_Ref, at: [2]f32) {
+	open_table_menu(editor_of(v), ref, at)
 }
 
 
@@ -60,7 +68,7 @@ md_open_file :: proc(path, heading: string) {
 
 // A link with a scheme the system may hand to any program (file:, ms-msdt:,
 // search-ms: ...): opened only once the user has seen it whole and agreed
-@(private = "file")
+@(private)
 md_open_url :: proc(url: string) {
 	message := fmt.tprintf("This link isn't a web or mail address:\n\n%s", url)
 	buttons := []Dialog_Button{{"Cancel", .Normal}, {"Open", .Primary}}

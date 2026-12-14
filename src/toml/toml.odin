@@ -10,9 +10,9 @@ import "core:unicode/utf8"
 //   comments, [tables] / [dotted.tables], bare / "quoted" / dotted keys,
 //   basic "..." strings (with escapes) and literal '...' strings,
 //   integers (with _ separators, 0x/0o/0b), floats, booleans,
-//   arrays (multi-line, trailing comma, nested) and inline tables.
-// Not supported (reported as errors): multi-line strings, dates/times, and
-// arrays of tables ([[...]]).
+//   arrays (multi-line, trailing comma, nested), inline tables and arrays of
+//   tables ([[...]], as plugin.toml's commands).
+// Not supported (reported as errors): multi-line strings and dates/times.
 //
 // Everything a Document holds lives in one arena, freed by destroy
 
@@ -95,8 +95,10 @@ get :: proc(t: ^Table, path: string) -> (v: Value, ok: bool) {
 }
 
 
-// Returns s as a TOML basic string literal, quoted and escaped
+// Returns s as a TOML basic string literal, quoted and escaped (control
+// characters, which a basic string can't hold, as \u escapes)
 quote :: proc(s: string, allocator := context.temp_allocator) -> string {
+	HEX := "0123456789abcdef"
 	sb := strings.builder_make(allocator)
 
 	strings.write_byte(&sb, '"')
@@ -107,7 +109,12 @@ quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 		case '\n': strings.write_string(&sb, `\n`)
 		case '\t': strings.write_string(&sb, `\t`)
 		case '\r': strings.write_string(&sb, `\r`)
-		case:      strings.write_rune(&sb, r)
+		case 0 ..< 0x20, 0x7f:
+			strings.write_string(&sb, `\u00`)
+			strings.write_byte(&sb, HEX[r >> 4])
+			strings.write_byte(&sb, HEX[r & 15])
+		case:
+			strings.write_rune(&sb, r)
 		}
 	}
 	strings.write_byte(&sb, '"')
@@ -126,6 +133,7 @@ Parser :: struct {
 	root:    ^Table,
 	current: ^Table, // table that key/value lines go into
 	err:     Error,
+	arrays:  map[rawptr]bool, // the arrays of tables [[...]] made, by their data
 }
 
 
@@ -214,17 +222,49 @@ parse_document :: proc(p: ^Parser) -> bool {
 }
 
 
+// [table], or [[array]]: a new table at the end of the array of tables
 @(private)
 parse_table_header :: proc(p: ^Parser) -> bool {
 	p.pos += 1
-	if peek(p) == '[' do return fail(p, "arrays of tables ([[...]]) are not supported")
+	is_array := peek(p) == '['
+	if is_array do p.pos += 1
 
+	// The name, then the closing brackets
 	keys := parse_key(p) or_return
 	skip_inline_space(p)
-	if peek(p) != ']' do return fail(p, "expected ']'")
-	p.pos += 1
+	closing := is_array ? "]]" : "]"
+	if !strings.has_prefix(p.src[p.pos:], closing) {
+		return fail(p, strings.concatenate({"expected '", closing, "'"}))
+	}
+	p.pos += len(closing)
 
-	p.current = descend(p, p.root, keys) or_return
+	parent := descend(p, p.root, keys[:len(keys) - 1]) or_return
+	last := keys[len(keys) - 1]
+	existing, found := parent[last]
+	list, is_list := existing.([]Value)
+
+	// A table, which an array (of tables or not) can't be
+	if !is_array {
+		if is_list {
+			return fail(p, strings.concatenate({"'", last, "' is an array, not a table"}))
+		}
+		p.current = descend(p, parent, keys[len(keys) - 1:]) or_return
+		return true
+	}
+
+	// One more table in an array of tables, never in an array written as a value
+	if found && !(is_list && raw_data(list) in p.arrays) {
+		return fail(p, strings.concatenate({"'", last, "' is not an array of tables"}))
+	}
+
+	table := new(Table)
+	grown := make([]Value, len(list) + 1)
+	copy(grown, list)
+	grown[len(list)] = table
+	parent[last] = grown
+	delete_key(&p.arrays, raw_data(list))
+	p.arrays[raw_data(grown)] = true
+	p.current = table
 	return true
 }
 
@@ -252,6 +292,13 @@ descend :: proc(p: ^Parser, t: ^Table, keys: []string) -> (^Table, bool) {
 	t := t
 	for k in keys {
 		if existing, found := t[k]; found {
+			// In an array of tables, its last table (not into an array written
+			// as a value)
+			list, is_list := existing.([]Value)
+			if is_list && len(list) > 0 && raw_data(list) in p.arrays {
+				existing = list[len(list) - 1]
+			}
+
 			inner, is_table := existing.(^Table)
 			if !is_table {
 				fail(p, strings.concatenate({"'", k, "' is not a table"}))
@@ -362,6 +409,7 @@ parse_number :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 	switch text {
 	case "inf", "+inf": return math.INF_F64, true
 	case "-inf":        return math.NEG_INF_F64, true
+	case "nan", "+nan", "-nan": return math.nan_f64(), true
 	}
 	if n, int_ok := strconv.parse_i64(text); int_ok {
 		return n, true

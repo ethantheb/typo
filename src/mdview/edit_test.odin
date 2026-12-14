@@ -22,7 +22,7 @@ import "../textedit"
 
 
 // Held by tests that set the pointer (test_input); tests run on several threads
-@(private = "file")
+@(private)
 mouse_lock: sync.Mutex
 
 // Held by tests that load images or resolve wikilinks, whose caches are global;
@@ -260,24 +260,24 @@ test_md_table_editing :: proc(t: ^testing.T) {
 	expect_cell_keys(t, e, "⇥", "| ax | b |\n|---|---|\n| 1‸ | 2 |")
 	expect_cell_keys(t, e, "⇤", "| ax | b‸ |\n|---|---|\n| 1 | 2 |")
 	expect_cell_keys(t, e, "⏎", "| ax | b |\n|---|---|\n| 1 | 2‸ |")
-	expect_cell_keys(t, e, "⏎", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  |  ‸|")
-	expect_cell_keys(t, e, "y", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  |  y‸|")
-	expect_cell_keys(t, e, "←", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  |  ‸y|")
-	expect_cell_keys(t, e, "←", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  ‸|  y|")
-	expect_cell_keys(t, e, "⌫", "| ax | b |\n|---|---|\n| 1 | 2 |\n| ‸|  y|")
-	expect_cell_keys(t, e, "⌫", "| ax | b |\n|---|---|\n| 1 | 2 |\n| ‸|  y|")
-	expect_cell_keys(t, e, "|", "| ax | b |\n|---|---|\n| 1 | 2 |\n| \\|‸|  y|")
+	expect_cell_keys(t, e, "⏎", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  | ‸ |")
+	expect_cell_keys(t, e, "y", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  | y‸ |")
+	expect_cell_keys(t, e, "←", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  | ‸y |")
+	expect_cell_keys(t, e, "←", "| ax | b |\n|---|---|\n| 1 | 2 |\n|  ‸| y |")
+	expect_cell_keys(t, e, "⌫", "| ax | b |\n|---|---|\n| 1 | 2 |\n| ‸| y |")
+	expect_cell_keys(t, e, "⌫", "| ax | b |\n|---|---|\n| 1 | 2 |\n| ‸| y |")
+	expect_cell_keys(t, e, "|", "| ax | b |\n|---|---|\n| 1 | 2 |\n| \\|‸| y |")
 
 	// Enter on an empty last row leaves the table, the row becoming an empty line
 	x := caret_view("| a | b |\n|---|---|\n| 1 | 2‸ |\n\nafter")
 	defer destroy_view(x)
-	expect_cell_keys(t, x, "⏎", "| a | b |\n|---|---|\n| 1 | 2 |\n|  |  ‸|\n\nafter")
+	expect_cell_keys(t, x, "⏎", "| a | b |\n|---|---|\n| 1 | 2 |\n|  | ‸ |\n\nafter")
 	expect_cell_keys(t, x, "⏎", "| a | b |\n|---|---|\n| 1 | 2 |\n‸\n\nafter")
 	testing.expect_value(t, x.md.lines[3].kind, markdown.Line_Kind.Blank)
-	expect_cell_keys(t, x, "↶", "| a | b |\n|---|---|\n| 1 | 2 |\n|  |  ‸|\n\nafter")
+	expect_cell_keys(t, x, "↶", "| a | b |\n|---|---|\n| 1 | 2 |\n|  | ‸ |\n\nafter")
 
 	// Not from a last row with text
-	expect_cell_keys(t, x, "z⏎", "| a | b |\n|---|---|\n| 1 | 2 |\n|  |  z|\n|  |  ‸|\n\nafter")
+	expect_cell_keys(t, x, "z⏎", "| a | b |\n|---|---|\n| 1 | 2 |\n|  | z |\n|  | ‸ |\n\nafter")
 	q := caret_view("> | a |\n> |---|\n> | ‸ |")
 	defer destroy_view(q)
 	expect_cell_keys(t, q, "⏎", "> | a |\n> |---|\n> ‸")
@@ -292,7 +292,7 @@ test_md_table_editing :: proc(t: ^testing.T) {
 	// Shift+Tab stops at the first cell; a short row gets the cell Tab goes to
 	s := caret_view("| a | b |\n|---|---|\n| ‸1 |")
 	defer destroy_view(s)
-	expect_cell_keys(t, s, "⇥", "| a | b |\n|---|---|\n| 1 |  ‸|")
+	expect_cell_keys(t, s, "⇥", "| a | b |\n|---|---|\n| 1 | ‸ |")
 	expect_cell_keys(t, s, "⇤⇤⇤", "| a‸ | b |\n|---|---|\n| 1 |  |")
 	expect_cell_keys(t, s, "⇤", "| a‸ | b |\n|---|---|\n| 1 |  |")
 
@@ -430,6 +430,68 @@ test_md_table_cell_selection :: proc(t: ^testing.T) {
 }
 
 
+// Typing in a new table with real keys: what is typed is drawn where the
+// caret was, in every cell, and the columns keep their widths until a cell's
+// text needs more than its share of the table; then only that column widens
+@(test)
+test_md_new_table_typing :: proc(t: ^testing.T) {
+	e := make_view("Notes")
+	defer destroy_view(e)
+	textedit.set_single_selection(e, {5, 5, -1})
+	run_command(e, .Table)
+
+	header := 2
+	first := slice_clone_f32(table_at(e, header).edges)
+
+	// "Name", Tab, "Value", Tab, "x": each character where the caret was
+	for r in "Name⇥Value⇥x" {
+		before := caret_place(e)
+		play(t, e, utf8.runes_to_string({r}, context.temp_allocator))
+		if r == '⇥' do continue
+
+		start := caret_place_at(e, e.sels[0].head - 1)
+		testing.expectf(t, start == before, "%q drawn at %v, the caret was at %v", r, start, before)
+		testing.expectf(t, edges_equal(table_at(e, header).edges, first), "%q resized columns", r)
+	}
+
+	// A text longer than a third of the table widens its column, the others
+	// sharing the rest alike
+	play(t, e, "⇤")
+	play(t, e, " and more text")
+	edges := table_at(e, header).edges
+	testing.expect(t, edges[2] - edges[1] > first[2] - first[1], "the column didn't widen")
+	testing.expect_value(t, edges[1] - edges[0], edges[3] - edges[2])
+}
+
+
+@(private = "file")
+slice_clone_f32 :: proc(s: []f32) -> []f32 {
+	out := make([]f32, len(s), context.temp_allocator)
+	copy(out, s)
+	return out
+}
+
+
+@(private = "file")
+edges_equal :: proc(a, b: []f32) -> bool {
+	if len(a) != len(b) do return false
+	for x, k in a {
+		if x != b[k] do return false
+	}
+	return true
+}
+
+
+// Where a caret at an offset is drawn: its line, row and x
+@(private = "file")
+caret_place_at :: proc(e: ^View, offset: int) -> [3]f32 {
+	line := buffer.offset_to_line(&e.buf, offset)
+	text, start := line_text(e, line)
+	row, x := caret_row_x(line_layout(e, line), text, offset - start)
+	return {f32(line), f32(row), x}
+}
+
+
 @(private = "file")
 selected_text :: proc(e: ^View, s: Selection) -> string {
 	return string(buffer.read_alloc(&e.buf, textedit.sel_lo(s), textedit.sel_hi(s)))
@@ -541,6 +603,7 @@ test_md_wiki_links :: proc(t: ^testing.T) {
 		{"#Setext Title", "Setext Title"},
 		{"#intro", "# Intro"},
 	}
+	test_opened = ""
 	for c in headings {
 		textedit.set_single_selection(e, {buffer.length(&e.buf), buffer.length(&e.buf), -1})
 		open_link(e, c[0], true)

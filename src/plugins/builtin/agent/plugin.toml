@@ -1,0 +1,40 @@
+name = "agent"
+version = "0.1.0"
+api = 1
+description = "Chat with a coding agent (Claude Code by default) about the project, in a pane"
+entry = "init"
+
+[capabilities]
+process = true # runs the agent's program
+fs = "project" # the agent reads and writes the project's files through typo
+control = true # the agent and its commands control the window with typo ctl
+
+[[commands]]
+id = "open"
+name = "Agent: Open pane"
+
+[[commands]]
+id = "new_session"
+name = "Agent: New session"
+
+[[commands]]
+id = "ask_about_selection"
+name = "Agent: Ask about the selection"
+
+[[settings]]
+key = "command"
+type = "list"
+default = ["claude-agent-acp"]
+description = "The agent's program and its arguments: any agent that speaks the Agent Client Protocol"
+
+[[settings]]
+key = "model"
+type = "string"
+default = ""
+description = "The model new and restored sessions use (\"haiku\", \"sonnet\", ...); empty for the agent's own"
+
+[[settings]]
+key = "mode"
+type = "string"
+default = ""
+description = "The mode sessions start in (\"default\", \"acceptEdits\", \"plan\", ...); empty for the agent's own"

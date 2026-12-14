@@ -262,3 +262,159 @@ test_save_marks_what_it_wrote :: proc(t: ^testing.T) {
 	testing.expect_value(t, editor_text(e), "hello!\n")
 	testing.expect(t, !editor_is_modified(e), "back to the written text")
 }
+
+
+// With the settings on, saving trims spaces at lines' ends (not in Markdown,
+// where they break lines) and adds a last line break, then writes that
+@(test)
+test_save_tidies :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+	md_env_init() // a Markdown file opens, which asks the app's settings
+
+	saved := g.settings.values
+	defer g.settings.values = saved
+	g.settings.trim_whitespace = true
+	g.settings.final_newline = true
+
+	Case :: struct {
+		ext, written: string,
+	}
+	cases := []Case{{".odin", "a\nb\n"}, {".md", "a  \nb\n"}}
+	for c in cases {
+		dir := os.temp_directory(context.temp_allocator) or_else "."
+		name := fmt.tprintf("typo-tidy-%d%s", os.get_pid(), c.ext)
+		path := fmt.tprintf("%s%c%s", dir, os.Path_Separator, name)
+		_ = os.write_entire_file(path, "a  \nb")
+		defer os.remove(path)
+
+		e := new(Editor)
+		defer {
+			editor_destroy(e)
+			free(e)
+		}
+		editor_open(e, path)
+		editor_wait_loaded(e)
+
+		textedit.set_single_selection(e, {0, 0, -1})
+		testing.expect(t, editor_save(e))
+		wait_for_saves()
+
+		data, _ := os.read_entire_file(path, context.temp_allocator)
+		testing.expectf(t, string(data) == c.written, "%s: wrote %q", c.ext, string(data))
+		testing.expect_value(t, editor_text(e), c.written)
+	}
+}
+
+
+// The spaces a save trims are found on the writer thread, not as the save is
+// asked for. Text typed before they land is searched again, and the spaces a
+// caret is after stay
+@(test)
+test_save_trims_off_the_ui_thread :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+
+	saved := g.settings.values
+	defer g.settings.values = saved
+	g.settings.trim_whitespace = true
+	g.settings.final_newline = false
+
+	path := temp_file("trim.odin", "a  \nb\t\n")
+	defer os.remove(path)
+	e := new(Editor)
+	defer {
+		editor_destroy(e)
+		free(e)
+	}
+	editor_open(e, path)
+	editor_wait_loaded(e)
+
+	// Saved with the caret after "b\t": nothing trimmed yet
+	textedit.set_single_selection(e, {6, 6, -1})
+	testing.expect(t, editor_save(e))
+	testing.expect_value(t, editor_text(e), "a  \nb\t\n")
+	testing.expect(t, e.save.trimming, "the spaces aren't being found on the writer thread")
+
+	// Typed before they land, the caret after spaces on the new line
+	end := buffer.length(&e.buf)
+	textedit.set_single_selection(e, {end, end, -1})
+	textedit.insert(e, "c  ")
+	wait_for_saves()
+
+	data, _ := os.read_entire_file(path, context.temp_allocator)
+	testing.expect_value(t, string(data), "a\nb\nc  ")
+	testing.expect_value(t, editor_text(e), "a\nb\nc  ")
+	testing.expect(t, !editor_is_modified(e), "the text written isn't the editor's")
+
+	// The trim is an undo step of its own
+	textedit.undo(e)
+	testing.expect_value(t, editor_text(e), "a  \nb\t\nc  ")
+}
+
+
+// A file deleted while its save looks for spaces to trim stays deleted: the
+// save is written first, as any save asked before
+@(test)
+test_delete_after_trimming_save :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+
+	saved := g.settings.values
+	defer g.settings.values = saved
+	g.settings.trim_whitespace = true
+
+	// In the workspace, which forgets the file once it is deleted
+	root := temp_project("trim-delete")
+	defer os.remove_all(root)
+	workspace_open(&g.workspace, root)
+	defer workspace_destroy(&g.workspace)
+	path := in_dir(root, "a.odin")
+	_ = os.write_entire_file(path, "a  \n")
+
+	e := new(Editor)
+	defer {
+		editor_destroy(e)
+		free(e)
+	}
+	editor_open(e, path)
+	editor_wait_loaded(e)
+
+	testing.expect(t, editor_save(e))
+	testing.expect(t, e.save.trimming, "the spaces aren't being found on the writer thread")
+	delete_path(path, permanent = true)
+	wait_for_saves()
+	testing.expect(t, !os.exists(path), "the save wrote the deleted file back")
+}
+
+
+// An editor closed while its save looks for spaces to trim still writes
+@(test)
+test_save_closed_while_trimming :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+
+	saved := g.settings.values
+	defer g.settings.values = saved
+	g.settings.trim_whitespace = true
+
+	path := temp_file("trim-close.odin", "a\n")
+	defer os.remove(path)
+	e := new(Editor)
+	editor_open(e, path)
+	editor_wait_loaded(e)
+
+	textedit.set_single_selection(e, {1, 1, -1})
+	textedit.insert(e, " b ")
+	testing.expect(t, editor_save(e))
+	editor_destroy(e)
+	free(e)
+	wait_for_saves()
+
+	data, _ := os.read_entire_file(path, context.temp_allocator)
+	testing.expect_value(t, string(data), "a b \n")
+}

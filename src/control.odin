@@ -3,7 +3,8 @@ package editor
 // Control requests: `typo ctl <command>` run in one of this window's terminals
 // (docs/agent_control.md). A request is answered on its connection's thread
 // (ipc.Control_Handler): it is refused unless the caller runs under one of the
-// window's terminals, which the UI thread publishes (`roots`); else it is
+// window's terminals or a process a plugin pane started with `control` (the
+// Agent pane's agent), which the UI thread publishes (`roots`); else it is
 // decoded there and queued for the UI thread, which applies it at the start of
 // a frame and fills its slot
 
@@ -21,6 +22,7 @@ import "core:thread"
 import "core:time"
 
 import "ipc"
+import "plugins"
 import "term"
 import "uitime"
 
@@ -65,6 +67,10 @@ Control_Args :: struct {
 	staged:  bool,   // diff
 	off:     bool,   // maximize: restore instead
 	git:     string, // git: "open" or "message"
+
+	// A plugin pane's own command (`pane`, `timeout` too)
+	plugin: string,   // its name; "" asks which it has
+	words:  []string, // its arguments
 }
 
 // A request waiting for the UI thread, or in the flow it started
@@ -212,6 +218,10 @@ job_prepare :: proc(job: ^Control_Job) -> string {
 		if !filepath.is_abs(job.args.out) do return "screenshot needs --out <file.png>"
 		return ""
 
+	case "plugin":
+		if job.args.pane == "" do return "plugin needs a plugin's pane"
+		return ""
+
 	case "restart":
 		return restart_prepare(job)
 	}
@@ -235,6 +245,7 @@ control_frame :: proc() {
 	uitime.timed(&control_ui)
 	publish_roots()
 	restart_frame()
+	plugin_control_frame()
 
 	// One that takes frames comes first, and holds up the rest
 	if jobs.active != nil {
@@ -273,6 +284,8 @@ control_frame :: proc() {
 		hover_apply(job)
 	case "ui":
 		job_reply(job, .Ok, ui_json(job.args.ids))
+	case "plugin":
+		plugin_control_begin(job)
 	case "click", "drag", "wait", "screenshot":
 		jobs.active = job
 		active_frame()
@@ -324,6 +337,7 @@ user_asked :: proc() -> bool {
 control_destroy :: proc() {
 	if jobs.active != nil do job_done(jobs.active)
 	jobs.active = nil
+	plugin_control_destroy()
 
 	// A restart still in the unsaved-changes flow (typo quit meanwhile)
 	if r, restarting := g.unsaved.then.(Restarting); restarting {
@@ -358,7 +372,8 @@ job_done :: proc(job: ^Control_Job) {
 }
 
 
-// The terminals whose shells are alive, by shell process, when that changed
+// The terminals whose shells are alive, by shell process, and the processes
+// plugin panes started with `control` (an agent), when that changed
 @(private = "file")
 publish_roots :: proc() {
 	list := make([dynamic]Control_Root, context.temp_allocator)
@@ -369,12 +384,34 @@ publish_roots :: proc() {
 		pid := term.session_pid(&t.session)
 		if pid > 0 do append(&list, Control_Root{p.id, pid})
 	}
+	plugin_roots(&list)
 
 	sync.guard(&roots.mutex)
 	if slice_equal(list[:], roots.list[:]) do return
 
 	clear(&roots.list)
 	append(&roots.list, ..list[:])
+}
+
+
+// Each process a plugin started with `control`, as its view's pane
+@(private = "file")
+plugin_roots :: proc(list: ^[dynamic]Control_Root) {
+	started := plugins.control_roots()
+	if len(started) == 0 do return
+
+	for p in g.panes.open {
+		v, is_view := p.content.(^Plugin_View)
+		if !is_view || v.plugin == nil {
+			continue
+		}
+
+		for r in started {
+			if r.plugin == v.plugin && r.view == v.id {
+				append(list, Control_Root{p.id, r.pid})
+			}
+		}
+	}
 }
 
 
@@ -533,6 +570,8 @@ ls_pane :: proc(p: ^Pane, a: runtime.Allocator) -> Ls_Pane {
 	case ^Diff_View:
 		out.kind = "diff"
 		out.path = strings.clone(c.path, a)
+	case ^Plugin_View:
+		out.kind = strings.concatenate({"plugin:", c.name, "/", c.kind}, a)
 	}
 	return out
 }

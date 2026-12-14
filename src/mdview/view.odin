@@ -71,6 +71,9 @@ State :: struct {
 		grab: Maybe(f32),  // pointer x minus the thumb's left while dragging
 	},
 
+	// A table's row or column handle held down (table_mouse)
+	table_drag:    Table_Drag,
+
 	// Caches for the document, cleared when it or the fonts change, then memo:
 	// line layouts for the current selections and column width (see begin_caches)
 	arena:         virtual.Arena,
@@ -340,12 +343,23 @@ check_heights :: proc(e: ^View) {
 
 	m^ = {mv.col_w, gfx.text_system.generation, size, line_height}
 	hm_destroy(&mv.heights)
-	mv.heights.pad = math.round(f64(body_line_height(e)))
+	mv.heights.pad = f64(pixel_height(math.round(body_line_height(e))))
 
 	sizes := estimate_sizes(e)
 	est := make([]f32, n, context.temp_allocator)
-	for &h, i in est do h = estimate(e, &sizes, i)
+	for &h, i in est do h = pixel_height(estimate(e, &sizes, i))
 	hm_splice(&mv.heights, 0, 0, est)
+}
+
+
+// A height in whole pixels at the display scale. The height map holds these,
+// so every line starts on a whole pixel, and a line's height corrected as it
+// comes into view moves what is below it by whole pixels, as the scroll that
+// keeps it in place does
+@(private)
+pixel_height :: proc(h: f32) -> f32 {
+	if gfx.scale <= 0 do return h
+	return math.round(h * gfx.scale) / gfx.scale
 }
 
 
@@ -422,7 +436,7 @@ edit :: proc(e: ^View, changes: []buffer.Change) {
 		shift_line_keys(&e.mdv.wide_tables, c.start.row, c.old_end.row, delta)
 
 		est := make([]f32, inserted, context.temp_allocator)
-		for &h in est do h = math.round(body_line_height(e))
+		for &h in est do h = pixel_height(math.round(body_line_height(e)))
 		hm_splice(&e.mdv.heights, c.start.row + 1, removed, est)
 	}
 }
@@ -500,7 +514,7 @@ layout_visible :: proc(e: ^View) {
 	bottom := e.scroll_y + f64(e.view.h)
 	for line < hm.lines && y <= bottom + 1 {
 		L := line_layout(e, line)
-		hm_set(hm, line, L.height)
+		hm_set(hm, line, pixel_height(L.height))
 		y += f64(L.height)
 		line += 1
 	}

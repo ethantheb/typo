@@ -52,9 +52,13 @@ Session_Pane :: struct {
 	diff:       string, // a diff's area, as DIFF_AREA_NAMES calls it; "" for a file
 	commit:     string, // a commit diff's commit (40 hex digits); "" for an area's
 	from:       string, // a commit diff's renamed file: where it was (work tree)
-	name:       string, // a terminal's given name
+	name:       string, // a terminal's given name, a plugin pane's title
+	plugin:     string, // a plugin pane's plugin
+	kind:       string, // a plugin pane's kind
+	state:      string, // what a plugin pane's plugin keeps with it (JSON)
 	herdr:      string, // a persistent terminal's herdr-core address
 	herdr_core: string, // the core that address is on
+	herdr_size: [2]u16, // that terminal's columns and rows when typo let go of it
 	caret:      int,
 	scroll_y:   f64,
 	scroll_x:   f32,
@@ -72,11 +76,12 @@ Session_Tile :: struct {
 
 // state.json
 App_State :: struct {
-	project:       string,             // reopened when typo starts with no arguments
-	imported:      []Imported_Project, // from an older typo's session.json, until opened
-	recent:        []string,           // projects opened, most recent first
-	commands:      []string,           // run from the palette, most recent first, by key
-	sidebar_width: f32,                // as last dragged (Sidebar_Size); 0 for the default
+	project:         string,             // reopened when typo starts with no arguments
+	imported:        []Imported_Project, // from an older typo's session.json, until opened
+	recent:          []string,           // projects opened, most recent first
+	commands:        []string,           // run from the palette, most recent first, by key
+	plugin_commands: []string,           // plugins' commands run from it, as "<plugin>/<id>"
+	sidebar_width:   f32,                // as last dragged (Sidebar_Size); 0 for the default
 }
 
 // Projects state.json keeps, at most
@@ -102,11 +107,12 @@ Legacy_Session :: struct {
 
 @(private = "file")
 state: struct {
-	project:  string, // owned
-	imported: [dynamic]Imported_Project, // in arena
-	recent:   [dynamic]string, // owned; projects opened, most recent first
-	commands: [dynamic]Command, // run from the palette, most recent first
-	arena:    virtual.Arena,
+	project:         string, // owned
+	imported:        [dynamic]Imported_Project, // in arena
+	recent:          [dynamic]string, // owned; projects opened, most recent first
+	commands:        [dynamic]Command, // run from the palette, most recent first
+	plugin_commands: [dynamic]string, // owned; plugins' run from it, "<plugin>/<id>"
+	arena:           virtual.Arena,
 }
 
 
@@ -344,6 +350,7 @@ session_pane :: proc(p: ^Pane) -> (sp: Session_Pane, kept: bool) {
 	case ^Terminal:
 		sp = {name = p.name}
 		sp.herdr, sp.herdr_core = persist_ids(c)
+		if sp.herdr != "" do sp.herdr_size = persist_size(c)
 
 	case ^Git_View:
 		sp = {git = true, message = text_area_string(&c.message)}
@@ -354,6 +361,11 @@ session_pane :: proc(p: ^Pane) -> (sp: Session_Pane, kept: bool) {
 			sp.commit = git.oid_hex(id, context.temp_allocator)
 			sp.from = c.from
 		}
+
+	case ^Plugin_View:
+		// Its plugin opens it again with what it kept (one still waiting for
+		// its plugin as it was restored)
+		sp = {plugin = c.name, kind = c.kind, state = c.state, name = c.title}
 	}
 
 	if step, ok := pane_zoom(p); ok {
@@ -443,6 +455,18 @@ restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 	for sp, i in saved {
 		zoom := sp.zoom > 0 ? textedit.zoom_step(sp.zoom) : 0
 
+		// A plugin's pane waits for its plugin (plugin_views_frame)
+		if sp.plugin != "" {
+			if sp.kind == "" do continue
+
+			v := plugin_view_new(sp.plugin, sp.kind)
+			v.state = strings.clone(sp.state)
+			v.title = strings.clone(sp.name)
+			v.restored = true
+			panes[i] = panes_add_plugin(v)
+			continue
+		}
+
 		if sp.git {
 			if git_pane() == nil {
 				gv := new(Git_View)
@@ -472,7 +496,8 @@ restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 				p.name = strings.clone(sp.name)
 			}
 			if sp.herdr != "" {
-				persist_restore(p.content.(^Terminal), sp.herdr, sp.herdr_core)
+				t := p.content.(^Terminal)
+				persist_restore(t, sp.herdr, sp.herdr_core, sp.herdr_size)
 			}
 			panes[i] = p
 			continue
@@ -586,10 +611,14 @@ state_init :: proc() {
 				if os.is_dir(root) do append(&state.recent, strings.clone(root))
 			}
 
-			// Commands this typo still has
+			// Commands this typo still has; plugins' as they were, as a
+			// plugin may be gone for a while
 			for key in saved.commands {
 				cmd, known := command_from_key(key)
 				if known do append(&state.commands, cmd)
+			}
+			for key in saved.plugin_commands {
+				append(&state.plugin_commands, strings.clone(key))
 			}
 		}
 		return
@@ -700,6 +729,30 @@ state_command_run :: proc(cmd: Command) {
 }
 
 
+// The plugins' commands run from the palette, most recent first, as
+// "<plugin>/<id>"
+state_recent_plugin_commands :: proc() -> []string {
+	return state.plugin_commands[:]
+}
+
+
+// A plugin's command run from the palette: first among the recent ones
+state_plugin_command_run :: proc(key: string) {
+	for k, i in state.plugin_commands {
+		if k == key {
+			delete(k)
+			ordered_remove(&state.plugin_commands, i)
+			break
+		}
+	}
+	inject_at(&state.plugin_commands, 0, strings.clone(key))
+	for len(state.plugin_commands) > RECENT_COMMANDS_MAX {
+		delete(pop(&state.plugin_commands))
+	}
+	state_save()
+}
+
+
 // What an older typo kept for a project, taken (once)
 state_take_imported :: proc(root: string) -> (s: Session, ok: bool) {
 	for imported, i in state.imported {
@@ -727,11 +780,12 @@ state_save :: proc() {
 	for cmd, i in state.commands do commands[i] = COMMANDS[cmd].key
 
 	saved := App_State {
-		project       = state.project,
-		imported      = state.imported[:],
-		recent        = state.recent[:],
-		commands      = commands,
-		sidebar_width = g.sidebar_size.width,
+		project         = state.project,
+		imported        = state.imported[:],
+		recent          = state.recent[:],
+		commands        = commands,
+		plugin_commands = state.plugin_commands[:],
+		sidebar_width   = g.sidebar_size.width,
 	}
 	data, err := json.marshal(saved, {pretty = true}, context.temp_allocator)
 	if err != nil do return
@@ -747,6 +801,8 @@ state_destroy :: proc() {
 	for root in state.recent do delete(root)
 	delete(state.recent)
 	delete(state.commands)
+	for key in state.plugin_commands do delete(key)
+	delete(state.plugin_commands)
 	virtual.arena_destroy(&state.arena)
 	state = {}
 }

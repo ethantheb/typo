@@ -150,9 +150,28 @@ to ConPTY's screen, so typo's screen must resize as ConPTY's does: with
 Ghostty's defaults the shell drew on the wrong row after a terminal was made
 shorter, or narrower and wider again (test_remote_resize_keeps_rows). Only the
 repaint sent on attach is herdr-core's own terminal, which reflows with
-Ghostty's defaults: after resizes while typo wasn't attached, that repaint can
-differ from ConPTY's screen until the shell redraws (worth raising with
-herdr-core: its terminal on Windows would want the same semantics).
+Ghostty's defaults. With no viewer the core takes a terminal to its headless
+size and back on the next attach, which both its terminal and ConPTY undo
+alike only when the attach asks for the size typo let go at; attached taller
+than that, a screen with history comes back with rows ConPTY doesn't have, and
+the shell draws on the wrong row (worth raising with herdr-core: its terminal on
+Windows would want ConPTY's semantics). So:
+
+- The session keeps each terminal's size when typo let go of it
+  (`herdr_size`), and the attach asks for that size; the pane's own size
+  follows as an ordinary resize, which both sides do as ConPTY does.
+- A repaint is parsed at the size it is painted at: while an attach is on its
+  way, herdr-core is lost (it attaches again at the size it had), or a repaint
+  still comes in, a new size waits (`Session.wanted`), and the grid and
+  herdr-core's terminal take it together once the repaint is whole
+  (`settle_repaint`). Nothing marks a repaint's end: no output for
+  `REPAINT_QUIET` ends it, or `REPAINT_SETTLE_MAX` after it began, as a busy
+  program's output keeps coming (test_remote_resize_while_busy). Resized
+  mid-repaint, the rest of the repaint would land on a grid of another size.
+
+test_remote_reattach_keeps_rows covers both (shorter and taller than let go,
+resized as the attach goes out, cmd and PowerShell), and the perf phase lets go
+of a terminal in a shorter window and shows it again in a taller one.
 Replies typo's terminal makes to queries go back as AUTOMATIC_INPUT.
 
 ### The app
@@ -167,8 +186,9 @@ Replies typo's terminal makes to queries go back as AUTOMATIC_INPUT.
 - Quitting typo detaches (the shells go on). Closing the pane kills and
   removes its herdr terminal, without a question, as closing a local terminal
   ends its shell. Restart kills it and starts another.
-- The session's terminal entries keep the herdr address and core id; opening
-  the project again attaches each with its history (`HISTORY_LINES`).
+- The session's terminal entries keep the herdr address, core id and size;
+  opening the project again attaches each at that size with its history
+  (`HISTORY_LINES`).
 - A terminal that ended while typo was closed shows its last screen and
   history (plain text, from `terminal.read`) under an "ended" note with its
   exit code, and Enter starts a new shell, as when a local shell exits; the

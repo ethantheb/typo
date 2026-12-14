@@ -1,0 +1,300 @@
+package editor
+
+import "base:runtime"
+import "core:mem/virtual"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+
+import sdl "../vendor/sdl3"
+import "plugins"
+
+// A plugin pane's text area through its keys, with a plugin that has no
+// thread (what the pane sends it read from its inbox): typing goes out to an
+// on_change once a frame, Up and Down walk the history from the first and
+// last rows and back to the draft, an edit ends the walk, `value` sets the
+// text when it changes, and Enter or Esc press a button with that key while
+// the box is empty
+
+
+@(private = "file")
+Area_Fixture :: struct {
+	saved_host:    type_of(plugin_host),
+	saved_open:    [dynamic]^Pane,
+	saved_focused: ^Pane,
+	plugin:        ^plugins.Plugin,
+	view:          ^Plugin_View,
+	pane:          ^Pane,
+}
+
+
+@(private = "file")
+fixture_begin :: proc(f: ^Area_Fixture) {
+	f.saved_host = plugin_host
+	plugin_host = {}
+	f.saved_open = g.panes.open
+	g.panes.open = {}
+	f.saved_focused = g.panes.focused
+
+	f.plugin = fake_plugin("chat")
+	append(&plugin_host.list, f.plugin)
+
+	v := new(Plugin_View)
+	v.plugin = f.plugin
+	v.id = 3
+	v.kind = strings.clone("chat")
+	v.tree = chat_tree()
+	f.view = v
+	f.pane = panes_add_plugin(v)
+	g.panes.focused = f.pane
+	set_string(&v.typing, "box")
+}
+
+
+@(private = "file")
+fixture_end :: proc(f: ^Area_Fixture) {
+	g.panes.focused = f.saved_focused
+	pane_close(f.pane, ask = false)
+	delete(g.panes.open)
+	g.panes.open = f.saved_open
+
+	plugins.destroy(f.plugin)
+	delete(plugin_host.list)
+	delete(plugin_host.outs)
+	plugin_host = f.saved_host
+}
+
+
+// A column holding a text area with a history and an on_change, and a
+// button pressed by Enter
+@(private = "file")
+chat_tree :: proc() -> ^plugins.Tree {
+	t := fake_tree()
+	a := virtual.arena_allocator(&t.arena)
+	history := make([]string, 2, a)
+	history[0] = "first"
+	history[1] = "second"
+
+	nodes := make([]plugins.Node, 3, a)
+	nodes[0] = {kind = .Column, id = "root", first = 1, count = 2}
+	nodes[1] = {kind = .Textarea, id = "box", flags = {.Hears_Change}, history = history}
+	nodes[2] = {kind = .Button, id = "ok", text = "Allow", key = .Enter}
+	t.nodes = nodes
+	return t
+}
+
+
+// The pane's text areas' part of a frame (the rest reads Clay's layout)
+@(private = "file")
+frame :: proc(f: ^Area_Fixture) {
+	areas_frame(f.view)
+}
+
+
+@(private = "file")
+box_text :: proc(f: ^Area_Fixture) -> string {
+	a, found := f.view.areas["box"]
+	if !found do return "<no box>"
+	return text_area_string(&a.area)
+}
+
+
+@(private = "file")
+type_text :: proc(f: ^Area_Fixture, text: string) {
+	event: sdl.Event
+	event.type = .TEXT_INPUT
+	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	_ = plugin_view_handle_event(f.pane, f.view, &event)
+}
+
+
+@(private = "file")
+press :: proc(f: ^Area_Fixture, key: sdl.Keycode, mod: sdl.Keymod = {}) -> bool {
+	event: sdl.Event
+	event.type = .KEY_DOWN
+	event.key.key = key
+	event.key.mod = mod
+	return plugin_view_handle_event(f.pane, f.view, &event)
+}
+
+
+// The UI events the pane sent its plugin since last asked, as
+// "<event> <node> <value>" (temp)
+@(private = "file")
+sent :: proc(f: ^Area_Fixture) -> []string {
+	p := f.plugin
+	sync.guard(&p.mutex)
+
+	out := make([dynamic]string, context.temp_allocator)
+	kept := make([dynamic]plugins.Message, context.temp_allocator)
+	for m in p.inbox {
+		u, is_ui := m.(plugins.Msg_Ui)
+		if !is_ui {
+			append(&kept, m)
+			continue
+		}
+		names := [plugins.Ui_Event]string{.Click = "click", .Submit = "submit", .Change = "change"}
+		line := strings.join({names[u.event], u.node, u.value}, " ", context.temp_allocator)
+		append(&out, line)
+		delete(u.node, runtime.heap_allocator())
+		delete(u.value, runtime.heap_allocator())
+	}
+	clear(&p.inbox)
+	append(&p.inbox, ..kept[:])
+	return out[:]
+}
+
+
+@(private = "file")
+expect_sent :: proc(t: ^testing.T, f: ^Area_Fixture, want: ..string, loc := #caller_location) {
+	got := sent(f)
+	same := len(got) == len(want)
+	for line, i in got {
+		same &&= line == want[i]
+	}
+	testing.expectf(t, same, "sent %v, want %v", got, want, loc = loc)
+}
+
+
+@(test)
+test_plugin_area_typing_and_history :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+
+	// Typing goes out once a frame, with the text so far
+	frame(&f)
+	expect_sent(t, &f)
+	type_text(&f, "d")
+	type_text(&f, "r")
+	frame(&f)
+	expect_sent(t, &f, "change box dr")
+	frame(&f)
+	expect_sent(t, &f)
+
+	// Up on the only row walks back through the history, and stops at its start
+	press(&f, sdl.K_UP)
+	testing.expect_value(t, box_text(&f), "second")
+	frame(&f)
+	press(&f, sdl.K_UP)
+	testing.expect_value(t, box_text(&f), "first")
+	press(&f, sdl.K_UP)
+	testing.expect_value(t, box_text(&f), "first")
+
+	// Down walks forward, then back to the draft, then does nothing
+	press(&f, sdl.K_DOWN)
+	testing.expect_value(t, box_text(&f), "second")
+	press(&f, sdl.K_DOWN)
+	testing.expect_value(t, box_text(&f), "dr")
+	press(&f, sdl.K_DOWN)
+	testing.expect_value(t, box_text(&f), "dr")
+	frame(&f)
+	_ = sent(&f)
+
+	// An edit to a recalled entry makes it the draft: Down leaves it
+	press(&f, sdl.K_UP)
+	frame(&f)
+	type_text(&f, "!")
+	frame(&f)
+	press(&f, sdl.K_DOWN)
+	testing.expect_value(t, box_text(&f), "second!")
+
+	// Up on a lower row moves the caret up a row, not through the history
+	press(&f, sdl.K_RETURN, sdl.KMOD_SHIFT)
+	type_text(&f, "x")
+	press(&f, sdl.K_UP)
+	testing.expect_value(t, box_text(&f), "second!\nx")
+	frame(&f)
+	_ = sent(&f)
+
+	// Enter submits what is typed and empties the box
+	press(&f, sdl.K_RETURN)
+	testing.expect_value(t, box_text(&f), "")
+	frame(&f)
+	expect_sent(t, &f, "submit box second!\nx", "change box ")
+}
+
+
+@(test)
+test_plugin_area_value_and_keys :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+	box := &f.view.tree.nodes[1]
+
+	// Enter with the box empty presses the Enter button; with text, it submits
+	frame(&f)
+	testing.expect(t, press(&f, sdl.K_RETURN))
+	expect_sent(t, &f, "click ok ")
+	type_text(&f, "hi")
+	press(&f, sdl.K_RETURN)
+	frame(&f)
+	expect_sent(t, &f, "submit box hi", "change box ")
+
+	// Without the keys in a text area, Enter presses it too
+	set_string(&f.view.typing, "")
+	testing.expect(t, press(&f, sdl.K_RETURN))
+	expect_sent(t, &f, "click ok ")
+	set_string(&f.view.typing, "box")
+
+	// A disabled button isn't pressed: Enter submits the box as it does
+	f.view.tree.nodes[2].flags += {.Disabled}
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f, "submit box ")
+	f.view.tree.nodes[2].flags -= {.Disabled}
+
+	// A value sets the text when it changes, and only then; the plugin set
+	// it, so it doesn't hear it back as a change
+	box.value = "/help "
+	box.flags += {.Has_Value}
+	frame(&f)
+	testing.expect_value(t, box_text(&f), "/help ")
+	expect_sent(t, &f)
+	type_text(&f, "me")
+	frame(&f)
+	testing.expect_value(t, box_text(&f), "/help me")
+	expect_sent(t, &f, "change box /help me")
+	box.value = "/review "
+	frame(&f)
+	testing.expect_value(t, box_text(&f), "/review ")
+
+	// With text in the box, Esc leaves it rather than pressing anything
+	f.view.tree.nodes[2].key = .Escape
+	press(&f, sdl.K_ESCAPE)
+	testing.expect_value(t, f.view.typing, "")
+	_ = sent(&f)
+	testing.expect(t, press(&f, sdl.K_ESCAPE))
+	expect_sent(t, &f, "click ok ")
+
+	// Typing doesn't go out without an on_change
+	box.flags -= {.Hears_Change}
+	set_string(&f.view.typing, "box")
+	type_text(&f, "x")
+	frame(&f)
+	expect_sent(t, &f)
+}
+
+
+// A text's max_lines: the lines as wrapped at the room, the last cut with "…"
+// when more follow (without a font, a character is half the size wide)
+@(test)
+test_plugin_text_clamp_lines :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SIZE :: 10 // 5 wide a character, so 10 characters in 50
+
+	text := "one two three four five six"
+	testing.expect_value(t, clamp_lines(text, 50, SIZE, .Body, 3), text)
+
+	two := clamp_lines(text, 50, SIZE, .Body, 2)
+	first, _, last := strings.partition(two, "\n")
+	testing.expect_value(t, first, "one two")
+	testing.expectf(t, strings.has_prefix(last, "three"), "last line %q", last)
+	testing.expectf(t, strings.has_suffix(last, "…"), "last line %q", last)
+	testing.expect(t, clay_text_width(last, .Body, SIZE) <= 50)
+
+	// A line break counts as a line; the last shown is marked though it fits
+	testing.expect_value(t, clamp_lines("a\nb\nc", 50, SIZE, .Body, 2), "a\nb…")
+	testing.expect_value(t, clamp_lines("a\nb", 50, SIZE, .Body, 2), "a\nb")
+}

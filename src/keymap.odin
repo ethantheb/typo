@@ -35,8 +35,42 @@ Command :: enum {
 	Paste,
 	Add_Cursor_Above,
 	Add_Cursor_Below,
+	Add_Next_Occurrence,
+	Select_All_Occurrences,
+	Skip_Occurrence,
+	Remove_Last_Cursor,
+	Add_Cursors_To_Line_Ends,
+	Column_Select_Up,
+	Column_Select_Down,
+	Column_Select_Left,
+	Column_Select_Right,
+	Expand_Selection,
+	Shrink_Selection,
+	Go_To_Bracket,
+	Subword_Left,
+	Subword_Right,
+	Select_Subword_Left,
+	Select_Subword_Right,
 	Move_Line_Up,
 	Move_Line_Down,
+	Copy_Line_Up,
+	Copy_Line_Down,
+	Delete_Line,
+	Join_Lines,
+	Insert_Line_Below,
+	Insert_Line_Above,
+	Indent_Lines,
+	Outdent_Lines,
+	Sort_Lines,
+	Toggle_Line_Comment,
+	Toggle_Block_Comment,
+	Upper_Case,
+	Lower_Case,
+	Title_Case,
+	Transpose,
+	Trim_Trailing_Whitespace,
+	Indent_With_Spaces,
+	Indent_With_Tabs,
 	Toggle_Markdown_View,
 	Go_To_Definition,
 	Find_References,
@@ -59,6 +93,19 @@ Command :: enum {
 	Split_Down,
 	Command_Palette,
 	Restart_App,
+	Markdown_Bold,
+	Markdown_Italic,
+	Markdown_Strikethrough,
+	Markdown_Inline_Code,
+	Markdown_Link,
+	Markdown_Table,
+	Markdown_Code_Block,
+	Markdown_Rule,
+	Markdown_Task,
+	Markdown_Bullets,
+	Markdown_Numbers,
+	Markdown_Heading_Up,
+	Markdown_Heading_Down,
 }
 
 Command_Info :: struct {
@@ -93,8 +140,58 @@ COMMANDS := [Command]Command_Info {
 	.Paste                = {"paste", "Paste", {"Ctrl+V"}},
 	.Add_Cursor_Above     = {"add_cursor_above", "Add cursor above", {"Ctrl+Alt+Up"}},
 	.Add_Cursor_Below     = {"add_cursor_below", "Add cursor below", {"Ctrl+Alt+Down"}},
+	.Add_Next_Occurrence  = {"add_next_occurrence", "Add next occurrence", {"Ctrl+D"}},
+	.Select_All_Occurrences = {
+		"select_all_occurrences",
+		"Select all occurrences",
+		{"Ctrl+Shift+L"},
+	},
+	.Skip_Occurrence      = {"skip_occurrence", "Skip occurrence", {}},
+	.Remove_Last_Cursor   = {"remove_last_cursor", "Remove last cursor", {"Ctrl+U"}},
+	.Add_Cursors_To_Line_Ends = {
+		"add_cursors_to_line_ends",
+		"Add cursors to line ends",
+		{"Shift+Alt+I"},
+	},
+	.Column_Select_Up     = {"column_select_up", "Column select up", {"Ctrl+Shift+Alt+Up"}},
+	.Column_Select_Down   = {"column_select_down", "Column select down", {"Ctrl+Shift+Alt+Down"}},
+	.Column_Select_Left   = {"column_select_left", "Column select left", {"Ctrl+Shift+Alt+Left"}},
+	.Column_Select_Right  = {
+		"column_select_right",
+		"Column select right",
+		{"Ctrl+Shift+Alt+Right"},
+	},
+	.Expand_Selection     = {"expand_selection", "Expand selection", {"Shift+Alt+Right"}},
+	.Shrink_Selection     = {"shrink_selection", "Shrink selection", {"Shift+Alt+Left"}},
+	.Go_To_Bracket        = {"go_to_bracket", "Go to bracket", {"Ctrl+M"}},
+	.Subword_Left         = {"subword_left", "Move to previous word part", {"Ctrl+Alt+Left"}},
+	.Subword_Right        = {"subword_right", "Move to next word part", {"Ctrl+Alt+Right"}},
+	.Select_Subword_Left  = {"select_subword_left", "Select to previous word part", {}},
+	.Select_Subword_Right = {"select_subword_right", "Select to next word part", {}},
 	.Move_Line_Up         = {"move_line_up", "Move line up", {"Alt+Up"}},
 	.Move_Line_Down       = {"move_line_down", "Move line down", {"Alt+Down"}},
+	.Copy_Line_Up         = {"copy_line_up", "Copy line up", {"Shift+Alt+Up"}},
+	.Copy_Line_Down       = {"copy_line_down", "Copy line down", {"Shift+Alt+Down"}},
+	.Delete_Line          = {"delete_line", "Delete line", {"Ctrl+Shift+K"}},
+	.Join_Lines           = {"join_lines", "Join lines", {"Ctrl+J"}},
+	.Insert_Line_Below    = {"insert_line_below", "Insert line below", {"Ctrl+Return"}},
+	.Insert_Line_Above    = {"insert_line_above", "Insert line above", {}},
+	.Indent_Lines         = {"indent_lines", "Indent lines", {"Ctrl+]"}},
+	.Outdent_Lines        = {"outdent_lines", "Outdent lines", {"Ctrl+["}},
+	.Sort_Lines           = {"sort_lines", "Sort lines", {}},
+	.Toggle_Line_Comment  = {"toggle_line_comment", "Toggle line comment", {"Ctrl+/"}},
+	.Toggle_Block_Comment = {"toggle_block_comment", "Toggle block comment", {"Shift+Alt+A"}},
+	.Upper_Case           = {"upper_case", "Transform to upper case", {}},
+	.Lower_Case           = {"lower_case", "Transform to lower case", {}},
+	.Title_Case           = {"title_case", "Transform to title case", {}},
+	.Transpose            = {"transpose", "Transpose characters", {}},
+	.Trim_Trailing_Whitespace = {
+		"trim_trailing_whitespace",
+		"Trim trailing whitespace",
+		{},
+	},
+	.Indent_With_Spaces   = {"indent_with_spaces", "Convert indentation to spaces", {}},
+	.Indent_With_Tabs     = {"indent_with_tabs", "Convert indentation to tabs", {}},
 	.Toggle_Markdown_View = {"toggle_markdown_view", "Toggle Markdown view", {"Ctrl+Shift+V"}},
 	.Go_To_Definition     = {"go_to_definition", "Go to definition", {"F12"}},
 	.Find_References      = {"find_references", "Find references", {"Shift+F12"}},
@@ -123,6 +220,53 @@ COMMANDS := [Command]Command_Info {
 	.Split_Down           = {"split_down", "Split down", {"Ctrl+Shift+\\"}},
 	.Command_Palette      = {"command_palette", "Command palette", {"Ctrl+Shift+P"}},
 	.Restart_App          = {"restart_typo", "Restart typo", {}},
+
+	// Markdown files only (MARKDOWN_COMMANDS). Keys as in Obsidian, Typora and
+	// Markdown All in One; Ctrl+B and Ctrl+K are another command's elsewhere
+	.Markdown_Bold            = {"markdown_bold", "Markdown: toggle bold", {"Ctrl+B"}},
+	.Markdown_Italic          = {"markdown_italic", "Markdown: toggle italic", {"Ctrl+I"}},
+	.Markdown_Strikethrough   = {
+		"markdown_strikethrough",
+		"Markdown: toggle strikethrough",
+		{"Alt+S"},
+	},
+	.Markdown_Inline_Code     = {"markdown_inline_code", "Markdown: toggle inline code", {}},
+	.Markdown_Link            = {"markdown_link", "Markdown: insert link", {"Ctrl+K"}},
+	.Markdown_Table           = {"markdown_table", "Markdown: insert table", {}},
+	.Markdown_Code_Block      = {"markdown_code_block", "Markdown: insert code block", {}},
+	.Markdown_Rule            = {"markdown_rule", "Markdown: insert horizontal rule", {}},
+	.Markdown_Task            = {"markdown_task", "Markdown: toggle task", {"Ctrl+L"}},
+	.Markdown_Bullets         = {"markdown_bullet_list", "Markdown: toggle bulleted list", {}},
+	.Markdown_Numbers         = {"markdown_numbered_list", "Markdown: toggle numbered list", {}},
+	.Markdown_Heading_Up      = {
+		"markdown_heading_up",
+		"Markdown: heading level up",
+		{"Ctrl+Shift+]"},
+	},
+	.Markdown_Heading_Down    = {
+		"markdown_heading_down",
+		"Markdown: heading level down",
+		{"Ctrl+Shift+["},
+	},
+}
+
+// Commands that act only in a Markdown file. A chord may run one of these and
+// another command too: in a Markdown file the Markdown command runs, elsewhere
+// the other (so Ctrl+B can bold in Markdown and toggle the sidebar elsewhere)
+MARKDOWN_COMMANDS :: bit_set[Command]{
+	.Markdown_Bold,
+	.Markdown_Italic,
+	.Markdown_Strikethrough,
+	.Markdown_Inline_Code,
+	.Markdown_Link,
+	.Markdown_Table,
+	.Markdown_Code_Block,
+	.Markdown_Rule,
+	.Markdown_Task,
+	.Markdown_Bullets,
+	.Markdown_Numbers,
+	.Markdown_Heading_Up,
+	.Markdown_Heading_Down,
 }
 
 // The app commands that work while a terminal has focus, unless the user's
@@ -162,8 +306,42 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Paste,
 	.Add_Cursor_Above,
 	.Add_Cursor_Below,
+	.Add_Next_Occurrence,
+	.Select_All_Occurrences,
+	.Skip_Occurrence,
+	.Remove_Last_Cursor,
+	.Add_Cursors_To_Line_Ends,
+	.Column_Select_Up,
+	.Column_Select_Down,
+	.Column_Select_Left,
+	.Column_Select_Right,
+	.Expand_Selection,
+	.Shrink_Selection,
+	.Go_To_Bracket,
+	.Subword_Left,
+	.Subword_Right,
+	.Select_Subword_Left,
+	.Select_Subword_Right,
 	.Move_Line_Up,
 	.Move_Line_Down,
+	.Copy_Line_Up,
+	.Copy_Line_Down,
+	.Delete_Line,
+	.Join_Lines,
+	.Insert_Line_Below,
+	.Insert_Line_Above,
+	.Indent_Lines,
+	.Outdent_Lines,
+	.Sort_Lines,
+	.Toggle_Line_Comment,
+	.Toggle_Block_Comment,
+	.Upper_Case,
+	.Lower_Case,
+	.Title_Case,
+	.Transpose,
+	.Trim_Trailing_Whitespace,
+	.Indent_With_Spaces,
+	.Indent_With_Tabs,
 	.Toggle_Markdown_View,
 	.Go_To_Definition,
 	.Find_References,
@@ -174,7 +352,7 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Show_Hover,
 	.Next_Problem,
 	.Previous_Problem,
-}
+} | MARKDOWN_COMMANDS
 
 
 // The command settings.toml calls `key`
@@ -287,20 +465,55 @@ command_for_key :: proc(key: sdl.KeyboardEvent) -> (cmd: Command, ok: bool) {
 
 // The command bound to a chord (a key or a mouse button), if any
 command_for_chord :: proc(pressed: Chord) -> (cmd: Command, ok: bool) {
-	return bindings_command(&g.settings.bindings, pressed)
+	return command_for_chord_on(pressed, g.panes.focused)
 }
 
 
-// The command a chord runs in a set of bindings, if any
-bindings_command :: proc(b: ^Bindings, pressed: Chord) -> (cmd: Command, ok: bool) {
+// The command a chord runs on pane p: a Markdown file's own when p is one and
+// no field has the keys (from the finder, Ctrl+B toggles the sidebar)
+command_for_chord_on :: proc(pressed: Chord, p: ^Pane) -> (cmd: Command, ok: bool) {
+	in_markdown := is_markdown_pane(p) && !field_has_keys()
+	return bindings_command(&g.settings.bindings, pressed, in_markdown)
+}
+
+
+// Whether a pane shows a Markdown file
+is_markdown_pane :: proc(p: ^Pane) -> bool {
+	if p == nil do return false
+
+	e, is_editor := p.content.(^Editor)
+	return is_editor && e.md != nil
+}
+
+
+// The command a chord runs in a set of bindings, if any. In a Markdown file a
+// Markdown command bound to it comes first; elsewhere those don't run
+bindings_command :: proc(
+	b: ^Bindings,
+	pressed: Chord,
+	in_markdown := false,
+) -> (
+	cmd: Command,
+	ok: bool,
+) {
 	for chords, c in b {
+		if ok && c not_in MARKDOWN_COMMANDS {
+			continue
+		}
+
 		for chord in chords {
-			if chord_bound(chord) && chord == pressed {
-				return c, true
+			if !chord_bound(chord) || chord != pressed {
+				continue
+			}
+
+			if c in MARKDOWN_COMMANDS {
+				if in_markdown do return c, true
+			} else if !ok {
+				cmd, ok = c, true
 			}
 		}
 	}
-	return {}, false
+	return
 }
 
 
@@ -437,7 +650,8 @@ Binding_Added :: enum {
 
 
 // Adds a chord to cmd's bindings, taking it from the command that had it
-// (`taken_from`, when `taken`)
+// (`taken_from`, when `taken`). A Markdown command and another share a chord
+// (see MARKDOWN_COMMANDS)
 bindings_add :: proc(
 	b: ^Bindings,
 	cmd: Command,
@@ -457,7 +671,10 @@ bindings_add :: proc(
 	if slot < 0 do return .Full, {}, false
 
 	// Taken from the command that has it
+	markdown := cmd in MARKDOWN_COMMANDS
 	for &chords, other in b {
+		if (other in MARKDOWN_COMMANDS) != markdown do continue
+
 		for i := MAX_CHORDS - 1; i >= 0; i -= 1 {
 			if chord_bound(chords[i]) && chords[i] == chord {
 				bindings_remove(b, other, i)
@@ -520,10 +737,17 @@ bindings_label :: proc(chords: [MAX_CHORDS]Chord, sep: string) -> string {
 }
 
 
-// "Ctrl+E" (the first binding) for showing in the UI, or "" if unbound
+// "Ctrl+E" (the first binding that runs the command on the focused pane) for
+// showing in the UI, or "" if none does: with a Markdown file focused, Toggle
+// sidebar's Ctrl+B is bold's
 first_chord_label :: proc(cmd: Command) -> string {
-	for c in g.settings.bindings[cmd] {
-		if chord_bound(c) do return format_chord(c)
+	b := &g.settings.bindings
+	in_markdown := is_markdown_pane(g.panes.focused)
+	for c in b[cmd] {
+		if !chord_bound(c) do continue
+
+		runs, _ := bindings_command(b, c, in_markdown)
+		if runs == cmd do return format_chord(c)
 	}
 	return ""
 }

@@ -770,7 +770,7 @@ left_width :: proc(dv: ^Diff_View) -> f32 {
 
 
 // The last row can scroll to the top
-@(private = "file")
+@(private)
 diff_max_scroll_y :: proc(dv: ^Diff_View) -> f64 {
 	return f64(max(dv.rows.count - 1, 0) * diff_line_height(dv))
 }
@@ -811,9 +811,7 @@ animate_diff_scroll :: proc(dv: ^Diff_View) {
 		return
 	}
 
-	t := scroll_ease_step()
-	dv.scroll_y += (dv.target_y - dv.scroll_y) * t
-	if abs(dv.target_y - dv.scroll_y) < 0.25 do dv.scroll_y = dv.target_y
+	dv.scroll_y = scroll_ease(dv.scroll_y, dv.target_y, dv.areas[.Right].y)
 }
 
 
@@ -1017,6 +1015,18 @@ side_names :: proc(dv: ^Diff_View) -> (left, right: string) {
 }
 
 
+// How far the gutter's rows from row `first` scroll up: as far as the sides
+// are drawn, in whole pixels (scroll_origin)
+@(private)
+gutter_offset :: proc(dv: ^Diff_View, first: int) -> f32 {
+	lh := f64(diff_line_height(dv))
+	scale := max(gfx.scale, 0.01)
+	top := dv.areas[.Right].y * scale
+	drawn := (f64(top) - scroll_origin(top, dv.scroll_y, scale)) / f64(scale)
+	return f32(drawn - f64(first) * lh)
+}
+
+
 // The strip between the sides: each hunk's buttons beside its first row, for
 // the hunks in view (the pane's height bounds the rows). Its rows scroll with
 // the sides
@@ -1025,7 +1035,7 @@ hunk_gutter :: proc(p: ^Pane, dv: ^Diff_View) {
 	lh := f32(diff_line_height(dv))
 	first := int(dv.scroll_y / f64(lh))
 	shown := int(p.rect.h / lh) + 2
-	offset := f32(dv.scroll_y - f64(first) * f64(lh))
+	offset := gutter_offset(dv, first)
 	revert, stage := hunk_actions(dv)
 
 	if clay.UI(clay.ID("DiffGutter", p.id))({
@@ -1127,7 +1137,8 @@ draw_diff_side :: proc(d: Diff_Draw, b: clay.BoundingBox, scale: f32) {
 
 	// The rows in view, and this side's line in each
 	first := int(dv.scroll_y) / line_height
-	y0 := b.y - f32(dv.scroll_y - f64(first * line_height)) * scale
+	origin := scroll_origin(b.y, dv.scroll_y, scale)
+	y0 := f32(origin + f64(first) * f64(lh)) // rows at round(y0 + i * lh)
 	last := min(first + int(b.height / lh) + 2, dv.rows.count)
 	if first >= last do return
 

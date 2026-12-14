@@ -85,7 +85,8 @@ CLIENT_CAPABILITIES :: `{
 				"labelDetailsSupport": true
 			},
 			"completionList": {"itemDefaults": ["editRange", "insertTextFormat"]},
-			"contextSupport": true
+			"contextSupport": true,
+			"editsNearCursor": true
 		},
 		"signatureHelp": {
 			"signatureInformation": {
@@ -483,10 +484,12 @@ parse_completions :: proc(result: json.Value) -> (items: []Completion_Info, inco
 }
 
 
-// One completion item, with the list's defaults for what it doesn't say
+// One completion item, with the list's defaults for what it doesn't say. A
+// label's leading blanks go (clangd lines its labels up with a space where
+// others have a "•")
 parse_completion :: proc(v: json.Value, defaults: json.Value = nil) -> Completion_Info {
 	item := Completion_Info {
-		label     = get_string(v, "label"),
+		label     = strings.trim_left_space(get_string(v, "label")),
 		signature = get_string(v, "labelDetails", "detail"),
 		detail    = get_string(v, "labelDetails", "description"),
 		kind      = get_int(v, "kind") or_else 0,

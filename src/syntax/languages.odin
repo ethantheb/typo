@@ -16,6 +16,7 @@ Lang_Rules :: struct {
 	char_quote:      bool,     // '...' is a string/char literal
 	raw_quote:       u8,       // quote that starts a multi-line raw string, or 0
 	triple_quotes:   bool,     // triple-quoted strings (Python)
+	literal_quote:   u8,       // quote whose strings have no escapes (TOML's '), or 0
 	directives:      bool,     // #name is a directive (Odin #partial, C #include)
 	directive_hl:    Highlight,
 	attributes:      bool,     // @name is an attribute
@@ -181,6 +182,17 @@ python_rules := Lang_Rules {
 	attributes    = true, // @decorators
 }
 
+// TOML is highlighted by tree-sitter; the lexer tells its comments and strings
+// while a re-parse is under way, and colors files too large for tree-sitter
+@(private = "file")
+toml_rules := Lang_Rules {
+	constants     = {"true", "false", "inf", "nan"},
+	line_comment  = "#",
+	char_quote    = true,
+	literal_quote = '\'',
+	triple_quotes = true,
+}
+
 @(private = "file")
 plain_rules := Lang_Rules{}
 
@@ -194,7 +206,8 @@ rules_for :: proc(lang: Language) -> ^Lang_Rules {
 	case .Go:                      return &go_rules
 	case .Java, .CSharp:           return &java_cs_rules
 	case .Python:                  return &python_rules
-	case .None, .Toml:
+	case .Toml:                    return &toml_rules
+	case .None:
 	}
 	return &plain_rules
 }

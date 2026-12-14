@@ -116,7 +116,7 @@ rename_focused_pane :: proc() -> bool {
 	switch c in p.content {
 	case ^Editor:               rename_start_file(c.path, .Title, p)
 	case ^Terminal:             rename_start_terminal(p, .Title)
-	case ^Git_View, ^Diff_View: return false
+	case ^Git_View, ^Diff_View, ^Plugin_View: return false
 	}
 	return true
 }

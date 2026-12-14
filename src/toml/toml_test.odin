@@ -76,7 +76,12 @@ test_errors :: proc(t: ^testing.T) {
 		{"a = 1 2", "expected end of line"},
 		{"a = [1 2]", "expected ',' or ']' in array"},
 		{"\n\nd = 1979-05-27", "dates and times are not supported"},
-		{"[[arr]]", "arrays of tables ([[...]]) are not supported"},
+		{"[[arr]\n", "expected ']]'"},
+		{"arr = 1\n[[arr]]", "'arr' is not an array of tables"},
+		{"arr = [{ a = 1 }]\n[[arr]]", "'arr' is not an array of tables"},
+		{"arr = []\n[[arr]]", "'arr' is not an array of tables"},
+		{"[[arr]]\n[arr]", "'arr' is an array, not a table"},
+		{"arr = [{ a = 1 }]\n[arr.b]", "'arr' is not a table"},
 	}
 	for c in cases {
 		doc, err := parse(c[0], context.temp_allocator)
@@ -107,4 +112,37 @@ test_bom :: proc(t: ^testing.T) {
 	defer destroy(doc)
 	testing.expect_value(t, err.line, 0)
 	if doc != nil do testing.expect_value(t, doc.root["a"].(i64), 1)
+}
+
+
+@(test)
+test_arrays_of_tables :: proc(t: ^testing.T) {
+	src := `name = "p"
+
+[[commands]]
+id = "open"
+
+[[commands]]
+id = "close"
+key = "Ctrl+W"
+
+[commands.when]
+pane = "agent"
+`
+	doc, err := parse(src)
+	defer destroy(doc)
+	if !testing.expectf(t, err.line == 0, "line %d: %s", err.line, err.msg) do return
+
+	list, is_list := doc.root["commands"].([]Value)
+	if !testing.expect(t, is_list && len(list) == 2) do return
+
+	first := list[0].(^Table)
+	second := list[1].(^Table)
+	testing.expect_value(t, first["id"].(string), "open")
+	testing.expect_value(t, len(first), 1)
+	testing.expect_value(t, second["key"].(string), "Ctrl+W")
+
+	// A [table] after an array of tables goes in its last table
+	pane, _ := get(second, "when.pane")
+	testing.expect_value(t, pane.(string), "agent")
 }

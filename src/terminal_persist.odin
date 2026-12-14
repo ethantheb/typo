@@ -120,7 +120,7 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 	s := &t.session
 	display := persist_display()
 
-	// The terminal the session had
+	// The terminal the session had, at the size it was let go at
 	if t.address != "" {
 		term.session_attach_remote(
 			s,
@@ -129,6 +129,7 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 			t.core_id,
 			display,
 			herdr.DEFAULT_HISTORY,
+			herdr.Size{t.let_go_at.x, t.let_go_at.y},
 		)
 		delete(t.address)
 		delete(t.core_id)
@@ -146,7 +147,7 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 
 	spec := herdr.Spec {
 		argv   = command_argv(line),
-		cwd    = g.workspace.root,
+		cwd    = terminal_cwd(t),
 		env    = persist_env(),
 		labels = persist_labels(),
 	}
@@ -170,6 +171,16 @@ persist_ids :: proc(t: ^Terminal) -> (address, core_id: string) {
 }
 
 
+// The columns and rows a persistent terminal has in herdr-core, for the
+// session: attached again at that size, its repaint matches its ConPTY's
+// screen. {} for a local one
+persist_size :: proc(t: ^Terminal) -> [2]u16 {
+	if !t.persistent do return {}
+	if t.address != "" do return t.let_go_at
+	return {t.session.cols, t.session.rows}
+}
+
+
 // Ends a herdr-core terminal no pane shows: one from the session whose pane
 // closed before it was shown
 persist_kill :: proc(address, core_id: string) {
@@ -177,11 +188,13 @@ persist_kill :: proc(address, core_id: string) {
 }
 
 
-// A terminal from the session: attached to its herdr-core terminal once shown
-persist_restore :: proc(t: ^Terminal, address, core_id: string) {
+// A terminal from the session: attached to its herdr-core terminal once shown,
+// at `size` (its columns and rows when typo let go of it, {} if not known)
+persist_restore :: proc(t: ^Terminal, address, core_id: string, size: [2]u16) {
 	t.persistent = true
 	t.address = strings.clone(address)
 	t.core_id = strings.clone(core_id)
+	t.let_go_at = size
 }
 
 

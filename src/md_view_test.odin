@@ -167,6 +167,337 @@ test_md_app_typing :: proc(t: ^testing.T) {
 }
 
 
+// Markdown commands from their keys, in the text view and rendered, at every
+// caret, one undo step each; elsewhere their keys run the other command bound
+// to them, and the palette lists them only for Markdown files
+@(test)
+test_md_commands :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_visible := g.sidebar_visible
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.sidebar_visible = saved_visible
+		g.panes.focused = saved_focus
+	}
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	for mode in mdview.Mode {
+		e := md_editor_at("|one two\n\nthree")
+		defer destroy_md_editor(e)
+		mdview.set_mode(&e.md_view, mode)
+		pane := Pane{content = e}
+		g.panes.focused = &pane
+
+		// Ctrl+B at two carets bolds both words, as one undo step
+		append(&e.sels, Selection{7, 7, -1})
+		visible := g.sidebar_visible
+		testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
+		testing.expect_value(t, md_text(e), "**one** **two**\n\nthree")
+		testing.expect_value(t, len(e.sels), 2)
+		testing.expect_value(t, g.sidebar_visible, visible)
+
+		// Insert table from the palette's list, after the paragraph
+		testing.expect(t, command_applies(.Markdown_Table))
+		textedit.set_single_selection(e, {0, 0, -1})
+		testing.expect(t, run_command(.Markdown_Table))
+		want := "**one** **two**\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n\nthree"
+		testing.expect_value(t, md_text(e), want)
+		testing.expect_value(t, e.sels[0].head, len("**one** **two**\n\n| "))
+
+		// Heading level up by its key
+		textedit.set_single_selection(e, {buffer.length(&e.buf), buffer.length(&e.buf), -1})
+		testing.expect(t, press_chord_now(.RIGHTBRACKET, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT))
+		heading := strings.concatenate({want[:len(want) - 5], "# three|"}, context.temp_allocator)
+		expect_after(t, e, heading)
+
+		// Each undone in turn
+		editor_run_command(e, .Undo)
+		testing.expect_value(t, md_text(e), want)
+		editor_run_command(e, .Undo)
+		testing.expect_value(t, md_text(e), "**one** **two**\n\nthree")
+		editor_run_command(e, .Undo)
+		testing.expect_value(t, md_text(e), "one two\n\nthree")
+	}
+
+	// In a code file, Ctrl+B toggles the sidebar and the palette leaves them out
+	code := new(Editor)
+	defer destroy_md_editor(code)
+	editor_attach(code)
+	buffer.buffer_init(&code.buf, transmute([]u8)strings.clone("x := 1"))
+	code.status = .Text
+	append(&code.sels, Selection{0, 0, -1})
+	pane := Pane{content = code}
+	g.panes.focused = &pane
+
+	visible := g.sidebar_visible
+	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL))
+	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
+	testing.expect_value(t, md_text(code), "x := 1")
+	testing.expect(t, !command_applies(.Markdown_Table))
+	testing.expect(t, !command_applies(.Markdown_Bold))
+}
+
+
+// Ctrl+B over cells dragged across in a rendered table bolds each cell's text,
+// keeping the pipes out of the markers, as one undo step
+@(test)
+test_md_bold_over_cells :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.panes.focused = saved_focus
+	}
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	TABLE :: "| a | b |\n| --- | --- |\n| one | two |"
+	e := md_editor_at("|" + TABLE)
+	defer destroy_md_editor(e)
+	pane := Pane{content = e}
+	g.panes.focused = &pane
+
+	// Dragged from "one" into "two", as the mouse extends a selection
+	origin := Selection{strings.index(TABLE, "one"), strings.index(TABLE, "one"), -1}
+	textedit.set_single_selection(e, origin)
+	testing.expect(t, e.kind.drag(e, origin, strings.index(TABLE, "two") + 1, false))
+
+	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
+	testing.expect_value(t, md_text(e), "| a | b |\n| --- | --- |\n| **one** | **two** |")
+	editor_run_command(e, .Undo)
+	testing.expect_value(t, md_text(e), TABLE)
+}
+
+
+// A column selection (Shift+Alt and a drag) in a Markdown file's text view
+// goes on as the pointer moves; switched to rendered (which has no columns)
+// while the button is held, the drag leaves the selections as they are
+@(test)
+test_md_column_drag_across_view_switch :: proc(t: ^testing.T) {
+	e := md_editor_at("|abc\ndef\nghi")
+	defer destroy_md_editor(e)
+	mdview.set_mode(&e.md_view, .Text)
+	e.char_w = 8
+	lh := f32(text_line_height(e))
+
+	// Pressed before "b", dragged to after "e"
+	p := [2]f32{e.view.x + TEXT_MARGIN + 8, e.view.y + lh / 2}
+	e.dragging = true
+	e.drag_mode = .Columns
+	e.drag_corner = e.kind.grid_at(e, p)
+	e.drag_head = e.drag_corner
+	editor_drag(e, {p.x + 8, p.y + lh})
+	testing.expect_value(t, len(e.sels), 2)
+
+	// The view switched, then the pointer moves on
+	mdview.toggle_view(&e.md_view)
+	testing.expect(t, e.kind.grid_at == nil)
+	before := e.sels[0]
+	editor_drag(e, {p.x + 16, p.y + 2 * lh})
+	testing.expect_value(t, len(e.sels), 2)
+	testing.expect_value(t, e.sels[0], before)
+}
+
+
+// Insert line below (Ctrl+Return) and above with the caret in a rendered
+// table: a row below or above the caret's, so the table stays one, where a
+// line break would split the row and a blank line end the table; above the
+// header, a line before the table
+@(test)
+test_md_insert_line_in_table :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.panes.focused = saved_focus
+	}
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	// The caret after `at`; `want` with "|" at the caret, the table's header on
+	// line `header`
+	TABLE :: "| a | b |\n| --- | --- |\n| 1 | 2 |"
+	Case :: struct {
+		at:     string,
+		cmd:    Command,
+		want:   string,
+		header: int,
+	}
+	cases := [?]Case {
+		{"| 1", .Insert_Line_Below, "| a | b |\n| --- | --- |\n| 1 | 2 |\n| | |  |", 0},
+		{"| a", .Insert_Line_Below, "| a | b |\n| --- | --- |\n| | |  |\n| 1 | 2 |", 0},
+		{"| 1", .Insert_Line_Above, "| a | b |\n| --- | --- |\n| | |  |\n| 1 | 2 |", 0},
+		{"| a", .Insert_Line_Above, "|\n| a | b |\n| --- | --- |\n| 1 | 2 |", 1},
+	}
+	for c in cases {
+		e := md_editor_at("|" + TABLE)
+		defer destroy_md_editor(e)
+		pane := Pane{content = e}
+		g.panes.focused = &pane
+
+		at := strings.index(TABLE, c.at) + len(c.at)
+		textedit.set_single_selection(e, {at, at, -1})
+		if c.cmd == .Insert_Line_Below {
+			testing.expect(t, press_chord_now(.RETURN, sdl.KMOD_LCTRL), "Ctrl+Return didn't run")
+		} else {
+			testing.expect(t, run_command(c.cmd))
+		}
+		expect_after(t, e, c.want)
+
+		// Still one table
+		textedit.take_changes(e)
+		markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+		is_header := markdown.is_table_header(e.md, c.header)
+		testing.expectf(t, is_header, "%v after %q: no table", c.cmd, c.at)
+		last := buffer.line_count(&e.buf) - 1
+		testing.expect_value(t, e.md.lines[last].kind, markdown.Line_Kind.Table_Row)
+	}
+}
+
+
+// Column selection needs the text view's columns: in rendered Markdown its keys
+// do nothing, rather than reach the view as Shift+Down
+@(test)
+test_md_column_keys_do_nothing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.panes.focused = saved_focus
+	}
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	e := md_editor_at("one |two\n\nthree four")
+	defer destroy_md_editor(e)
+	pane := Pane{content = e}
+	g.panes.focused = &pane
+
+	event: sdl.Event
+	event.type = .KEY_DOWN
+	event.key.scancode = .DOWN
+	event.key.key = sdl.K_DOWN
+	event.key.mod = sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT | sdl.KMOD_LALT
+	handle_key_event(&event)
+	testing.expect_value(t, len(e.sels), 1)
+	testing.expect_value(t, e.sels[0].anchor, 4)
+	testing.expect_value(t, e.sels[0].head, 4)
+}
+
+
+// While the find bar has the keys, a Markdown file's chords don't reach it:
+// Ctrl+B toggles the sidebar instead of bolding the current match. A side
+// button's chord is the Markdown file's when the pointer is over it
+@(test)
+test_md_commands_behind_fields :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_visible := g.sidebar_visible
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.sidebar_visible = saved_visible
+		g.panes.focused = saved_focus
+		g.find.open, g.find.pane, g.find.typing = false, nil, false
+	}
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	e := md_editor_at("one |two")
+	defer destroy_md_editor(e)
+	pane := Pane{content = e}
+	g.panes.focused = &pane
+
+	// The find bar open on it, with the keys
+	g.find.open, g.find.pane, g.find.typing = true, &pane, true
+	event: sdl.Event
+	event.type = .KEY_DOWN
+	event.key.scancode = .B
+	event.key.key = sdl.GetKeyFromScancode(.B, {}, true)
+	event.key.mod = sdl.KMOD_LCTRL
+
+	visible := g.sidebar_visible
+	handle_key_event(&event)
+	testing.expect_value(t, md_text(e), "one two")
+	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
+	g.find.open, g.find.pane, g.find.typing = false, nil, false
+
+	// A side button bound to bold too: over the Markdown file it bolds, while
+	// a code file has the focus
+	mouse4, _ := parse_chord("Mouse4")
+	bindings_add(&g.settings.bindings, .Markdown_Bold, mouse4)
+	code := new(Editor)
+	defer free(code)
+	code_pane := Pane{content = code}
+	g.panes.focused = &code_pane
+
+	cmd, _ := command_for_chord_on(mouse4, &pane)
+	testing.expect_value(t, cmd, Command.Markdown_Bold)
+	cmd, _ = command_for_chord(mouse4)
+	testing.expect_value(t, cmd, Command.Go_Back)
+}
+
+
+// A chord a Markdown command shares with another: the binding editor says
+// which runs where, and labels show a command's key only where it runs it
+@(test)
+test_md_shared_chords_shown :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.settings.bindings
+	saved_focus := g.panes.focused
+	defer {
+		g.settings.bindings = saved
+		g.panes.focused = saved_focus
+	}
+	b := &g.settings.bindings
+	for cmd in Command do b[cmd] = default_bindings(cmd)
+
+	// Recorded for strikethrough, Ctrl+S stays Save's elsewhere
+	ctrl_s, _ := parse_chord("Ctrl+S")
+	result, from, taken := bindings_add(b, .Markdown_Strikethrough, ctrl_s)
+	note := binding_note(b, .Markdown_Strikethrough, ctrl_s, result, from, taken)
+	testing.expect_value(t, note, "In Markdown files Ctrl+S runs this, not Save file")
+
+	// Recorded for Save, Ctrl+I stays italic's in Markdown files
+	ctrl_i, _ := parse_chord("Ctrl+I")
+	result, from, taken = bindings_add(b, .Find_File, ctrl_i)
+	note = binding_note(b, .Find_File, ctrl_i, result, from, taken)
+	testing.expect_value(t, note, "In Markdown files Ctrl+I runs Markdown: toggle italic instead")
+
+	// Ctrl+B is shown for Toggle sidebar, but not with a Markdown file focused
+	g.panes.focused = nil
+	testing.expect_value(t, first_chord_label(.Toggle_Sidebar), "Ctrl+B")
+	e := md_editor_at("|text")
+	defer destroy_md_editor(e)
+	pane := Pane{content = e}
+	g.panes.focused = &pane
+	testing.expect_value(t, first_chord_label(.Toggle_Sidebar), "")
+	testing.expect_value(t, first_chord_label(.Markdown_Bold), "Ctrl+B")
+	testing.expect_value(t, first_chord_label(.Find_File), "Ctrl+E")
+}
+
+
+// A shortcut through the key path: the scancode the chords match on, the
+// command it is bound to run
+@(private = "file")
+press_chord_now :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> bool {
+	key: sdl.KeyboardEvent
+	key.scancode = scancode
+	key.key = sdl.GetKeyFromScancode(scancode, {}, true)
+	key.mod = mod
+
+	cmd, bound := command_for_key(key)
+	return bound && run_command(cmd)
+}
+
+
+@(private = "file")
+md_text :: proc(e: ^Editor) -> string {
+	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+}
+
+
 // Every kind of view has the procs it needs
 @(test)
 test_kinds_complete :: proc(t: ^testing.T) {

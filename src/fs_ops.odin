@@ -15,9 +15,10 @@ import "core:strings"
 TRASH_NAME :: "Recycle Bin" when ODIN_OS == .Windows else "Trash"
 
 
-// Deletes a file or folder on the writer thread, to the trash or permanently;
-// delete_landed takes what happened
+// Deletes a file or folder on the writer thread, to the trash or permanently,
+// after the saves asked before; delete_landed takes what happened
 delete_path :: proc(path: string, permanent: bool) {
+	saves_write_trimming(path)
 	r, done := io_post_delete(Delete_Job{path = strings.clone(path), permanent = permanent})
 	if done {
 		delete_landed(r)
@@ -184,10 +185,35 @@ editors_moved :: proc(from, to: string) {
 			continue
 		}
 
-		renamed := strings.concatenate({to, e.path[len(from):]})
+		rest := e.path[len(from):]
+		renamed := strings.concatenate({to, rest})
+		real := moved_real(e.real, from, to, rest)
 		delete(e.path)
 		e.path = renamed
+		delete(e.real)
+		e.real = real
 	}
+}
+
+
+// Where a file inside `from` really leads once `from` is renamed `to` in its
+// folder (owned): the new name in the old one's place when `real` ends with
+// that name and what follows it (`rest`); through a link renamed, where it led.
+// "" when that can't be told: matched by its path until loaded again
+@(private = "file")
+moved_real :: proc(real, from, to, rest: string) -> string {
+	cut := len(real) - len(rest)
+	if real == "" || cut <= 0 || !same_path(real[cut:], rest) {
+		return ""
+	}
+
+	// Where `from` really leads, and whether it is `from` itself (not a link)
+	head := real[:cut]
+	if !same_path(filepath.base(head), filepath.base(from)) {
+		return strings.clone(real)
+	}
+	moved, _ := filepath.join({filepath.dir(head), filepath.base(to)}, context.temp_allocator)
+	return strings.concatenate({moved, rest})
 }
 
 

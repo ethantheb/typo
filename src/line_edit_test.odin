@@ -233,6 +233,13 @@ test_field_commands :: proc(t: ^testing.T) {
 	testing.expect(t, field_lets_through(.Find_File))
 	testing.expect(t, field_lets_through(.Find_Next))
 
+	// Nor do the editor's editing commands, by their chords
+	for chord in ([]string{"Ctrl+Shift+K", "Ctrl+/", "Ctrl+J", "Ctrl+D", "Ctrl+Return"}) {
+		pressed, _ := parse_chord(chord)
+		cmd, bound := bindings_command(&g.settings.bindings, pressed)
+		testing.expectf(t, bound && !field_lets_through(cmd), "%s reaches the pane", chord)
+	}
+
 	// Undo takes back typing as one step, then a deletion; redo puts them back
 	le := field_at("ab", 2)
 	defer line_edit_destroy(&le)

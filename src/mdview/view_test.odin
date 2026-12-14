@@ -1,5 +1,6 @@
 package mdview
 
+import "core:fmt"
 import "core:math"
 import "core:math/rand"
 import "core:os"
@@ -24,6 +25,8 @@ test_input: Input
 test_files: [dynamic]string
 @(private, thread_local)
 test_opened: string
+@(private, thread_local)
+test_table_menu: Maybe(Table_Ref) // the last table handle's menu asked for
 
 
 @(private)
@@ -36,7 +39,14 @@ test_env :: proc() {
 		ensure_index = env_ensure_index,
 		open_file    = env_open_file,
 		open_url     = env_open_url,
+		table_menu   = env_table_menu,
 	}
+}
+
+
+@(private = "file")
+env_table_menu :: proc(v: ^textedit.View, ref: Table_Ref, at: [2]f32) {
+	test_table_menu = ref
 }
 
 
@@ -149,9 +159,11 @@ test_link_schemes :: proc(t: ^testing.T) {
 		testing.expectf(t, test_opened == "asked", "%q: %q", url, test_opened)
 	}
 
-	// A local file: URL, to a file that exists
+	// A local file: URL, to a file that exists (named for this process, as
+	// other test runs may be at the same point)
 	dir := os.temp_directory(context.temp_allocator) or_else "."
-	path, _ := filepath.join({dir, "typo-link-test.md"}, context.temp_allocator)
+	name := fmt.tprintf("typo-link-test-%d.md", os.get_pid())
+	path, _ := filepath.join({dir, name}, context.temp_allocator)
 	_ = os.write_entire_file(path, "# Linked\n")
 	defer os.remove(path)
 
@@ -494,9 +506,11 @@ test_md_footnote_link :: proc(t: ^testing.T) {
 }
 
 
-// A table fills the text column. When its text doesn't fit on one line it
-// wraps, narrow columns keeping their width, and an expand button by its
-// header widens it to its text (up to the pane) and back
+// A table fills the text column, its columns sharing it equally while their
+// text fits, a column whose text needs more than its share keeping its width.
+// When its text doesn't fit on one line it wraps, narrow columns keeping their
+// width, and an expand button by its header widens it to its text (up to the
+// pane) and back
 @(test)
 test_md_table_width :: proc(t: ^testing.T) {
 	e := make_view("x\n\n| a | bbbb |\n|---|---|\n| 1 | 2 |", 400)
@@ -507,10 +521,19 @@ test_md_table_width :: proc(t: ^testing.T) {
 	testing.expect_value(t, tbl.edges[2], e.mdv.col_w)
 	testing.expect(t, !tbl.wraps)
 
-	// Stretched in proportion to the text
-	testing.expect(t, tbl.edges[2] - tbl.edges[1] > tbl.edges[1])
+	// Equal shares while the text fits them
+	testing.expect_value(t, tbl.edges[1], e.mdv.col_w / 2)
 	_, _, has_button := table_button(e, 2)
 	testing.expect(t, !has_button)
+
+	// A column needing more than its share keeps its text's width
+	wide := "x\n\n| a | a longer cell than half |\n|---|---|\n| 1 | 2 |"
+	n := make_view(wide, 400)
+	defer destroy_view(n)
+	begin_caches(n)
+	tbl = table_at(n, 2)
+	testing.expect_value(t, tbl.edges[2] - tbl.edges[1], math.round(tbl.widths[1]))
+	testing.expect_value(t, tbl.edges[2], n.mdv.col_w)
 
 	// The rule under the header is one pixel, as the other borders
 	testing.expect_value(t, line_layout(e, 3).height, 1)

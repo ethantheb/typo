@@ -484,6 +484,30 @@ test_render_hold_keeps_last_frame :: proc(t: ^testing.T) {
 }
 
 
+// Scrolling the view during a hold ends it, so the rows shown are the view's,
+// not a frame captured at another place in the history
+@(test)
+test_render_hold_ends_on_scroll :: proc(t: ^testing.T) {
+	s: Session
+	session_init(&s, 20, 4, noop, nil)
+	defer session_destroy(&s)
+
+	// History, then a frame at the bottom
+	write(&s, "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9\r\nl10")
+	testing.expect(t, !session_capture(&s))
+	frozen := captured_text(&s)[0]
+
+	// A program holds the screen, and the view scrolls up
+	write(&s, "\x1b[?2026h\x1b[2J\x1b[Hnew")
+	testing.expect(t, session_capture(&s), "the hold isn't under way")
+	session_scroll(&s, -2)
+
+	testing.expect(t, !session_capture(&s), "the hold went on while scrolled")
+	testing.expect(t, !session_mode(&s, MODE_SYNCHRONIZED_OUTPUT))
+	testing.expect(t, captured_text(&s)[0] != frozen, "the rows didn't follow the view")
+}
+
+
 @(private = "file")
 write :: proc(s: ^Session, text: string) {
 	terminal_vt_write(s.vt, raw_data(text), len(text))
@@ -748,6 +772,219 @@ test_remote_resize_keeps_rows :: proc(t: ^testing.T) {
 		)
 		session_kill(&s)
 	}
+}
+
+
+// A persistent terminal let go of (typo quitting: herdr-core takes it to its
+// headless size) and attached again at the size it was let go at, as the
+// session does, its pane then the same size, shorter or taller, or resized as
+// the attach goes out: the cursor is where the shell left it, and what the
+// shell draws next lands right under the line typed. Tall terminals (a pane
+// the window's height), with a screen part full and ones that scrolled, in cmd
+// and PowerShell. Skipped without herdr-core
+@(test)
+test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	sb: herdr.Sandbox
+	ok, why := herdr.sandbox_begin(&sb, "typo-herdr-reattach")
+	if !ok {
+		log.infof("skipped: %s", why)
+		return
+	}
+	defer herdr.sandbox_end(&sb)
+
+	client: herdr.Client
+	herdr.client_start(&client, {"typo=1"}, noop, nil)
+	defer herdr.client_stop(&client)
+
+	Case :: struct {
+		powershell: bool,
+		size:       Resize, // while it prints
+		output:     int,    // rows printed before letting go
+		attach:     Resize, // its pane's size when shown again, if not the same
+		then:       Resize, // a size the pane takes as the attach goes out, if any
+	}
+	cases := []Case {
+		{false, {80, 50}, 10, {}, {}},
+		{false, {80, 50}, 80, {}, {}},
+		{false, {60, 30}, 20, {}, {}},
+		{false, {120, 70}, 5, {}, {}},
+		{false, {80, 40}, 10, {}, {80, 50}},
+		{false, {80, 50}, 10, {}, {80, 40}},
+		{false, {80, 40}, 60, {}, {90, 50}},
+		{false, {80, 50}, 60, {80, 40}, {}},
+		{false, {80, 40}, 60, {80, 50}, {}},
+		{false, {80, 50}, 10, {80, 40}, {80, 50}},
+		{false, {80, 50}, 60, {80, 40}, {80, 50}},
+		{true, {80, 50}, 10, {}, {}},
+		{true, {80, 50}, 80, {}, {}},
+		{true, {80, 40}, 10, {}, {80, 50}},
+		{true, {80, 50}, 60, {80, 40}, {80, 50}},
+	}
+	for c, n in cases {
+		spec := herdr.Spec{argv = {"cmd.exe", "/q", "/k", "prompt $G"}, labels = {"typo=1"}}
+		rows_line := "for /l %%i in (1,1,%d) do @echo row %%i\r"
+		if c.powershell {
+			spec.argv = {"powershell.exe", "-NoLogo", "-NoProfile"}
+			rows_line = "1..%d -replace '^', 'row '\r"
+		}
+		display := herdr.Display{fg = "#ffffff", bg = "#000000", cursor = "#ffffff"}
+		cols, rows := c.size.cols, c.size.rows
+
+		// A new terminal prints its rows
+		s: Session
+		session_init(&s, cols, rows, noop, nil)
+		session_resize(&s, cols, rows, 9, 18)
+		session_start_remote(&s, &client, spec, display, 1000)
+		testing.expect(t, pump_until_shown(&s, ">"), "the shell's prompt never showed")
+		pump_for(&s, 1000 * time.Millisecond)
+		printed := fmt.tprintf(rows_line, c.output)
+		session_input(&s, transmute([]u8)printed)
+		last := fmt.tprintf("row %d", c.output)
+		printed_ok := pump_until_shown(&s, last)
+		testing.expectf(t, printed_ok, "case %v: the output never showed:\n%s", c, screen_of(&s))
+		pump_for(&s, 500 * time.Millisecond)
+
+		// Let go of it, as quitting does; herdr-core resizes it to its own size
+		address := strings.clone(session_remote_address(&s), context.temp_allocator)
+		session_destroy(&s)
+		time.sleep(1500 * time.Millisecond)
+
+		// Shown again, or resized as the attach goes out
+		if c.attach != {} {
+			cols, rows = c.attach.cols, c.attach.rows
+		}
+		again: Session
+		session_init(&again, cols, rows, noop, nil)
+		defer session_destroy(&again)
+		session_resize(&again, cols, rows, 9, 18)
+		let_go_at := herdr.Size{c.size.cols, c.size.rows}
+		session_attach_remote(&again, &client, address, "", display, 1000, let_go_at)
+		if c.then != {} {
+			session_resize(&again, c.then.cols, c.then.rows, 9, 18)
+		}
+		back := pump_until_shown(&again, last)
+		testing.expectf(t, back, "case %v: the screen didn't come back:\n%s", c, screen_of(&again))
+		pump_for(&again, 1500 * time.Millisecond)
+
+		// The cursor is right after the prompt, on the last row with text
+		lines := screen_text(&again)
+		cursor := captured_cursor(&again) // as screen_text captured it
+		prompt := last_text_row(lines)
+		screen := strings.join(lines, "\n", context.temp_allocator)
+		at_prompt := prompt >= 0 && int(cursor.viewport_y) == prompt
+		testing.expectf(
+			t,
+			at_prompt,
+			"case %v: cursor on row %d, the prompt on %d:\n%s",
+			c,
+			cursor.viewport_y,
+			prompt,
+			screen,
+		)
+
+		// The next command, and its output right under it
+		mark := fmt.tprintf("MARK-%d", n)
+		command := fmt.tprintf("echo %s\r", mark)
+		session_input(&again, transmute([]u8)command)
+		pump_for(&again, 1500 * time.Millisecond)
+
+		lines = screen_text(&again)
+		typed, output := -1, -1
+		for line, i in lines {
+			if strings.contains(line, fmt.tprintf("echo %s", mark)) do typed = i
+			if strings.trim_space(line) == mark do output = i
+		}
+		cursor = captured_cursor(&again)
+		screen = strings.join(lines, "\n", context.temp_allocator)
+		prompt = last_text_row(lines)
+		under := typed >= 0 && output == typed + 1
+		in_step := under && prompt > output && int(cursor.viewport_y) == prompt
+		testing.expectf(
+			t,
+			in_step,
+			"case %v: typed on row %d, output on %d, cursor on %d, the prompt on %d:\n%s",
+			c,
+			typed,
+			output,
+			cursor.viewport_y,
+			prompt,
+			screen,
+		)
+		session_kill(&again)
+	}
+}
+
+
+// The screen's rows, one line each (temp)
+@(private = "file")
+screen_of :: proc(s: ^Session) -> string {
+	return strings.join(screen_text(s), "\n", context.temp_allocator)
+}
+
+
+// A pinned terminal whose program never goes quiet (a spinner, a build log),
+// attached again while its pane takes another size: the grid takes it soon
+// after the repaint, though output keeps coming. Skipped without herdr-core
+@(test)
+test_remote_resize_while_busy :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	sb: herdr.Sandbox
+	ok, why := herdr.sandbox_begin(&sb, "typo-herdr-busy")
+	if !ok {
+		log.infof("skipped: %s", why)
+		return
+	}
+	defer herdr.sandbox_end(&sb)
+
+	client: herdr.Client
+	herdr.client_start(&client, {"typo=1"}, noop, nil)
+	defer herdr.client_stop(&client)
+
+	// A line every 50 ms, for good
+	loop := "while ($true) { 'tick'; Start-Sleep -Milliseconds 50 }"
+	argv := []string{"powershell.exe", "-NoLogo", "-NoProfile", "-Command", loop}
+	spec := herdr.Spec{argv = argv, labels = {"typo=1"}}
+	display := herdr.Display{fg = "#ffffff", bg = "#000000", cursor = "#ffffff"}
+
+	s: Session
+	session_init(&s, 80, 30, noop, nil)
+	session_resize(&s, 80, 30, 9, 18)
+	session_start_remote(&s, &client, spec, display, 1000)
+	testing.expect(t, pump_until_shown(&s, "tick"), "the program's output never showed")
+	address := strings.clone(session_remote_address(&s), context.temp_allocator)
+	session_destroy(&s)
+
+	// Shown again at the size it was let go at, its pane taller
+	again: Session
+	session_init(&again, 80, 30, noop, nil)
+	defer session_destroy(&again)
+	session_resize(&again, 80, 30, 9, 18)
+	session_attach_remote(&again, &client, address, "", display, 1000, herdr.Size{80, 30})
+	session_resize(&again, 80, 40, 9, 18)
+	testing.expect(t, pump_until_shown(&again, "tick"), "the screen didn't come back")
+
+	start := time.tick_now()
+	for again.rows != 40 && time.tick_since(start) < 5 * time.Second {
+		_ = session_pump(&again, 4 * time.Millisecond)
+		session_resize(&again, 80, 40, 9, 18)
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expectf(t, again.rows == 40, "the grid kept %d rows", again.rows)
+	testing.expect(t, time.tick_since(start) < 3 * time.Second, "the size waited too long")
+	session_kill(&again)
+}
+
+
+// The last row with text on it, -1 if none
+@(private = "file")
+last_text_row :: proc(lines: []string) -> int {
+	#reverse for line, i in lines {
+		if strings.trim_space(line) != "" do return i
+	}
+	return -1
 }
 
 

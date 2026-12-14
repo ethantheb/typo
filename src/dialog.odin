@@ -325,11 +325,18 @@ dialog_ui :: proc() {
 
 @(private = "file")
 dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bool {
+	// A plain button lightens under the pointer; a filled one steps away from its label
 	bg, fg := gfx.theme.hover, gfx.theme.text
+	hover_bg := bg
+	overlay := clay.Color{255, 255, 255, 30}
 	switch b.role {
 	case .Normal:
-	case .Primary: bg, fg = gfx.theme.accent, gfx.theme.bg
-	case .Danger:  bg, fg = gfx.theme.error, gfx.theme.bg
+	case .Primary:
+		bg, fg, hover_bg = gfx.theme.accent, gfx.theme.on_accent, gfx.theme.accent_hover
+		overlay = {}
+	case .Danger:
+		bg, fg, hover_bg = gfx.theme.error, gfx.theme.on_error, gfx.theme.error_hover
+		overlay = {}
 	}
 
 	border: clay.BorderElementConfig
@@ -342,8 +349,8 @@ dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bo
 			padding = {left = 14, right = 14, top = 6, bottom = 6},
 			childAlignment = {y = .Center},
 		},
-		backgroundColor = bg,
-		overlayColor = clay.Hovered() ? {255, 255, 255, 30} : {},
+		backgroundColor = clay.Hovered() ? hover_bg : bg,
+		overlayColor = clay.Hovered() ? overlay : {},
 		cornerRadius = clay.CornerRadiusAll(6),
 		border = border,
 	}) {

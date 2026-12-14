@@ -99,9 +99,10 @@ Finder :: struct {
 	status:    string, // owned; e.g. "Asking ols…", or why nothing is listed
 
 	// The palette's rows: the recently run first (`recent` of them), then the
-	// others by name
-	commands:  [dynamic]Command,
-	recent:    int,
+	// others by name, then plugins' commands
+	commands:        [dynamic]Command,
+	recent:          int,
+	plugin_commands: [dynamic]Plugin_Command,
 
 	split:     Maybe(Finder_Split), // the file chosen opens in a new pane
 
@@ -212,6 +213,7 @@ finder_close :: proc() {
 	f.clicked = nil
 	f.split = nil
 	clear(&f.commands)
+	clear(&f.plugin_commands)
 	clear_items()
 	clear_ranks(&f.search)
 	set_string(&f.status, "")
@@ -271,6 +273,7 @@ finder_destroy :: proc() {
 	search_destroy(&g.finder.search)
 	delete(g.finder.items)
 	delete(g.finder.commands)
+	delete(g.finder.plugin_commands)
 	delete(g.finder.status)
 	delete(g.finder.files)
 	line_edit_destroy(&g.finder.query)
@@ -593,7 +596,7 @@ search_busy :: proc(s: ^Search) -> bool {
 row_count :: proc(s: ^Search) -> int {
 	#partial switch s.source {
 	case .Files:    return len(g.finder.files)
-	case .Commands: return len(g.finder.commands)
+	case .Commands: return len(g.finder.commands) + len(g.finder.plugin_commands)
 	}
 	return len(g.finder.items)
 }
@@ -776,6 +779,13 @@ open_row :: proc(row: int) {
 
 	// On the pane the palette was opened over, which still has the focus
 	if f.source == .Commands {
+		if row >= len(f.commands) {
+			pc := f.plugin_commands[row - len(f.commands)]
+			finder_close()
+			plugin_command_run(pc)
+			return
+		}
+
 		cmd := f.commands[row]
 		finder_close()
 		command_palette_run(cmd)
@@ -908,7 +918,9 @@ finder_results :: proc() {
 		for i in first ..< last {
 			m := f.results[i]
 			chosen: bool
-			if f.source == .Commands {
+			if f.source == .Commands && m.index >= len(f.commands) {
+				chosen = plugin_command_row(i, m.index - len(f.commands), query, i == f.selected)
+			} else if f.source == .Commands {
 				chosen = command_row(i, m.index, query, i == f.selected)
 			} else if f.source == .Files {
 				path := finder_display_path(m.index)
@@ -1105,7 +1117,7 @@ highlighted_text :: proc(
 			j += 1
 		}
 
-		label(s[i:j], hl ? gfx.theme.accent : color, size, hl ? bold : font)
+		label(s[i:j], hl ? gfx.theme.accent_text : color, size, hl ? bold : font)
 		i = j
 	}
 }

@@ -128,6 +128,7 @@ foreign ts {
 	ts_node_end_byte   :: proc(self: TSNode) -> u32 ---
 	ts_node_is_null    :: proc(self: TSNode) -> bool ---
 	ts_node_parent     :: proc(self: TSNode) -> TSNode ---
+	ts_node_descendant_for_byte_range :: proc(self: TSNode, start, end: u32) -> TSNode ---
 
 	ts_query_new :: proc(
 		language: ^TSLanguage,

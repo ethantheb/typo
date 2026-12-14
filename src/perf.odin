@@ -25,6 +25,7 @@ import ttf "../vendor/sdl3/ttf"
 import "gfx"
 import "textedit"
 import "mdview"
+import "plugins"
 import "uitime"
 import "words"
 
@@ -63,6 +64,8 @@ Perf :: struct {
 	control_times:    [dynamic]f64,        // control requests' work on the UI thread, per frame
 	terminal_times:   [dynamic]f64,        // terminals' work on the UI thread, per frame
 	syntax_times:     [dynamic]f64,        // highlighting's work on the UI thread, per frame
+	marks_times:      [dynamic]f64,        // the text view's word and bracket marks, per frame
+	plugin_times:     [dynamic]f64,        // plugins' work on the UI thread, per frame
 	frame_t0:         time.Tick,           // when the current frame's work began
 	marks:            [Frame_Part]time.Tick,
 	first_present_ns: i64,
@@ -123,7 +126,13 @@ Phase :: struct {
 	// after edits, taking parses from their thread, highlighting what is drawn);
 	// 0 = not reported
 	syntax_limit: f64,
-	idle:        bool, // let the app sleep between frames
+	// Limit (ms) on the text view's marks (the word at the caret elsewhere, the
+	// matching bracket) in any frame; 0 = not reported
+	marks_limit:  f64,
+	// Limit (ms) on plugins' work on the UI thread in any frame (taking what
+	// they hand over, answering calls); 0 = not reported
+	plugin_limit: f64,
+	idle:         bool, // let the app sleep between frames
 }
 
 PHASES := [?]Phase {
@@ -145,12 +154,18 @@ PHASES := [?]Phase {
 		frame_limit  = 8,
 		words_limit  = 1,
 		syntax_limit = 3,
+		marks_limit  = 1,
 	},
 	{
 		name         = "typing structure near the top (tree-sitter)",
 		step         = phase_type_structure,
 		frame_limit  = 8,
 		max_limit    = 16,
+		syntax_limit = 3,
+	},
+	{
+		name         = "typing at many carets while re-parsing (tree-sitter)", // perf_editing.odin
+		step         = phase_carets_while_parsing,
 		syntax_limit = 3,
 	},
 	{
@@ -161,13 +176,22 @@ PHASES := [?]Phase {
 	},
 	{name = "clicking places the caret", step = phase_click_caret},
 	{name = "moving lines", step = phase_move_lines},
+	{name = "column selection and rulers", step = phase_columns}, // perf_editing.odin
+	{name = "select all occurrences", step = phase_all_occurrences},
 	{name = "find in a file (tree-sitter)", step = phase_find, frame_limit = 8},
-	{name = "scrolling (tree-sitter)", step = phase_scroll, frame_limit = 8},
+	{
+		name        = "scrolling (tree-sitter)",
+		step        = phase_scroll,
+		frame_limit = 8,
+		marks_limit = 1,
+	},
 	{name = "resizing the window (tree-sitter)", step = phase_resize, frame_limit = 8},
 	{name = "sideways scroll bar", step = phase_sideways},
 	{name = "touchpad scrolling in an editor", step = phase_touchpad_editor}, // perf_scroll.odin
+	{name = "scrolling comes to rest smoothly", step = phase_scroll_settle}, // perf_settle.odin
 	{name = "list numbers (rendered)", step = phase_list_numbers},
 	{name = "go to definition into a file not open", step = phase_jump_closed},
+	{name = "tables: typing, handles, + bars (rendered)", step = phase_tables}, // perf_tables.odin
 	{name = "open Markdown (rendered)", step = phase_open_markdown, frame_limit = 8},
 	{name = "scrolling Markdown (rendered)", step = phase_scroll, frame_limit = 8},
 	{name = "typing in Markdown (rendered)", step = phase_type, frame_limit = 8},
@@ -198,6 +222,7 @@ PHASES := [?]Phase {
 	{name = "settings sections collapsing", step = phase_settings_collapse, frame_limit = 8},
 	{name = "several bindings for a command", step = phase_settings_bindings},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
+	{name = "bracket marks, popup and border looks", step = phase_polish}, // perf_polish.odin
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
 	{name = "sidebar behind the panes, its search", step = phase_sidebar, frame_limit = 8},
 	// perf_sidebar_size.odin
@@ -213,10 +238,48 @@ PHASES := [?]Phase {
 		frame_limit = 8,
 		git_limit   = 1,
 	},
+	{name = "a diff's scrolling comes to rest smoothly", step = phase_diff_scroll_settle},
 	{name = "reverting and staging hunks", step = phase_git_hunks, git_limit = 1},
+	{name = "dragging the Git list's scroll bar", step = phase_git_list_drag, git_limit = 1},
 	{name = "narrow Git and diff panes", step = phase_git_narrow, git_limit = 1},
 	{name = "Git change marks in an editor", step = phase_git_marks, git_limit = 1},
 	{name = "Git history and a diff's divider", step = phase_git_history, git_limit = 1},
+	{
+		name         = "a plugin's pane rendering every frame, another stuck", // perf_plugins.odin
+		step         = phase_plugins,
+		frame_limit  = 8,
+		plugin_limit = 1,
+	},
+	{
+		name         = "a plugin's pane with big diffs", // perf_plugins.odin
+		step         = phase_plugin_big_diff,
+		frame_limit  = 16,
+		plugin_limit = 1,
+	},
+	{
+		name         = "selecting and copying a plugin pane's code", // perf_plugins.odin
+		step         = phase_plugin_code_select,
+		frame_limit  = 8,
+		plugin_limit = 1,
+	},
+	{
+		// perf_plugins.odin
+		name         = "a plugin scroll revealing a node, jumping to the latest",
+		step         = phase_plugin_reveal,
+		plugin_limit = 1,
+	},
+	{
+		name         = "a plugin pane narrowing and widening", // perf_plugins.odin
+		step         = phase_plugin_resize,
+		plugin_limit = 1,
+	},
+	{
+		name         = "a selection across a plugin pane's big blocks", // perf_plugins.odin
+		step         = phase_plugin_select_big,
+		frame_limit  = 3,
+		max_limit    = 30,
+		plugin_limit = 1,
+	},
 	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 8},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
 	{name = "scrolling with letter spacing", step = phase_letter_spacing, frame_limit = 8},
@@ -360,6 +423,8 @@ perf_end :: proc() {
 	delete(p.control_times)
 	delete(p.terminal_times)
 	delete(p.syntax_times)
+	delete(p.marks_times)
+	delete(p.plugin_times)
 	for f in p.failures do delete(f)
 	delete(p.failures)
 	delete(p.read_back)
@@ -425,6 +490,8 @@ perf_frame :: proc() -> (done, ok: bool) {
 		append(&p.control_times, time.duration_milliseconds(control_ui.total))
 		append(&p.terminal_times, time.duration_milliseconds(terminal_ui.total))
 		append(&p.syntax_times, time.duration_milliseconds(syntax.ui_share.total))
+		append(&p.marks_times, time.duration_milliseconds(marks_ui.total))
+		append(&p.plugin_times, time.duration_milliseconds(plugins.ui_share.total))
 	}
 
 	// Each frame's from zero
@@ -436,6 +503,8 @@ perf_frame :: proc() -> (done, ok: bool) {
 		&control_ui,
 		&terminal_ui,
 		&syntax.ui_share,
+		&marks_ui,
+		&plugins.ui_share,
 	}
 	for share in shares do uitime.take(share)
 
@@ -496,6 +565,8 @@ start_phase :: proc(p: ^Perf) {
 	clear(&p.control_times)
 	clear(&p.terminal_times)
 	clear(&p.syntax_times)
+	clear(&p.marks_times)
+	clear(&p.plugin_times)
 
 	p.clay_errors = g.clay_errors.count
 	p.most_clips = 0
@@ -556,6 +627,14 @@ finish_phase :: proc(p: ^Perf) {
 	if phase.syntax_limit > 0 {
 		worst := slice.max(p.syntax_times[:]) if len(p.syntax_times) > 0 else 0
 		result(p, "highlighting, UI thread, worst", worst, "ms", phase.syntax_limit)
+	}
+	if phase.marks_limit > 0 {
+		worst := slice.max(p.marks_times[:]) if len(p.marks_times) > 0 else 0
+		result(p, "word and bracket marks, UI thread, worst", worst, "ms", phase.marks_limit)
+	}
+	if phase.plugin_limit > 0 {
+		worst := slice.max(p.plugin_times[:]) if len(p.plugin_times) > 0 else 0
+		result(p, "plugins, UI thread, worst", worst, "ms", phase.plugin_limit)
 	}
 
 	limit := phase.frame_limit
@@ -992,7 +1071,7 @@ item_%d :: proc(values: []f32, scale: f32) -> (total: f32, ok: bool) {{
 `
 
 
-@(private = "file")
+@(private)
 generate_code :: proc(bytes: int) -> string {
 	sb := strings.builder_make_len_cap(0, bytes + 512)
 	strings.write_string(&sb, "package perf\n\n")
@@ -1988,7 +2067,11 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		listed := len(Command) + len(Setting) - file_only + len(server_rows()) + 1
 		listed += len(Section) // their headers
-		check(p, "lists every setting, command and language server", len(w.items) == listed)
+
+		// The plugins found, under a header only when there are some
+		found := plugins_count("")
+		listed += found > 0 ? found : -1
+		check(p, "lists every setting, command, server and plugin", len(w.items) == listed)
 
 		settings_window_toggle()
 		return true
@@ -2130,7 +2213,7 @@ wanted_size: [2]i32
 
 // Asks for a window size in the layout's units for a check (applied on a
 // later frame)
-@(private = "file")
+@(private)
 resize_for_check :: proc(size: [2]i32) {
 	wanted_size = size
 
@@ -2142,7 +2225,7 @@ resize_for_check :: proc(size: [2]i32) {
 
 // Whether the window has the size last asked for; after waiting long enough,
 // fails a check saying it never got it
-@(private = "file")
+@(private)
 resized_for_check :: proc(p: ^Perf, waited: int) -> bool {
 	size := wanted_size
 	if g.window_w == size.x && g.window_h == size.y {
@@ -2316,12 +2399,16 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		said := w.bind_note == "Ctrl+G was taken from Go to line"
 		check(p, "a chord bound elsewhere is taken, and the row says so", taken && said)
 
-		// Both bindings run the command
+		// Both bindings run the command, with no Markdown file focused (where
+		// Ctrl+B is bold)
 		settings_window_toggle()
+		focused := g.panes.focused
+		g.panes.focused = nil
 		press_chord(.B, sdl.KMOD_LCTRL)
 		first := g.sidebar_visible != sidebar
 		press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		second := g.sidebar_visible == sidebar
+		g.panes.focused = focused
 		check(p, "each binding runs the command", first && second)
 
 		settings_window_toggle()
@@ -3551,7 +3638,7 @@ press :: proc(key: sdl.Keycode) {
 
 
 // A shortcut pressed, with the scancode chords match on
-@(private = "file")
+@(private)
 press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
 	event: sdl.Event
 	event.type = .KEY_DOWN

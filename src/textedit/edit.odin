@@ -65,6 +65,7 @@ starts_before :: proc(a, b: Selection) -> bool {
 
 
 set_single_selection :: proc(v: ^View, s: Selection) {
+	forget_closers(v)
 	clear(&v.sels)
 	append(&v.sels, s)
 	v.primary = 0
@@ -357,6 +358,7 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 	}
 
 	// Replace each, with a caret after it
+	version := v.buf.version
 	buffer.begin(&v.buf, kind, now(), v.sels[:])
 	clear(&v.sels)
 	delta := 0
@@ -373,6 +375,15 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 	normalize(v)
 	buffer.end(&v.buf, v.sels[:])
 	v.reveal = true
+
+	// Closers typing put move with the edits
+	if v.closers.count > 0 {
+		edits := make([]Text_Edit, len(merged), context.temp_allocator)
+		for r, i in merged {
+			edits[i] = {lo = r[0], hi = r[1], text = merged_texts[i]}
+		}
+		shift_closers(v, version, edits)
+	}
 }
 
 
@@ -384,7 +395,8 @@ Ordered_Range :: struct {
 }
 
 
-// One replacement of apply_edits, in the text as it was before any of them
+// One replacement of apply_edits, in the text as it was before any of them. One
+// with no range and no text only places its selection
 Text_Edit :: struct {
 	lo, hi:  int,
 	text:    string,
@@ -395,26 +407,40 @@ Text_Edit :: struct {
 
 
 // Makes edits (sorted, not overlapping) as one undo step. The selections become
-// the ones the edits ask for; if none do, the selections stay where they were in
-// the text, moved by the edits (`reveal` scrolls to the primary one)
-apply_edits :: proc(v: ^View, kind: buffer.Edit_Kind, edits: []Text_Edit, reveal := true) {
+// the ones the edits ask for, the primary the one marked so (else the one
+// nearest the primary caret); if none do, they become `moved` when given (one
+// per selection, in the text after the edits), else they stay where they were
+// in the text, moved by the edits (`reveal` scrolls to the primary one)
+apply_edits :: proc(
+	v: ^View,
+	kind: buffer.Edit_Kind,
+	edits: []Text_Edit,
+	reveal := true,
+	moved: []Selection = nil,
+) {
 	if len(edits) == 0 do return
 
 	selects := false
 	for e in edits {
 		if e.selects do selects = true
 	}
+	primary_head := moved_offset(v.sels[v.primary].head, edits)
 
+	// The selections, unless the edits make them
+	version := v.buf.version
 	buffer.begin(&v.buf, kind, now(), v.sels[:])
-	if selects {
+	switch {
+	case selects:
 		clear(&v.sels)
-	} else {
+	case len(moved) == len(v.sels):
+		copy(v.sels[:], moved)
+	case:
 		for &s in v.sels {
 			s = {moved_offset(s.anchor, edits), moved_offset(s.head, edits), -1}
 		}
 	}
 
-	primary := v.primary
+	primary := -1
 	delta := 0
 	for e in edits {
 		lo, hi := e.lo + delta, e.hi + delta
@@ -426,10 +452,26 @@ apply_edits :: proc(v: ^View, kind: buffer.Edit_Kind, edits: []Text_Edit, reveal
 		delta += len(e.text) - (hi - lo)
 	}
 
-	v.primary = selects ? primary : v.primary
+	if selects {
+		v.primary = primary >= 0 ? primary : nearest_selection(v, primary_head)
+	}
 	normalize(v)
 	buffer.end(&v.buf, v.sels[:])
 	if reveal do v.reveal = true
+	if v.closers.count > 0 do shift_closers(v, version, edits)
+}
+
+
+// The index of the selection whose caret is nearest to `offset`
+@(private = "file")
+nearest_selection :: proc(v: ^View, offset: int) -> int {
+	best := 0
+	for s, i in v.sels {
+		if abs(s.head - offset) < abs(v.sels[best].head - offset) {
+			best = i
+		}
+	}
+	return best
 }
 
 
@@ -464,13 +506,27 @@ insert :: proc(v: ^View, text: string, kind := buffer.Edit_Kind.Typing) {
 }
 
 
-// Backspace/Delete: removes the selection, or the character/word next to each caret
-delete_text :: proc(v: ^View, dir: int, word: bool) {
+// Backspace/Delete: removes the selection, or the character/word next to each
+// caret. Backspace between an opener and the closer typing put after it
+// deletes both (and with `indent_stops`, in indentation of spaces, back to the
+// previous stop)
+delete_text :: proc(v: ^View, dir: int, word: bool, indent_stops := false) {
 	ranges := selection_ranges(v)
 	for &r, i in ranges {
 		if r[0] != r[1] do continue
 
 		h := v.sels[i].head
+		if dir < 0 && !word {
+			if lo, hi, ok := pair_around(v, h); ok {
+				r = {lo, hi}
+				continue
+			}
+			if lo, ok := indent_stop_before(v, h); ok && indent_stops {
+				r[0] = lo
+				continue
+			}
+		}
+
 		if dir < 0 {
 			r[0] = word ? word_boundary(v, h, -1) : prev_boundary(v, h)
 		} else {

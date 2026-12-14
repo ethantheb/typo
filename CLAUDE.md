@@ -2,7 +2,8 @@
 
 A code editor in Odin: SDL3 + SDL_ttf (window, text), Clay (layout), tree-sitter plus a
 fallback lexer (highlighting), libghostty-vt (terminal), a Language Server Protocol
-client (src/lsp), and Git through libgit2 and the git command line (src/git).
+client (src/lsp), Git through libgit2 and the git command line (src/git), and Lua
+plugins on LuaJIT (src/plugins).
 Developed on Windows.
 
 ## How to work
@@ -79,10 +80,22 @@ python build.py --perf     perf suite only
 odin check src -vet-unused -vet-unused-imports    quick type check (after one build.py run)
 ```
 
-- `build.py` builds the dependencies as static libraries (tree-sitter with clang,
-  libghostty-vt with a pinned Zig, SDL3/SDL3_ttf and libgit2 with CMake) and fetches the
-  ConPTY files `src/term/pty_windows.odin` embeds. Fonts and the icon (`assets/`) are
-  embedded: the executable is the only runtime file.
+- `build.py` builds the dependencies as static libraries, all at once
+  (`build_dependencies`), and fetches the ConPTY files `src/term/pty_windows.odin`
+  embeds. Fonts and the icon (`assets/`) are embedded: the executable is the only
+  runtime file.
+  - tree-sitter: `zig cc` with an explicit baseline target (the MSVC ABI on Windows),
+    using the pinned Zig that also builds libghostty-vt. It is rebuilt when the sources'
+    contents, the flags or `TS_SOURCES` change (`build/obj/tree_sitter.txt`).
+  - SDL3/SDL3_ttf and libgit2: CMake with Ninja, in the environment of Visual Studio's
+    vcvars64.bat (found with vswhere: cmake, ninja and cl needn't be on PATH).
+  - LuaJIT (`LUAJIT_COMMIT`): its own `msvcbuild.bat static` in that environment (make
+    elsewhere), built in its source tree.
+  - Each dependency writes `build/obj/logs/<name>.log`, replaced only when it builds; a
+    failure prints the end of its log.
+  - Stamps hash patches with LF line endings (`.gitattributes` keeps them LF), and the
+    clones in `build/deps` have `core.autocrlf=false`, so a patch's stamp is the same
+    in every checkout.
 - libgit2 (`LIBGIT2_VERSION`; bindings for what typo uses and its license in
   vendor/libgit2) is built with nothing that reaches the network (the git command line
   pushes, pulls and fetches) and its bundled zlib, regex and http parser, as a build
@@ -90,7 +103,12 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   link redo link-time code generation.
 - `--test` and `--perf` first build `build/fake_lsp`, a language server for tests
   (src/lsp/fake_server; its header lists what it answers and its flags), used by the
-  lsp tests, the app's lsp_test and the perf suite's language server phase.
+  lsp tests, the app's lsp_test and the perf suite's language server phase. The perf
+  binary builds meanwhile, beside the unit tests.
+- Unit tests run `TEST_WORKERS` packages at a time; executables and each package's log
+  go to `TEST_OUT` (`%TEMP%\typo_tests\<hash of the repo path>`; a synced folder can
+  lock a freshly linked name). A failed package's log is printed whole, a passed one's
+  warnings (leaks and bad frees, which Odin's runner doesn't fail).
 - Patched dependencies (patches made with `git diff` in `build/deps/<name>`; `build.py`
   rebuilds the library when its patch changes; keep `patches/*.patch` LF):
   - `patches/sdl.patch`: `SDL_RENDER_DIRECT3D11_BLIT_MODEL`, a blit-model swap chain
@@ -148,7 +166,9 @@ imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `ls
 servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
 `toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
 imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
-`term` imports `herdr`; `words` imports `buffer` and `textedit`. `process`, `fuzzy`,
+`term` imports `herdr`; `words` imports `buffer` and `textedit`; `plugins` imports
+`process`, `toml`, `uitime`, `syntax`, `diff`, `markdown` and vendor/luajit, reaching
+the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
 `ipc`, `diff`, `trash`, `savefile` and `uitime` stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
@@ -211,7 +231,10 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   Close works. A file over the `ask_above_mb` setting asks first (`Opening_Large`;
   Cancel puts back the file it replaced, `Load_State.replaced`); files over
   `LARGE_FILE_BYTES` aren't sent to language servers. `editor_save` queues a snapshot
-  as a `Write_Job` for one writer thread (writes land in order), written by
+  as a `Write_Job` for one writer thread (writes land in order; with the
+  `trim_trailing_whitespace` setting a `Trim_Job` first finds the spaces there, which
+  `trim_landed` trims as an undo step, searching again if the text changed; deleting the
+  file meanwhile writes it untrimmed first, `saves_write_trimming`), written by
   `savefile.save` (a unique temp file, flushed, put in place with ReplaceFileW or
   rename; symlinks followed, permissions and attributes kept, files with hard links or
   held open by another program written in place), hashing what it wrote and telling
@@ -223,7 +246,8 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   it is asked, the rest follows in `rename_landed`). Every file typo writes (settings,
   a server's edits) goes through `savefile.save`. The unsaved-changes flow
   waits for writes (`unsaved_frame`); `io_destroy` finishes queued writes. Without the
-  threads (unit tests) a job runs at once on the calling thread.
+  threads (unit tests), or from a thread other than the one that started them (another
+  test's), a job runs at once on the calling thread.
 - **Panes** (panes.odin): each open file (`^Editor`), terminal (`^Terminal`), the Git
   pane (`^Git_View`) or a diff (`^Diff_View`) is a `Pane` in `g.panes.open`. Shown panes
   are the leaves of a split tree (`Tile`) filling `work_rect()`; terminals not shown
@@ -339,8 +363,9 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   `gfx.text_caret_x`/`text_caret_at`. Multi-line: `Text_Area` (text_area.odin, on
   `AREA_KIND`), growing to `TEXT_AREA_MAX_LINES`, its text as far from the box's sides
   as its capitals are from the top. It scrolls sideways no further than its widest
-  line needs (`text_area_scroll`); text set from outside (`text_area_set`) shows from
-  its start.
+  line needs (`text_area_scroll`), or with `wrap` (plugin text areas) breaks lines
+  onto rows at its width, after a space where one fits (`area_rows`; everything
+  works on rows); text set from outside (`text_area_set`) shows from its start.
 - **Carets** and the terminal cursor don't blink. A press shows the caret at once; it
   hides only while a selection drag has moved (`Editor.drag_moved`).
 - **Changes on disk** (fs_watch*.odin, file_sync.odin): a watcher thread waits on the
@@ -391,9 +416,13 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   a full repaint (`herdr.DEFAULT_HISTORY` lines), done again after a reconnect, a
   `restarted` event or a `size` event. Quitting and leaving the project detach; closing
   a pane kills its herdr terminal (`terminal_destroy`). The session keeps each one's
-  address and core; a restored one attaches when first shown (`persist_restore`), and
-  one that ended meanwhile shows its last screen with an "exited" line. Without hc, new
-  terminals start locally and say so.
+  address, core and size; a restored one attaches when first shown (`persist_restore`),
+  at the size typo let go of it at (herdr-core's own terminal reflows its headless size
+  otherwise, and its repaint has rows ConPTY doesn't), and one that ended meanwhile
+  shows its last screen with an "exited" line. A repaint is parsed at the size it is
+  painted at: a resize while an attach is on its way or its repaint comes in waits
+  (`Session.wanted`, `settle_repaint`), then the grid and the core take it together.
+  Without hc, new terminals start locally and say so.
 - **Running programs** (terminal_programs.odin, term/processes_*.odin): closing a
   terminal whose shell is alive, quitting or opening another folder (local shells only)
   asks first if a program runs in it, as a step of the unsaved-changes flow
@@ -497,7 +526,9 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   terminals controls that window: `ls`, pane commands (control_panes.odin: `do`,
   `open`, `terminal`, `move`, `focus`, `maximize`, `close`, `rename`, `diff`, `git`),
   testing commands (control_input.odin: `wait idle`, `screenshot`, `click`, `drag`,
-  `hover`, `keys`, `type`, `ui`, `log`) and `restart`. Requests are `typo-ipc/2`
+  `hover`, `keys`, `type`, `ui`, `log`), `plugin` (plugin_control.odin: a plugin
+  pane's own commands, answered by its plugin, waiting outside the queue) and
+  `restart`. Requests are `typo-ipc/2`
   frames (a JSON object each way) on the same endpoint as `typo <file>`; the server
   answers each connection on its own thread. A request is refused (`not_mine`)
   unless the client's process (`GetNamedPipeClientProcessId`) runs under one of the
@@ -646,6 +677,56 @@ imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `ui
   left unsaved); each checks the marks are still those it was opened on
   (`Change_Ref`) and, for staging and reverting, of the text as it is.
 
+- **Plugins** (src/plugins, plugin_*.odin, docs/plugins.md): Lua plugins, each a
+  LuaJIT state on a thread of its own (interpreter only, no `ffi` or `jit`). Limits:
+  memory capped, every host step in a state a protected call (`protect`); the
+  instruction hook ends a callback past `CALLBACK_LIMIT`, then raises on every
+  instruction an error the prelude's pcall/xpcall/coroutine wrappers pass on;
+  `destroy` waits `STOP_WAIT`, then abandons a thread stuck in C. A thread finds them
+  (the user's folders beside settings.toml, then `builtin/`, embedded). Every callback
+  runs in a coroutine: a call of typo's API (`typo.call`) yields up to the host, which
+  hands it over and resumes with the answer. `plugins_frame` takes each plugin's
+  outbox (bounded, `OUTBOX_MAX` and `OUTBOX_BYTES`; a view's newer tree replaces an
+  untaken one) within
+  `PLUGIN_FRAME_BUDGET`, frames kept coming while some is left (`plugins_busy`):
+  calls run from the `API` table (plugin_api.odin, arguments and results as JSON; an
+  entry's `cap` is checked in `api_run`, disk checks run in its `prepare` on the
+  plugin's thread), trees (a view's UI, flattened, capped and their text cleaned on
+  the plugin's thread into an arena, `plugins.Tree`) replace their own plugin's
+  `Plugin_View`'s, the old one freed back on the plugin's thread. `Plugin_View` (a
+  `Pane_Content`) declares the tree with typo's widgets; text areas and scrolls keep
+  their state here, keyed by node id, and clicks and submits go back as UI events.
+  Widths are worked out top down from the pane's (`room`; in a row buttons and
+  selects give way first, `row_rooms`), measured as Clay measures
+  (`clay_text_width`), so no tree widens its pane. Text areas take `value`,
+  `on_change` and an Up/Down `history` (`areas_frame`), buttons a `key`, scrolls a
+  `reveal`, and a scrolled up `follow` scroll shows Jump to latest; `typo.after`
+  timers wait on the plugin's thread (`Lua_Host.timers`).
+  Markdown's inline styles and links become a text's `spans` (read by package
+  markdown's parser), wrapped by the UI thread a piece per style, each piece as wide
+  as it is drawn (plugin_rich.odin, `text_pen`); links follow `mdview.link_action`.
+  Code (`lang`) is lexed, Markdown expanded into nodes and diffs computed on the
+  plugin's thread (code.odin, markdown.odin); a `select` opens typo's menu
+  (`open_plugin_menu`). A plugin's log is a ring of lines on its own thread
+  (`log_lines`), written to SDL's log from there. Manifest commands are in the
+  palette (recents kept by `<plugin>/<id>`). Files (`typo.files`, plugin_files.odin):
+  tokens from `files.open` (an open file's snapshot, else its path) read and written
+  on the plugin's thread; an open file's edits go through `files.apply` (one undo
+  step, then `editor_save`). Settings (settings_plugins.odin): manifest
+  `[[settings]]`, the user's `[plugins.<name>]` tables kept as JSON whether or not
+  the plugin is installed, `[plugins] disabled`, the settings window's Plugins
+  section; `typo.settings` is merged on the plugin's thread. session.json keeps
+  plugin panes with their `panes.set_state` state: a restored one waits as a
+  placeholder (`Plugin_View.plugin` nil) until its plugin runs, and is closed if
+  the plugin is gone, off or broken (`plugin_views_frame`). The Agent pane
+  (builtin/agent) speaks the Agent Client Protocol to the `command` setting's agent
+  (Claude Code's adapter by default), shows its commands' output as it streams
+  (display terminals) and starts it with `control` (the capability): it and what it
+  runs use `typo ctl` as the pane (`plugins.control_roots`, `publish_roots`). Code
+  and diffs in plugin panes are selectable (`Code_Selection`) with a Copy button.
+  `plugins.ui_share` is the UI thread's share
+  (`plugin_limit`).
+
 ### A frame (`app_iterate`, main.odin)
 
 1. Apply what other threads handed over (`config_frame`, `file_load_frame`,
@@ -692,7 +773,8 @@ src/                 package editor: the app
   rename.odin        Renaming in place, naming new files
   line_edit.odin     Single-line text fields; text_area.odin multi-line
   fs_*.odin          File operations (to the trash), listing, the watcher thread,
-                     showing a file in the system's file manager
+                     showing a file in the system's file manager, where a path really
+                     leads (`resolved_path`, holding nothing open)
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
   command_palette.odin  The command palette (a finder source)
@@ -706,6 +788,7 @@ src/                 package editor: the app
   zoom.odin          Zoom per pane
   git_*.odin         Git in the app, the Git pane, change marks; diff_*.odin the diff
                      pane, its loader
+  plugin_*.odin      Plugins in the app: the host frame, the API table, plugin panes
   perf*.odin         Perf suite (phases in PHASES)
   *_test.odin        App tests, named after what they cover
 src/gfx/             Drawing: primitives, clips, overlays, selections, scroll bars, text
@@ -718,7 +801,11 @@ src/markdown/        Incremental parser, inlines, HTML (spec suite), text view c
 src/buffer/          Piece table (treap), stores that never move, undo, snapshots
 src/syntax/          Highlighter: tree-sitter (Odin, TOML; re-parses on a thread, the
                      frame waiting at most 1 ms for it, as in Zed; old trees freed on
-                     a thread), line lexer (others)
+                     a thread), line lexer (others). What typing decides by (strings,
+                     comments) comes from `highlight_exact`: while a re-parse is under
+                     way, what the tree is behind on is lexed, never waited for, from
+                     lexer states kept for the text (`Exact_Lex`), so a keystroke's
+                     carets lex the text between them once
 src/term/            libghostty-vt bindings, Session and backends, programs under a shell
 src/herdr/           herdr-core client: framing, protocol, client threads, hc, sandboxes
                      (private sessions for tests; they set HC_SESSION process-wide)
@@ -726,6 +813,9 @@ src/langs/           The app's language servers, no UI
 src/lsp/             LSP client: registry (LANGUAGES, SERVERS), installs, the client's
                      thread, connections, lookups, edits, positions; fake_server/
 src/git/             Repository (libgit2), worker thread, git command line
+src/plugins/         Lua plugins, no UI: discovery, a state and thread each, sandbox and
+                     limits, manifests and settings, UI trees (highlighted code,
+                     Markdown, diffs), processes; builtin/ (the Agent pane, ACP)
 src/process/         Child processes without a console window, job objects, PATH lookups
 src/ipc/             A typo's endpoint: messages, server, named pipe/socket, projects
 src/diff/            Line diffs (Myers), side-by-side rows, changed words
@@ -733,9 +823,10 @@ src/savefile/        Writing a file without losing it (links, permissions, attri
 src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the
                      system's trash from any thread; a feature's UI-thread share
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
-                     static libraries; libgit2 bindings and license
+                     static libraries; libgit2 bindings and license; luajit bindings
 ref/clay_docs.md     Clay API reference
-docs/                Design notes (terminal_persistence.md: herdr-core's protocol)
+docs/                Design notes (terminal_persistence.md: herdr-core's protocol;
+                     plugins.md: the plugin design and what is built)
 ```
 
 ## Clay
@@ -894,7 +985,10 @@ path_deleted :: proc(path: string) {
   press runs the command next frame on the pane under the pointer (`button_chord_frame`).
   The palette lists it by its name; if it needs a pane or an editor, put it in
   `PANE_COMMANDS` (command_palette.odin) or `EDITOR_COMMANDS` so the palette hides it
-  where it can't run.
+  where it can't run. One for Markdown files only goes in `MARKDOWN_COMMANDS`
+  (mdview/commands.odin does the work): the palette lists it there only, and its chord
+  may be another command's too, which keeps it outside Markdown files (Ctrl+B is bold
+  there, Toggle sidebar elsewhere; `bindings_command`, `bindings_add`).
 - Tooltips (`tooltip`, right after their element, with the command's key as its
   shortcut) appear where the pointer rested. Keys are shown in tooltips, not in the
   controls themselves.
@@ -926,7 +1020,18 @@ path_deleted :: proc(path: string) {
 The architecture should allow these without rewrites:
 
 - **Theming**: user themes from TOML would add `gfx.Theme_Spec` entries to `gfx.THEMES`.
-  UI colors come only from `gfx.theme`.
+  UI colors come only from `gfx.theme`. gfx/theme_test.odin holds every theme to WCAG
+  contrast floors (`gfx.Floor`, in theme.odin) for what is drawn over what (body text
+  7:1, secondary text and syntax 4.5:1, faint text, comments, status letters and
+  terminal colors 3:1, a step lower on highlights) and keeps body text near black or
+  white. A new pairing (a color drawn over another surface) gets a check there. The
+  accent as text or an icon on a row is `accent_text`; a label on an accent or error
+  fill is `on_accent`/`on_error`, the fill under the pointer `accent_hover`/
+  `error_hover`. Derived colors meet the floors as they are made (`theme_from_spec`:
+  the Git letters, the diff's word tint, the search match tint on the caret's line
+  too). Each built-in theme names its upstream
+  source; colors moved for contrast keep their hue, and their chroma unless the gamut
+  or body text's chroma cap took some.
 - **LSP features**: each is an `lsp.Feature` (`lsp.has_feature`), asked with
   `langs.send_request`, its result decoded on the client's thread (`answer_ui` in
   lsp/worker.odin, offsets converted there) and handled from `lsp_response`.

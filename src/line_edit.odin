@@ -89,7 +89,7 @@ PANE_EDIT_COMMANDS :: bit_set[Command]{
 	.Move_Line_Down,
 	.Trigger_Completion,
 	.Show_Signature_Help,
-}
+} | MARKDOWN_COMMANDS
 
 UNDO_LIMIT        :: 100
 FIELD_CARET_WIDTH :: 2
@@ -140,9 +140,24 @@ line_edit_destroy :: proc(le: ^Line_Edit) {
 }
 
 
-// Whether a command may reach the pane behind a field that has the keys
+// Whether a command may reach the pane behind a field that has the keys: not
+// one that edits or moves its text (TEXT_COMMANDS are an editor's)
 field_lets_through :: proc(cmd: Command) -> bool {
-	return cmd not_in PANE_EDIT_COMMANDS
+	return cmd not_in PANE_EDIT_COMMANDS && cmd not_in TEXT_COMMANDS
+}
+
+
+// Whether a field or a window over the panes has the keys (the finder, the
+// find bar, go to line, a rename...), so they don't reach the focused pane
+field_has_keys :: proc() -> bool {
+	return find_has_keys() ||
+	       g.finder.open ||
+	       g.goto_line.open ||
+	       g.project_picker.open ||
+	       g.sidebar_search.open ||
+	       g.rename.active ||
+	       g.lsp.rename.open ||
+	       g.settings_window.open
 }
 
 

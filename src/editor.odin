@@ -35,6 +35,8 @@ Editor :: struct {
 	disk:     Disk_State,      // the file on disk, as the watcher sees it (file_sync.odin)
 	words:    Word_State,      // its words, for word completions (word_completion.odin)
 	changes:  Change_Marks,    // its lines against the staged version (git_marks.odin)
+	real:     string,          // owned; where path really leads (links, junctions,
+	                           // subst drives), as the loader found it; "" until then
 
 	// View state, in logical pixels. The scroll position is in tv; it eases
 	// toward its target (see editor_animate)
@@ -54,11 +56,25 @@ Editor :: struct {
 		Char,
 		Word,
 		Line,
-		Block, // a triple click on what the view selects instead of the line (a table cell)
+		Block,   // a triple click on what the view selects instead of the line (a table cell)
+		Columns, // Shift+Alt: a column selection from drag_corner
 	},
 	drag_origin: Selection, // selection made by the initial click, for word/line/block drag
+	drag_corner: [2]int,    // a column selection's first corner: line, visual column
+	drag_head:   [2]int,    // and the pointer's, as last selected to
 	drag_from:   [2]f32,    // where the press was; the drag starts once the pointer leaves it
 	drag_moved:  bool,      // the pointer has left drag_from since the press
+
+	// How the file indents, found when it loaded or set by converting it (none:
+	// the settings decide, editor_apply_indent)
+	own_indent: Maybe(textedit.Indent),
+
+	// The bracket beside the primary caret and its match, as last looked for
+	brackets: struct {
+		head, a, b: int,
+		version:    u64,
+		known, ok:  bool,
+	},
 
 	// The primary caret's line and visual column, cached: on a long line the
 	// column takes a scan from the line start
@@ -88,6 +104,23 @@ editor_of :: proc(tv: ^textedit.View) -> ^Editor {
 editor_attach :: proc(e: ^Editor) {
 	e.kind = &TEXT_KIND
 	e.on_edit = editor_on_edit
+	e.highlight = editor_highlight
+}
+
+
+// The highlights of the text from `start`, for typing to tell strings and
+// comments: the frame's edits reach the highlighter first, and they are right
+// even while a re-parse is under way. Markdown's pairs don't depend on them
+@(private = "file")
+editor_highlight :: proc(v: ^textedit.View, start: int, out: []syntax.Highlight) {
+	e := editor_of(v)
+	if e.md != nil || e.status != .Text {
+		for &h in out do h = .None
+		return
+	}
+
+	textedit.take_changes(e)
+	syntax.highlight_exact(&e.hl, &e.buf, start, out)
 }
 
 
@@ -197,6 +230,8 @@ editor_close :: proc(e: ^Editor) {
 	}
 	mdview.destroy(&e.md_view.mdv)
 	delete(e.path)
+	delete(e.real)
+	e.real = ""
 
 	// The selections' array is kept for the next file
 	clear(&e.sels)
@@ -249,6 +284,13 @@ editor_handle_key :: proc(e: ^Editor, key: sdl.KeyboardEvent) -> bool {
 editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 	if e.status != .Text do return false
 
+	// Markdown commands edit as typing does, so they show a hidden caret
+	if cmd in MARKDOWN_COMMANDS {
+		if e.md == nil do return false
+		textedit.show_caret(e, true)
+		return mdview.run_command(&e.md_view, MARKDOWN_COMMAND[cmd])
+	}
+
 	if textedit.caret_hidden(e) {
 		// Nothing to copy; pasting shows the caret, as typing does, and
 		// commands that select show it where it is
@@ -260,8 +302,12 @@ editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 		case .Select_All, .Undo, .Redo, .Add_Cursor_Above, .Add_Cursor_Below,
 		     .Move_Line_Up, .Move_Line_Down:
 			textedit.show_caret(e, false)
+		case:
+			if cmd in TEXT_COMMANDS do textedit.show_caret(e, false)
 		}
 	}
+
+	if cmd in TEXT_COMMANDS do return editor_text_command(e, cmd)
 
 	#partial switch cmd {
 	case .Save:             save_or_ask(e)
@@ -292,6 +338,133 @@ editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 	case:                   return false
 	}
 	return true
+}
+
+
+// The mdview command each Markdown command runs
+@(private = "file")
+MARKDOWN_COMMAND := #partial [Command]mdview.Command {
+	.Markdown_Bold            = .Bold,
+	.Markdown_Italic          = .Italic,
+	.Markdown_Strikethrough   = .Strikethrough,
+	.Markdown_Inline_Code     = .Inline_Code,
+	.Markdown_Link            = .Link,
+	.Markdown_Table           = .Table,
+	.Markdown_Code_Block      = .Code_Block,
+	.Markdown_Rule            = .Rule,
+	.Markdown_Task            = .Task,
+	.Markdown_Bullets         = .Bullets,
+	.Markdown_Numbers         = .Numbers,
+	.Markdown_Heading_Up      = .Heading_Up,
+	.Markdown_Heading_Down    = .Heading_Down,
+}
+
+
+// The editing commands of the editing core (textedit): selections, lines,
+// comments and case
+TEXT_COMMANDS :: bit_set[Command]{
+	.Add_Next_Occurrence,
+	.Select_All_Occurrences,
+	.Skip_Occurrence,
+	.Remove_Last_Cursor,
+	.Add_Cursors_To_Line_Ends,
+	.Column_Select_Up,
+	.Column_Select_Down,
+	.Column_Select_Left,
+	.Column_Select_Right,
+	.Expand_Selection,
+	.Shrink_Selection,
+	.Go_To_Bracket,
+	.Subword_Left,
+	.Subword_Right,
+	.Select_Subword_Left,
+	.Select_Subword_Right,
+	.Copy_Line_Up,
+	.Copy_Line_Down,
+	.Delete_Line,
+	.Join_Lines,
+	.Insert_Line_Below,
+	.Insert_Line_Above,
+	.Indent_Lines,
+	.Outdent_Lines,
+	.Sort_Lines,
+	.Toggle_Line_Comment,
+	.Toggle_Block_Comment,
+	.Upper_Case,
+	.Lower_Case,
+	.Title_Case,
+	.Transpose,
+	.Trim_Trailing_Whitespace,
+	.Indent_With_Spaces,
+	.Indent_With_Tabs,
+}
+
+
+// Runs one of TEXT_COMMANDS. Column selections need the text view's columns:
+// they do nothing in rendered Markdown. A command takes its key even when it
+// has nothing to do, so the key doesn't reach the view as another one
+// (Shift+Alt+Left as Shift+Left)
+@(private = "file")
+editor_text_command :: proc(e: ^Editor, cmd: Command) -> bool {
+	columns := e.kind == &TEXT_KIND
+	#partial switch cmd {
+	case .Add_Next_Occurrence:      textedit.select_next(e)
+	case .Select_All_Occurrences:   textedit.select_all_occurrences(e)
+	case .Skip_Occurrence:          textedit.skip_occurrence(e)
+	case .Remove_Last_Cursor:       textedit.remove_last_caret(e)
+	case .Add_Cursors_To_Line_Ends: textedit.carets_at_line_ends(e)
+	case .Column_Select_Up:
+		if columns do textedit.box_move(e, .Up)
+	case .Column_Select_Down:
+		if columns do textedit.box_move(e, .Down)
+	case .Column_Select_Left:
+		if columns do textedit.box_move(e, .Left)
+	case .Column_Select_Right:
+		if columns do textedit.box_move(e, .Right)
+	case .Expand_Selection:         textedit.expand_selection(e)
+	case .Shrink_Selection:         textedit.shrink_selection(e)
+	case .Go_To_Bracket:            textedit.go_to_bracket(e)
+	case .Subword_Left:             textedit.move(e, .Subword_Left, false)
+	case .Subword_Right:            textedit.move(e, .Subword_Right, false)
+	case .Select_Subword_Left:      textedit.move(e, .Subword_Left, true)
+	case .Select_Subword_Right:     textedit.move(e, .Subword_Right, true)
+	case .Copy_Line_Up:             textedit.copy_lines(e, -1)
+	case .Copy_Line_Down:           textedit.copy_lines(e, +1)
+	case .Delete_Line:              textedit.delete_lines(e)
+	case .Join_Lines:               textedit.join_lines(e)
+	case .Insert_Line_Below:        editor_insert_line(e, +1)
+	case .Insert_Line_Above:        editor_insert_line(e, -1)
+	case .Indent_Lines:             textedit.indent_lines(e, +1)
+	case .Outdent_Lines:            textedit.indent_lines(e, -1)
+	case .Sort_Lines:               textedit.sort_lines(e)
+	case .Toggle_Line_Comment:      textedit.toggle_line_comment(e)
+	case .Toggle_Block_Comment:     textedit.toggle_block_comment(e)
+	case .Upper_Case:               textedit.change_case(e, .Upper)
+	case .Lower_Case:               textedit.change_case(e, .Lower)
+	case .Title_Case:               textedit.change_case(e, .Title)
+	case .Transpose:                textedit.transpose(e)
+	case .Trim_Trailing_Whitespace: textedit.trim_trailing_whitespace(e)
+	case .Indent_With_Spaces:
+		spaces := e.indent.spaces > 0 ? e.indent.spaces : g.settings.indent_size
+		if spaces <= 0 do spaces = textedit.TAB_WIDTH
+		textedit.convert_indentation(e, true, spaces)
+		e.own_indent = e.indent
+	case .Indent_With_Tabs:
+		textedit.convert_indentation(e, false, 0)
+		e.own_indent = e.indent
+	}
+	return true
+}
+
+
+// Insert line below (dir = 1) or above; in a rendered table, a row there
+@(private = "file")
+editor_insert_line :: proc(e: ^Editor, dir: int) {
+	rendered := e.md != nil && e.kind != &TEXT_KIND
+	if rendered && mdview.table_insert_line(&e.md_view, dir) {
+		return
+	}
+	textedit.insert_line(e, dir)
 }
 
 

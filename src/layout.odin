@@ -20,6 +20,7 @@ STATUSBAR_HEIGHT :: 24
 build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
 	clay.BeginLayout()
 	g.row_clips = 0
+	g.plugin_drawn = {}
 
 	if clay.UI(clay.ID("Root"))({
 		layout = {
@@ -114,7 +115,7 @@ status_buttons :: proc() {
 		// (context_menu.odin)
 		pinned := persist_wanted()
 		badge: Maybe(gfx.Icon_Badge)
-		if pinned do badge = gfx.Icon_Badge{.Pin, gfx.theme.accent}
+		if pinned do badge = gfx.Icon_Badge{.Pin, gfx.theme.accent_text}
 		if icon_button(
 			clay.ID("TerminalToggle"),
 			.Terminal,

@@ -3,6 +3,7 @@ package editor
 import "core:fmt"
 import "core:math"
 import "core:strings"
+import "core:unicode/utf8"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -28,9 +29,16 @@ PARAGRAPH_LINE_HEIGHT :: 17
 ROW_CLIP_BUDGET :: 40
 
 
+// The perf suite's: rows go without clipping, as once the budget is spent
+@(private)
+row_clips_off: bool
+
+
 // A row's clipping (horizontal), while the frame's budget lasts
 row_clip :: proc() -> clay.ClipElementConfig {
-	if g.row_clips >= ROW_CLIP_BUDGET do return {}
+	if row_clips_off || g.row_clips >= ROW_CLIP_BUDGET {
+		return {}
+	}
 
 	g.row_clips += 1
 	return {horizontal = true}
@@ -180,17 +188,17 @@ break_long_words :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.B
 		return s
 	}
 
-	ts := &gfx.text_system
 	sb := strings.builder_make(context.temp_allocator)
 	rest := s
 	for len(rest) > 0 {
 		end := strings.index_any(rest, " \n")
 		if end < 0 do end = len(rest)
 
-		// The word, in pieces that fit
+		// The word, in pieces that fit as Clay measures them, each measured on
+		// its own: a long word costs what its pieces do
 		word := rest[:end]
-		for gfx.text_width(ts, font, size, word) > max_w {
-			n := gfx.text_fit(ts, font, size, word, max_w)
+		for {
+			n := word_piece(word, max_w, size, font)
 			if n >= len(word) do break
 
 			strings.write_string(&sb, word[:n])
@@ -207,16 +215,57 @@ break_long_words :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.B
 }
 
 
-// Whether a word of `s` (between spaces and line breaks) is wider than `max_w`
+// The bytes of a word that fit in `max_w` as Clay measures them: at least its
+// first character, whole, when not even that fits
+@(private = "file")
+word_piece :: proc(word: string, max_w: f32, size: u16, font: gfx.Font_Id) -> int {
+	_, first := utf8.decode_rune_in_string(word)
+	n := text_fit_prefix(word, max_w, size, font)
+	for n > first && clay_text_width(word[:n], font, size) > max_w {
+		_, last := utf8.decode_last_rune_in_string(word[:n])
+		n -= last
+	}
+	return max(n, first)
+}
+
+
+// The bytes of `s` that fit in `max_w` as gfx.text_fit finds them (at least
+// its first character), measuring a window of `s` at a time, doubled while all
+// of it fits: what fits of a long text costs what fits, not the whole text
+@(private)
+text_fit_prefix :: proc(s: string, max_w: f32, size: u16, font: gfx.Font_Id) -> int {
+	ts := &gfx.text_system
+	window := max(int(16 * max_w / f32(max(size, 1))), 64)
+	for {
+		// The window, ending where a character starts
+		end := min(window, len(s))
+		for end > 0 && end < len(s) && s[end] & 0xC0 == 0x80 {
+			end -= 1
+		}
+
+		n := gfx.text_fit(ts, font, size, s[:end], max_w)
+		if n < end || end == len(s) {
+			return n
+		}
+		window *= 2
+	}
+}
+
+
+// Whether a word of `s` (between spaces and line breaks) is wider than `max_w`.
+// No character is wider than the font's size, so a short word isn't measured
 @(private = "file")
 has_long_word :: proc(s: string, max_w: f32, size: u16, font: gfx.Font_Id) -> bool {
-	ts := &gfx.text_system
 	rest := s
 	for len(rest) > 0 {
 		end := strings.index_any(rest, " \n")
 		if end < 0 do end = len(rest)
 
-		if gfx.text_width(ts, font, size, rest[:end]) > max_w do return true
+		word := rest[:end]
+		short := f32(len(word)) * f32(size) <= max_w
+		if !short && clay_text_width(word, font, size) > max_w {
+			return true
+		}
 		rest = rest[min(end + 1, len(rest)):]
 	}
 	return false

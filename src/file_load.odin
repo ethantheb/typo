@@ -29,7 +29,8 @@ import "textedit"
 //
 // Saving hands a snapshot of the text to the writer thread. The file counts as
 // saved once the write lands (save_landed), as the text it wrote: edits made
-// meanwhile keep it modified
+// meanwhile keep it modified. When saving trims spaces at lines' ends, the
+// writer thread finds them in a snapshot first (trim_landed)
 
 
 LARGE_FILE_BYTES :: 20 << 20
@@ -63,9 +64,11 @@ Load_State :: struct {
 
 // An editor's write under way
 Save_State :: struct {
-	id:     u64,  // the write, or 0
-	again:  bool, // saved again meanwhile: written once this write lands
-	failed: bool, // the last write failed
+	id:       u64,  // the write, or 0
+	again:    bool, // saved again meanwhile: written once this write lands
+	failed:   bool, // the last write failed
+	trimming: bool, // the spaces to trim are being found first (trim_landed)
+	trims:    int,  // searches for them, one more for each time the text changed meanwhile
 }
 
 // Editors with a load or a write under way
@@ -206,6 +209,10 @@ caret_in :: proc(b: ^buffer.Buffer, saved: int) -> int {
 // The loader's result for a loading editor (taken)
 @(private = "file")
 load_landed :: proc(e: ^Editor, r: ^Load_Result) {
+	delete(e.real)
+	e.real = r.real
+	r.real = ""
+
 	switch r.status {
 	case .Too_Large:
 		e.load.size, e.load.sized = r.size, true
@@ -241,6 +248,8 @@ editor_wire :: proc(e: ^Editor, r: ^Load_Result) {
 	e.opened_at = sdl.GetTicksNS()
 	append(&e.sels, Selection{0, 0, -1})
 	disk_opened(e, r.hash, r.stamp, exists = !e.new_file)
+	e.own_indent = r.indent
+	editor_apply_indent(e)
 	r^ = {}
 
 	if is_markdown_path(e.path) {
@@ -254,6 +263,25 @@ editor_wire :: proc(e: ^Editor, r: ^Load_Result) {
 }
 
 
+// How an editor indents: as its file does when it shows that and the settings
+// detect it, else as the settings say
+editor_apply_indent :: proc(e: ^Editor) {
+	own, found := e.own_indent.?
+	if found && g.settings.detect_indentation {
+		e.indent = own
+	} else {
+		e.indent = default_indent()
+	}
+}
+
+
+// The indentation the settings give a file that doesn't show its own
+default_indent :: proc() -> textedit.Indent {
+	if !g.settings.insert_spaces do return {}
+	return {spaces = clamp(g.settings.indent_size, 1, 8)}
+}
+
+
 @(private = "file")
 load_state_reset :: proc(e: ^Editor) {
 	delete(e.load.ready.heading)
@@ -262,10 +290,17 @@ load_state_reset :: proc(e: ^Editor) {
 
 
 // The editor closes: its load stops (its result is dropped and freed), and a
-// write under way finishes without it
+// write under way finishes without it. A save still finding the spaces to trim
+// writes the text as it is
 editor_io_close :: proc(e: ^Editor) {
 	if e.load.id != 0 do io_cancel_load(e.load.id)
 	load_state_reset(e)
+
+	if e.save.trimming {
+		e.save.trimming = false
+		e.save.again = false
+		save_write(e)
+	}
 	e.save = {}
 	stop_waiting(e)
 }
@@ -426,8 +461,9 @@ loads_busy :: proc() -> bool {
 
 // Starts writing the editor's text to its file (see Save_State). Returns false
 // if there is nothing to write. A save asked for while one is under way is
-// written once that one lands
-editor_save :: proc(e: ^Editor) -> bool {
+// written once that one lands. `exact` writes the text as it is, nothing
+// trimmed or added (what a plugin wrote)
+editor_save :: proc(e: ^Editor, exact := false) -> bool {
 	if e.status != .Text do return false
 	if e.save.id != 0 {
 		e.save.again = true
@@ -441,6 +477,118 @@ editor_save :: proc(e: ^Editor) -> bool {
 	e.save = {id = next_job}
 	if !slice.contains(waiting[:], e) do append(&waiting, e)
 
+	// With the spaces at lines' ends to trim, the writer thread finds them first
+	if !exact && trims_on_save(e) {
+		trim_start(e)
+	} else {
+		save_write(e, exact)
+	}
+	return !e.save.failed
+}
+
+
+// The largest file saving trims spaces at lines' ends in: trimming is one undo
+// step of edits, which the UI thread makes
+SAVE_TRIM_MAX :: 1 << 20
+
+// Searches for the spaces to trim for one save: one more each time the text
+// changed before the last landed, then it is written untrimmed
+SAVE_TRIM_TRIES :: 3
+
+
+// Whether saving trims spaces at lines' ends: as the settings say, not in
+// Markdown (where two make a line break), and in files up to SAVE_TRIM_MAX.
+// Inside multi-line strings too, as in VS Code
+@(private = "file")
+trims_on_save :: proc(e: ^Editor) -> bool {
+	small := buffer.length(&e.buf) <= SAVE_TRIM_MAX
+	return g.settings.trim_whitespace && e.md == nil && small
+}
+
+
+// Hands the writer thread a snapshot of the text, for the spaces at its lines'
+// ends (trimmed in trim_landed)
+@(private = "file")
+trim_start :: proc(e: ^Editor) {
+	e.save.trimming = true
+	e.save.trims += 1
+
+	job := Trim_Job{id = e.save.id, text = buffer.snapshot(&e.buf)}
+	if r, done := io_post_trim(job); done {
+		trim_landed(e, r)
+	}
+}
+
+
+// The spaces found for a save (taken): trimmed as an undo step of their own
+// when the text is still the one searched, else searched for again (at most
+// SAVE_TRIM_TRIES times in all); then the text is written
+@(private = "file")
+trim_landed :: proc(e: ^Editor, r: Trim_Result) {
+	defer delete(r.ranges)
+	e.save.trimming = false
+
+	if e.buf.version != r.version {
+		if e.save.trims < SAVE_TRIM_TRIES {
+			trim_start(e)
+			return
+		}
+	} else {
+		trim_ranges(e, r.ranges)
+	}
+	save_write(e)
+}
+
+
+// Removes the spaces and tabs found at lines' ends ([lo, hi), in order), but on
+// a caret's line only those after the caret (typing paused at the line's end),
+// as one undo step
+@(private = "file")
+trim_ranges :: proc(e: ^Editor, ranges: [][2]int) {
+	heads := make([]int, len(e.sels), context.temp_allocator)
+	for s, i in e.sels do heads[i] = s.head
+	slice.sort(heads)
+
+	edits := make([dynamic]textedit.Text_Edit, 0, len(ranges), context.temp_allocator)
+	h := 0
+	for r in ranges {
+		lo, hi := r[0], r[1]
+
+		// Past the carets before the range, then after any inside it
+		for h < len(heads) && heads[h] <= lo {
+			h += 1
+		}
+		for k := h; k < len(heads) && heads[k] <= hi; k += 1 {
+			lo = heads[k]
+		}
+
+		if lo < hi do append(&edits, textedit.Text_Edit{lo = lo, hi = hi})
+	}
+	textedit.apply_edits(e, .Other, edits[:], reveal = false)
+}
+
+
+// Writes the saves of files at or under `path` still finding the spaces to
+// trim, as their text is, so what is asked of the writer next (deleting them)
+// runs after them, as for any other save
+saves_write_trimming :: proc(path: string) {
+	for e in slice.clone(waiting[:], context.temp_allocator) {
+		if e.save.trimming && path_within(e.path, path) {
+			e.save.trimming = false
+			save_write(e)
+		}
+	}
+}
+
+
+// Ends the text with the line break the settings may ask for (unless it is
+// written `exact`), then hands a snapshot of it to the writer thread
+@(private = "file")
+save_write :: proc(e: ^Editor, exact := false) {
+	if g.settings.final_newline && !exact {
+		textedit.add_final_newline(e)
+	}
+
 	buffer.begin_save(&e.buf)
 	job := Write_Job {
 		id        = e.save.id,
@@ -450,9 +598,7 @@ editor_save :: proc(e: ^Editor) -> bool {
 	}
 	if r, done := io_post_write(job); done {
 		save_landed(e, r)
-		return !e.save.failed
 	}
-	return true
 }
 
 
@@ -543,6 +689,14 @@ file_load_frame :: proc() {
 				continue
 			}
 			save_landed(e, r)
+
+		case Trim_Result:
+			e := editor_saving(r.id)
+			if e == nil || !e.save.trimming {
+				io_result_destroy(r)
+				continue
+			}
+			trim_landed(e, r)
 
 		case Patch_Result:
 			diff_patch_landed(r)

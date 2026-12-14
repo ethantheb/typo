@@ -2,9 +2,11 @@ package editor
 
 import "core:fmt"
 import "core:math"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
+import clay "../vendor/clay-odin"
 import "buffer"
 import "langs"
 import "markdown"
@@ -13,6 +15,7 @@ import sdl "../vendor/sdl3"
 import ttf "../vendor/sdl3/ttf"
 import "gfx"
 import "textedit"
+import "uitime"
 
 // The plain text view, as a textedit.Kind: one row per line on a column grid
 // with a line-number gutter, colored by the highlighter (or, for a Markdown
@@ -42,9 +45,19 @@ TEXT_KIND := textedit.Kind {
 	press       = text_press,
 	drag_x      = text_drag_x,
 	pointer     = text_pointer,
+	grid_at     = text_grid_at,
 }
 
 TEXT_MARGIN :: 8 // logical pixels between the gutter and the text
+// How far the bracket matching the one at the caret is looked for, to mark it
+BRACKET_SCAN :: 16 << 10
+
+// The UI thread's time marking the word at the caret elsewhere and the
+// matching bracket (perf.odin's marks_limit)
+@(thread_local)
+marks_ui: uitime.Share
+// Lines longer than this don't mark the word at the caret
+OCCURRENCE_LINE_MAX :: 16 << 10
 
 Visible_Line :: struct {
 	text:  string, // without the line ending
@@ -178,6 +191,18 @@ text_offset_at :: proc(v: ^textedit.View, p: [2]f32) -> int {
 
 	col := int((p.x - e.view.x - e.gutter_w - TEXT_MARGIN + e.scroll_x) / e.char_w + 0.5)
 	return start + textedit.byte_at_col(text, max(col, 0))
+}
+
+
+// The line and column nearest a point, columns going on past a line's end
+@(private = "file")
+text_grid_at :: proc(v: ^textedit.View, p: [2]f32) -> [2]int {
+	e := editor_of(v)
+
+	y := f64(p.y - e.view.y) + e.scroll_y
+	line := clamp(int(max(y, 0)) / text_line_height(e), 0, buffer.line_count(&e.buf) - 1)
+	col := int((p.x - e.view.x - e.gutter_w - TEXT_MARGIN + e.scroll_x) / e.char_w + 0.5)
+	return {line, max(col, 0)}
 }
 
 
@@ -417,9 +442,9 @@ text_edit_key :: proc(v: ^textedit.View, key: sdl.KeyboardEvent) -> bool {
 	ctrl := key.mod & sdl.KMOD_CTRL != {}
 
 	switch key.key {
-	case sdl.K_BACKSPACE:              textedit.delete_text(v, -1, ctrl)
+	case sdl.K_BACKSPACE:              textedit.delete_text(v, -1, ctrl, indent_stops = true)
 	case sdl.K_DELETE:                 textedit.delete_text(v, +1, ctrl)
-	case sdl.K_RETURN, sdl.K_KP_ENTER: newline(v)
+	case sdl.K_RETURN, sdl.K_KP_ENTER: textedit.newline(v)
 	case sdl.K_TAB:                    tab_key(v, key.mod & sdl.KMOD_SHIFT != {})
 	case:
 		return false
@@ -428,35 +453,27 @@ text_edit_key :: proc(v: ^textedit.View, key: sdl.KeyboardEvent) -> bool {
 }
 
 
-// Tab inserts a tab, or with a selection over several lines indents them;
-// Shift+Tab outdents the lines the selections are on
+// Tab inserts a level of indentation (a tab, or spaces to the next level), or
+// with a selection over several lines indents them; Shift+Tab outdents the
+// lines the selections are on
 @(private = "file")
 tab_key :: proc(v: ^textedit.View, shift: bool) {
 	switch {
 	case shift:                             textedit.indent_lines(v, -1)
 	case textedit.selection_spans_lines(v): textedit.indent_lines(v, +1)
-	case:                                   textedit.insert(v, "\t", .Other)
+	case v.indent.spaces > 0:
+		texts := make([]string, len(v.sels), context.temp_allocator)
+		for s, i in v.sels do texts[i] = textedit.indent_at(v, textedit.sel_lo(s))
+		textedit.apply(v, .Other, textedit.selection_ranges(v), texts)
+	case:
+		textedit.insert(v, "\t", .Other)
 	}
-}
-
-
-// Newline that keeps the current line's indentation
-@(private = "file")
-newline :: proc(v: ^textedit.View) {
-	texts := make([]string, len(v.sels), context.temp_allocator)
-	for s, i in v.sels {
-		text, _ := textedit.line_text(v, buffer.offset_to_line(&v.buf, textedit.sel_lo(s)))
-		indent := text[:textedit.indent_len(text)]
-		texts[i] = strings.concatenate({buffer.newline(&v.buf), indent}, context.temp_allocator)
-	}
-
-	textedit.apply(v, .Other, textedit.selection_ranges(v), texts)
 }
 
 
 @(private = "file")
 text_input :: proc(v: ^textedit.View, text: string) {
-	textedit.insert(v, text)
+	textedit.type_text(v, text)
 }
 
 
@@ -502,7 +519,8 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	// The lines and columns in view
 	line_count := buffer.line_count(&e.buf)
 	first := int(e.scroll_y) / line_height
-	y0 := b.y - f32(e.scroll_y - f64(first * line_height)) * scale
+	origin := scroll_origin(b.y, e.scroll_y, scale)
+	y0 := f32(origin + f64(first) * f64(lh)) // rows at round(y0 + i * lh)
 	last := min(first + int(b.h / lh) + 2, line_count)
 
 	first_col := int(e.scroll_x / e.char_w)
@@ -544,8 +562,11 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	}
 
 	lines := visible_lines(e, first, last, hl_start, hl_end)
+	needle, whole := occurrence_needle(e)
+	bracket_a, bracket_b, brackets := matching_brackets(e)
 
-	// Behind the text: the caret line and marks (search matches)
+	// Behind the text: the caret line, marks (search matches), the word at the
+	// caret elsewhere and the matching brackets
 	for l, i in lines {
 		line := first + i
 		y := math.round(y0 + f32(i) * lh)
@@ -563,7 +584,36 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 			x2 := col_x(l.text, min(hi, end) - l.start, text_x, adv)
 			gfx.fill_rect(x1, y, x2 - x1, lh, gfx.theme.find_match)
 		}
+
+		// Columns counted on from one place to the next, as each from the line's
+		// start would take a scan
+		if needle != "" && len(l.text) <= OCCURRENCE_LINE_MAX {
+			col, pos := 0, 0
+			for at in occurrences_in(l.text, needle, whole) {
+				col = cols_after(l.text, pos, at, col)
+				end_col := cols_after(l.text, at, at + len(needle), col)
+				pos = at
+
+				x1 := math.round(text_x + f32(col) * adv)
+				x2 := math.round(text_x + f32(end_col) * adv)
+				gfx.fill_rect(x1, y, x2 - x1, lh, gfx.theme.word_match)
+			}
+		}
+
+		// The bracket beside the caret and its match
+		for at in ([2]int{bracket_a, bracket_b}) {
+			if !brackets do break
+			if at < l.start || at >= end {
+				continue
+			}
+
+			x1 := col_x(l.text, at - l.start, text_x, adv)
+			x2 := col_x(l.text, at - l.start + 1, text_x, adv)
+			baseline := y + text_dy + f32(ttf.GetFontAscent(font))
+			draw_bracket_mark(font, l.text[at - l.start], {x1, y, x2 - x1, lh}, baseline)
+		}
 	}
+	draw_rulers(b, gutter, text_x, adv, scale)
 
 	draw_selections(e, lines, first, {text_x, y0, adv, lh}, scale)
 
@@ -670,6 +720,134 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 		color := line == primary_line ? gfx.theme.text_dim : gfx.theme.text_faint
 		gfx.draw_text(t, num_right - f32(w), y + num_dy, color)
 	}
+}
+
+
+// The text marked where else it is in view: the selection when it is one, on
+// one line, else the word at the caret; nothing with several selections or the
+// setting off. `whole`: only as a whole word
+@(private = "file")
+occurrence_needle :: proc(e: ^Editor) -> (needle: string, whole: bool) {
+	uitime.timed(&marks_ui)
+	if !g.settings.highlight_words || len(e.sels) != 1 {
+		return
+	}
+
+	s := e.sels[0]
+	lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
+	whole = lo == hi
+	if lo == hi do lo, hi = textedit.word_span(e, s.head, 64)
+	if lo == hi || hi - lo > 256 {
+		return "", false
+	}
+
+	// One line, and not only spaces
+	needle = string(buffer.read_alloc(&e.buf, lo, hi))
+	if strings.index_any(needle, "\r\n") >= 0 do return "", false
+	if len(strings.trim_space(needle)) == 0 do return "", false
+	return
+}
+
+
+// Where `needle` is in a line's text (as a whole word if `whole`)
+@(private = "file")
+occurrences_in :: proc(text, needle: string, whole: bool) -> []int {
+	uitime.timed(&marks_ui)
+	found := make([dynamic]int, context.temp_allocator)
+	i := 0
+	for {
+		j := strings.index(text[i:], needle)
+		if j < 0 do break
+
+		at := i + j
+		end := at + len(needle)
+		before_ok := at == 0 || !textedit.is_word_byte(text[at - 1])
+		after_ok := end >= len(text) || !textedit.is_word_byte(text[end])
+		if !whole || (before_ok && after_ok) {
+			append(&found, at)
+		}
+		i = at + 1
+	}
+	return found[:]
+}
+
+
+// The visual column at byte `to` of a line, from byte `from` at column `col`
+@(private = "file")
+cols_after :: proc(text: string, from, to, col: int) -> int {
+	uitime.timed(&marks_ui)
+	col := col
+	for r in text[from:to] {
+		col = textedit.next_col(col, r)
+	}
+	return col
+}
+
+
+// The bracket beside the primary caret (after it, else before it) and its
+// match, looked for once per caret place and version of the text. An empty
+// pair ("{}") isn't marked: both brackets are in plain sight
+@(private)
+matching_brackets :: proc(e: ^Editor) -> (a, b: int, ok: bool) {
+	uitime.timed(&marks_ui)
+	if !g.settings.highlight_brackets do return
+
+	s := e.sels[e.primary]
+	m := &e.brackets
+	if m.head == s.head && m.version == e.buf.version && m.known {
+		return m.a, m.b, m.ok
+	}
+
+	m^ = {head = s.head, version = e.buf.version, known = true}
+	if s.anchor != s.head do return
+
+	for at in ([2]int{s.head, s.head - 1}) {
+		other, found := textedit.match_bracket(e, at, BRACKET_SCAN)
+		if found && abs(other - at) > 1 {
+			m.a, m.b, m.ok = at, other, true
+			break
+		}
+	}
+	return m.a, m.b, m.ok
+}
+
+
+// The rulers setting's columns, as lines down the text
+@(private = "file")
+draw_rulers :: proc(b: gfx.Rect, gutter, text_x, adv, scale: f32) {
+	if g.settings.rulers == "" do return
+
+	width := max(math.round(scale), 1)
+	for part in strings.split(g.settings.rulers, ",", context.temp_allocator) {
+		col, ok := strconv.parse_int(strings.trim_space(part))
+		if !ok || col <= 0 {
+			continue
+		}
+
+		x := math.round(text_x + f32(col) * adv)
+		in_view := x >= b.x + gutter && x <= b.x + b.w
+		if !in_view do continue
+		gfx.fill_rect(x, b.y, width, b.h, gfx.theme.ruler)
+	}
+}
+
+
+// A matched bracket's mark: a soft rounded box behind the glyph, around its
+// ink and a little past its cell, within its row
+@(private = "file")
+draw_bracket_mark :: proc(font: ^ttf.Font, char: u8, cell: gfx.Rect, baseline: f32) {
+	minx, maxx, miny, maxy, advance: i32
+	if !ttf.GetGlyphMetrics(font, u32(char), &minx, &maxx, &miny, &maxy, &advance) {
+		return
+	}
+
+	side := math.round(cell.w * 0.12)
+	pad := math.round(cell.w * 0.25)
+	top := max(baseline - f32(maxy) - pad, cell.y)
+	bottom := min(baseline - f32(miny) + pad, cell.y + cell.h)
+	box := clay.BoundingBox{cell.x - side, top, cell.w + 2 * side, bottom - top}
+	radius := math.round(cell.w * 0.35)
+	gfx.fill_rounded_rect(box, clay.CornerRadiusAll(radius), gfx.theme.bracket_match)
 }
 
 

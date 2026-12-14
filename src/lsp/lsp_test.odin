@@ -332,6 +332,14 @@ test_completions :: proc(t: ^testing.T) {
 		testing.expect(t, items[0].snippet)
 		testing.expect_value(t, items[0].range.?, Range{{2, 1}, {2, 4}})
 	}
+
+	// A label lined up with blanks (clangd's) is shown and inserted without them
+	items, _ = parse_completions(parse_json(`[{"label": " Point", "kind": 22}]`))
+	testing.expect_value(t, len(items), 1)
+	if len(items) == 1 {
+		testing.expect_value(t, items[0].label, "Point")
+		testing.expect_value(t, items[0].text, "Point")
+	}
 }
 
 

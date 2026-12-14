@@ -46,6 +46,10 @@ Env :: struct {
 
 	// A link with a scheme typo doesn't open without asking: the app asks
 	open_url:     proc(url: string),
+
+	// A press on a table's row or column handle: the app opens its menu at
+	// `at` (logical window coordinates), whose items call table_edit
+	table_menu:   proc(v: ^textedit.View, ref: Table_Ref, at: [2]f32),
 }
 
 env: Env

@@ -277,7 +277,7 @@ test_old_session_imported :: proc(t: ^testing.T) {
 
 // Opens a folder as the workspace and the project, as open_folder does
 // without the window
-@(private = "file")
+@(private)
 open_project :: proc(root: string) {
 	workspace_open(&g.workspace, root)
 	project_open(root, as_folder = true)
@@ -285,7 +285,7 @@ open_project :: proc(root: string) {
 
 
 // An empty folder for a test, in the temp folder
-@(private = "file")
+@(private)
 temp_project :: proc(name: string) -> string {
 	tmp := os.temp_directory(context.temp_allocator) or_else "."
 	dir := fmt.tprintf("%s%ctypo-project-%s-%d", tmp, os.Path_Separator, name, os.get_pid())
@@ -295,7 +295,7 @@ temp_project :: proc(name: string) -> string {
 }
 
 
-@(private = "file")
+@(private)
 in_dir :: proc(parts: ..string) -> string {
 	return filepath.join(parts, context.temp_allocator) or_else ""
 }

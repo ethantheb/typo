@@ -1,5 +1,6 @@
 package syntax
 
+import "core:fmt"
 import "core:log"
 import "core:math/rand"
 import "core:mem"
@@ -250,6 +251,208 @@ test_tree_sitter_close_while_parsing :: proc(t: ^testing.T) {
 }
 
 
+// While a re-parse is under way, highlight_exact tells comments and strings as
+// a fresh parse of the text does, where the edited old tree can't. Each text's
+// "|" is where `insert` goes
+@(test)
+test_highlight_exact_while_parsing :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	ODIN :: "package demo\n\ns := `raw\nstill raw\n`\n/* outer /* inner */ still\nouter */\n" +
+		"x := \"a // b\"\ny := 1\nz := 2 // */\nw := 3\n"
+	TOML :: "title = \"a # b\"\npath = 'C:\\'\ntext = '''\nline\n'''\nx = 1\nz = 2 # \"\"\"\n"
+
+	cases := []struct {
+		path, text, insert: string,
+	} {
+		// A comment or string opened by the edit runs on to lines below
+		{"a.odin", at_marker(ODIN, "y := 1"), "/*"},
+		{"a.odin", at_marker(ODIN, "x := "), "t := \"/*\"\n"},
+		{"a.toml", at_marker(TOML, "1\nz"), "\"\"\" "},
+
+		// Edits inside a comment or string opened on a line above
+		{"a.odin", at_marker(ODIN, " raw\n`"), "x"},
+		{"a.odin", at_marker(ODIN, " */\nx"), "/* y */"},
+		{"a.toml", at_marker(TOML, "line"), "y"},
+
+		// A literal string ends at its next quote, a backslash or not
+		{"a.toml", at_marker(TOML, "\ntext"), " # it's"},
+	}
+
+	stale_wrong := 0
+	for c in cases {
+		at := strings.index_byte(c.text, '|')
+		text := strings.concatenate({c.text[:at], c.text[at + 1:]}, context.temp_allocator)
+		b := make_buffer(text)
+		h: Highlighter
+		highlighter_open(&h, &b, c.path)
+
+		// The edit, its parse left under way
+		buffer.begin(&b, .Other, 0, {})
+		buffer.replace(&b, at, 0, c.insert)
+		buffer.end(&b, {})
+		highlighter_update(&h, &b, buffer.take_changes(&b))
+		testing.expect(t, ts_parsing(&h.ts), "no parse under way")
+
+		n := buffer.length(&b)
+		exact := make([]Highlight, n, context.temp_allocator)
+		stale := make([]Highlight, n, context.temp_allocator)
+		highlight_exact(&h, &b, 0, exact)
+		highlight_range(&h, &b, 0, stale)
+
+		// What a fresh parse of the edited text says
+		edited := string(buffer.read_alloc(&b, 0, n))
+		fresh_b := make_buffer(edited)
+		fresh: Highlighter
+		highlighter_open(&fresh, &fresh_b, c.path)
+		want := make([]Highlight, n, context.temp_allocator)
+		highlight_range(&fresh, &fresh_b, 0, want)
+
+		for i in 0 ..< n {
+			if scope_class(exact[i]) == scope_class(want[i]) do continue
+
+			testing.expectf(
+				t,
+				false,
+				"%s, %q inserted: byte %d (%q) is %v, a fresh parse says %v",
+				c.path,
+				c.insert,
+				i,
+				edited[max(0, i - 8):min(n, i + 8)],
+				exact[i],
+				want[i],
+			)
+			break
+		}
+		for i in 0 ..< n {
+			if scope_class(stale[i]) != scope_class(want[i]) {
+				stale_wrong += 1
+				break
+			}
+		}
+
+		highlighter_close(&fresh)
+		buffer.buffer_destroy(&fresh_b)
+		highlighter_close(&h)
+		buffer.buffer_destroy(&b)
+	}
+	testing.expect(t, stale_wrong > 0, "the old trees were never wrong: nothing was tested")
+}
+
+
+// The carets of one keystroke, asked about in order down a long file while a
+// re-parse is under way, lex the text between them once, and each is told what
+// a fresh parse says. One asked about again above them costs a step
+@(test)
+test_highlight_exact_lexes_once :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	LINES :: 2000 // within EXACT_MAX_BYTES
+	b, h := exact_setup(t, LINES)
+	defer buffer.buffer_destroy(&b)
+	defer highlighter_close(&h)
+
+	// What a fresh parse says
+	n := buffer.length(&b)
+	fresh_b := make_buffer(string(buffer.read_alloc(&b, 0, n)))
+	defer buffer.buffer_destroy(&fresh_b)
+	fresh: Highlighter
+	highlighter_open(&fresh, &fresh_b, "a.odin")
+	defer highlighter_close(&fresh)
+	want := make([]Highlight, n, context.temp_allocator)
+	highlight_range(&fresh, &fresh_b, 0, want)
+
+	// A caret inside each line's string, every 70 lines, then one above them
+	lines := make([dynamic]int, context.temp_allocator)
+	for line := 10; line < LINES; line += 70 {
+		append(&lines, line)
+	}
+	append(&lines, 100)
+	for line in lines {
+		offset := buffer.line_start(&b, line) + len("v_1000 := \"")
+		got: [1]Highlight
+		highlight_exact(&h, &b, offset, got[:])
+		testing.expectf(
+			t,
+			scope_class(got[0]) == scope_class(want[offset]),
+			"line %d: %v, a fresh parse says %v",
+			line,
+			got[0],
+			want[offset],
+		)
+	}
+
+	// The distance to the last caret, once, and a step for each caret
+	furthest := lines[len(lines) - 2]
+	most := furthest + (len(lines) + 1) * EXACT_STEP
+	lexed := h.ts.exact.lexed
+	testing.expectf(t, lexed <= most, "%d lines lexed for carets %d lines down", lexed, furthest)
+}
+
+
+// Past EXACT_MAX_BYTES below the first unparsed edit nothing is lexed: the
+// tree's highlights stay until the parse lands
+@(test)
+test_highlight_exact_stops_at_its_cap :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	b, h := exact_setup(t, 8000)
+	defer buffer.buffer_destroy(&b)
+	defer highlighter_close(&h)
+
+	offset := buffer.line_start(&b, 7900) + len("v_1000 := \"")
+	testing.expect(t, offset > 2 * EXACT_MAX_BYTES, "the file is too short")
+	tree, exact: [1]Highlight
+	highlight_range(&h, &b, offset, tree[:])
+	highlight_exact(&h, &b, offset, exact[:])
+	testing.expect_value(t, exact[0], tree[0])
+	testing.expect_value(t, h.ts.exact.lexed, 0)
+}
+
+
+// A long Odin file with a raw string and a block comment typed over lines
+// near its top, their parse left under way
+@(private = "file")
+exact_setup :: proc(t: ^testing.T, lines: int) -> (b: buffer.Buffer, h: Highlighter) {
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< lines {
+		fmt.sbprintf(&sb, "v_%d := \"s // in a string\" // a comment\n", i)
+	}
+	b = make_buffer(strings.to_string(sb))
+	highlighter_open(&h, &b, "a.odin")
+
+	at := buffer.line_start(&b, 3)
+	buffer.begin(&b, .Other, 0, {})
+	buffer.replace(&b, at, 0, "s := `raw \" /*\nstill raw`\n/* a \"\nb */\n")
+	buffer.end(&b, {})
+	highlighter_update(&h, &b, buffer.take_changes(&b))
+	testing.expect(t, ts_parsing(&h.ts), "no parse under way")
+	return
+}
+
+
+// `text` with a "|" put before the first `before`
+@(private = "file")
+at_marker :: proc(text, before: string) -> string {
+	i := strings.index(text, before)
+	return strings.concatenate({text[:i], "|", text[i:]}, context.temp_allocator)
+}
+
+
+// What a highlight says about strings and comments: 1 a comment, 2 a string, else 0
+@(private = "file")
+scope_class :: proc(h: Highlight) -> int {
+	#partial switch h {
+	case .Comment:         return 1
+	case .String, .Escape: return 2
+	}
+	return 0
+}
+
+
 // Lexer state carries across checkpoints, and edits/undo invalidate correctly
 @(test)
 test_lexer_checkpoints :: proc(t: ^testing.T) {
@@ -281,8 +484,9 @@ test_lexer_checkpoints :: proc(t: ^testing.T) {
 }
 
 
-// A line is lexed up to LEX_LINE_MAX: the rest of it is unhighlighted, and a
-// block comment opening past the cut doesn't reach the next line
+// A line is lexed up to LEX_LINE_MAX: the rest of it, a block comment opening
+// there included, is unhighlighted and not known (highlight_covers), whether
+// the whole text or a range past the cut is asked for
 @(test)
 test_lexer_long_line :: proc(t: ^testing.T) {
 	// A line of numbers longer than the cap, a block comment opening past it,

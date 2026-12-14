@@ -196,6 +196,22 @@ highlight_range :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []H
 }
 
 
+// Fills out as highlight_range does, for what typing decides by (strings and
+// comments: pairs, indentation, completion): right about them even while a
+// re-parse is under way on another thread (see ts_highlight_exact)
+highlight_exact :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []Highlight) {
+	uitime.timed(&ui_share)
+	for &x in out do x = .None
+	if len(out) == 0 do return
+
+	switch h.backend {
+	case .Tree_Sitter: ts_highlight_exact(&h.ts, b, rules_for(h.lang), start, out)
+	case .Lexer:       lexer_highlight(&h.lx, b, start, out)
+	case .None:
+	}
+}
+
+
 // Whether highlight_range colors the byte at `offset`. The lexer stops at a
 // long line's cut, and past it None means "not lexed" rather than plain text
 highlight_covers :: proc(h: ^Highlighter, b: ^buffer.Buffer, offset: int) -> bool {

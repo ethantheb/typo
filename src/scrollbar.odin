@@ -76,9 +76,10 @@ list_scrollbar :: proc(list: clay.ElementId, drag: ^Maybe(f32), layer: i16) {
 		return
 	}
 
-	// Dragging
+	// Dragging. A drag under way keeps the pointer wherever it goes, out of the
+	// pane or popup holding the list too
 	interactive := ui_interactive()
-	if interactive {
+	if interactive || drag^ != nil {
 		if to, active := scrollbar_mouse(drag, track, thumb, .Vertical, max_scroll); active {
 			data.scrollPosition.y = -f32(to)
 			_, thumb, _ = scrollbar_geometry(area, .Vertical, to, max_scroll)
@@ -141,12 +142,29 @@ WHEEL_PRECISE_HOLD :: 500 * 1_000_000
 // long, so the motion is even at any frame rate and still follows the fingers
 GLIDE_EASE :: 60
 
+// An easing list rests a hair past a whole pixel: Clay adds the scroll to each
+// row's place in floats, and rows on a half pixel would otherwise round one
+// way or the other from frame to frame
+@(private)
+LIST_PIXEL_BIAS :: 1.0 / 64
+
 @(private = "file")
 Smooth_Scroll :: struct {
 	id:     u32,
 	target: f32,
+	at:     f32,  // where the easing is, shown rounded to whole pixels
 	shown:  f32,  // the position last set, to notice when something else moves it
 	glide:  bool, // a touchpad moved it: it follows at GLIDE_EASE
+}
+
+// Where a list that eased came to rest: drawn on a whole pixel, its target
+// may be between two, which the next wheel input goes on from (a slow
+// touchpad's fractions of a pixel add up)
+@(private = "file")
+Scroll_Rest :: struct {
+	id:     u32,
+	shown:  f32, // the position it rests at, to notice when something else moves it
+	target: f32,
 }
 
 @(private = "file")
@@ -155,6 +173,8 @@ smooth: struct {
 	n_lists:  int,
 	moving:   [MAX_WHEEL_LISTS]Smooth_Scroll,
 	n_moving: int,
+	rests:    [MAX_WHEEL_LISTS]Scroll_Rest,
+	n_rests:  int,
 }
 
 
@@ -265,7 +285,7 @@ update_scroll_containers :: proc() {
 		if m == nil && smooth.n_moving < MAX_WHEEL_LISTS {
 			m = &smooth.moving[smooth.n_moving]
 			smooth.n_moving += 1
-			m^ = {id = target, target = before}
+			m^ = {id = target, target = take_rest(target, before), at = before}
 		}
 		if m != nil {
 			m.target += data.scrollPosition.y - before
@@ -290,17 +310,61 @@ update_scroll_containers :: proc() {
 
 		lowest := -max(data.contentDimensions.height - data.scrollContainerDimensions.height, 0)
 		m.target = clamp(m.target, lowest, 0)
-		y := data.scrollPosition.y + (m.target - data.scrollPosition.y) * t
-		done := abs(m.target - y) < 0.5
-		if done do y = m.target
+
+		// Rows move together, by whole pixels, easing to the target's pixel and
+		// resting once they are drawn there
+		scale := max(gfx.scale, 0.01)
+		goal_px := max(math.round(m.target * scale), math.ceil(lowest * scale))
+		goal := goal_px / scale
+		m.at += (goal - m.at) * t
+		done := math.round(m.at * scale) == goal_px
+		if done do m.at = goal
+
+		y := clamp((math.round(m.at * scale) + LIST_PIXEL_BIAS) / scale, lowest, 0)
 		data.scrollPosition.y = y
 		m.shown = y
 
 		if done {
+			keep_rest({id = m.id, shown = y, target = m.target})
 			smooth.n_moving -= 1
 			smooth.moving[i] = smooth.moving[smooth.n_moving]
 		} else {
 			i += 1
 		}
 	}
+}
+
+
+// Where a list's easing came to rest, kept for the next wheel input
+@(private = "file")
+keep_rest :: proc(rest: Scroll_Rest) {
+	for &r in smooth.rests[:smooth.n_rests] {
+		if r.id == rest.id {
+			r = rest
+			return
+		}
+	}
+
+	// The oldest goes when all are taken
+	if smooth.n_rests == MAX_WHEEL_LISTS {
+		copy(smooth.rests[:], smooth.rests[1:])
+		smooth.n_rests -= 1
+	}
+	smooth.rests[smooth.n_rests] = rest
+	smooth.n_rests += 1
+}
+
+
+// The position wheel input on a list goes on from: where its last easing was
+// headed, if it still rests where that left it, else where it is (`at`)
+@(private = "file")
+take_rest :: proc(id: u32, at: f32) -> f32 {
+	for r, i in smooth.rests[:smooth.n_rests] {
+		if r.id != id do continue
+
+		smooth.n_rests -= 1
+		smooth.rests[i] = smooth.rests[smooth.n_rests]
+		return r.shown == at ? r.target : at
+	}
+	return at
 }

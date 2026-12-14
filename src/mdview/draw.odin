@@ -38,18 +38,22 @@ draw :: proc(e: ^View, b: clay.BoundingBox, scale: f32, caret_on: bool) {
 
 	// The lines in view, with their tops
 	left := b.x + mv.col_x * scale
+	origin := view_origin(e, b.y, scale)
 	first, top := hm_find(hm, e.scroll_y)
-	y := f64(b.y) + (top - e.scroll_y) * f64(scale)
 
 	lines := make([dynamic]Visible, context.temp_allocator)
-	for line := first; line < hm.lines && y < f64(b.y + b.height); line += 1 {
-		append(&lines, visible(e, line, f32(y)))
-		y += f64(hm_get(hm, line)) * f64(scale)
+	for line := first; line < hm.lines; line += 1 {
+		y := line_top(origin, top, scale)
+		if y >= b.y + b.height do break
+
+		append(&lines, visible(e, line, y))
+		top += f64(hm_get(hm, line))
 	}
 
 	// What is behind their text, the selections, then the text
 	for v in lines do draw_line_back(e, v, left, scale)
-	if !mv.caretless do draw_selections(e, lines[:], left, scale)
+	draw_table_drag_tint(e, scale)
+	if !mv.caretless do draw_selections(e, lines[:], origin, left, scale)
 
 	caret_on := !mv.caretless && caret_on
 	for v in lines {
@@ -74,6 +78,19 @@ draw :: proc(e: ^View, b: clay.BoundingBox, scale: f32, caret_on: bool) {
 		icon := mv.wide_tables[t.first] ? gfx.Icon.Fold_Horizontal : gfx.Icon.Move_Horizontal
 		color := hovered ? gfx.theme.text : gfx.theme.text_faint
 		gfx.draw_icon({kind = icon, color = color, size = 15}, r)
+	}
+
+	// The handles and + bars of tables in view
+	drawn := -1
+	for v in lines {
+		if len(v.L.edges) < 2 do continue
+
+		t := table_at(e, v.line)
+		if t == nil || t.first == drawn {
+			continue
+		}
+		drawn = t.first
+		draw_table_controls(e, t, scale)
 	}
 }
 
@@ -116,6 +133,23 @@ code_colors :: proc(e: ^View, i: int, text: string) -> []syntax.Highlight {
 
 	mv.code_hl[i] = {hl, state}
 	return hl
+}
+
+
+// The pixel row of the document's top: the scroll moves it in whole pixels,
+// so everything in view moves together
+@(private = "file")
+view_origin :: proc(e: ^View, view_y, scale: f32) -> f64 {
+	return math.round(f64(view_y) - e.scroll_y * f64(scale))
+}
+
+
+// The pixel row of a line whose top is doc_y in the document. Each line has
+// its own whole-pixel place from the origin, whatever the scroll, so lines
+// don't step a pixel at different moments while the view moves
+@(private = "file")
+line_top :: proc(origin, doc_y: f64, scale: f32) -> f32 {
+	return f32(origin + math.round(doc_y * f64(scale)))
 }
 
 
@@ -199,7 +233,7 @@ draw_line_back :: proc(e: ^View, v: Visible, left, scale: f32) {
 
 	// A code block's scroll bar
 	if L.code_bg != {} && L.round[1] {
-		draw_code_bar(e, v.line, scale)
+		draw_code_bar(e, v, scale)
 	}
 
 	// A thematic break
@@ -284,7 +318,7 @@ draw_line_text :: proc(
 // its bottom, so rows join across a line's padding (not across an image under
 // it). Selected table cells are boxes of their own
 @(private = "file")
-draw_selections :: proc(e: ^View, lines: []Visible, left, scale: f32) {
+draw_selections :: proc(e: ^View, lines: []Visible, origin: f64, left, scale: f32) {
 	if len(lines) == 0 do return
 	hm := &e.mdv.heights
 
@@ -292,12 +326,12 @@ draw_selections :: proc(e: ^View, lines: []Visible, left, scale: f32) {
 	around := make([dynamic]Visible, 0, len(lines) + 2, context.temp_allocator)
 	top, bottom := lines[0], lines[len(lines) - 1]
 	if top.line > 0 {
-		y := top.y - f32(hm_get(hm, top.line - 1)) * scale
+		y := line_top(origin, hm_y(hm, top.line - 1), scale)
 		append(&around, visible(e, top.line - 1, y))
 	}
 	append(&around, ..lines)
 	if bottom.line + 1 < hm.lines {
-		y := bottom.y + f32(hm_get(hm, bottom.line)) * scale
+		y := line_top(origin, hm_y(hm, bottom.line + 1), scale)
 		append(&around, visible(e, bottom.line + 1, y))
 	}
 
@@ -442,16 +476,19 @@ draw_marks :: proc(
 // A code block's sideways scroll bar, drawn on its last line when it scrolls;
 // brighter while dragged or under the pointer
 @(private = "file")
-draw_code_bar :: proc(e: ^View, line: int, scale: f32) {
-	track, thumb, _, ok := code_bar(e, line)
+draw_code_bar :: proc(e: ^View, v: Visible, scale: f32) {
+	track, thumb, _, ok := code_bar(e, v.line)
 	if !ok do return
 
 	active :=
 		e.mdv.code_drag.grab != nil ||
 		gfx.rect_contains(code_bar_grab_area(track), env.input().mouse_pos)
+
+	// Placed from the line's top as drawn, so it moves with the line
+	logical_top := e.view.y + f32(hm_y(&e.mdv.heights, v.line) - e.scroll_y)
 	r := clay.BoundingBox{
 		math.round(thumb.x * scale),
-		math.round(thumb.y * scale),
+		math.round(v.y + (thumb.y - logical_top) * scale),
 		math.round(thumb.w * scale),
 		max(math.round(thumb.h * scale), 2),
 	}
@@ -460,7 +497,13 @@ draw_code_bar :: proc(e: ^View, line: int, scale: f32) {
 }
 
 
-// Table borders: around each cell, the header on a background
+// A table's outer corners
+@(private = "file")
+TABLE_RADIUS :: 6
+
+
+// Table borders: around each cell, the header on a background, the table's
+// outer corners rounded
 @(private = "file")
 draw_table_borders :: proc(L: ^Line_Layout, left, y, h, scale: f32) {
 	x0 := screen_x(left, L.edges[0], scale)
@@ -469,20 +512,34 @@ draw_table_borders :: proc(L: ^Line_Layout, left, y, h, scale: f32) {
 	top := math.round(y)
 	bottom := math.round(y + h)
 
-	// The delimiter row is the rule under the header, as thick as the others
+	// The delimiter row is the rule under the header, as thick as the others;
+	// under a header without rows, the header has the table's bottom border
 	if L.kind == .Thin {
-		gfx.fill_rect(x0, top, x1 - x0, max(bottom - top, thick), gfx.theme.md_rule)
+		if !L.table_end {
+			gfx.fill_rect(x0, top, x1 - x0, max(bottom - top, thick), gfx.theme.md_rule)
+		}
 		return
 	}
 
-	if L.header {
-		gfx.fill_rect(x0, top, x1 - x0, bottom - top, gfx.theme.md_code_bg)
-		gfx.fill_rect(x0, top, x1 - x0, thick, gfx.theme.md_rule)
-	}
-	for edge in L.edges {
+	// The row's box, rounded at the table's top and bottom
+	radius := math.round(TABLE_RADIUS * scale)
+	top_r := L.header ? radius : 0
+	bottom_r := L.table_end ? radius : 0
+	corners := clay.CornerRadius{top_r, top_r, bottom_r, bottom_r}
+	box := clay.BoundingBox{x0, top, x1 + thick - x0, bottom - top}
+
+	if L.header do gfx.fill_rounded_rect(box, corners, gfx.theme.md_code_bg)
+
+	// Its sides, its top on the header, its bottom on a row (the delimiter row
+	// is the header's)
+	bottom_w: u16 = !L.header || L.table_end ? 1 : 0
+	sides := clay.BorderWidth{1, 1, L.header ? 1 : 0, bottom_w, 0}
+	gfx.draw_border(box, corners, sides, gfx.theme.md_rule, thick)
+
+	// Between the cells
+	for edge in L.edges[1:len(L.edges) - 1] {
 		gfx.fill_rect(screen_x(left, edge, scale), top, thick, bottom - top, gfx.theme.md_rule)
 	}
-	if !L.header do gfx.fill_rect(x0, bottom - thick, x1 - x0, thick, gfx.theme.md_rule)
 }
 
 
@@ -596,7 +653,7 @@ draw_run :: proc(
 		if run.checked {
 			gfx.fill_rounded_rect(bx, radius, gfx.theme.accent)
 			check_size := u16(math.round(f32(run.size) * 0.8))
-			gfx.draw_icon({kind = .Check, color = gfx.theme.bg, size = check_size}, bx)
+			gfx.draw_icon({kind = .Check, color = gfx.theme.on_accent, size = check_size}, bx)
 		} else {
 			gfx.fill_rounded_rect(bx, radius, gfx.theme.text_dim)
 			inner := max(math.round(1.5 * scale), 1)

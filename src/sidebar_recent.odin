@@ -114,9 +114,9 @@ recent_row :: proc(row: Recent_Row, selected: bool) {
 
 	if list_row(id, selected, SHELF_ROW_HEIGHT, 8, 7) {
 		if row.pinned {
-			icon(.Pin, selected ? gfx.theme.accent : gfx.theme.text_dim, 14)
+			icon(.Pin, selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
 		} else {
-			icon(file_icon(row.path), selected ? gfx.theme.accent : gfx.theme.text_faint, 14)
+			icon(file_icon(row.path), selected ? gfx.theme.accent_text : gfx.theme.text_faint, 14)
 		}
 
 		// Clipped, so a long name cuts off instead of widening the sidebar

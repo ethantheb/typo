@@ -24,7 +24,7 @@ import "gfx"
 
 FONT_SIZE_SIDEBAR :: 13
 
-@(private = "file")
+@(private)
 TREE_ROW_HEIGHT :: 22
 @(private = "file")
 TREE_INDENT :: 12 // a level deeper in the tree
@@ -56,7 +56,7 @@ POPUP_ROW_HEIGHT :: 24
 @(private = "file")
 POPUP_ROWS :: 12 // listed before the rows scroll
 @(private = "file")
-POPUP_SECONDS :: 0.12 // growing out of the field
+POPUP_SECONDS :: 0.08 // growing out of the field, about as quick as a menu opens
 
 // The search field above the tree, and its popup
 Sidebar_Search :: struct {
@@ -625,9 +625,11 @@ new_entry_place :: proc() -> (at, depth: int, ok: bool) {
 }
 
 
-// The tree's rows in view, [first, last): one more than fit, from where the
-// list is scrolled to (before it is laid out, as many as the window's height
-// holds), clamped to the rows there are (with a new entry's when `creating`)
+// The tree's rows in view, [first, last): one more than the window's height
+// holds, from where the list is scrolled to, clamped to the rows there are
+// (with a new entry's when `creating`). The list's own height is last frame's,
+// too short on the frame it grows (RECENT or the shelf leaving, a bigger
+// window), with nothing to bring another frame
 @(private = "file")
 tree_rows_in_view :: proc(list: clay.ElementId, creating: bool) -> (first, last: int) {
 	total := len(g.workspace.visible)
@@ -636,7 +638,7 @@ tree_rows_in_view :: proc(list: clay.ElementId, creating: bool) -> (first, last:
 	height := f32(g.window_h)
 	if scroll := clay.GetScrollContainerData(list); scroll.found {
 		first = int(-scroll.scrollPosition.y / TREE_ROW_HEIGHT)
-		height = scroll.scrollContainerDimensions.height
+		height = max(height, scroll.scrollContainerDimensions.height)
 	}
 
 	first = clamp(first, 0, total)

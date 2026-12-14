@@ -120,6 +120,7 @@ Stream :: struct {
 	pid:       int,  // the program's process, from the last attach (on this machine)
 	incoming:  [dynamic]u8, // output not taken yet
 	reset:     bool, // the next output is a repaint: reset the terminal first
+	painted:   Size, // the size that repaint is painted at; {} for plain text
 	owed:      int, // credit held back while too much output waits
 	held:      [dynamic]u8, // input typed while starting
 }
@@ -382,13 +383,14 @@ new_stream :: proc(c: ^Client, size: Size, display: Display, history: int) -> ^S
 
 
 // Moves the output received to `out` (after what it holds). `reset`: it
-// starts a repaint, so the terminal must be reset before it
-stream_take :: proc(s: ^Stream, c: ^Client, out: ^[dynamic]u8) -> (reset: bool) {
+// starts a repaint, so the terminal must be reset before it, and parse it at
+// `painted` (the size it is painted at; {} for plain text, any size)
+stream_take :: proc(s: ^Stream, c: ^Client, out: ^[dynamic]u8) -> (reset: bool, painted: Size) {
 	uitime.timed(&ui_share)
 	sync.guard(&c.mutex)
 	append(out, ..s.incoming[:])
 	clear(&s.incoming)
-	reset = s.reset
+	reset, painted = s.reset, s.painted
 	s.reset = false
 
 	// Credit held back while the output waited
@@ -1000,6 +1002,7 @@ attach_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 	s.taken = false
 	clear(&s.incoming)
 	s.reset = true
+	s.painted = s.asked
 	s.owed = 0
 
 	held := s.held
@@ -1020,6 +1023,7 @@ read_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 		append(&s.incoming, ..text)
 	}
 	s.reset = true
+	s.painted = {}
 
 	ended := s.ended
 	s.ended = {}

@@ -4,6 +4,7 @@ import "core:strings"
 import "core:testing"
 
 import "buffer"
+import "syntax"
 import "textedit"
 import sdl "../vendor/sdl3"
 
@@ -31,22 +32,30 @@ text_editor_at :: proc(text: string) -> ^Editor {
 
 
 // An editor on `text` with a caret at each "|" and a selection over each
-// "[...]", as tv_shown writes them
-@(private = "file")
+// "[...]", as tv_shown writes them ("]...[" for a selection whose head is at
+// its start)
 text_editor_marked :: proc(text: string) -> ^Editor {
 	g.settings.font_size = 15
 
 	// The text without the marks, and the selections they make
 	doc := strings.builder_make()
 	sels: [dynamic]Selection
-	open := -1
+	open := -1 // where a selection began: "[" its anchor, "]" its head
 	for c in transmute([]u8)text {
 		at := len(doc.buf)
-		switch c {
-		case '|': append(&sels, Selection{at, at, -1})
-		case '[': open = at
-		case ']': append(&sels, Selection{open, at, -1})
-		case:     strings.write_byte(&doc, c)
+		switch {
+		case c == '|':
+			append(&sels, Selection{at, at, -1})
+		case (c == '[' || c == ']') && open < 0:
+			open = at
+		case c == ']':
+			append(&sels, Selection{open, at, -1})
+			open = -1
+		case c == '[':
+			append(&sels, Selection{at, open, -1})
+			open = -1
+		case:
+			strings.write_byte(&doc, c)
 		}
 	}
 
@@ -59,16 +68,17 @@ text_editor_marked :: proc(text: string) -> ^Editor {
 }
 
 
-@(private = "file")
 destroy_text_editor :: proc(e: ^Editor) {
+	syntax.highlighter_close(&e.hl)
 	buffer.buffer_destroy(&e.buf)
 	delete(e.sels)
+	delete(e.path)
 	free(e)
 }
 
 
-// The text with "|" at each caret (selections as "[" and "]" around them)
-@(private = "file")
+// The text with "|" at each caret, "[...]" around each selection ("]...[" when
+// its head is at its start)
 tv_shown :: proc(e: ^Editor) -> string {
 	text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
 	sb := strings.builder_make(context.temp_allocator)
@@ -76,12 +86,13 @@ tv_shown :: proc(e: ^Editor) -> string {
 	for s in e.sels {
 		lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
 		strings.write_string(&sb, text[at:lo])
+		forward := s.head > s.anchor
 		if lo == hi {
 			strings.write_byte(&sb, '|')
 		} else {
-			strings.write_byte(&sb, '[')
+			strings.write_byte(&sb, forward ? '[' : ']')
 			strings.write_string(&sb, text[lo:hi])
-			strings.write_byte(&sb, ']')
+			strings.write_byte(&sb, forward ? ']' : '[')
 		}
 		at = hi
 	}
@@ -90,14 +101,12 @@ tv_shown :: proc(e: ^Editor) -> string {
 }
 
 
-@(private = "file")
 tv_key :: proc(e: ^Editor, k: sdl.Keycode, mod: sdl.Keymod = {}) {
 	editor_handle_key(e, {key = k, mod = mod})
 }
 
 
 // Text as typing sends it to the view (without the language server's side)
-@(private = "file")
 tv_type :: proc(e: ^Editor, text: string) {
 	e.kind.text_input(e, text)
 }
@@ -240,7 +249,11 @@ test_text_enter :: proc(t: ^testing.T) {
 	}
 	cases := [?]Case {
 		{"|", "\n|"},
-		{"\tif x {|", "\tif x {\n\t|"},
+		{"\tif x {|", "\tif x {\n\t\t|"},
+		{"\tif x {  |", "\tif x {\n\t\t|"},
+		{"\tif x {|}", "\tif x {\n\t\t|\n\t}"},
+		{"f(|  )", "f(\n\t|\n)"},
+		{"\tx = 1|", "\tx = 1\n\t|"},
 		{"    a|b", "    a\n    |b"},
 		{"crlf|\r\nnext", "crlf\r\n|\r\nnext"},
 		{"  |", "  \n  |"},
@@ -357,4 +370,60 @@ test_text_redo_survives_no_op :: proc(t: ^testing.T) {
 	tv_type(e, "x")
 	textedit.redo(e)
 	testing.expect_value(t, tv_shown(e), "x|")
+}
+
+
+// The bracket beside the caret and its match are marked, but not an empty
+// pair, whose brackets are in plain sight; typed brackets too
+@(test)
+test_text_bracket_marks :: proc(t: ^testing.T) {
+	g.settings.highlight_brackets = true
+
+	Case :: struct {
+		text: string,
+		a, b: int, // the brackets marked, if any
+		ok:   bool,
+	}
+	cases := [?]Case {
+		{"|{x}", 0, 2, true},
+		{"{x}|", 2, 0, true},
+		{"{x|}", 2, 0, true},
+		{"|{}", 0, 0, false},
+		{"{|}", 0, 0, false},
+		{"{}|", 0, 0, false},
+		{"|()", 0, 0, false},
+		{"a[|]b", 0, 0, false},
+		{"(|[])", 0, 3, true}, // the empty pair gives way to the one around it
+		{"{\n}|", 2, 0, true},
+	}
+	for c in cases {
+		e := text_editor_at(c.text)
+		defer destroy_text_editor(e)
+
+		a, b, ok := matching_brackets(e)
+		testing.expectf(t, ok == c.ok, "%q: marked %v", c.text, ok)
+		if c.ok {
+			testing.expectf(t, a == c.a && b == c.b, "%q: marked %d and %d", c.text, a, b)
+		}
+	}
+
+	// Typed: an empty pair isn't marked until it holds something
+	e := text_editor_at("|")
+	defer destroy_text_editor(e)
+
+	tv_type(e, "(")
+	tv_type(e, ")")
+	tv_key(e, sdl.K_LEFT)
+	testing.expect_value(t, tv_shown(e), "(|)")
+	_, _, empty_marked := matching_brackets(e)
+	testing.expect(t, !empty_marked)
+
+	tv_type(e, "x")
+	testing.expect_value(t, tv_shown(e), "(x|)")
+	a, b, ok := matching_brackets(e)
+	testing.expect(t, ok && a == 2 && b == 0)
+
+	tv_key(e, sdl.K_BACKSPACE)
+	_, _, emptied_marked := matching_brackets(e)
+	testing.expect(t, !emptied_marked)
 }

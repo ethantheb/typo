@@ -194,8 +194,17 @@ editor_mouse :: proc(e: ^Editor) {
 		offset := k.offset_at(e, p)
 		e.dragging = true
 		e.drag_mode = .Char
+		textedit.forget_closers(e)
 
+		shift_alt := mods & sdl.KMOD_ALT != {} && mods & sdl.KMOD_SHIFT != {}
 		switch {
+		case shift_alt && k.grid_at != nil:
+			// A column selection, from the press to where it is dragged
+			e.drag_corner = k.grid_at(e, p)
+			e.drag_head = e.drag_corner
+			e.drag_mode = .Columns
+			textedit.box_select(e, e.drag_corner, e.drag_corner)
+
 		case mods & sdl.KMOD_ALT != {}:
 			append(&e.sels, Selection{offset, offset, -1})
 			e.primary = len(e.sels) - 1
@@ -233,37 +242,7 @@ editor_mouse :: proc(e: ^Editor) {
 		// Not dragging yet: the click can reveal syntax, which moves the text
 		// under a pointer that hasn't moved
 	} else if e.dragging && g.mouse_down {
-		// Extend the primary selection; scroll when dragging past the edges
-		e.drag_moved = true
-		step := k.scroll_step(e)
-		if p.y < e.view.y do textedit.scroll_to(e, e.scroll_y - step * 0.5)
-		if p.y > e.view.y + e.view.h do textedit.scroll_to(e, e.scroll_y + step * 0.5)
-		if k.drag_x != nil do k.drag_x(e, p)
-
-		offset := k.offset_at(e, p)
-		o := e.drag_origin
-		block := e.drag_mode == .Block
-
-		if (e.drag_mode == .Char || block) && k.drag != nil && k.drag(e, o, offset, block) {
-			// The view extended it its own way
-		} else if e.drag_mode == .Char {
-			e.sels[e.primary] = {o.anchor, offset, -1}
-		} else {
-			// By words or lines, keeping the ones first selected
-			lo, hi: int
-			if e.drag_mode == .Word {
-				lo, hi = textedit.word_at(e, offset)
-			} else {
-				lo, hi = textedit.line_span(e, buffer.offset_to_line(&e.buf, offset))
-			}
-
-			if lo < textedit.sel_lo(o) {
-				e.sels[e.primary] = {textedit.sel_hi(o), lo, -1}
-			} else {
-				e.sels[e.primary] = {textedit.sel_lo(o), max(hi, textedit.sel_hi(o)), -1}
-			}
-		}
-		textedit.normalize(e)
+		editor_drag(e, p)
 	} else if !g.mouse_down {
 		if e.dragging && k.release != nil {
 			k.release(e)
@@ -272,6 +251,58 @@ editor_mouse :: proc(e: ^Editor) {
 	}
 
 	clamp_scroll(e)
+}
+
+
+// A drag under way, the pointer at p: extends the primary selection (or the
+// column selection), scrolling when dragging past the edges
+@(private)
+editor_drag :: proc(e: ^Editor, p: [2]f32) {
+	k := e.kind
+	e.drag_moved = true
+	step := k.scroll_step(e)
+	if p.y < e.view.y do textedit.scroll_to(e, e.scroll_y - step * 0.5)
+	if p.y > e.view.y + e.view.h do textedit.scroll_to(e, e.scroll_y + step * 0.5)
+	if k.drag_x != nil do k.drag_x(e, p)
+
+	offset := k.offset_at(e, p)
+	o := e.drag_origin
+	block := e.drag_mode == .Block
+
+	switch {
+	case e.drag_mode == .Columns:
+		// The view may have changed kind since the press (Toggle Markdown
+		// view): one without columns leaves the selection as it is
+		if k.grid_at == nil do break
+
+		corner := k.grid_at(e, p)
+		if corner != e.drag_head {
+			e.drag_head = corner
+			textedit.box_select(e, e.drag_corner, corner)
+		}
+
+	case (e.drag_mode == .Char || block) && k.drag != nil && k.drag(e, o, offset, block):
+		// The view extended it its own way
+
+	case e.drag_mode == .Char:
+		e.sels[e.primary] = {o.anchor, offset, -1}
+
+	case:
+		// By words or lines, keeping the ones first selected
+		lo, hi: int
+		if e.drag_mode == .Word {
+			lo, hi = textedit.word_at(e, offset)
+		} else {
+			lo, hi = textedit.line_span(e, buffer.offset_to_line(&e.buf, offset))
+		}
+
+		if lo < textedit.sel_lo(o) {
+			e.sels[e.primary] = {textedit.sel_hi(o), lo, -1}
+		} else {
+			e.sels[e.primary] = {textedit.sel_lo(o), max(hi, textedit.sel_hi(o)), -1}
+		}
+	}
+	textedit.normalize(e)
 }
 
 
@@ -347,11 +378,10 @@ editor_animate :: proc(e: ^Editor) {
 	}
 
 	t := scroll_ease_step()
-	e.scroll_y += (e.target_y - e.scroll_y) * t
+	e.scroll_y = scroll_ease(e.scroll_y, e.target_y, e.view.y)
 	e.scroll_x += f32(f64(e.target_x - e.scroll_x) * t)
 
 	// Settle on the target once close
-	if abs(e.target_y - e.scroll_y) < 0.25 do e.scroll_y = e.target_y
 	if abs(e.target_x - e.scroll_x) < 0.25 do e.scroll_x = e.target_x
 }
 
@@ -360,6 +390,37 @@ editor_animate :: proc(e: ^Editor) {
 // the frame rate)
 scroll_ease_step :: proc() -> f64 {
 	return 1 - math.exp(-f64(clamp(g.dt, 0, 1.0 / 30)) * SCROLL_EASE)
+}
+
+
+// A vertical scroll one frame further toward its target, for a view whose top
+// is at view_y and which draws its content from the scroll rounded to whole
+// pixels (scroll_origin). It eases to where the target is drawn and settles
+// on the target once drawn as there: the last pixel's step ends the scroll,
+// rather than unseen creeping and then a step
+scroll_ease :: proc(scroll, target: f64, view_y: f32) -> f64 {
+	t := scroll_ease_step()
+	scale := f64(gfx.scale)
+	if scale <= 0 {
+		eased := scroll + (target - scroll) * t
+		return abs(target - eased) < 0.25 ? target : eased
+	}
+
+	// The scroll at which the target's pixel row is drawn exactly
+	top := f64(view_y) * scale
+	drawn := math.round(top - target * scale)
+	goal := (top - drawn) / scale
+
+	eased := scroll + (goal - scroll) * t
+	return math.round(top - eased * scale) == drawn ? target : eased
+}
+
+
+// The pixel row a scrolled view draws its content's top at: the view's top
+// (view_y, pixels) less the scroll, in whole pixels, so everything in view
+// moves together and by whole pixels
+scroll_origin :: proc(view_y: f32, scroll: f64, scale: f32) -> f64 {
+	return math.round(f64(view_y) - scroll * f64(scale))
 }
 
 

@@ -58,6 +58,111 @@ area_frame :: proc(ta: ^Text_Area) {
 }
 
 
+@(private = "file")
+press_key :: proc(ta: ^Text_Area, key: sdl.Keycode) {
+	event: sdl.Event
+	event.type = .KEY_DOWN
+	event.key.key = key
+	text_area_event(ta, &event)
+}
+
+
+// With `wrap`, typing past the box's edge breaks the line after a space onto
+// another row (a word wider than the box at the edge) instead of scrolling
+// sideways; the box grows by rows, Up and Down move by rows, and a press past
+// a wrapped row's end stays on it
+@(test)
+test_text_area_wraps :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+
+	ta: Text_Area
+	text_area_init(&ta)
+	defer text_area_destroy(&ta)
+	ta.wrap = true
+
+	// Typed into a box ten characters wide
+	area_box(&ta, 10)
+	area_frame(&ta)
+	type_text(&ta, "aaaa bbbb cccc")
+	area_frame(&ta)
+	testing.expect_value(t, ta.scroll_x, 0)
+
+	rows := area_rows(&ta)
+	if testing.expect_value(t, len(rows), 2) {
+		testing.expect_value(t, rows[0], Area_Row{0, 0, 10, false})
+		testing.expect_value(t, rows[1], Area_Row{0, 10, 14, true})
+	}
+
+	// Up and Down by rows, keeping the column
+	press_key(&ta, sdl.K_UP)
+	testing.expect_value(t, ta.sels[0].head, 4)
+	press_key(&ta, sdl.K_DOWN)
+	testing.expect_value(t, ta.sels[0].head, 14)
+
+	// A press past the first row's end stays on it
+	at := ta.kind.offset_at(&ta, {12 * CHAR_W, text_area_line_height() / 2})
+	testing.expect_value(t, at, 9)
+
+	// A word wider than the box, at the edge; the box grows by rows
+	press_enter(&ta)
+	type_text(&ta, strings.repeat("x", 25, context.temp_allocator))
+	area_frame(&ta)
+	testing.expect_value(t, ta.scroll_x, 0)
+	testing.expect_value(t, len(area_rows(&ta)), 5)
+	five := 5 * text_area_line_height() + 2 * TEXT_AREA_PADDING
+	testing.expect_value(t, text_area_height(&ta), five)
+	free_all(context.temp_allocator)
+}
+
+
+// With `wrap`, Home and End go to the row's ends (End before the space the
+// row broke after, or its last character at an edge, so the caret stays on
+// the row), and pressed again to the line's
+@(test)
+test_text_area_home_end_by_rows :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+
+	ta: Text_Area
+	text_area_init(&ta)
+	defer text_area_destroy(&ta)
+	ta.wrap = true
+	area_box(&ta, 10)
+	area_frame(&ta)
+
+	// Rows "aaaa bbbb " and "cccc"; the caret at the end
+	type_text(&ta, "aaaa bbbb cccc")
+	area_frame(&ta)
+
+	// Home: the second row's start, then the line's
+	press_key(&ta, sdl.K_HOME)
+	testing.expect_value(t, ta.sels[0].head, 10)
+	press_key(&ta, sdl.K_HOME)
+	testing.expect_value(t, ta.sels[0].head, 0)
+
+	// End: before the first row's space, then the line's end
+	press_key(&ta, sdl.K_END)
+	testing.expect_value(t, ta.sels[0].head, 9)
+	press_key(&ta, sdl.K_END)
+	testing.expect_value(t, ta.sels[0].head, 14)
+
+	// A row cut at the edge: End before its last character
+	press_enter(&ta)
+	type_text(&ta, strings.repeat("x", 15, context.temp_allocator))
+	area_frame(&ta)
+	press_key(&ta, sdl.K_UP)
+	press_key(&ta, sdl.K_HOME)
+	testing.expect_value(t, ta.sels[0].head, 15)
+	press_key(&ta, sdl.K_END)
+	testing.expect_value(t, ta.sels[0].head, 24)
+
+	// On a line's last row, the line's end at once
+	press_key(&ta, sdl.K_DOWN)
+	press_key(&ta, sdl.K_END)
+	testing.expect_value(t, ta.sels[0].head, 30)
+	free_all(context.temp_allocator)
+}
+
+
 // Text set from outside reads from the start, even in a box narrower than its
 // lines and with its caret at the end
 @(test)
@@ -121,5 +226,24 @@ test_text_area_scrolls_sideways_only_when_wider :: proc(t: ^testing.T) {
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 0)
 	testing.expect_value(t, text_area_string(&ta), "Short\n")
+	free_all(context.temp_allocator)
+}
+
+
+// The box doesn't close pairs, so Backspace between brackets typed there
+// deletes only the opener
+@(test)
+test_text_area_backspace_in_brackets :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+
+	ta: Text_Area
+	text_area_init(&ta)
+	defer text_area_destroy(&ta)
+
+	typed := "fix()"
+	for i in 0 ..< len(typed) do type_text(&ta, typed[i:][:1])
+	press_key(&ta, sdl.K_LEFT)
+	backspace(&ta)
+	testing.expect_value(t, text_area_string(&ta), "fix)")
 	free_all(context.temp_allocator)
 }

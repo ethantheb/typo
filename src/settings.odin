@@ -12,6 +12,7 @@ import "toml"
 import sdl "../vendor/sdl3"
 import "gfx"
 import "langs"
+import "textedit"
 
 // Settings, in two layers of TOML: the user's settings.toml in the per-user
 // config directory (%APPDATA%\typo\settings.toml on Windows, or TYPO_SETTINGS
@@ -35,6 +36,7 @@ Settings :: struct {
 	bindings:          Bindings,
 	terminal_commands: bit_set[Command], // work while a terminal has focus
 	servers:           [dynamic]langs.Server_Override, // [lsp.<name>] tables
+	plugins:           Plugin_Settings, // [plugins] and [plugins.<name>] tables
 
 	path:              string, // settings.toml
 	error:             string, // problem with settings.toml as last read, or ""
@@ -54,6 +56,15 @@ Setting_Values :: struct {
 	font_weight:          int,
 	line_height:          f64, // times the font size
 	letter_spacing:       f64, // logical pixels
+	auto_close:           bool, // typing pairs of brackets and quotes
+	insert_spaces:        bool, // indent with spaces (unless the file indents otherwise)
+	indent_size:          int,  // spaces a level takes with insert_spaces
+	detect_indentation:   bool, // a file indents as its lines do
+	trim_whitespace:      bool, // saving trims spaces at lines' ends
+	final_newline:        bool, // saving ends the file with a line break
+	rulers:               string, // columns marked with a line: ", "-separated
+	highlight_words:      bool,   // the word at the caret is marked where else it is
+	highlight_brackets:   bool,   // the bracket beside the caret and its match marked
 	smooth_scroll:        bool,
 	scroll_lines:         int, // a wheel notch, in files and diffs (lists in proportion)
 	touchpad_speed:       f64, // a touchpad's scrolling, times the system's
@@ -116,6 +127,17 @@ Setting :: enum {
 	Line_Height,
 	Letter_Spacing,
 
+	// Editing
+	Auto_Close,
+	Insert_Spaces,
+	Indent_Size,
+	Detect_Indentation,
+	Trim_Whitespace,
+	Final_Newline,
+	Rulers,
+	Highlight_Words,
+	Highlight_Brackets,
+
 	// Scrolling
 	Smooth_Scroll,
 	Scroll_Lines,
@@ -156,11 +178,13 @@ Section :: enum u8 {
 	General,
 	Appearance,
 	Font,
+	Editing,
 	Scrolling,
 	Markdown,
 	Terminal,
 	Completions,
 	Language_Servers,
+	Plugins,
 	Keybindings,
 	Advanced,
 }
@@ -170,11 +194,13 @@ SECTION_KEYS := [Section]string {
 	.General          = "general",
 	.Appearance       = "appearance",
 	.Font             = "font",
+	.Editing          = "editing",
 	.Scrolling        = "scrolling",
 	.Markdown         = "markdown",
 	.Terminal         = "terminal",
 	.Completions      = "completions",
 	.Language_Servers = "lsp",
+	.Plugins          = PLUGINS_SECTION,
 	.Keybindings      = "keybindings",
 	.Advanced         = "advanced",
 }
@@ -184,11 +210,13 @@ SECTION_TITLES := [Section]string {
 	.General          = "General",
 	.Appearance       = "Appearance",
 	.Font             = "Editor font",
+	.Editing          = "Editing",
 	.Scrolling        = "Scrolling",
 	.Markdown         = "Markdown",
 	.Terminal         = "Terminal",
 	.Completions      = "Completions",
 	.Language_Servers = "Language servers",
+	.Plugins          = "Plugins",
 	.Keybindings      = "Keybindings",
 	.Advanced         = "Advanced",
 }
@@ -394,6 +422,85 @@ SETTINGS := [Setting]Setting_Info {
 		min         = -2,
 		max         = 5,
 		step        = 0.25,
+	},
+	.Auto_Close = {
+		section     = .Editing,
+		key         = "auto_close",
+		name        = "Close brackets and quotes",
+		description = "Typing ( [ { or a quote adds its closer, typing the closer steps over " +
+		              "it, and Backspace between the two deletes both. With text selected, " +
+		              "they go around it.",
+		keywords    = "auto pair bracket parenthesis brace quote surround wrap",
+		default     = true,
+	},
+	.Insert_Spaces = {
+		section     = .Editing,
+		key         = "insert_spaces",
+		name        = "Indent with spaces",
+		description = "Tab and Enter indent with spaces instead of tabs, in files whose " +
+		              "indentation isn't detected.",
+		keywords    = "tab tabs spaces indentation soft tabs",
+		default     = false,
+	},
+	.Indent_Size = {
+		section     = .Editing,
+		key         = "indent_size",
+		name        = "Spaces per level",
+		description = "With spaces, how many make a level of indentation.",
+		keywords    = "tab size width indentation spaces",
+		default     = int(4),
+		min         = 1,
+		max         = 8,
+	},
+	.Detect_Indentation = {
+		section     = .Editing,
+		key         = "detect_indentation",
+		name        = "Detect indentation",
+		description = "Indent a file with tabs or spaces as its lines already are.",
+		keywords    = "tab tabs spaces indentation auto guess",
+		default     = true,
+	},
+	.Trim_Whitespace = {
+		section     = .Editing,
+		key         = "trim_trailing_whitespace",
+		name        = "Trim trailing whitespace",
+		description = "Saving removes spaces and tabs at the ends of lines (not in Markdown, " +
+		              "where they break lines).",
+		keywords    = "trailing whitespace spaces save clean",
+		default     = false,
+	},
+	.Final_Newline = {
+		section     = .Editing,
+		key         = "insert_final_newline",
+		name        = "End files with a line break",
+		description = "Saving adds a line break at the end of a file without one.",
+		keywords    = "final newline eol end of file save",
+		default     = false,
+	},
+	.Rulers = {
+		section     = .Editing,
+		key         = "rulers",
+		name        = "Rulers",
+		description = "Columns marked with a line in files, e.g. \"80, 100\". Empty for none.",
+		keywords    = "ruler column guide margin line length wrap",
+		default     = "",
+		user_only   = true, // free text
+	},
+	.Highlight_Words = {
+		section     = .Editing,
+		key         = "highlight_occurrences",
+		name        = "Highlight occurrences",
+		description = "Mark the other places of the word or text selected at the caret.",
+		keywords    = "highlight occurrences word symbol selection match",
+		default     = true,
+	},
+	.Highlight_Brackets = {
+		section     = .Editing,
+		key         = "highlight_brackets",
+		name        = "Highlight matching brackets",
+		description = "Mark the bracket beside the caret and the one matching it.",
+		keywords    = "bracket match pair parenthesis brace highlight",
+		default     = true,
 	},
 	.Terminal_Shell = {
 		section     = .Terminal,
@@ -616,6 +723,15 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Font_Weight:          return &s.font_weight
 	case .Line_Height:          return &s.line_height
 	case .Letter_Spacing:       return &s.letter_spacing
+	case .Auto_Close:           return &s.auto_close
+	case .Insert_Spaces:        return &s.insert_spaces
+	case .Indent_Size:          return &s.indent_size
+	case .Detect_Indentation:   return &s.detect_indentation
+	case .Trim_Whitespace:      return &s.trim_whitespace
+	case .Final_Newline:        return &s.final_newline
+	case .Rulers:               return &s.rulers
+	case .Highlight_Words:      return &s.highlight_words
+	case .Highlight_Brackets:   return &s.highlight_brackets
 	case .Smooth_Scroll:        return &s.smooth_scroll
 	case .Scroll_Lines:         return &s.scroll_lines
 	case .Touchpad_Speed:       return &s.touchpad_speed
@@ -697,6 +813,7 @@ settings_reset_all :: proc(s: ^Settings) {
 	for cmd in Command do s.bindings[cmd] = default_bindings(cmd)
 	s.terminal_commands = DEFAULT_TERMINAL_COMMANDS
 	langs.server_overrides_clear(&s.servers)
+	plugin_settings_destroy(&s.plugins)
 	settings_resolve(s)
 }
 
@@ -782,6 +899,7 @@ settings_destroy :: proc(s: ^Settings) {
 	setting_values_destroy(&s.project.values)
 	for &o in s.servers do langs.server_override_destroy(&o)
 	delete(s.servers)
+	plugin_settings_destroy(&s.plugins)
 	delete(s.path)
 	delete(s.error)
 	delete(s.project_error)
@@ -807,6 +925,7 @@ Loaded_Settings :: struct {
 	bindings:          Bindings,                       // the user's
 	terminal_commands: bit_set[Command],               // the user's
 	servers:           [dynamic]langs.Server_Override, // the user's
+	plugins:           Plugin_Settings,                // the user's
 	pinned:            [dynamic]string,                // a project's, as written
 	problems:          string,
 }
@@ -871,6 +990,7 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 		parse_bindings(&l.bindings, doc, &problems)
 		parse_terminal_commands(&l.terminal_commands, doc, &problems)
 		langs.load_server_overrides(&l.servers, doc, &problems)
+		plugin_settings_parse(&l.plugins, doc, &problems)
 
 	case .Project:
 		if _, found := toml.get(doc.root, "keybindings"); found {
@@ -878,6 +998,9 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 		}
 		if _, found := toml.get(doc.root, TERMINAL_COMMANDS_KEY); found {
 			append(&problems, TERMINAL_COMMANDS_KEY + " is set in your own settings.toml")
+		}
+		if _, found := toml.get(doc.root, PLUGINS_SECTION); found {
+			append(&problems, "plugins are set in your own settings.toml")
 		}
 		parse_pinned(&l.pinned, doc, &problems)
 	}
@@ -891,6 +1014,7 @@ loaded_settings_destroy :: proc(l: ^Loaded_Settings) {
 	setting_values_destroy(&l.values)
 	for &o in l.servers do langs.server_override_destroy(&o)
 	delete(l.servers)
+	plugin_settings_destroy(&l.plugins)
 	for path in l.pinned do delete(path)
 	delete(l.pinned)
 	delete(l.problems)
@@ -1018,6 +1142,8 @@ settings_take_user :: proc(s: ^Settings, l: ^Loaded_Settings) {
 	for &o in s.servers do langs.server_override_destroy(&o)
 	delete(s.servers)
 	s.servers, l.servers = l.servers, {}
+	plugin_settings_destroy(&s.plugins)
+	s.plugins, l.plugins = l.plugins, {}
 	settings_resolve(s)
 }
 
@@ -1198,6 +1324,10 @@ settings_text :: proc(s: ^Settings) -> string {
 		if key == TERMINAL_COMMANDS_SECTION {
 			append(&lines, Toml_Line{TERMINAL_COMMANDS_NAME, terminal_commands_toml(s)})
 		}
+		if section == .Plugins {
+			plugin_settings_write(&sb, &s.plugins)
+			continue
+		}
 
 		if section != min(Section) do strings.write_byte(&sb, '\n')
 		write_toml_section(&sb, key, lines[:])
@@ -1335,10 +1465,25 @@ apply_settings :: proc() {
 		if is_terminal do terminal_apply_theme(t)
 	}
 
+	apply_editing_settings()
 	apply_ui_font()
 	apply_editor_font()
 	apply_markdown_font()
 	langs.settings_changed()
+	plugins_settings_changed()
+}
+
+
+// The editing settings in effect: pairs, and the indentation of open files
+// that don't show their own
+apply_editing_settings :: proc() {
+	textedit.options.auto_close = g.settings.auto_close
+	for p in g.panes.open {
+		e, is_editor := p.content.(^Editor)
+		if is_editor && e.status == .Text {
+			editor_apply_indent(e)
+		}
+	}
 }
 
 
@@ -1358,14 +1503,20 @@ antialiasing_setting :: proc() -> gfx.Antialiasing {
 apply_ui_font :: proc() {
 	if gfx.text_system.engine == nil do return
 
-	regular, semibold, bold, found := gfx.ui_family_sources(&g.fonts, g.settings.ui_font)
+	ts := &gfx.text_system
+	regular, semibold, bold, italic, bold_italic, found := gfx.ui_family_sources(
+		&g.fonts,
+		g.settings.ui_font,
+	)
 	if !found do gfx.fonts_scan(&g.fonts, walk_files)
 
-	before := gfx.text_system.generation
-	gfx.text_set_source(&gfx.text_system, .Body, regular)
-	gfx.text_set_source(&gfx.text_system, .SemiBold, semibold)
-	gfx.text_set_source(&gfx.text_system, .Bold, bold)
-	if gfx.text_system.generation != before do g.measure_stale = true
+	before := ts.generation
+	gfx.text_set_source(ts, .Body, regular)
+	gfx.text_set_source(ts, .SemiBold, semibold)
+	gfx.text_set_source(ts, .Bold, bold)
+	gfx.text_set_source(ts, .Italic, italic)
+	gfx.text_set_source(ts, .Bold_Italic, bold_italic)
+	if ts.generation != before do g.measure_stale = true
 }
 
 

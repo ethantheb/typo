@@ -37,6 +37,12 @@ BIG_EVERY :: 1000 // a line in this many is changed
 @(private = "file")
 DRAFT_MESSAGE :: "Draft the commit message\n\nIts lines are narrower than\nthe message box"
 
+// The untracked file: a name far wider than the Git pane's list
+@(private = "file")
+LONG_NAME ::
+	"an-untracked-file-whose-name-is-far-wider-than-the-git-pane-and-its-list-" +
+	"so-its-row-cuts-it-short-and-hovering-it-moves-nothing-else-in-the-list.txt"
+
 @(private = "file")
 git_perf: struct {
 	repo:   string, // owned; the repository's folder, "" when git isn't on PATH
@@ -108,7 +114,7 @@ perf_git_view :: proc() -> ^Git_View {
 
 
 // The diff pane, or nil
-@(private = "file")
+@(private)
 perf_diff_view :: proc() -> (^Pane, ^Diff_View) {
 	for p in g.panes.open {
 		dv, ok := p.content.(^Diff_View)
@@ -141,6 +147,8 @@ click_element :: proc(id: clay.ElementId) -> bool {
 // each way the pane lists; then it becomes the workspace and the Git pane opens
 phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
+	@(static) mouse: [2]f32
+	@(static) before_letters: [2]gfx.Rect
 	gp := &git_perf
 
 	if frame == 0 {
@@ -169,7 +177,7 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.write_entire_file(repo_file("main.odin"), "package big\n\nmain :: proc() {\n}\n")
 		_ = os.write_entire_file(repo_file("notes.md"), "# Notes\n\nFirst.\nSecond.\n")
 		perf_git(gp.repo, "add", "notes.md")
-		_ = os.write_entire_file(repo_file("new.txt"), "new\n")
+		_ = os.write_entire_file(repo_file(LONG_NAME), "new\n")
 
 		// The repository as the workspace
 		if e := focused_editor(); e != nil {
@@ -245,6 +253,45 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		check(p, "Open Git pane again keeps one Git pane", panes == 1)
 
+		// Rows unclipped, as when a tall list has spent the frame's budget
+		row_clips_off = true
+		p.mark_frame = frame
+		step = 10
+
+	case 10: // settled again: the pointer on the long name's row, its letters read first
+		if frame < p.mark_frame + 3 || g.animating {
+			return false
+		}
+
+		// The row within the pane, its change letter within the row
+		gp_pane := git_pane()
+		long_row, _ := git_file_row_ids(gp_pane, .Untracked, LONG_NAME)
+		long_r, _ := element_rect(long_row)
+		before_letters = file_letters(gp_pane)
+		pane_right := gp_pane.rect.x + gp_pane.rect.w - GIT_PADDING
+		row_right := long_r.x + long_r.w
+		letter_right := before_letters[1].x + before_letters[1].w
+		inside := long_r.w > 0 && row_right <= pane_right + 0.5 && letter_right <= row_right
+		check(p, "a file's long name is cut to its row", inside)
+		mouse = g.mouse_pos
+		g.mouse_pos = {long_r.x + long_r.w / 2, long_r.y + long_r.h / 2}
+		p.mark_frame = frame
+		step = 11
+
+	case 11: // hovered: its buttons show, no letter moves
+		if frame < p.mark_frame + 3 || g.animating {
+			return false
+		}
+
+		gp_pane := git_pane()
+		letters := file_letters(gp_pane)
+		long_row, _ := git_file_row_ids(gp_pane, .Untracked, LONG_NAME)
+		hovered := pointer_in(long_row)
+		same := letters[0] == before_letters[0] && letters[1] == before_letters[1]
+		check(p, "hovering a long name's row moves no change letter", hovered && same)
+		g.mouse_pos = mouse
+		row_clips_off = false
+
 		// The large file's diff
 		git_open_diff("big.odin", .Changes, focus = true)
 		gp.since = time.tick_now()
@@ -272,6 +319,17 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		return true
 	}
 	return false
+}
+
+
+// Where the change letters of the large file's row and the long name's are
+@(private = "file")
+file_letters :: proc(git_p: ^Pane) -> [2]gfx.Rect {
+	_, big := git_file_row_ids(git_p, .Changes, "big.odin")
+	_, long := git_file_row_ids(git_p, .Untracked, LONG_NAME)
+	big_r, _ := element_rect(big)
+	long_r, _ := element_rect(long)
+	return {big_r, long_r}
 }
 
 
@@ -379,6 +437,108 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 
 @(private = "file")
 NARROW :: 120 // narrower than either pane's content
+
+
+// Dragging the Git list's scroll bar: the list follows the pointer out of the
+// pane (over the diff pane beside it, then lower), and a release there ends
+// the drag
+phase_git_list_drag :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) step: int
+	@(static) mouse: [2]f32
+	@(static) window: [2]i32
+	@(static) scrolled: f32
+	@(static) move: f32 // a quarter of the room the thumb moves in
+	git_p := git_pane()
+	diff_p, _ := perf_diff_view()
+
+	if frame == 0 {
+		step = 0
+		mouse = g.mouse_pos
+		window = {g.window_w, g.window_h}
+		laid_out := git_p != nil && diff_p != nil && git_left_of(git_p, diff_p)
+		check(p, "the Git and diff panes are side by side", laid_out)
+		if !laid_out {
+			git_perf_end()
+			return true
+		}
+
+		// Rows enough to scroll
+		git_p.content.(^Git_View).history_collapsed = false
+		set_window_size({g.window_w, max(g.window_h - 400, 300)})
+		p.mark_frame = frame
+		return false
+	}
+	if frame < p.mark_frame + 3 || g.animating {
+		return false
+	}
+
+	gv := git_p.content.(^Git_View)
+	list := clay.GetScrollContainerData(git_list(git_p))
+	scroll := -list.scrollPosition.y
+	switch step {
+	case 0: // a press on the thumb, the list at its top
+		area, _ := element_rect(git_list(git_p))
+		room := list.scrollContainerDimensions.height
+		most := f64(list.contentDimensions.height - room)
+		track, thumb, scrolls := scrollbar_geometry(area, .Vertical, 0, most)
+		move = (track.h - thumb.h) / 4
+		scrolls = scrolls && list.found && move >= 4
+		check(p, "the Git list scrolls", scrolls)
+		if !scrolls {
+			git_list_drag_end(gv, mouse, window)
+			p.mark_frame = frame
+			step = 5
+			return false
+		}
+
+		git_list_scroll(git_p, top = true)
+		g.mouse_pos = {thumb.x + thumb.w / 2, thumb.y + thumb.h / 2}
+		g.mouse_pressed, g.mouse_down = true, true
+		p.mark_frame = frame
+		step = 1
+
+	case 1: // held, then moved over the diff pane
+		check(p, "a press on the thumb takes it", gv.list_drag != nil)
+		g.mouse_pos = {diff_p.rect.x + 60, g.mouse_pos.y + move}
+		p.mark_frame = frame
+		step = 2
+
+	case 2: // lower, still outside the Git pane
+		check(p, "the pointer is out of the Git pane", !pointer_over_pane(git_p))
+		check(p, "the list follows a drag out of its pane", scroll > 0)
+		scrolled = scroll
+		g.mouse_pos.y += move
+		p.mark_frame = frame
+		step = 3
+
+	case 3: // released there
+		check(p, "and keeps following it there", scroll > scrolled)
+		g.mouse_down = false
+		p.mark_frame = frame
+		step = 4
+
+	case 4:
+		check(p, "a release outside the pane ends the drag", gv.list_drag == nil)
+		git_list_drag_end(gv, mouse, window)
+		p.mark_frame = frame
+		step = 5
+
+	case 5: // done once the window is its height again, which the next phase keeps
+		back := [2]i32{g.window_w, g.window_h} == window
+		return back || frame > p.mark_frame + 120
+	}
+	return false
+}
+
+
+// The Git pane, pointer and window as they were before phase_git_list_drag
+@(private = "file")
+git_list_drag_end :: proc(gv: ^Git_View, mouse: [2]f32, window: [2]i32) {
+	gv.history_collapsed = true
+	g.mouse_down = false
+	g.mouse_pos = mouse
+	set_window_size(window)
+}
 
 
 // The Git pane beside the diff pane: dragging the divider between them stops at

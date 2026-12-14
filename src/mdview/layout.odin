@@ -146,6 +146,7 @@ Line_Layout :: struct {
 	char_w:     f32,                     // of Mono runs
 	edges:      [dynamic]f32,            // a table's column edges
 	header:     bool,                    // a table's header row
+	table_end:  bool,                    // a table's bottom line (its rounded corners)
 	cells:      [dynamic][2]i32,         // a table row's: where a caret can be in each cell
 	cell_h:     f32,                     // a table row's: height of a line in a cell
 	images:     [dynamic]Image_Box,
@@ -198,8 +199,9 @@ Params :: struct {
 	bars:       [markdown.MAX_DEPTH]f32,
 	table:      ^Table,
 	header:     bool,
+	table_end:  bool,     // a table's bottom line: its last row, else its delimiter row
 	cells:      [][2]i32, // a table row's: where a caret can be in each cell
-	no_wrap:    bool,     // a code block line: one row, scrolled sideways with its block
+	no_wrap:    bool,    // a code block line: one row, scrolled sideways with its block
 	code_block: int,      // ... the block's first line
 }
 
@@ -955,6 +957,7 @@ md_layout :: proc(L: ^Line_Layout, text: string, items: []Item, p: Params) {
 	L.code_bg = p.code_bg ? {p.indent, p.right} : {}
 	L.code_block = p.no_wrap ? p.code_block : -1
 	L.header = false
+	L.table_end = p.table_end
 	clear(&L.edges)
 	clear(&L.cells)
 	clear(&L.images)
@@ -1855,6 +1858,7 @@ layout_key :: proc(text: string, items: []Item, p: Params, col_w: f32) -> u64 {
 	h = hash_value(h, [3]bool{p.code_bg, p.round[0], p.round[1]})
 	h = hash_value(h, p.bars)
 	h = hash_value(h, p.header)
+	h = hash_value(h, p.table_end)
 	h = hash_value(h, p.no_wrap)
 	h = hash_value(h, p.code_block)
 	if p.table != nil {

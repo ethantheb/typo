@@ -241,7 +241,7 @@ next_marker :: proc(marker: string) -> string {
 
 // Brings the block structure up to date, for edits made since the last frame
 // (an item moved by Tab takes the lines inside it, however far they go)
-@(private = "file")
+@(private)
 md_sync :: proc(e: ^View) {
 	textedit.take_changes(e)
 	markdown.doc_update(e.md, &e.buf, max(int), 0)
@@ -585,7 +585,8 @@ row_empty :: proc(cells: []Table_Cell) -> bool {
 
 
 // Puts the caret at the end of the text of cell `col` of table row `line`,
-// adding the row (after the last) or the cell if it doesn't exist yet
+// adding the row (after the last) or the cell if it doesn't exist yet. Empty
+// cells are written with a space on each side ("|  |")
 @(private = "file")
 go_to_cell :: proc(e: ^View, t: ^Table, line, col: int) {
 	cols := len(t.edges) - 1
@@ -629,7 +630,11 @@ go_to_cell :: proc(e: ^View, t: ^Table, line, col: int) {
 		if !ok do return
 	}
 
-	at := start + cells[min(col, len(cells) - 1)].text_hi
+	// In an empty cell, after the space past its pipe, so what is typed has a
+	// space on both sides
+	c := cells[min(col, len(cells) - 1)]
+	at := start + c.text_hi
+	if c.text_lo == c.text_hi do at = start + min(c.lo, c.text_hi)
 	textedit.set_single_selection(e, {at, at, -1})
 	e.reveal = true
 }
