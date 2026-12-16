@@ -691,14 +691,7 @@ layout_table :: proc(L: ^Line_Layout, text: string, items: []Item, p: ^Params) {
 		i := 0
 		for i < len(pieces) {
 			// The word: pieces glued together
-			j := i + 1
-			for j < len(pieces) && pieces[j].glue {
-				j += 1
-			}
-			word: f32
-			for k in i ..< j {
-				word += k == j - 1 ? pieces[k].w_word : pieces[k].w_full
-			}
+			j, word := word_at(pieces, i)
 
 			// A new line at a break, or when it doesn't fit
 			if pieces[i].brk || (x + word > x1 && x > x0) {

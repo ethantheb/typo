@@ -17,6 +17,7 @@ import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "git"
 import "gfx"
+import "owned"
 import "uitime"
 
 
@@ -215,7 +216,7 @@ git_set_note :: proc(text: string, error: bool) {
 	g.git.note.error = error
 	g.git.note.at = sdl.GetTicksNS()
 	if text != "" && !error {
-		_ = sdl.AddTimer(GIT_NOTE_SHOW / 1_000_000 + 50, note_expired, nil)
+		wake_after(GIT_NOTE_SHOW / 1_000_000 + 50)
 	}
 }
 
@@ -229,13 +230,6 @@ git_note_shown :: proc() -> string {
 		return ""
 	}
 	return n.text
-}
-
-
-@(private = "file")
-note_expired :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0
 }
 
 
@@ -311,7 +305,7 @@ git_commit_loaded :: proc() -> bool {
 git_stage :: proc(paths: []string, notice := false) {
 	uitime.timed(&git_ui)
 	if len(paths) == 0 do return
-	request := git.Stage{paths = clone_strings(paths), notice = notice}
+	request := git.Stage{paths = owned.clone_all(paths), notice = notice}
 	git.worker_post(&g.git.worker, request)
 }
 
@@ -325,7 +319,7 @@ git_unstage :: proc(entries: []git.Entry, notice := false) {
 		if e.old_path != "" do append(&paths, e.old_path)
 	}
 	if len(paths) == 0 do return
-	request := git.Unstage{paths = clone_strings(paths[:]), notice = notice}
+	request := git.Unstage{paths = owned.clone_all(paths[:]), notice = notice}
 	git.worker_post(&g.git.worker, request)
 }
 
@@ -384,8 +378,8 @@ git_discard_ask :: proc(entries: []git.Entry, notice := false) {
 	}
 
 	purpose := Git_Discarding{
-		tracked   = clone_strings(tracked[:]),
-		untracked = clone_strings(untracked[:]),
+		tracked   = owned.clone_all(tracked[:]),
+		untracked = owned.clone_all(untracked[:]),
 		notice    = notice,
 	}
 	buttons := []Dialog_Button{{"Discard", .Danger}, {"Cancel", .Normal}}
@@ -400,12 +394,12 @@ git_discard_answer :: proc(d: Git_Discarding, confirmed: bool) {
 
 	w := &g.git.worker
 	if len(d.tracked) > 0 {
-		request := git.Discard{paths = clone_strings(d.tracked), notice = d.notice}
+		request := git.Discard{paths = owned.clone_all(d.tracked), notice = d.notice}
 		git.worker_post(w, request)
 	}
 	if len(d.untracked) > 0 {
 		request := git.Delete_Untracked{
-			paths    = clone_strings(d.untracked),
+			paths    = owned.clone_all(d.untracked),
 			to_trash = true,
 			notice   = d.notice,
 		}
@@ -658,14 +652,6 @@ git_kind_color :: proc(k: git.Kind) -> clay.Color {
 	case .Conflicted:           return gfx.theme.git_conflict
 	}
 	return gfx.theme.text_dim
-}
-
-
-@(private = "file")
-clone_strings :: proc(list: []string) -> []string {
-	out := make([]string, len(list))
-	for s, i in list do out[i] = strings.clone(s)
-	return out
 }
 
 

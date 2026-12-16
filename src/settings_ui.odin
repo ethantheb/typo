@@ -1129,7 +1129,7 @@ open_picker :: proc(x: Setting) {
 	if i, ok := gfx.theme_index(current_value(.Theme)); ok {
 		w.dark_themes = gfx.THEMES[i].dark
 	}
-	if is_font_setting(x) do gfx.fonts_scan(&g.fonts, walk_files, again = true)
+	if is_font_setting(x) do gfx.fonts_scan(&g.fonts, again = true)
 }
 
 
@@ -2191,15 +2191,7 @@ picker_page :: proc(width, height: f32) {
 		text_field(filter_id, &w.filter, placeholder, w.extra_focus < 0, look)
 
 		// The options
-		if clay.UI(list)({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingGrow()},
-				layoutDirection = .TopToBottom,
-				padding = {right = SCROLLBAR_GUTTER},
-				childGap = ROW_GAP,
-			},
-			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
-		}) {
+		if clay.UI(list)(page_list(clay.GetScrollOffset())) {
 			for o, i in options do option_row(x, o, i, o.value == current, list)
 
 			scanning := is_font_setting(x) && !g.fonts.scanned

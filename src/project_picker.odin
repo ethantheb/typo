@@ -258,20 +258,15 @@ project_picker_ui :: proc() {
 		floating.offset = {x, name.y + name.h + 4}
 	}
 
-	if clay.UI(clay.ID("ProjectPicker"))({
+	if clay.UI(clay.ID("ProjectPicker"))(raised_panel(
 		layout = {
 			sizing = {width = clay.SizingFixed(width)},
 			layoutDirection = .TopToBottom,
 			padding = clay.PaddingAll(PICKER_PAD),
 			childGap = 4,
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		floating = floating,
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+	)) {
 		look := Field_Look{height = 28, size = FONT_SIZE_SMALL, padding = 8}
 		text_field(clay.ID("ProjectPickerFilter"), &pp.filter, "Recent projects", true, look)
 		picker_rows()

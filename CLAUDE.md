@@ -171,12 +171,12 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   wake-ups and display scale changes are ignored), runs scripted phases and exits
   non-zero if a check fails or a result exceeds its limit. Phases drive the UI by
   setting `g.mouse_pos`, `g.mouse_pressed`, `g.right_pressed`, other mouse buttons
-  through `mouse_button_event` and keys through `handle_key_event`. Chords match on
-  the scancode: run a shortcut with `run_command`, or `press_chord` when the key path
-  is what is tested. `want_frame` reads back what a frame showed (into
-  `Perf.read_back` for the next step). Every phase checks Clay reported no error and
-  no frame drew `CLIP_LIMIT` clipping elements. A feature with a per-frame or
-  per-keystroke cost gets a result; a UI behavior gets a check.
+  through `mouse_button_event` and keys through `handle_key_event` (`perf_press`,
+  `perf_type`). Chords match on the scancode: run a shortcut with `run_command`, or
+  `perf_press_chord` when the key path is what is tested. `want_frame` reads back
+  what a frame showed (into `Perf.read_back` for the next step). Every phase checks
+  Clay reported no error and no frame drew `CLIP_LIMIT` clipping elements. A feature
+  with a per-frame or per-keystroke cost gets a result; a UI behavior gets a check.
   `TYPO_PERF_PHASES=<text>` runs only the phases whose names contain it, or one
   of its parts between `|` (a phase may depend on those before it).
 - `TYPO_SETTINGS` points typo at another settings.toml (the perf suite uses a temp one);
@@ -186,18 +186,19 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
 ## Architecture
 
 Packages import downward only: `editor` (src/) -> `mdview` -> `textedit` -> `gfx`, with
-`markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors; syntax
-imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `lsp`:
-`lsp` imports only core, `buffer`, `process` and `savefile`; `langs` (the app's
-servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
-`toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
-imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
-`term` imports `herdr` and `process` (a shell's startup info and environment); `words`
+`markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors and
+`listing` to find fonts; syntax imports `buffer` and `uitime`). For language
+servers, `editor` -> `langs` -> `lsp`: `lsp` imports only core, `buffer`, `process`,
+`savefile` and `owned`; `langs` (the app's servers, documents, problems and requests,
+no UI) imports `lsp`, `textedit`, `buffer`, `toml`, `owned` and `uitime`, and reaches
+the app only through `langs.env` (lsp.odin). `git` imports `process`, `trash`,
+`owned` and vendor/libgit2; `herdr` imports `process`, `owned` and `uitime`; `term`
+imports `herdr` and `process` (a shell's startup info and environment); `words`
 imports `buffer` and `textedit`; `plugins` imports `process`, `toml`, `uitime`,
-`syntax`, `diff`, `markdown` and vendor/luajit, reaching the app only through
-`plugins.env` (plugin_host.odin); `cli` (the command line, before SDL starts)
-imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile` and `uitime`
-stand alone.
+`syntax`, `diff`, `markdown`, `owned` and vendor/luajit, reaching the app only
+through `plugins.env` (plugin_host.odin); `cli` (the command line, before SDL
+starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
+`listing`, `owned` and `uitime` stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
@@ -896,9 +897,9 @@ src/                 package editor: the app
   context_menu.odin  Right-click menus
   rename.odin        Renaming in place, naming new files
   line_edit.odin     Single-line text fields; text_area.odin multi-line
-  fs_*.odin          File operations (to the trash), listing, the watcher thread,
-                     showing a file in the system's file manager, where a path really
-                     leads (`resolved_path`, holding nothing open)
+  fs_*.odin          File operations (to the trash), the watcher thread, showing a
+                     file in the system's file manager, where a path really leads
+                     (`resolved_path`, holding nothing open)
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
   command_palette.odin  The command palette (a finder source)
@@ -947,8 +948,12 @@ src/cli/             The command line before SDL starts: typo's arguments, `typo
                      and `typo ctl` sent to a window, the console they print to
 src/diff/            Line diffs (Myers), side-by-side rows, changed words
 src/savefile/        Writing a file without losing it (links, permissions, attributes)
+src/listing/         Listing folders without opening each file (FindFirstFileW on
+                     Windows), in the tree's order, and walking a folder's files
 src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the
                      system's trash from any thread; a feature's UI-thread share
+src/owned/           Owned strings: replacing one (`set_string` in the app), copying
+                     and freeing lists of them
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
                      static libraries; libgit2 bindings and license; luajit bindings
 ref/clay_docs.md     Clay API reference

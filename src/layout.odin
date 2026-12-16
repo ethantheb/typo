@@ -192,6 +192,19 @@ cursor_status :: proc(e: ^Editor) -> string {
 }
 
 
+// Where the popup of a status bar item floats: above it, at its right edge, on
+// the context menu's layer
+status_popup_floating :: proc(item: clay.ElementId) -> clay.FloatingElementConfig {
+	return {
+		attachTo = .ElementWithId,
+		parentId = item.id,
+		attachment = {element = .RightBottom, parent = .RightTop},
+		offset = {0, -6},
+		zIndex = MENU_LAYER,
+	}
+}
+
+
 // --- Mouse cursor ------------------------------------------------------------------
 
 @(private = "file")

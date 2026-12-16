@@ -8,7 +8,6 @@ import "core:testing"
 import "core:time"
 
 import "git"
-import "process"
 
 // The sidebar's Git items (git_menu.odin): which show for which changes, on a
 // status of its own; then, on a repository of their own with the worker
@@ -134,61 +133,16 @@ test_git_names_a_nested_repository :: proc(t: ^testing.T) {
 // A temp repository with files committed, or "" without git
 @(private = "file")
 menu_repo :: proc(t: ^testing.T) -> string {
-	if process.find_executable("git", context.temp_allocator) == "" do return ""
+	dir := repo_init(t, "git-menu")
+	if dir == "" do return ""
 
-	tmp := os.temp_directory(context.temp_allocator) or_else "."
-	dir := fmt.tprintf("%s%ctypo-git-menu-%d", tmp, os.Path_Separator, os.get_pid())
-	_ = os.remove_all(dir)
-	_ = os.make_directory_all(fmt.tprintf("%s%cdir", dir, os.Path_Separator))
-
-	menu_git(t, dir, "init", "-q", "-b", "main")
-	menu_git(t, dir, "config", "user.name", "Typo Test")
-	menu_git(t, dir, "config", "user.email", "test@example.com")
-	menu_git(t, dir, "config", "core.autocrlf", "false")
-	menu_write(dir, "a.txt", "a\n")
-	menu_write(dir, "c.txt", "c\n")
-	menu_write(dir, "dir/d.txt", "d\n")
-	menu_write(dir, "dir/s.txt", "s\n")
-	menu_git(t, dir, "add", "-A")
-	menu_git(t, dir, "commit", "-q", "-m", "first")
+	write_in(dir, "a.txt", "a\n")
+	write_in(dir, "c.txt", "c\n")
+	write_in(in_dir(dir, "dir"), "d.txt", "d\n")
+	write_in(in_dir(dir, "dir"), "s.txt", "s\n")
+	run_git(t, dir, "add", "-A")
+	run_git(t, dir, "commit", "-q", "-m", "first")
 	return dir
-}
-
-
-@(private = "file")
-menu_git :: proc(t: ^testing.T, dir: string, args: ..string, loc := #caller_location) -> string {
-	all := make([dynamic]string, context.temp_allocator)
-	append(&all, "git")
-	append(&all, ..args)
-
-	code, output := git.run(all[:], dir, nil, context.temp_allocator)
-	testing.expectf(t, code == 0, "git %v: %s", args, output, loc = loc)
-	return output
-}
-
-
-@(private = "file")
-menu_write :: proc(dir, name, text: string) {
-	_ = os.write_entire_file(fmt.tprintf("%s/%s", dir, name), text)
-}
-
-
-@(private = "file")
-menu_read :: proc(dir, name: string) -> string {
-	data, _ := os.read_entire_file(fmt.tprintf("%s/%s", dir, name), context.temp_allocator)
-	return string(data)
-}
-
-
-// Waits for the worker to finish what it was asked, taking its events
-@(private = "file")
-menu_settle :: proc() {
-	for i := 0; i < 1000; i += 1 {
-		git_frame()
-		if !git_busy() do break
-		time.sleep(5 * time.Millisecond)
-	}
-	git_frame()
 }
 
 
@@ -222,12 +176,12 @@ test_git_menu_items_run :: proc(t: ^testing.T) {
 	defer os.remove_all(dir)
 
 	// a.txt and dir/d.txt changed, c.txt and dir/s.txt staged, b.txt untracked
-	menu_write(dir, "a.txt", "a changed\n")
-	menu_write(dir, "dir/d.txt", "d changed\n")
-	menu_write(dir, "c.txt", "c changed\n")
-	menu_write(dir, "dir/s.txt", "s changed\n")
-	menu_git(t, dir, "add", "c.txt", "dir/s.txt")
-	menu_write(dir, "b.txt", "b\n")
+	write_in(dir, "a.txt", "a changed\n")
+	write_in(dir, "dir/d.txt", "d changed\n")
+	write_in(dir, "c.txt", "c changed\n")
+	write_in(dir, "dir/s.txt", "s changed\n")
+	run_git(t, dir, "add", "c.txt", "dir/s.txt")
+	write_in(dir, "b.txt", "b\n")
 
 	git_init()
 	defer git_destroy()
@@ -239,7 +193,7 @@ test_git_menu_items_run :: proc(t: ^testing.T) {
 	// Stage, then Unstage
 	git_menu_run(.Git_Stage, git_full_path("a.txt"))
 	git_menu_run(.Git_Unstage, git_full_path("c.txt"))
-	menu_settle()
+	git_settle()
 	testing.expect(t, listed(.Staged, "a.txt") && !listed(.Changes, "a.txt"), "a.txt staged")
 	testing.expect(t, listed(.Changes, "c.txt") && !listed(.Staged, "c.txt"), "c.txt unstaged")
 
@@ -253,17 +207,17 @@ test_git_menu_items_run :: proc(t: ^testing.T) {
 	// Discard, as the dialog's first button
 	g.dialog.choice = 0
 	dialog_frame()
-	menu_settle()
-	testing.expect_value(t, menu_read(dir, "dir/d.txt"), "d\n")
-	testing.expect_value(t, menu_read(dir, "dir/s.txt"), "s changed\n")
+	git_settle()
+	testing.expect_value(t, read_in(dir, "dir/d.txt"), "d\n")
+	testing.expect_value(t, read_in(dir, "dir/s.txt"), "s changed\n")
 	testing.expect(t, listed(.Staged, "dir/s.txt"), "the staged file stays staged")
 
 	// A folder's Stage all takes its untracked files too
-	menu_write(dir, "dir/new.txt", "new\n")
+	write_in(dir, "dir/new.txt", "new\n")
 	git_workspace_changed()
 	testing.expect(t, wait_listed(.Untracked, "dir/new.txt"), "the new file is listed")
 	git_menu_run(.Git_Stage, git_full_path("dir"))
-	menu_settle()
+	git_settle()
 	testing.expect(t, listed(.Staged, "dir/new.txt"), "the folder's untracked file staged")
 	dialog_close()
 }
@@ -281,9 +235,9 @@ test_git_menu_items_around_a_nested_repository :: proc(t: ^testing.T) {
 
 	// group/file.txt untracked, group/inner a repository
 	_ = os.make_directory_all(fmt.tprintf("%s/group/inner", dir))
-	menu_write(dir, "group/file.txt", "file\n")
-	menu_write(dir, "group/inner/x.txt", "x\n")
-	menu_git(t, fmt.tprintf("%s/group/inner", dir), "init", "-q")
+	write_in(dir, "group/file.txt", "file\n")
+	write_in(dir, "group/inner/x.txt", "x\n")
+	run_git(t, fmt.tprintf("%s/group/inner", dir), "init", "-q")
 
 	git_init()
 	defer git_destroy()
@@ -295,16 +249,16 @@ test_git_menu_items_around_a_nested_repository :: proc(t: ^testing.T) {
 
 	// Stage all stages the file alone, without a failure, on disk too
 	git_menu_run(.Git_Stage, git_full_path("group"))
-	menu_settle()
+	git_settle()
 	testing.expect(t, listed(.Staged, "group/file.txt"), "the file is staged")
 	testing.expect(t, listed(.Untracked, "group/inner/"), "the repository is left")
 	testing.expect(t, !g.dialog.open, "nothing failed")
-	on_disk := menu_git(t, dir, "status", "--porcelain", "-uall")
+	on_disk := run_git(t, dir, "status", "--porcelain", "-uall")
 	testing.expect(t, strings.contains(on_disk, "A  group/file.txt"), "staged on disk")
 
 	// Discard all asks about the file alone
 	git_menu_run(.Git_Unstage, git_full_path("group"))
-	menu_settle()
+	git_settle()
 	git_menu_run(.Git_Discard, git_full_path("group"))
 	purpose, asking := g.dialog.purpose.(Git_Discarding)
 	testing.expect(t, g.dialog.open && asking, "discarding asks first")
@@ -321,10 +275,9 @@ test_git_menu_items_around_a_nested_repository :: proc(t: ^testing.T) {
 	dialog_close()
 
 	// Another program holds the index's lock: the failure shows in a dialog
-	lock := fmt.tprintf("%s/.git/index.lock", dir)
-	menu_write(dir, ".git/index.lock", "")
+	lock := write_in(dir, ".git/index.lock", "")
 	git_menu_run(.Git_Stage, git_full_path("group"))
-	menu_settle()
+	git_settle()
 	_ = os.remove(lock)
 	testing.expect(t, g.dialog.open, "a failure shows")
 	testing.expect_value(t, g.dialog.title, "Staging failed")

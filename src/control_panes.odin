@@ -308,17 +308,8 @@ diff_apply :: proc(job: ^Control_Job) -> (problem, result: string) {
 // The Git pane, shown; or its commit message set (the pane opened for it)
 @(private = "file")
 git_apply :: proc(job: ^Control_Job) -> string {
-	if !git_available() && git_pane() == nil {
-		return "this folder has no repository"
-	}
-
-	p := git_pane()
-	if p == nil {
-		gv := new(Git_View)
-		git_view_init(gv)
-		p = panes_add_git(gv)
-	}
-	if !pane_shown(p) do pane_move(p, place_for_git(p))
+	p, ok := git_pane_show()
+	if !ok do return "this folder has no repository"
 	if job.args.git == "open" do return ""
 
 	// A byte order mark isn't part of a message, whichever client sent it

@@ -12,6 +12,7 @@ import "toml"
 import sdl "../vendor/sdl3"
 import "gfx"
 import "langs"
+import "owned"
 import "textedit"
 
 // Settings, in two layers of TOML: the user's settings.toml in the per-user
@@ -761,12 +762,7 @@ setting_path :: proc(x: Setting) -> string {
 }
 
 
-set_string :: proc(dst: ^string, value: string) {
-	if dst^ == value do return
-
-	delete(dst^)
-	dst^ = strings.clone(value)
-}
+set_string :: owned.set
 
 
 setting_reset :: proc(s: ^Setting_Values, x: Setting) {
@@ -1512,7 +1508,7 @@ apply_ui_font :: proc() {
 		&g.fonts,
 		g.settings.ui_font,
 	)
-	if !found do gfx.fonts_scan(&g.fonts, walk_files)
+	if !found do gfx.fonts_scan(&g.fonts)
 
 	before := ts.generation
 	gfx.text_set_source(ts, .Body, regular)
@@ -1529,7 +1525,7 @@ apply_markdown_font :: proc() {
 	if !gfx.text_system.ready do return
 
 	sources, found := gfx.markdown_family_sources(&g.fonts, g.settings.markdown_font)
-	if !found do gfx.fonts_scan(&g.fonts, walk_files)
+	if !found do gfx.fonts_scan(&g.fonts)
 
 	for src, face in sources {
 		gfx.text_set_source(&gfx.text_system, gfx.MD_FONTS[face], src)
@@ -1548,7 +1544,7 @@ apply_editor_font :: proc() {
 		g.settings.font_family,
 		g.settings.font_weight,
 	)
-	if !found do gfx.fonts_scan(&g.fonts, walk_files)
+	if !found do gfx.fonts_scan(&g.fonts)
 
 	gfx.text_set_source(&gfx.text_system, .Editor, regular)
 	gfx.text_set_source(&gfx.text_system, .Editor_Bold, bold)

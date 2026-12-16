@@ -217,20 +217,7 @@ trim_trailing_whitespace :: proc(v: ^View) -> bool {
 	edits := make([dynamic]Text_Edit, context.temp_allocator)
 	i := 0
 	for i <= len(text) {
-		// The line's end, before a line break (and its \r)
-		end := i
-		for end < len(text) && text[end] != '\n' {
-			end += 1
-		}
-		next := end + 1
-		if end > i && text[end - 1] == '\r' {
-			end -= 1
-		}
-
-		kept := end
-		for kept > i && (text[kept - 1] == ' ' || text[kept - 1] == '\t') {
-			kept -= 1
-		}
+		kept, end, next := line_trailing(text, i)
 
 		// Not the spaces a caret is after (typing paused at a line's end)
 		lo := kept
@@ -247,6 +234,27 @@ trim_trailing_whitespace :: proc(v: ^View) -> bool {
 
 	apply_edits(v, .Other, edits[:], reveal = false)
 	return len(edits) > 0
+}
+
+
+// The line of `text` starting at `i`: where the spaces and tabs at its end
+// start, where it ends (before its line break, and a \r\n's \r) and where the
+// next line starts
+line_trailing :: proc(text: []u8, i: int) -> (blank, end, next: int) {
+	end = i
+	for end < len(text) && text[end] != '\n' {
+		end += 1
+	}
+	next = end + 1
+	if end > i && text[end - 1] == '\r' {
+		end -= 1
+	}
+
+	blank = end
+	for blank > i && (text[blank - 1] == ' ' || text[blank - 1] == '\t') {
+		blank -= 1
+	}
+	return
 }
 
 

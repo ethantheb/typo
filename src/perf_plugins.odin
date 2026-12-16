@@ -324,10 +324,8 @@ phase_plugin_big_diff :: proc(p: ^Perf, frame: int) -> bool {
 	// The button under the diffs, pressed once the scroll has followed it
 	since := frame - bp.shown_at
 	if since == 10 {
-		r, shown := element_rect(node_id(v, "allow"))
+		shown := click_element(node_id(v, "allow"))
 		check(p, "the button under the diffs is laid out", shown)
-		g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
-		g.mouse_pressed = shown
 	}
 	if since < 12 do return false
 
@@ -729,11 +727,7 @@ click_first_link :: proc(v: ^Plugin_View) {
 		for span, j in n.spans {
 			if span.url == "" do continue
 
-			r, found := element_rect(piece_id(v, &n, j, 0))
-			if !found do continue
-			g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
-			g.mouse_pressed = true
-			return
+			if click_element(piece_id(v, &n, j, 0)) do return
 		}
 	}
 }
@@ -896,10 +890,8 @@ phase_plugin_reveal :: proc(p: ^Perf, frame: int) -> bool {
 
 		row, _ := element_rect(node_id(v, "r3"))
 		check(p, "a scroll's reveal brings its node into view", within_box(row, box))
-		r, shown := element_rect(latest)
+		shown := click_element(latest)
 		check(p, "a scrolled up follow scroll shows a jump to the latest", shown)
-		g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
-		g.mouse_pressed = shown
 		rp.step, rp.since = 2, frame
 
 	case 2: // back at the end, without the button
@@ -1164,7 +1156,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 		g.mouse_down = false
 	case 7:
 		check(p, "a press in a code block takes the keys from the text area", v.typing == "")
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "Copy takes the code dragged over", sp.copied == "alpha beta\ngamma")
 
 	case 8:
@@ -1173,7 +1165,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 	case 9:
 		g.mouse_down = false
 	case 10:
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "a double press in code selects a word", sp.copied == "two")
 
 	case 11:
@@ -1184,7 +1176,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 	case 13:
 		g.mouse_down = false
 	case 14:
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "a drag after a double press takes whole words", sp.copied == "one\nplain two")
 
 	case 15:

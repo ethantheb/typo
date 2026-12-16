@@ -124,7 +124,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		other := other_shown(sp.code)
 		check(p, "other panes don't", other != nil && !split_buttons_shown(other))
 
-		press_chord(.BACKSLASH, sdl.KMOD_LCTRL)
+		perf_press_chord(.BACKSLASH, sdl.KMOD_LCTRL)
 		split, splitting := f.split.?
 		listing := f.open && f.source == .Files && splitting
 		check(p, "Split right lists the files", listing && split.target == sp.code)
@@ -138,7 +138,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the file to open is listed", found)
 		if !found do return finish(p)
 
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		sp.opened = ps.focused
 		next_step(.Opened, frame)
 
@@ -160,10 +160,10 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 
 		// Split down, then Esc
 		sp.count = len(ps.open)
-		press_chord(.BACKSLASH, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
+		perf_press_chord(.BACKSLASH, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		split, splitting := f.split.?
 		check(p, "Split down lists the files", splitting && split.side == .Bottom)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		next_step(.Cancelled, frame)
 
 	case .Cancelled:
@@ -187,7 +187,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 
 		// The palette over the code
 		pane_focus(sp.code)
-		press_chord(.P, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
+		perf_press_chord(.P, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		check(p, "Ctrl+Shift+P shows the commands", f.open && f.source == .Commands)
 		check(p, "with the editor's", slice.contains(f.commands[:], Command.Save))
 		type_letters("maximize")
@@ -210,7 +210,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		joined := name_shown && abs(name.w - (bold + rest)) < 4
 		check(p, "the name's matched part runs on into the rest", joined)
 
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(.Palette_Back, frame)
 
 	case .Palette_Back:
@@ -220,7 +220,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		first := len(f.commands) > 0 && f.commands[0] == .Maximize_Pane && f.recent > 0
 		check(p, "the command run comes first next time", first)
 		for search_busy(&f.search) do search_step(&f.search, "")
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(.Done, frame)
 
 	case .Done:
@@ -323,6 +323,6 @@ press_button :: proc(id: clay.ElementId) {
 @(private = "file")
 type_letters :: proc(text: string) {
 	for i in 0 ..< len(text) {
-		type_text(text[i:i + 1])
+		perf_type(text[i:i + 1])
 	}
 }

@@ -454,25 +454,12 @@ fill_node :: proc(b: ^Builder, idx: c.int, at: int, place: string, depth: int) {
 	}
 
 	// Its children, in a run of their own, within the depth and the nodes left
-	count := int(lua.objlen(L, idx))
-	if count > 0 && depth >= TREE_MAX_DEPTH {
-		count = 0
-		b.cut += {.Depth}
-	}
-	room := TREE_MAX_NODES - len(b.nodes)
-	if count > room {
-		count = max(room, 0)
-		b.cut += {.Nodes}
-	}
-	n.first = i32(len(b.nodes))
-	n.count = i32(count)
-	b.nodes[at] = n
-	resize(&b.nodes, len(b.nodes) + count)
+	first, count := reserve(b, &n, at, int(lua.objlen(L, idx)), depth)
 
 	// A child that isn't a node keeps its place as an empty spacer, with an id
 	// of its own as every node has
 	for i in 0 ..< count {
-		at := int(n.first) + i
+		at := first + i
 		under := child_place(place, i + 1)
 		lua.rawgeti(L, idx, c.int(i + 1))
 		if lua.type(L, -1) == .TABLE {
@@ -719,7 +706,7 @@ field_len :: proc(L: ^lua.State, idx: c.int, key: cstring) -> int {
 fill_select :: proc(b: ^Builder, idx: c.int, n: ^Node) {
 	L := b.L
 	a := b.nodes.allocator
-	n.value = field_value(b, idx, "value")
+	n.value = field_text(b, idx, "value", exact = true)
 
 	lua.getfield(L, idx, "options")
 	defer lua.pop(L, 1)
@@ -733,7 +720,7 @@ fill_select :: proc(b: ^Builder, idx: c.int, n: ^Node) {
 		if lua.type(L, -1) == .TABLE {
 			item := lua.gettop(L)
 			o := Option {
-				value = field_value(b, item, "value"),
+				value = field_text(b, item, "value", exact = true),
 				label = field_text(b, item, "label"),
 				tip   = field_text(b, item, "tooltip"),
 			}
@@ -1068,9 +1055,10 @@ text_key :: proc(kind: Node_Kind) -> cstring {
 
 // --- Text --------------------------------------------------------------------------
 
-// A text field, cleaned, in the arena; "" once the tree's text is spent
+// A text field in the arena, cleaned, or kept `exact` (a select's values, which
+// go back to the plugin); "" once the tree's text (TREE_MAX_TEXT) is spent
 @(private = "file")
-field_text :: proc(b: ^Builder, idx: c.int, key: cstring) -> string {
+field_text :: proc(b: ^Builder, idx: c.int, key: cstring, exact := false) -> string {
 	L := b.L
 	lua.getfield(L, idx, key)
 	defer lua.pop(L, 1)
@@ -1085,7 +1073,7 @@ field_text :: proc(b: ^Builder, idx: c.int, key: cstring) -> string {
 		b.cut += {.Text}
 		return ""
 	}
-	out := clean_text(s, b.nodes.allocator)
+	out := exact ? strings.clone(s, b.nodes.allocator) : clean_text(s, b.nodes.allocator)
 	b.text += len(out)
 	return out
 }
@@ -1216,29 +1204,6 @@ field_id :: proc(L: ^lua.State, idx: c.int, key: cstring) -> string {
 
 	escaped, _ := strings.replace_all(id, "/", "|", context.temp_allocator)
 	return escaped
-}
-
-
-// A string field kept exactly (a select's values, which go back to the
-// plugin), in the arena, counted against TREE_MAX_TEXT ("" past it)
-@(private = "file")
-field_value :: proc(b: ^Builder, idx: c.int, key: cstring) -> string {
-	L := b.L
-	lua.getfield(L, idx, key)
-	defer lua.pop(L, 1)
-
-	t := lua.type(L, -1)
-	if t != .STRING && t != .NUMBER {
-		return ""
-	}
-
-	s := lua_string(L, -1)
-	if b.text + len(s) > TREE_MAX_TEXT {
-		b.cut += {.Text}
-		return ""
-	}
-	b.text += len(s)
-	return strings.clone(s, b.nodes.allocator)
 }
 
 

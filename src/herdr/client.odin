@@ -13,6 +13,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+import "../owned"
 import "../process"
 import "../uitime"
 
@@ -251,7 +252,7 @@ client_start :: proc(c: ^Client, labels: []string, wake: Notify_Proc, wake_data:
 		next_id   = 1,
 		next_sid  = 1,
 	}
-	c.labels = clone_strings(labels)
+	c.labels = owned.clone_all(labels)
 
 	ctx := runtime.default_context()
 	ctx.allocator = c.allocator
@@ -292,7 +293,7 @@ client_stop :: proc(c: ^Client) {
 	for p in c.pending do delete(p.address)
 	delete(c.pending)
 	reader_destroy(&c.frames)
-	delete_strings(c.labels)
+	owned.delete_all(c.labels)
 	delete(c.hc)
 	delete(c.core_id)
 	delete(c.version)
@@ -336,11 +337,11 @@ stream_start :: proc(
 	sync.guard(&c.mutex)
 	s := new_stream(c, size, display, history)
 	s.spec = {
-		argv   = clone_strings(spec.argv),
+		argv   = owned.clone_all(spec.argv),
 		line   = strings.clone(spec.line),
 		cwd    = strings.clone(spec.cwd),
-		env    = clone_strings(spec.env),
-		labels = clone_strings(spec.labels),
+		env    = owned.clone_all(spec.env),
+		labels = owned.clone_all(spec.labels),
 	}
 	queue(c, Cmd_Open{s.id})
 	return s
@@ -483,9 +484,9 @@ client_kill :: proc(c: ^Client, address, core_id: string) {
 
 @(private = "file")
 stream_free :: proc(c: ^Client, s: ^Stream) {
-	delete_strings(s.spec.argv)
-	delete_strings(s.spec.env)
-	delete_strings(s.spec.labels)
+	owned.delete_all(s.spec.argv)
+	owned.delete_all(s.spec.env)
+	owned.delete_all(s.spec.labels)
 	delete(s.spec.line)
 	delete(s.spec.cwd)
 	delete(s.address)
@@ -605,13 +606,6 @@ set_failed :: proc(c: ^Client, s: ^Stream, why: string) {
 }
 
 
-@(private = "file")
-set_string :: proc(c: ^Client, field: ^string, value: string) {
-	delete(field^)
-	field^ = strings.clone(value, c.allocator)
-}
-
-
 // --- The reader thread ---------------------------------------------------------
 
 @(private = "file")
@@ -672,7 +666,7 @@ find :: proc(c: ^Client) -> bool {
 
 	sync.guard(&c.mutex)
 	if path != "" {
-		set_string(c, &c.hc, path)
+		owned.set(&c.hc, path, c.allocator)
 		return true
 	}
 
@@ -752,8 +746,8 @@ connect :: proc(c: ^Client) -> bool {
 
 	// Connected: subscribe, and start or attach the streams again
 	sync.guard(&c.mutex)
-	set_string(c, &c.core_id, core_id)
-	set_string(c, &c.version, version)
+	owned.set(&c.core_id, core_id, c.allocator)
+	owned.set(&c.version, version, c.allocator)
 	c.gen += 1
 	c.events = 0
 	c.status = .Connected
@@ -939,7 +933,7 @@ run_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 		return
 	}
 
-	set_string(c, &s.address, get_string(m.result, "address"))
+	owned.set(&s.address, get_string(m.result, "address"), c.allocator)
 	send_attach(c, s)
 }
 
@@ -962,7 +956,7 @@ get_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 	}
 
 	// Finished while nobody watched: its last screen and history, then the end
-	set_string(c, &s.ended.reason, facts.ended.reason)
+	owned.set(&s.ended.reason, facts.ended.reason, c.allocator)
 	s.ended.has_code, s.ended.code = facts.ended.has_code, facts.ended.code
 	params := Read_Params{s.address, s.history}
 	send_request(c, .Read, s.id, "", "terminal.read", params)
@@ -1321,21 +1315,6 @@ pairs_map :: proc(pairs: []string) -> map[string]string {
 		if eq > 0 do m[pair[:eq]] = pair[eq + 1:]
 	}
 	return m
-}
-
-
-@(private = "file")
-clone_strings :: proc(list: []string) -> []string {
-	out := make([]string, len(list))
-	for s, i in list do out[i] = strings.clone(s)
-	return out
-}
-
-
-@(private = "file")
-delete_strings :: proc(list: []string) {
-	for s in list do delete(s)
-	delete(list)
 }
 
 

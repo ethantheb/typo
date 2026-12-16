@@ -126,20 +126,28 @@ git_pane :: proc() -> ^Pane {
 }
 
 
-// Open Git pane: opens it beside the editor in use, or shows and focuses it,
-// with the keys in its message box
-git_pane_open :: proc() -> bool {
+// The Git pane, opened beside the editor in use if it isn't open, and shown;
+// none without a repository unless it is open already
+git_pane_show :: proc() -> (p: ^Pane, ok: bool) {
 	if !git_available() && git_pane() == nil {
-		return false
+		return nil, false
 	}
 
-	p := git_pane()
+	p = git_pane()
 	if p == nil {
 		gv := new(Git_View)
 		git_view_init(gv)
 		p = panes_add_git(gv)
 	}
 	if !pane_shown(p) do pane_move(p, place_for_git(p))
+	return p, true
+}
+
+
+// Open Git pane: opens it beside the editor in use, or shows and focuses it,
+// with the keys in its message box
+git_pane_open :: proc() -> bool {
+	p := git_pane_show() or_return
 	pane_focus(p)
 
 	gv := p.content.(^Git_View)

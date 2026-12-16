@@ -601,24 +601,19 @@ find_bar_ui :: proc(p: ^Pane) {
 	g.in_find_bar = true
 	defer g.in_find_bar = false
 
-	if clay.UI(clay.ID("FindBar"))({
+	if clay.UI(clay.ID("FindBar"))(raised_panel(
 		layout = {
 			padding = {left = 4, right = 4, top = 4, bottom = 4},
 			childGap = 2,
 			childAlignment = {y = .Center},
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		floating = {
 			attachTo = .Parent,
 			attachment = {element = .RightTop, parent = .RightTop},
 			offset = {-18, PANE_HEADER_HEIGHT + 6}, // clear of the scroll bar
 			zIndex = 5,
 		},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+	)) {
 		find_field()
 
 		// The options

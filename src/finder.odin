@@ -10,6 +10,7 @@ import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "fuzzy"
 import "gfx"
+import "listing"
 
 // The finder: a list fuzzy-matched against a query as it is typed, and opened
 // at the row chosen. Its source is the workspace's files (Ctrl+E), or what a
@@ -524,7 +525,7 @@ index_files :: proc(shared: ^Index_Shared) {
 	st := Walk_State{shared = shared, batch = make([dynamic]string, 0, 512)}
 	defer delete(st.batch)
 
-	walk_files(shared.root, FINDER_IGNORED_DIRS[:], &shared.cancel, &st, visit_file)
+	listing.walk_files(shared.root, FINDER_IGNORED_DIRS[:], &shared.cancel, &st, visit_file)
 	flush_batch(&st)
 
 	sync.guard(&shared.mutex)

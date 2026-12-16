@@ -9,6 +9,7 @@ import "core:slice"
 import "core:strings"
 
 import "../lsp"
+import "../owned"
 import "../toml"
 
 
@@ -48,23 +49,16 @@ Server_Field :: enum {
 server_override_destroy :: proc(o: ^Server_Override) {
 	delete(o.name)
 	delete(o.path)
-	delete_strings(o.command)
-	delete_strings(o.languages)
-	delete_strings(o.extensions)
-	delete_strings(o.root_markers)
+	owned.delete_all(o.command)
+	owned.delete_all(o.languages)
+	owned.delete_all(o.extensions)
+	owned.delete_all(o.root_markers)
 	if install, ok := o.install.?; ok {
-		delete_strings(install)
+		owned.delete_all(install)
 	}
 	delete(o.settings)
 	delete(o.init_options)
 	o^ = {}
-}
-
-
-@(private = "file")
-delete_strings :: proc(list: []string) {
-	for s in list do delete(s)
-	delete(list)
 }
 
 
@@ -159,22 +153,22 @@ set_override_field_text :: proc(o: ^Server_Override, field: Server_Field, text: 
 	switch field {
 	case .Name:
 	case .Path:
-		set_string(&o.path, text)
+		owned.set(&o.path, text)
 	case .Command:
-		delete_strings(o.command)
+		owned.delete_all(o.command)
 		o.command = split_command(text)
 	case .Languages:
-		delete_strings(o.languages)
+		owned.delete_all(o.languages)
 		o.languages = split_list(text, lower = true)
 	case .Extensions:
-		delete_strings(o.extensions)
+		owned.delete_all(o.extensions)
 		o.extensions = split_list(text, lower = true, strip = ".")
 	case .Root_Markers:
-		delete_strings(o.root_markers)
+		owned.delete_all(o.root_markers)
 		o.root_markers = split_list(text)
 	case .Install:
 		if install, ok := o.install.?; ok {
-			delete_strings(install)
+			owned.delete_all(install)
 		}
 		o.install = nil
 
@@ -200,7 +194,7 @@ rename_server_override :: proc(
 		return false
 	}
 
-	set_string(&o.name, name)
+	owned.set(&o.name, name)
 	return true
 }
 
@@ -363,7 +357,7 @@ toml_strings :: proc(value: toml.Value) -> (out: []string, ok: bool) {
 		for item in v {
 			str, is_string := item.(string)
 			if !is_string {
-				delete_strings(list[:])
+				owned.delete_all(list[:])
 				return nil, false
 			}
 			append(&list, strings.clone(str))
@@ -494,12 +488,4 @@ servers_fingerprint :: proc(enabled: bool, overrides: []Server_Override) -> stri
 	fmt.sbprintf(&sb, "%v;", enabled)
 	write_server_overrides(&sb, overrides)
 	return strings.to_string(sb)
-}
-
-
-// Replaces an owned string with a copy of `value`
-@(private = "file")
-set_string :: proc(dst: ^string, value: string) {
-	delete(dst^)
-	dst^ = strings.clone(value)
 }

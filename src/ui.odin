@@ -344,7 +344,7 @@ LIST_ROW_RIGHT :: 4
 // A row of a sidebar list, inset from the list's sides, with a rounded
 // highlight while selected, or hovered where the pointer may act (as clicked
 // does). Use as: if list_row(...) { contents }
-@(deferred_none = end_list_row)
+@(deferred_none = close_row)
 list_row :: proc(
 	id: clay.ElementId,
 	selected: bool,
@@ -383,8 +383,10 @@ list_row :: proc(
 }
 
 
-@(private = "file")
-end_list_row :: proc() {
+// Closes the two elements a row (list_row, setting_row) leaves open for its
+// contents
+@(private)
+close_row :: proc() {
 	clay._CloseElement()
 	clay._CloseElement()
 }
@@ -537,6 +539,25 @@ end_modal :: proc() {
 	clay._CloseElement()
 	clay._CloseElement()
 	g.in_modal = false
+}
+
+
+// A panel raised over what it floats on (a menu, a popup, a pane's bar): the
+// panel's color, rounded, with a border outside, fading in as it appears. Use
+// as: if clay.UI(id)(raised_panel(layout = {...}, floating = {...})) { contents }
+raised_panel :: proc(
+	layout: clay.LayoutConfig,
+	floating: clay.FloatingElementConfig,
+) -> clay.ElementDeclaration {
+	return {
+		layout = layout,
+		backgroundColor = gfx.theme.panel,
+		overlayColor = clear_overlay(gfx.theme.panel),
+		cornerRadius = clay.CornerRadiusAll(8),
+		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		floating = floating,
+		transition = transition({.OverlayColor}, .Fade, 0.12),
+	}
 }
 
 
@@ -828,7 +849,7 @@ element_at :: proc(id: clay.ElementId, r: gfx.Rect) -> bool {
 
 // Clay's ease-out, noting that a transition is still running so the frame loop
 // keeps drawing (g.animating, cleared before each clay.EndLayout)
-@(private = "file")
+@(private)
 ease_out :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
 	done := clay.EaseOut(args)
 	if !done do g.animating = true

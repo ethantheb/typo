@@ -130,14 +130,10 @@ git_waiting :: proc(done: bool) -> bool {
 }
 
 
-// A press on an element laid out last frame, as the mouse would
+// A single press on an element laid out last frame, as the mouse would
 @(private = "file")
-click_element :: proc(id: clay.ElementId) -> bool {
-	r, found := element_rect(id)
-	if !found do return false
-
-	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
-	g.mouse_pressed = true
+click_once :: proc(id: clay.ElementId) -> bool {
+	click_element(id) or_return
 	g.mouse_clicks = 1
 	return true
 }
@@ -230,17 +226,14 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		text_area_clear(&gv.message)
 
 		// A message typed, then the list's keys
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "Perf commit"
-		handle_key_event(&event)
+		perf_type("Perf commit")
 		message := text_area_string(&gv.message)
 		check(p, "typing goes to the message box", message == "Perf commit")
 		check(p, "a message and staged changes can commit", git_can_commit(message))
 
-		press_key(sdl.K_ESCAPE)
-		press_key(sdl.K_DOWN)
-		press_key(sdl.K_DOWN)
+		perf_press(sdl.K_ESCAPE)
+		perf_press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 		moved := !gv.typing && gv.selected.area == .Staged && gv.selected.path == "notes.md"
 		check(p, "Esc leaves the box; Down selects rows", moved)
 
@@ -344,7 +337,7 @@ phase_git_diff_scroll :: proc(p: ^Perf, frame: int) -> bool {
 
 	FRAMES :: 240
 	if frame < FRAMES {
-		press_key(frame % 40 == 39 ? sdl.K_PAGEDOWN : sdl.K_DOWN)
+		perf_press(frame % 40 == 39 ? sdl.K_PAGEDOWN : sdl.K_DOWN)
 		return false
 	}
 
@@ -352,11 +345,7 @@ phase_git_diff_scroll :: proc(p: ^Perf, frame: int) -> bool {
 
 	// Next problem (F8) goes to the next change
 	before := dv.target_y
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = .F8
-	event.key.key = sdl.GetKeyFromScancode(.F8, {}, true)
-	handle_key_event(&event)
+	perf_press_chord(.F8, {})
 	check(p, "F8 goes to the next change", dv.target_y > before)
 	return true
 }
@@ -387,7 +376,7 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 		if frame < 3 do return false // laid out at the top
 
 		key := u32(pane.id) << 20 | 0
-		check(p, "the first hunk has its buttons", click_element(clay.ID("DiffRevert", key)))
+		check(p, "the first hunk has its buttons", click_once(clay.ID("DiffRevert", key)))
 		gp.since = time.tick_now()
 		step = 1
 
@@ -412,7 +401,7 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 		if frame < p.mark_frame + 3 do return false
 
 		key := u32(pane.id) << 20 | 0
-		check(p, "the next hunk stages", click_element(clay.ID("DiffStageHunk", key)))
+		check(p, "the next hunk stages", click_once(clay.ID("DiffStageHunk", key)))
 		gp.since = time.tick_now()
 		step = 3
 
@@ -609,7 +598,7 @@ phase_git_narrow :: proc(p: ^Perf, frame: int) -> bool {
 		past := found && fetch.x > git_p.rect.x + git_p.rect.w
 		check(p, "its controls go on past its edge", past)
 		git_set_note("", false) // any command run sets it
-		click_element(clay.ID("GitFetch"))
+		click_once(clay.ID("GitFetch"))
 		p.mark_frame = frame
 		step = 4
 
@@ -737,11 +726,8 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		result(p, "change marks of the large file after opening", ms_since(gp.since), "ms", 3000)
 
 		textedit.set_single_selection(e, {0, 0, -1})
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "x"
-		handle_key_event(&event)
-		press_key(sdl.K_RETURN)
+		perf_type("x")
+		perf_press(sdl.K_RETURN)
 		gp.since = time.tick_now()
 		step = 1
 
@@ -770,7 +756,7 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 	case 3: // its menu: Open diff
 		menu := g.menu.open && g.menu.count == 4 && g.menu.title == "Changed lines"
 		check(p, "a press on a change's mark opens its menu", menu)
-		check(p, "Open diff is the menu's first item", click_element(clay.ID("MenuItem", 0)))
+		check(p, "Open diff is the menu's first item", click_once(clay.ID("MenuItem", 0)))
 		gp.since = time.tick_now()
 		step = 4
 
@@ -795,7 +781,7 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		step = 5
 
 	case 5: // the menu again: Revert change
-		check(p, "Revert change is the menu's last item", click_element(clay.ID("MenuItem", 3)))
+		check(p, "Revert change is the menu's last item", click_once(clay.ID("MenuItem", 3)))
 		p.mark_frame = frame
 		step = 6
 
@@ -829,7 +815,7 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		step = 9
 
 	case 9: // Stage change
-		check(p, "Stage change is the menu's second item", click_element(clay.ID("MenuItem", 1)))
+		check(p, "Stage change is the menu's second item", click_once(clay.ID("MenuItem", 1)))
 		gp.since = time.tick_now()
 		step = 10
 
@@ -909,7 +895,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		if stage < 0 do return git_menus_end(sidebar_was)
 
 		check(p, "Stage all names what it does", g.menu.items[stage].label == "Stage all")
-		click_element(clay.ID("MenuItem", u32(stage)))
+		click_once(clay.ID("MenuItem", u32(stage)))
 		gp.since = time.tick_now()
 		step = 3
 
@@ -928,7 +914,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a staged file's menu has Open changes and Unstage", g.menu.open && applies)
 		if open < 0 do return git_menus_end(sidebar_was)
 
-		click_element(clay.ID("MenuItem", u32(open)))
+		click_once(clay.ID("MenuItem", u32(open)))
 		gp.since = time.tick_now()
 		step = 5
 
@@ -947,7 +933,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a staged folder's menu has Unstage all", unstage >= 0)
 		if unstage < 0 do return git_menus_end(sidebar_was)
 
-		click_element(clay.ID("MenuItem", u32(unstage)))
+		click_once(clay.ID("MenuItem", u32(unstage)))
 		gp.since = time.tick_now()
 		step = 7
 
@@ -973,7 +959,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the folder's menu has Discard all changes", discard >= 0)
 		if discard < 0 do return git_menus_end(sidebar_was)
 
-		click_element(clay.ID("MenuItem", u32(discard)))
+		click_once(clay.ID("MenuItem", u32(discard)))
 		p.mark_frame = frame
 		step = 9
 
@@ -1365,13 +1351,4 @@ git_perf_end :: proc() {
 	delete(gp.repo)
 	delete(gp.remote)
 	gp^ = {}
-}
-
-
-@(private = "file")
-press_key :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

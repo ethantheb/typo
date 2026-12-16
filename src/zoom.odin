@@ -156,25 +156,14 @@ zoom_popup_ui :: proc() {
 	g.in_popup = true
 	defer g.in_popup = false
 
-	if clay.UI(clay.ID("ZoomPopup"))({
+	if clay.UI(clay.ID("ZoomPopup"))(raised_panel(
 		layout = {
 			padding = {4, 4, 4, 4},
 			childGap = 2,
 			childAlignment = {y = .Center},
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-		floating = {
-			attachTo = .ElementWithId,
-			parentId = clay.ID("ZoomStatus").id,
-			attachment = {element = .RightBottom, parent = .RightTop},
-			offset = {0, -6},
-			zIndex = 120,
-		},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+		floating = status_popup_floating(clay.ID("ZoomStatus")),
+	)) {
 		if icon_button(
 			clay.ID("ZoomOut"),
 			.Minus,

@@ -219,9 +219,7 @@ open_list :: proc(x: Setting) -> bool {
 
 @(private = "file")
 settings_key :: proc(key: sdl.Keycode) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	return settings_window_handle_event(&event)
 }
 

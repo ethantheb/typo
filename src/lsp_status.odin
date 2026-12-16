@@ -51,13 +51,9 @@ POPUP_WIDTH :: 440
 @(private = "file")
 DETAIL_WIDTH :: POPUP_WIDTH - 2 * 8 - 4 - 16
 
-// SDL may call the file dialog's callback on another thread: the chosen program
-// is handed over here and applied on the main thread
+// A program chosen in the file dialog for a server
 @(private = "file")
-picked: struct {
-	mutex: sync.Mutex,
-	path:  string,
-}
+picked_program: Dialog_Pick
 
 
 // Before the panes' frames: runs a chosen action, applies a program picked in
@@ -76,7 +72,7 @@ lsp_popup_frame :: proc() {
 	}
 
 	// A program chosen for a server
-	if path, ok := take_picked_program(); ok {
+	if path, ok := dialog_take(&picked_program); ok {
 		if p.locating != "" do set_server_path(p.locating, path)
 		delete(path)
 		delete(p.locating)
@@ -101,9 +97,9 @@ lsp_popup_destroy :: proc() {
 	delete(p.locating)
 	p^ = {}
 
-	sync.guard(&picked.mutex)
-	delete(picked.path)
-	picked.path = ""
+	sync.guard(&picked_program.mutex)
+	delete(picked_program.path)
+	picked_program.path = ""
 }
 
 
@@ -144,8 +140,8 @@ lsp_locate_program :: proc(name: string) {
 	when ODIN_OS == .Windows {
 		filters := []sdl.DialogFileFilter{{"Programs", "exe;cmd;bat"}, {"All files", "*"}}
 		sdl.ShowOpenFileDialog(
-			program_dialog_callback,
-			nil,
+			dialog_picked,
+			&picked_program,
 			g.window,
 			raw_data(filters),
 			i32(len(filters)),
@@ -153,35 +149,8 @@ lsp_locate_program :: proc(name: string) {
 			false,
 		)
 	} else {
-		sdl.ShowOpenFileDialog(program_dialog_callback, nil, g.window, nil, 0, start, false)
+		sdl.ShowOpenFileDialog(dialog_picked, &picked_program, g.window, nil, 0, start, false)
 	}
-}
-
-
-@(private = "file")
-program_dialog_callback :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: i32) {
-	context = g.ctx
-
-	// An error, or cancelled
-	if filelist == nil || filelist[0] == nil {
-		return
-	}
-
-	sync.lock(&picked.mutex)
-	delete(picked.path)
-	picked.path = strings.clone_from_cstring(filelist[0])
-	sync.unlock(&picked.mutex)
-
-	wake_main_loop(nil)
-}
-
-
-// A program chosen in the file dialog since the last call, if any; owned
-@(private = "file")
-take_picked_program :: proc() -> (path: string, ok: bool) {
-	sync.guard(&picked.mutex)
-	path, picked.path = picked.path, ""
-	return path, path != ""
 }
 
 
@@ -342,26 +311,15 @@ lsp_popup_ui :: proc() {
 	g.in_popup = true
 	defer g.in_popup = false
 
-	if clay.UI(clay.ID("LspPopup"))({
+	if clay.UI(clay.ID("LspPopup"))(raised_panel(
 		layout = {
 			sizing = {width = clay.SizingFixed(POPUP_WIDTH)},
 			layoutDirection = .TopToBottom,
 			padding = {8, 8, 8, 8},
 			childGap = 4,
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-		floating = {
-			attachTo = .ElementWithId,
-			parentId = clay.ID("LspStatus").id,
-			attachment = {element = .RightBottom, parent = .RightTop},
-			offset = {0, -6},
-			zIndex = 120,
-		},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+		floating = status_popup_floating(clay.ID("LspStatus")),
+	)) {
 		if clay.UI()({layout = {padding = {left = 4, bottom = 4}}}) {
 			label("LANGUAGE SERVERS", gfx.theme.text_dim, FONT_SIZE_SMALL, .Bold)
 		}

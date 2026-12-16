@@ -11,6 +11,8 @@ import "core:time"
 import sdl "../../vendor/sdl3"
 import ttf "../../vendor/sdl3/ttf"
 
+import "../listing"
+
 // Font families: the bundled IBM Plex Mono (editor and terminal by default),
 // Instrument Sans (interface and rendered Markdown by default) and IBM Plex
 // Sans, and the fonts installed on the system. Installed fonts are found by a
@@ -119,13 +121,8 @@ System_Fonts :: struct {
 	scanned:  bool,                 // a scan has finished
 }
 
-// Lists the files under `root` (see walk_files in the app's fs_walk.odin)
-Walk_Visit :: proc(path: string, user: rawptr) -> bool
-Walk_Files :: proc(root: string, ignore: []string, cancel: ^bool, user: rawptr, visit: Walk_Visit)
-
 // Shared with the scanning thread
 Font_Scan :: struct {
-	walk:     Walk_Files,
 	thread:   ^thread.Thread,
 	mutex:    sync.Mutex,
 	done:     bool,
@@ -178,14 +175,13 @@ when ODIN_OS == .Windows {
 // --- Installed fonts ---------------------------------------------------------------
 
 // Starts looking for installed fonts on a background thread, unless a scan is
-// running or (without `again`) one has already finished. `walk` lists the files
-fonts_scan :: proc(sf: ^System_Fonts, walk: Walk_Files, again := false) {
+// running or (without `again`) one has already finished
+fonts_scan :: proc(sf: ^System_Fonts, again := false) {
 	if sf.scan != nil || (sf.scanned && !again) {
 		return
 	}
 
 	sf.scan = new(Font_Scan)
-	sf.scan.walk = walk
 	sf.scan.started = time.tick_now()
 	sf.scan.thread = thread.create_and_start_with_poly_data(
 		sf.scan,
@@ -427,7 +423,7 @@ scan_fonts :: proc(s: ^Font_Scan) {
 	st := Scan_State{s, &found}
 	dirs := font_dirs()
 	for dir in dirs {
-		s.walk(dir, nil, &s.cancel, &st, visit_font_file)
+		listing.walk_files(dir, nil, &s.cancel, &st, visit_font_file)
 		delete(dir)
 	}
 	delete(dirs)

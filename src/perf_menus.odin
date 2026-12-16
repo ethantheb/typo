@@ -179,7 +179,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 
 		_, page := element_rect(clay.ID("ServerPage"))
 		check(p, "the server's page shows", page && w.server_page == CUSTOM_SERVER)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		menus_next(p, frame)
 
 	case 13: // the list's first frame back: where it was
@@ -287,14 +287,10 @@ menus_next :: proc(p: ^Perf, frame: int) {
 }
 
 
+// A press on the open menu's item at `index`, if it has one
 @(private = "file")
 click_menu_item :: proc(index: int) {
-	r, found := element_rect(clay.ID("MenuItem", u32(max(index, 0))))
-	if !found || index < 0 {
-		return
-	}
-	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
-	g.mouse_pressed = true
+	if index >= 0 do click_element(clay.ID("MenuItem", u32(index)))
 }
 
 

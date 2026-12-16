@@ -1,16 +1,14 @@
-package editor
+package listing
 
 import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 
-import "gfx"
-
-// Directory listing for the sidebar and the file finder. On Windows this lists
-// with FindFirstFileW (fs_walk_windows.odin), which reads names and attributes
-// without opening each file as core:os does; that is slow on network and
-// virtual drives and wakes antivirus scanning
+// Directory listing for the sidebar, the file finder and the font scan. On
+// Windows this lists with FindFirstFileW (listing_windows.odin), which reads
+// names and attributes without opening each file as core:os does; that is slow
+// on network and virtual drives and wakes antivirus scanning
 
 
 Dir_Entry :: struct {
@@ -68,14 +66,16 @@ list_directory_generic :: proc(dir: string) -> (entries: []Dir_Entry, ok: bool) 
 }
 
 
-Walk_Visit :: gfx.Walk_Visit
+// Called with each file walk_files finds; false stops the walk
+Walk_Visit :: proc(path: string, user: rawptr) -> bool
 
 
-// Recursive file listing for the file finder. Calls visit(path, user) for each
-// file, with `path` valid only during the call; visit returns false to stop.
-// Directories named in `ignore` are skipped, as are directory symlinks and
-// junctions (which can loop or duplicate trees). `cancel` is polled once per
-// directory. Frees the temp allocator after each directory
+// Recursive file listing for the file finder and the font scan. Calls
+// visit(path, user) for each file, with `path` valid only during the call;
+// visit returns false to stop. Directories named in `ignore` are skipped, as
+// are directory symlinks and junctions (which can loop or duplicate trees).
+// `cancel` is polled once per directory. Frees the temp allocator after each
+// directory
 walk_files :: proc(root: string, ignore: []string, cancel: ^bool, user: rawptr, visit: Walk_Visit) {
 	stack := make([dynamic]string)
 	defer {

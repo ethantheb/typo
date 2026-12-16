@@ -7,6 +7,8 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import "listing"
+
 // The watcher's notifications elsewhere: the folder is walked every
 // TREE_POLL and compared with the walk before (inotify isn't recursive and
 // FSEvents needs CoreServices bindings; either can replace this behind the same
@@ -121,7 +123,7 @@ walk_snapshot :: proc(root: string, out: ^map[string]Snapshot_Entry) {
 
 	for len(stack) > 0 && len(out) < TREE_POLL_MAX {
 		dir := pop(&stack)
-		entries, ok := list_directory(dir)
+		entries, ok := listing.list_directory(dir)
 		if !ok do continue
 
 		for e in entries {

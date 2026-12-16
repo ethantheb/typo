@@ -680,19 +680,14 @@ context_menu_ui :: proc() {
 		y = max(m.at.y - h, 4)
 	}
 
-	if clay.UI(clay.ID("ContextMenu"))({
+	if clay.UI(clay.ID("ContextMenu"))(raised_panel(
 		layout = {
 			sizing = {width = clay.SizingFixed(width)},
 			layoutDirection = .TopToBottom,
 			padding = {4, 4, 4, 4},
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		floating = {attachTo = .Root, offset = {x, y}, zIndex = MENU_LAYER},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+	)) {
 		// The name of what it is for
 		if header != "" {
 			if clay.UI()({
@@ -725,8 +720,8 @@ context_menu_ui :: proc() {
 }
 
 
-// The menu's layer, above popups and below dialogs
-@(private = "file")
+// The menu's layer, above popups and below dialogs, which the status bar's
+// popups share
 MENU_LAYER :: 120
 
 // The drag of the scroll bar of a menu too long for the window
