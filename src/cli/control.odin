@@ -1,4 +1,4 @@
-package editor
+package cli
 
 // `typo ctl <command>`: sends a control request to the typo window whose
 // terminal this runs in (docs/agent_control.md) and prints its answer: JSON on
@@ -11,7 +11,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-import "ipc"
+import "../ipc"
 
 
 // Exit codes
@@ -176,7 +176,7 @@ control_main :: proc(args: []string) -> int {
 
 // The request the arguments make, or what's wrong with them
 @(private = "file")
-control_parse :: proc(args: []string) -> (request: Control_Args, problem: string) {
+control_parse :: proc(args: []string) -> (request: ipc.Control_Args, problem: string) {
 	if len(args) == 0 do return {}, "a command is missing"
 
 	request.cmd = args[0]
@@ -299,10 +299,10 @@ control_parse :: proc(args: []string) -> (request: Control_Args, problem: string
 // The pane commands' arguments: a pane, a file or a word first, then flags
 @(private = "file")
 parse_pane_command :: proc(
-	request: Control_Args,
+	request: ipc.Control_Args,
 	rest: []string,
 ) -> (
-	out: Control_Args,
+	out: ipc.Control_Args,
 	problem: string,
 ) {
 	r := request
@@ -398,11 +398,11 @@ parse_pane_command :: proc(
 // ones it has
 @(private)
 parse_plugin_command :: proc(
-	request: Control_Args,
+	request: ipc.Control_Args,
 	rest: []string,
 	stdin: proc() -> string = read_stdin,
 ) -> (
-	r: Control_Args,
+	r: ipc.Control_Args,
 	problem: string,
 ) {
 	r = request

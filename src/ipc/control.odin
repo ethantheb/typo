@@ -39,6 +39,46 @@ Control_Reply :: struct {
 	json:   string,
 }
 
+// A request as `typo ctl` sends it (as JSON): the command and its arguments
+Control_Args :: struct {
+	cmd:     string,
+	exe:     string,   // restart: the executable to start (absolute)
+	pane:    string,   // screenshot: the pane to take ("" for the window)
+	out:     string,   // screenshot: the PNG to write (absolute)
+	keys:    []string, // keys: chords, as settings.toml writes them
+	text:    string,   // type
+	target:  string,   // click, drag: an element id ("Name" or "Name:index") or "x,y"
+	to:      string,   // drag: where the button comes up, likewise
+	right:   bool,     // click
+	double:  bool,     // click
+	timeout: f64,      // wait: seconds (0 for the default)
+	ids:     []string, // ui: element ids
+	lines:   int,      // log: how many (0 for all kept)
+
+	// Panes
+	command: string, // do: a command's settings.toml key; terminal: a command line
+	path:    string, // open, diff: a file (absolute)
+	line:    int,    // open: 1-based, 0 for none
+	col:     int,    // open: 1-based, 0 for none
+	at:      string, // open, terminal: the pane to go beside
+	side:    string, // left, right, top or bottom
+	of:      string, // move: the pane to go beside
+	edge:    string, // move: a side of the whole work area
+	shelf:   bool,   // move
+	focus:   bool,   // open, terminal, diff: focus it
+	pinned:  bool,   // terminal: in herdr-core, whatever new terminals are
+	local:   bool,   // terminal: here, whatever new terminals are
+	hidden:  bool,   // terminal: on the shelf
+	name:    string, // terminal, rename
+	staged:  bool,   // diff
+	off:     bool,   // maximize: restore instead
+	git:     string, // git: "open" or "message"
+
+	// A plugin pane's own command (`pane`, `timeout` too)
+	plugin: string,   // its name; "" asks which it has
+	words:  []string, // its arguments
+}
+
 // A request as the handler gets it
 Control_Call :: struct {
 	json:   string,    // in the connection's temp allocator

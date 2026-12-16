@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 
+import "cli"
 import "ipc"
 
 
@@ -35,22 +36,22 @@ test_forward_to_window :: proc(t: ^testing.T) {
 	defer os.unset_env(ipc.ENV_NAME)
 
 	// Files open in the window, an existing one and a new one
-	code, forwarded := forward_to_window({paths = {file, new_file}})
+	code, forwarded := cli.forward_to_window({paths = {file, new_file}})
 	testing.expect(t, forwarded && code == 0)
 	expect_queued(t, {file, new_file})
 
 	// A file in a folder that doesn't exist is refused; the rest still open
-	code, forwarded = forward_to_window({paths = {no_folder, file}})
+	code, forwarded = cli.forward_to_window({paths = {no_folder, file}})
 	testing.expect(t, forwarded && code == 1)
 	expect_queued(t, {file})
 
 	// New windows
-	_, forwarded = forward_to_window({paths = {dir}})
+	_, forwarded = cli.forward_to_window({paths = {dir}})
 	testing.expect(t, !forwarded, "a folder was sent")
-	_, forwarded = forward_to_window({paths = {file}, new_window = true})
+	_, forwarded = cli.forward_to_window({paths = {file}, new_window = true})
 	testing.expect(t, !forwarded, "--new was sent")
 	os.set_env(ipc.ENV_NAME, `\\.\pipe\typo-1-0` when ODIN_OS == .Windows else "/none/ipc.sock")
-	_, forwarded = forward_to_window({paths = {file}})
+	_, forwarded = cli.forward_to_window({paths = {file}})
 	testing.expect(t, !forwarded, "sent to an endpoint nobody serves")
 	testing.expect(t, !ipc_busy())
 }

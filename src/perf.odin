@@ -11,6 +11,7 @@ import "core:strings"
 import "core:time"
 
 import "buffer"
+import "cli"
 import "fuzzy"
 import "herdr"
 import "langs"
@@ -405,7 +406,7 @@ perf_begin :: proc() -> (workspace: string) {
 	_ = os.set_env("TYPO_SETTINGS", path_in_dir(p, "settings.toml"))
 
 	rand.reset(PERF_SEED)
-	attach_console()
+	cli.attach_console()
 	fmt.println("typo performance suite")
 	return p.dir
 }
@@ -428,7 +429,7 @@ perf_end :: proc() {
 	free(p)
 	g.perf = nil
 
-	detach_console()
+	cli.detach_console()
 }
 
 

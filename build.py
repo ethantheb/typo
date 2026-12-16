@@ -120,6 +120,7 @@ TEST_PACKAGES = [
     "src/langs",
     "src/plugins",
     "src/ipc",
+    "src/cli",
     "src/herdr",
     "src/process",
     "src/trash",

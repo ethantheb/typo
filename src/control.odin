@@ -33,52 +33,12 @@ CONTROL_MAX_ANCESTORS :: 32
 // The UI thread's share of control requests (perf)
 control_ui: uitime.Share
 
-// A request as `typo ctl` sends it: the command and its arguments
-Control_Args :: struct {
-	cmd:     string,
-	exe:     string,   // restart: the executable to start (absolute)
-	pane:    string,   // screenshot: the pane to take ("" for the window)
-	out:     string,   // screenshot: the PNG to write (absolute)
-	keys:    []string, // keys: chords, as settings.toml writes them
-	text:    string,   // type
-	target:  string,   // click, drag: an element id ("Name" or "Name:index") or "x,y"
-	to:      string,   // drag: where the button comes up, likewise
-	right:   bool,     // click
-	double:  bool,     // click
-	timeout: f64,      // wait: seconds (0 for the default)
-	ids:     []string, // ui: element ids
-	lines:   int,      // log: how many (0 for all kept)
-
-	// Panes
-	command: string, // do: a command's settings.toml key; terminal: a command line
-	path:    string, // open, diff: a file (absolute)
-	line:    int,    // open: 1-based, 0 for none
-	col:     int,    // open: 1-based, 0 for none
-	at:      string, // open, terminal: the pane to go beside
-	side:    string, // left, right, top or bottom
-	of:      string, // move: the pane to go beside
-	edge:    string, // move: a side of the whole work area
-	shelf:   bool,   // move
-	focus:   bool,   // open, terminal, diff: focus it
-	pinned:  bool,   // terminal: in herdr-core, whatever new terminals are
-	local:   bool,   // terminal: here, whatever new terminals are
-	hidden:  bool,   // terminal: on the shelf
-	name:    string, // terminal, rename
-	staged:  bool,   // diff
-	off:     bool,   // maximize: restore instead
-	git:     string, // git: "open" or "message"
-
-	// A plugin pane's own command (`pane`, `timeout` too)
-	plugin: string,   // its name; "" asks which it has
-	words:  []string, // its arguments
-}
-
 // A request waiting for the UI thread, or in the flow it started
 Control_Job :: struct {
-	args:  Control_Args, // its strings in `arena`
-	self:  u32,          // the caller's pane
+	args:  ipc.Control_Args, // its strings in `arena`
+	self:  u32,              // the caller's pane
 	slot:  ^ipc.Slot,
-	exe:   string,       // restart: what to start, in `arena`
+	exe:   string,           // restart: what to start, in `arena`
 	arena: virtual.Arena,
 
 	// Requests that take frames (click, wait, screenshot)

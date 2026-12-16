@@ -228,7 +228,7 @@ contain it.
 ## Agents finding it
 
 Every shell typo starts has `TYPO_IPC`. `typo ctl --skill` prints a short manual for
-agents (`CONTROL_SKILL`, control_cli.odin): the commands, pane references, exit
+agents (`CONTROL_SKILL`, cli/control.odin): the commands, pane references, exit
 codes, the rules as they affect an agent, and the test loop (rebuild,
 `restart --exe`, act, `wait idle`, `screenshot`). Keep it in step with the commands.
 Not built yet: telling agents about it without being asked (a skill file installed
