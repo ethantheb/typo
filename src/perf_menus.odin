@@ -11,8 +11,8 @@ import "langs"
 // A perf phase for the right-click menus beyond the tree's basics: Open in
 // Explorer on a file and on the space under the tree (the file manager replaced
 // by reveal_hook), a keybinding's Reset and a server's Remove in the settings
-// window, and the settings list kept where it was scrolled across a server's
-// page
+// window, and a search's results kept where they were scrolled across a
+// server's page
 
 
 @(private = "file")
@@ -21,6 +21,7 @@ menus_perf: struct {
 	revealed: string, // owned; what Open in Explorer last showed
 	scroll:   f32,    // the settings list's position before a server's page
 	row:      gfx.Rect, // a keybinding's row there
+	command:  Command,  // that row's
 }
 
 @(private = "file")
@@ -112,14 +113,15 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		focus_row(sidebar)
-		w.reveal = true
+		settings_focus_item(sidebar)
 		menus_next(p, frame)
 
-	case 7:
-		if waited < 2 do return false
+	case 7: // once it is in view
+		r, shown := element_rect(item_row_id(sidebar))
+		if (!shown || w.reveal > 0) && waited < 60 {
+			return false
+		}
 
-		r, _ := element_rect(item_row_id(sidebar))
 		right_click_at(r)
 		menus_next(p, frame)
 
@@ -139,19 +141,40 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		right_click_at(r)
 		menus_next(p, frame)
 
-	case 10: // Reset is off; then a server's page from where the list is scrolled
+	case 10: // Reset is off; then a search's results, which a server's row is among
 		reset := menu_index(.Reset_Binding)
 		off := g.menu.open && reset >= 0 && g.menu.items[reset].disabled
 		check(p, "a keybinding at its defaults has Reset off", off)
 		menu_close()
 
+		line_edit_set(&w.search, "e", 1, 1)
+		search_changed()
+		menus_next(p, frame)
+
+	case 11: // scrolled down: a server's page from there, after noting a row in view
+		if waited < 2 do return false
+		if waited == 2 {
+			data := clay.GetScrollContainerData(clay.ID("SettingsList"))
+			if data.found do data.scrollPosition.y = -600
+			return false
+		}
+		if waited < 4 do return false
+
+		list, _ := element_rect(clay.ID("SettingsList"))
+		for cmd in Command {
+			r, shown := element_rect(item_row_id(cmd))
+			if shown && r.y > list.y {
+				mp.command = cmd
+				mp.row = r
+				break
+			}
+		}
 		mp.scroll = w.list_scroll
-		mp.row, _ = element_rect(item_row_id(sidebar))
 		check(p, "the settings list is scrolled", mp.scroll < -100)
 		open_server_page(CUSTOM_SERVER)
 		menus_next(p, frame)
 
-	case 11: // Esc back to the list
+	case 12: // Esc back to the list
 		if waited < 2 do return false
 
 		_, page := element_rect(clay.ID("ServerPage"))
@@ -159,23 +182,23 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		press_key(sdl.K_ESCAPE)
 		menus_next(p, frame)
 
-	case 12: // the list's first frame back: where it was
+	case 13: // the list's first frame back: where it was
 		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
-		r, shown := element_rect(item_row_id(sidebar))
+		r, shown := element_rect(item_row_id(mp.command))
 		kept := w.server_page == "" && data.found && data.scrollPosition.y == mp.scroll
 		in_place := shown && abs(r.y - mp.row.y) < 0.5
 		check(p, "back from a server's page the list is where it was", kept && in_place)
 		menus_next(p, frame)
 
-	case 13: // and stays there
-		r, _ := element_rect(item_row_id(sidebar))
+	case 14: // and stays there
+		r, _ := element_rect(item_row_id(mp.command))
 		check(p, "the list doesn't move after its first frame back", abs(r.y - mp.row.y) < 0.5)
 
 		list, _ := element_rect(clay.ID("SettingsList"))
 		g.mouse_pos = {list.x + list.w / 2, list.y + list.h / 2}
 		menus_next(p, frame)
 
-	case 14: // the wheel, once the page has faded in (it takes no pointer before)
+	case 15: // the wheel, once the page has faded in (it takes no pointer before)
 		if g.animating && waited < 600 {
 			return false
 		}
@@ -184,7 +207,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		g.wheel = {0, -1}
 		menus_next(p, frame)
 
-	case 15: // it scrolls; then search for the server
+	case 16: // it scrolls; then search for the server
 		if w.list_scroll == mp.scroll && waited < 120 {
 			return false
 		}
@@ -194,7 +217,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		line_edit_set(&w.search, search, len(search), len(search))
 		menus_next(p, frame)
 
-	case 16: // right-click the server's row
+	case 17: // right-click the server's row
 		if waited < 2 do return false
 
 		index := -1
@@ -205,14 +228,14 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		right_click_at(r)
 		menus_next(p, frame)
 
-	case 17: // Remove server
+	case 18: // Remove server
 		remove := menu_index(.Remove_Server)
 		offered := g.menu.open && g.menu.server == CUSTOM_SERVER && remove >= 0
 		check(p, "right-click on an added server offers Remove", offered)
 		click_menu_item(remove)
 		menus_next(p, frame)
 
-	case 18: // after asking
+	case 19: // after asking
 		_, removing := g.dialog.purpose.(Removing_Server)
 		asking := g.dialog.open && removing
 		if !asking && waited < 10 {
@@ -223,7 +246,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		g.dialog.choice = 0
 		menus_next(p, frame)
 
-	case 19:
+	case 20:
 		table := langs.find_server_override(g.settings.servers[:], CUSTOM_SERVER)
 		if table != nil && waited < 10 {
 			return false
@@ -291,16 +314,6 @@ click_menu_item :: proc(index: int) {
 right_click_at :: proc(r: gfx.Rect) {
 	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
 	g.right_pressed = true
-}
-
-
-// Moves the settings window's keyboard focus to a row shown last frame
-@(private = "file")
-focus_row :: proc(item: Setting_Item) {
-	w := &g.settings_window
-	for x, i in w.items {
-		if x == item do w.focus = i
-	}
 }
 
 

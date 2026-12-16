@@ -210,45 +210,17 @@ Plugin_Switch :: struct {
 }
 
 
-// Whether the Plugins section has rows for the query
-plugins_match :: proc(query: string) -> bool {
-	for f in plugin_host.catalog {
-		if plugin_matches(f, query) do return true
-	}
-	return false
-}
-
-
-@(private = "file")
+// Whether a plugin's row is listed for a lower-case query
+@(private)
 plugin_matches :: proc(f: plugins.Found, query: string) -> bool {
-	return matches(query, PLUGINS_SECTION, f.name, f.manifest.description)
-}
-
-
-// The plugins' rows that match the query, each with its settings under it
-plugins_list :: proc(query: string, list: clay.ElementId) -> (count: int) {
-	for f, i in plugin_host.catalog {
-		if !plugin_matches(f, query) do continue
-
-		plugin_row(f, Plugin_Item(i), list)
-		count += 1
-	}
-	return
-}
-
-
-// The rows plugins_list shows
-plugins_count :: proc(query: string) -> (count: int) {
-	for f in plugin_host.catalog {
-		if plugin_matches(f, query) do count += 1
-	}
-	return
+	section := SECTION_TITLES[.Plugins]
+	return matches(query, PLUGINS_SECTION, section, f.name, f.manifest.description)
 }
 
 
 // A plugin's name, version and description, what it may reach (or why it
 // can't run), its switch, then its settings
-@(private = "file")
+@(private)
 plugin_row :: proc(f: plugins.Found, item: Plugin_Item, list: clay.ElementId) {
 	on := !plugin_disabled(&g.settings.plugins, f.name)
 	problem := plugin_problem(f, on)
@@ -263,7 +235,8 @@ plugin_row :: proc(f: plugins.Found, item: Plugin_Item, list: clay.ElementId) {
 	if f.builtin do name = fmt.tprintf("%s · built in", name)
 
 	description := f.manifest.description
-	if setting_row(item, name, description, list, mark, detail, detail_color) {
+	look := Row_Look{detail = detail, detail_color = detail_color, mark = mark}
+	if setting_row(item, name, description, list, look) {
 		ids := PLUGIN_SWITCH_IDS + u32(item)
 		choice, changed := segmented(ids, {"Off", "On"}, int(on), list)
 		if changed do plugin_switch(f.name, choice == 1)
@@ -325,25 +298,63 @@ plugin_settings_rows :: proc(f: plugins.Found) {
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = 28, right = 10, bottom = 4},
+			padding = {left = 2 * ROW_PAD_X, right = ROW_PAD_X, bottom = ROW_PAD_Y},
 			layoutDirection = .TopToBottom,
-			childGap = 6,
+			childGap = HEADER_GAP,
 		},
 	}) {
 		for spec in f.manifest.settings {
-			value, set := plugin_value(table, spec)
-			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}, childGap = 10}}) {
-				label(fmt.tprintf("%s.%s", f.name, spec.key), gfx.theme.text_dim)
-				push_right()
-				color := set ? gfx.theme.text : gfx.theme.text_faint
-				label(value, color, FONT_SIZE_SMALL, .Editor)
-			}
+			plugin_setting_row(f, spec, table)
+		}
+		note := fmt.tprintf("Set in settings.toml under [plugins.%s]", toml.key(f.name))
+		paragraph(note, gfx.theme.text_faint)
+	}
+}
+
+
+// A plugin setting's key and description, and its value in the controls'
+// column, so descriptions wrap where the other rows' do (under them in a
+// narrow window, as a row's control)
+@(private = "file")
+plugin_setting_row :: proc(f: plugins.Found, spec: plugins.Setting_Spec, table: ^Plugin_Table) {
+	value, set := plugin_value(table, spec)
+	stacked := g.settings_window.stacked
+
+	if clay.UI()({
+		layout = {
+			sizing = {width = clay.SizingGrow()},
+			layoutDirection = stacked ? .TopToBottom : .LeftToRight,
+			childGap = stacked ? TEXT_GAP : CONTROL_GAP,
+		},
+	}) {
+		// The key and its description
+		if clay.UI()({
+			layout = {
+				sizing = {width = clay.SizingGrow()},
+				layoutDirection = .TopToBottom,
+				childGap = TEXT_GAP,
+			},
+		}) {
+			label(fmt.tprintf("%s.%s", f.name, spec.key), gfx.theme.text_dim)
 			if spec.description != "" {
 				paragraph(spec.description, gfx.theme.text_faint)
 			}
 		}
-		note := fmt.tprintf("Set in settings.toml under [plugins.%s]", toml.key(f.name))
-		paragraph(note, gfx.theme.text_faint)
+
+		// The value at the column's right, its start shown if it is too wide
+		width := stacked ? clay.SizingGrow() : clay.SizingFixed(CONTROL_WIDTH)
+		value_width := gfx.text_width(&gfx.text_system, .Editor, FONT_SIZE_SMALL, value)
+		right := !stacked && value_width <= CONTROL_WIDTH
+		if clay.UI()({
+			layout = {
+				sizing = {width = width},
+				childAlignment = {x = right ? .Right : .Left},
+			},
+			clip = row_clip(),
+		}) {
+			color := set ? gfx.theme.text : gfx.theme.text_faint
+			label(value, color, FONT_SIZE_SMALL, .Editor)
+		}
 	}
 }
 

@@ -54,6 +54,13 @@ Icon :: enum u8 {
 	App_Window,
 	Columns,
 	Rows,
+	Palette,
+	Mouse,
+	Text_Cursor,
+	Server,
+	Puzzle,
+	Keyboard,
+	Sliders,
 	// Files by kind (file_icons.odin in the app picks them)
 	File,
 	File_Braces,
@@ -128,6 +135,13 @@ ICON_GLYPHS := [Icon]string {
 	.App_Window      = "\ue426", // app-window
 	.Columns         = "\ue098", // columns-2
 	.Rows            = "\ue439", // rows-2
+	.Palette         = "\ue1dd", // palette
+	.Mouse           = "\ue28e", // mouse
+	.Text_Cursor     = "\ue265", // text-cursor-input
+	.Server          = "\ue153", // server
+	.Puzzle          = "\ue29c", // puzzle
+	.Keyboard        = "\ue284", // keyboard
+	.Sliders         = "\ue29a", // sliders-horizontal
 	.File            = "\ue0c0", // file
 	.File_Braces     = "\ue36c", // file-braces-corner (apart from file-code at 16 px)
 	.File_Sliders    = "\ue5a0", // file-sliders

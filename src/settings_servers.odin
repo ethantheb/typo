@@ -90,11 +90,19 @@ SERVER_FIELD_HELP := [langs.Server_Field]string {
 }
 
 // segmented's ids for the servers' switches start here, past the settings'
-@(private = "file")
+@(private)
 SERVER_SWITCH_IDS :: 4096
 
 @(private = "file")
 FIELD_LABEL_WIDTH :: 110
+
+// Between a field's name and its box
+@(private = "file")
+FIELD_GAP :: 10
+
+// Where the page's lines under the fields start: under the fields' boxes
+@(private = "file")
+FIELD_INDENT :: ROW_PAD_X + FIELD_LABEL_WIDTH + FIELD_GAP
 
 // The widest a row's "Needs ..." label gets
 @(private = "file")
@@ -153,8 +161,9 @@ find_row :: proc(name: string) -> (row: Server_Row, index: int, found: bool) {
 }
 
 
-@(private = "file")
-row_matches :: proc(row: Server_Row, query: string) -> bool {
+// Whether a server's row is listed for a lower-case query
+@(private)
+server_row_matches :: proc(row: Server_Row, query: string) -> bool {
 	languages := ""
 	if row.server != nil {
 		names := make([]string, len(row.server.languages), context.temp_allocator)
@@ -163,51 +172,34 @@ row_matches :: proc(row: Server_Row, query: string) -> bool {
 		}
 		languages = strings.join(names, " ", context.temp_allocator)
 	}
-	return matches(query, "lsp language server", row.name, row.group, languages)
+	return matches(query, SERVER_TERMS, row.name, row.group, languages)
 }
 
 
-// Whether the search shows any server row, or the row that adds one
-servers_match :: proc(query: string) -> bool {
-	if matches(query, "lsp language server add") do return true
-
-	for row in server_rows() {
-		if row_matches(row, query) do return true
-	}
-	return false
-}
+// What finds the servers' rows in a search, and the row that adds one
+@(private)
+SERVER_TERMS :: "lsp language servers"
+@(private)
+ADD_SERVER_TERMS :: SERVER_TERMS + " add"
 
 
-// The server rows that match the search, under their languages, then the row
-// that adds one. They go in the settings list's items
-servers_list :: proc(query: string, list: clay.ElementId) {
-	group := ""
-	for row, i in server_rows() {
-		if !row_matches(row, query) do continue
-
-		if row.group != group {
-			group = row.group
-			if clay.UI()({layout = {padding = {left = 10, top = 8, bottom = 2}}}) {
-				label(group, gfx.theme.text_dim, FONT_SIZE_SMALL, .SemiBold)
-			}
-		}
-		server_row(row, i, list)
-	}
-
-	if matches(query, "lsp language server add") {
-		description := "A server typo doesn't list: its command, languages and files"
-		if setting_row(Add_Server_Item{}, "Add a server", description, list) {
-			if icon_button(clay.ID("ServerAdd"), .Plus, 26, 16, "Add a server", "Enter") {
-				queue_server_op(.Add, "")
-			}
+// The row that adds a server
+@(private)
+add_server_row :: proc(list: clay.ElementId) {
+	description := "A server typo doesn't list: its command, languages and files"
+	if setting_row(Add_Server_Item{}, "Add a server", description, list) {
+		id := clay.ID("ServerAdd")
+		if icon_button(id, .Plus, CONTROL_HEIGHT, 16, "Add a server", "Enter") {
+			queue_server_op(.Add, "")
 		}
 	}
 }
 
 
-// A server's name and state, Install and Locate… when its program isn't
-// found, its switch, and the chevron that opens its page
-@(private = "file")
+// A server's name, with a chevron, and its state; Install and Locate… when its
+// program isn't found, and its switch, which ends where the other rows'
+// controls do. A click on its name or state opens its page
+@(private)
 server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 	state := server_state(row)
 	detail := state.text
@@ -216,8 +208,18 @@ server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 	}
 
 	item := Server_Item(index)
-	if setting_row(item, row.name, "", list, state.color, detail) {
-		if state.missing do missing_buttons(row, index)
+	text := item_text_id(item)
+	if clicked(text, list) do open_server_page(row.name)
+
+	look := Row_Look {
+		detail       = detail,
+		mark         = state.color,
+		clip_detail  = true,
+		wide_control = true,
+		chevron      = true,
+	}
+	if setting_row(item, row.name, "", list, look) {
+		if state.missing do missing_buttons(row, index, list)
 
 		on := server_on(row)
 		switch_ids := SERVER_SWITCH_IDS + u32(index)
@@ -225,23 +227,20 @@ server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 		if changed {
 			queue_server_op(choice == 1 ? .Turn_On : .Turn_Off, row.name)
 		}
-
-		configure := clay.ID("ServerConfigure", u32(index))
-		if icon_button(configure, .Chevron_Right, 26, 16, "Configure", "Enter") {
-			open_server_page(row.name)
-		}
 	}
+	tooltip(text, "Configure", "Enter")
 }
 
 
 // Install, which runs the lightest install command found, or what installing
 // needs when none is; then Locate…
 @(private = "file")
-missing_buttons :: proc(row: Server_Row, index: int) {
+missing_buttons :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 	installs := row_installs(row)
 	if len(installs.offered) > 0 {
 		lightest := installs.offered[0]
-		if button(clay.ID("ServerInstall", u32(index)), "Install", install_tip(lightest)) {
+		id := clay.ID("ServerInstall", u32(index))
+		if control_button(id, "Install", install_tip(lightest), within = list) {
 			queue_server_op(.Install, row.name, value = lightest.command)
 		}
 	} else if installs.needs != "" {
@@ -249,7 +248,7 @@ missing_buttons :: proc(row: Server_Row, index: int) {
 	}
 
 	tip := "Choose where its program is installed"
-	if button(clay.ID("ServerLocate", u32(index)), "Locate…", tip) {
+	if control_button(clay.ID("ServerLocate", u32(index)), "Locate…", tip, within = list) {
 		queue_server_op(.Locate, row.name)
 	}
 }
@@ -536,12 +535,22 @@ settings_remove_server :: proc(name: string) {
 
 // --- A server's page ---------------------------------------------------------------
 
+// A server's page, in its category: back from it, the list shows the servers
 open_server_page :: proc(name: string) {
 	w := &g.settings_window
 	finish_server_edit(commit = true)
 	set_string(&w.server_page, name)
 	w.server_focus = .Path
 	w.server_editing = nil
+
+	if w.category != .Language_Servers {
+		w.category = .Language_Servers
+		w.nav_reveal = true
+		if len(w.search.text) == 0 {
+			w.list_scroll = 0
+			w.list_top = true
+		}
+	}
 
 	_, builtin := langs.builtin_server(name)
 	if !builtin do w.server_focus = .Name
@@ -616,7 +625,7 @@ move_field_focus :: proc(dir: int) {
 		if f == w.server_focus do at = i
 	}
 	w.server_focus = fields[(at + dir + len(fields)) % len(fields)]
-	w.reveal = true
+	w.reveal = 1
 }
 
 
@@ -680,30 +689,32 @@ server_page_handle_event :: proc(event: ^sdl.Event) -> bool {
 }
 
 
-// The page: back, the server's name and switch, then its state, fields and
-// actions (scrolling when the window is short), and the keys
-server_page :: proc(width, height: f32) {
+// The page, beside the categories: back, the server's name and switch, then
+// its state, fields and actions (scrolling when the window is short), and the
+// keys
+server_page :: proc(width: f32) {
 	w := &g.settings_window
 	row, index, found := find_row(w.server_page)
 	if !found do return
 
 	// The focused field into view, after moving to it by keys
 	list := clay.ID("ServerList")
-	if w.reveal {
-		w.reveal = false
+	if w.reveal > 0 {
+		w.reveal = 0
 		scroll_into_view(list, clay.ID("ServerFieldRow", u32(w.server_focus)))
 	}
 
 	if clay.UI(clay.ID("ServerPage"))({
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		transition = transition({.OverlayColor}, enter = .Fade),
 		layout = {
-			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
+			sizing = {clay.SizingFixed(width), clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
-			padding = {left = 20, right = 20, top = 16, bottom = 14},
-			childGap = 12,
+			padding = {
+				left = CONTENT_PAD,
+				right = CONTENT_PAD,
+				top = SETTINGS_PAD,
+				bottom = SETTINGS_PAD,
+			},
+			childGap = HEADER_GAP,
 		},
 	}) {
 		page_title(row, index)
@@ -712,7 +723,7 @@ server_page :: proc(width, height: f32) {
 				sizing = {clay.SizingGrow(), clay.SizingGrow()},
 				layoutDirection = .TopToBottom,
 				padding = {right = SCROLLBAR_GUTTER},
-				childGap = 12,
+				childGap = ROW_GAP,
 			},
 			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
 		}) {
@@ -731,23 +742,30 @@ server_page :: proc(width, height: f32) {
 page_title :: proc(row: Server_Row, index: int) {
 	if clay.UI()({
 		layout = {
-			sizing = {width = clay.SizingGrow()},
-			childGap = 4,
+			sizing = {clay.SizingGrow(), clay.SizingFixed(HEADER_HEIGHT)},
+			childGap = HEADER_GAP,
 			childAlignment = {y = .Center},
 		},
 	}) {
 		back := clay.ID("ServerBack")
-		if icon_button(back, .Chevron_Left, 26, 18, "Back to settings", "Esc") {
+		if icon_button(back, .Chevron_Left, CONTROL_HEIGHT, 18, "Back to settings", "Esc") {
 			close_server_page()
 		}
-		label(row.name, gfx.theme.text_bright, 16, .SemiBold)
-		push_right()
+
+		// The name, cut short in a narrow window
+		if clay.UI()({
+			layout = {sizing = {width = clay.SizingGrow()}},
+			clip = row_clip(),
+		}) {
+			label(row.name, gfx.theme.text_bright, HEADER_FONT, .SemiBold)
+		}
 
 		on := server_on(row)
 		choice, changed := segmented(SERVER_SWITCH_IDS + u32(index), {"Off", "On"}, int(on))
 		if changed {
 			queue_server_op(choice == 1 ? .Turn_On : .Turn_Off, row.name)
 		}
+		close_button()
 	}
 }
 
@@ -764,7 +782,7 @@ page_state :: proc(row: Server_Row) {
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = 6, bottom = 4},
+			padding = {left = ROW_PAD_X, right = ROW_PAD_X, bottom = HEADING_GAP},
 			childGap = 8,
 		},
 	}) {
@@ -774,11 +792,11 @@ page_state :: proc(row: Server_Row) {
 }
 
 
-// A small round dot beside a row's name; nothing for a clear color
+// A small round dot before a line of text; nothing for a clear color
 state_mark :: proc(color: clay.Color) {
 	if color.a == 0 do return
 
-	if clay.UI()({layout = {padding = {top = 6}}}) {
+	if clay.UI()({layout = {padding = {top = 5}}}) {
 		if clay.UI()({
 			layout = {sizing = {clay.SizingFixed(7), clay.SizingFixed(7)}},
 			backgroundColor = color,
@@ -795,7 +813,6 @@ field_row :: proc(row: Server_Row, field: langs.Server_Field, list: clay.Element
 	w := &g.settings_window
 	id := clay.ID("ServerField", u32(field))
 	editing := w.server_editing == field
-	focused := w.server_focus == field
 
 	if clicked(id, list) {
 		if !editing do start_server_edit(field)
@@ -803,24 +820,33 @@ field_row :: proc(row: Server_Row, field: langs.Server_Field, list: clay.Element
 		finish_server_edit(commit = true) // clicking elsewhere keeps what was typed
 	}
 	editing = w.server_editing == field
+	focused := w.server_focus == field && !editing // the field shows it while typing
 
 	if clay.UI(clay.ID("ServerFieldRow", u32(field)))({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = 6, right = 4, top = 4, bottom = 4},
-			childGap = 10,
+			padding = {left = ROW_PAD_X, right = ROW_PAD_X, top = ROW_PAD_Y, bottom = ROW_PAD_Y},
+			childGap = FIELD_GAP,
 			childAlignment = {y = .Center},
 		},
-		backgroundColor = focused && !editing ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(6),
+		backgroundColor = focused ? gfx.theme.hover : {},
+		cornerRadius = clay.CornerRadiusAll(ROW_RADIUS),
+		border = {
+			color = focused ? gfx.theme.accent : {},
+			width = focused ? clay.BorderOutside(1) : {},
+		},
 	}) {
-		name_color := focused ? gfx.theme.text_bright : gfx.theme.text
 		if clay.UI()({layout = {sizing = {width = clay.SizingFixed(FIELD_LABEL_WIDTH)}}}) {
-			label(SERVER_FIELD_NAMES[field], name_color)
+			label(SERVER_FIELD_NAMES[field], gfx.theme.text)
 		}
 
 		text := langs.override_field_text(row.override, field)
-		look := Field_Look{height = 28, size = 13, within = list}
+		look := Field_Look {
+			height = CONTROL_HEIGHT,
+			size = CONTROL_FONT_SIZE,
+			radius = CONTROL_RADIUS,
+			within = list,
+		}
 		edit := editing ? &w.edit : nil
 		text_field(id, edit, field_placeholder(row, field), editing, look, text)
 	}
@@ -874,16 +900,15 @@ page_installs :: proc(row: Server_Row, list: clay.ElementId) {
 		layout = {
 			sizing = {width = clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
-			padding = {left = FIELD_LABEL_WIDTH + 12},
-			childGap = 2,
+			padding = {left = FIELD_INDENT, right = ROW_PAD_X, top = HEADER_GAP},
+			childGap = CONTROL_SPACING,
 		},
 	}) {
 		for x, i in installs.offered do install_line(row, x, i, list)
 
-		// The text lines up with the buttons' labels
 		if installs.needs != "" {
 			if clay.UI(clay.ID("ServerPageNeeds"))({
-				layout = {sizing = {width = clay.SizingGrow()}, padding = {left = 6}},
+				layout = {sizing = {width = clay.SizingGrow()}},
 			}) {
 				paragraph(install_needs(installs), gfx.theme.text_faint)
 			}
@@ -903,7 +928,7 @@ install_line :: proc(row: Server_Row, x: langs.Install, index: int, list: clay.E
 		},
 	}) {
 		id := clay.ID("ServerPageInstall", u32(index))
-		if button(id, "Install", install_tip(x), within = list) {
+		if control_button(id, "Install", install_tip(x), within = list) {
 			queue_server_op(.Install, row.name, value = x.command)
 		}
 
@@ -934,24 +959,24 @@ page_actions :: proc(row: Server_Row, list: clay.ElementId) {
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = FIELD_LABEL_WIDTH + 12, top = 4},
-			childGap = 6,
+			padding = {left = FIELD_INDENT, right = ROW_PAD_X, top = HEADER_GAP},
+			childGap = CONTROL_SPACING,
 			childAlignment = {y = .Center},
 		},
 	}) {
 		if row.server != nil {
 			tip := "Choose where its program is installed"
-			if button(clay.ID("ServerPageLocate"), "Locate…", tip, within = list) {
+			if control_button(clay.ID("ServerPageLocate"), "Locate…", tip, within = list) {
 				queue_server_op(.Locate, row.name)
 			}
 		}
 		if running {
-			if button(clay.ID("ServerRestart"), "Restart", within = list) {
+			if control_button(clay.ID("ServerRestart"), "Restart", within = list) {
 				queue_server_op(.Restart, row.name)
 			}
 		}
 		if logged {
-			if button(clay.ID("ServerLog"), "Log", within = list) {
+			if control_button(clay.ID("ServerLog"), "Log", within = list) {
 				queue_server_op(.Show_Log, row.name)
 			}
 		}
@@ -961,12 +986,12 @@ page_actions :: proc(row: Server_Row, list: clay.ElementId) {
 		switch {
 		case !builtin:
 			remove := clay.ID("ServerRemove")
-			if button(remove, "Remove server", "Del on its row", within = list) {
+			if control_button(remove, "Remove server", "Del on its row", within = list) {
 				queue_server_op(.Remove, row.name)
 			}
 		case row.override != nil:
 			tip := "Undo the changes settings.toml makes to it"
-			if button(clay.ID("ServerReset"), "Reset to built-in", tip, within = list) {
+			if control_button(clay.ID("ServerReset"), "Reset to built-in", tip, within = list) {
 				queue_server_op(.Reset, row.name)
 			}
 		}
@@ -984,8 +1009,8 @@ page_footer :: proc(row: Server_Row) {
 		layout = {
 			sizing = {width = clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
-			padding = {top = 10},
-			childGap = 6,
+			padding = {top = HEADER_GAP},
+			childGap = CONTROL_SPACING,
 		},
 		border = {color = gfx.theme.border, width = {top = 1}},
 	}) {
@@ -1001,19 +1026,19 @@ page_footer :: proc(row: Server_Row) {
 			layout = {
 				sizing = {width = clay.SizingGrow()},
 				childAlignment = {y = .Center},
+				childGap = CONTROL_SPACING,
 			},
 		}) {
-			hint := "↑↓ field  Enter edit  Del clear  ←→ off/on  Esc back"
-			if w.server_editing != nil do hint = "Enter save  Tab next  Esc cancel"
-			if clay.UI()({
-				layout = {sizing = {width = clay.SizingGrow()}},
-				clip = {horizontal = true},
-			}) {
-				label(hint, gfx.theme.text_dim, FONT_SIZE_SMALL)
+			hints := clay.ID("ServerHints")
+			if w.server_editing != nil {
+				key_hints(hints, "Enter save", "Tab next", "Esc cancel")
+			} else {
+				key_hints(hints, "↑↓ field", "Enter edit", "Del clear", "←→ off/on", "Esc back")
 			}
 
 			if g.settings.path != "" {
-				if button(clay.ID("ServerEditFile"), "Edit settings.toml", g.settings.path) {
+				edit := clay.ID("ServerEditFile")
+				if control_button(edit, "Edit settings.toml", g.settings.path) {
 					defer_action(Open_File(strings.clone(g.settings.path)))
 					settings_window_toggle()
 				}

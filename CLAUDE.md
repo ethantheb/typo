@@ -482,8 +482,10 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   `lsp_response`).
 - **Language servers in the settings** (settings_servers.odin): every server with its
   state, Install/Locate… when its program isn't found and an On/Off switch; its page
-  edits its `[lsp.<name>]` table, with Restart, Log, Reset or Remove; a right-click
-  on its row has Configure and Remove (or Reset for a built-in one). Changes are
+  edits its `[lsp.<name>]` table, with Restart, Log, Reset or Remove: a click on its
+  name (a chevron beside it) or Enter opens it, and a right-click on its row has
+  Configure and Remove (or Reset for a built-in one). The page shows in place of the
+  settings, beside the categories, with Language servers chosen. Changes are
   queued (`Server_Op`) and applied next frame, as this frame's render commands may use
   the strings they replace. Back from a server's page or a picker's list, the settings
   list is laid out where it was scrolled (`Settings_Window.list_scroll`) from its
@@ -620,13 +622,47 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   `settings_changed` saves settings.toml, `project_settings_changed` the project's
   file. The settings window's User/Project switch picks the layer shown and changed
   (`shown_values`, `edit_values`).
+- **Settings window** (settings_page.odin the page, settings_ui.odin its state, keys,
+  controls and pickers): the categories (`Section`, so settings.toml's tables) on the
+  left, each with its icon; the chosen one's rows on the right
+  (`Settings_Window.category`, kept while closed); the search sits level with the
+  list's header and the first category with its first row. A search above the
+  categories lists what matches in every category, under each one's name, counting
+  each category's matches and dimming the rest; a setting also matches its group's
+  subheading (`setting_group`), shown over the results from that group. The chosen
+  category follows the results: a click on one with matches scrolls them to it,
+  scrolling them chooses the one at the top (`follow_scroll`), a focused row chooses
+  its own, and the keys choose only categories with matches (`step_category`,
+  `focus_categories`), Right or Enter focusing the chosen one's first result. The
+  chosen category is scrolled into view once it is laid out at the window's size
+  (`nav_reveal`, again after a resize). `items` is every row the list shows, laid
+  out or not (`refresh_items`, also run by a key that changes them, so later keys
+  that frame see the new rows). One set of sizes spaces it all (`ROW_PAD_X`,
+  `CONTROL_HEIGHT`, `CONTROL_WIDTH`, ..., the pickers' pages too): a row's control
+  sits at its right in a column of one width, so controls line up and descriptions
+  wrap alike (plugin settings' too); a setting's `heading` starts a group under a
+  subheading. A keybinding's row puts its controls under its name when they don't
+  fit beside it (`binding_stacked`, from their measured widths), wrapping them onto
+  more lines (`binding_lines`); only the keybindings in view are laid out
+  (`binding_rows`, each row's height from that, between spacers), placed from where
+  they started last frame. Keys go to a zone (`Settings_Zone`): the search field,
+  the categories (Up/Down, Right or Enter to the rows) or the rows; Tab cycles them,
+  Ctrl+PgUp/PgDn switches categories anywhere, Esc clears a search, then closes. A
+  focus ring shows only for focus from the keys (`nav_ring`, `row_ring`). The
+  footer's key hints (`key_hints`) drop whole groups that don't fit. Narrower than
+  `NAV_RAIL_BELOW`, the categories are icons and the search moves over the
+  settings; rows narrower than `TEXT_MIN_WIDTH` beside their control put it under
+  their text (`stacked`). In Project scope a category with nothing a project sets
+  says so, with a button to the user's settings the keys reach (`Show_User_Item`).
+  `settings_focus_item` shows a row's category and focuses it (perf phases).
 - **Config thread** (config_io.odin): settings files, projects' files and state.json are
   read and written on one thread, in order; results land in `config_frame`. A timer on
   SDL's timer thread polls the watched files and queues a read when one changed, not
   after typo's own writes. Without the thread (unit tests) a job runs at once.
 - **Keybindings in the settings** (settings_ui.odin): a command's bindings (up to
   `MAX_CHORDS`) are chips; Add records one (a key or a side button), taking it from the
-  command that had it (`bindings_add`, `bind_note`); Reset puts the defaults back.
+  command that had it (`bindings_add`, `bind_note`), and the text that key types is
+  dropped (`drop_text`); Reset puts the defaults back.
   Enter on the row adds, ←→ move between the row and its chips, Delete or Backspace
   removes a chip, Delete on the row resets; a right-click on the row or a chip has Add
   binding and Reset to default (`settings_context_menu`, from `context_menu_frame`,
@@ -779,7 +815,8 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
 src/                 package editor: the app
   main.odin          App state (global `g`), SDL callbacks, frame loop, deferred actions
   keymap.odin        Commands, default bindings, chords (keys or mouse side buttons)
-  settings*.odin     Settings model and files; the settings window; its servers section
+  settings*.odin     Settings model and files; the settings window (its page, state and
+                     controls, servers, plugins)
   config_io.odin     The config thread
   project.odin       The project and its .typo folder; session.odin its saved state
   layout.odin        Window layout: caption strip, "Main" (sidebar, panes), status bar
@@ -1002,7 +1039,8 @@ path_deleted :: proc(path: string) {
   `scroll_ease_step`, `WHEEL_LINES` and `WHEEL_COLUMNS`.
 - New setting: a `Setting` value (with its section's others: `Setting`'s order is
   the window's and the file's), a `Setting_Values` field, a `SETTINGS` entry, a
-  `setting_value` case; `user_only` if a project can't set it. A setting moved to
+  `setting_value` case; `user_only` if a project can't set it; `heading` on the first
+  of a group shown under a subheading. A setting moved to
   another section or key keeps its old path in `MOVED_SETTINGS`, still read. Long-list string
   settings set `picker = true` and fill `picker_options`; related number settings go
   in `picker_extras`. Code reads the values in effect (`g.settings.x`); a change goes

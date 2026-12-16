@@ -10,7 +10,7 @@ import "core:testing"
 // A project file setting the shell gets a problem, and its value isn't taken
 @(test)
 test_project_cannot_set_the_shell :: proc(t: ^testing.T) {
-	text := "[terminal]\nshell = \"calc.exe\"\n[font]\nsize = 18\n"
+	text := "[terminal]\nshell = \"calc.exe\"\n[appearance]\neditor_font_size = 18\n"
 	l := settings_parse(text, .Project)
 	defer loaded_settings_destroy(&l)
 
@@ -54,6 +54,41 @@ test_moved_settings_read_from_old_place :: proc(t: ^testing.T) {
 	l2 := settings_parse(both, .User)
 	defer loaded_settings_destroy(&l2)
 	testing.expect_value(t, l2.values.scroll_lines, 9)
+}
+
+
+// The editor font's settings moved from [font] to [appearance]: a file that
+// still has [font] keeps its font, a problem there names the place it was read
+// from, and the new place wins when both are there
+@(test)
+test_font_settings_read_from_old_section :: proc(t: ^testing.T) {
+	old := "[font]\nfamily = \"Cascadia Code\"\nsize = 18\nweight = 300\n" +
+	       "line_height = 1.6\nletter_spacing = 0.5\n"
+	l := settings_parse(old, .User)
+	defer loaded_settings_destroy(&l)
+
+	testing.expect_value(t, l.values.font_family, "Cascadia Code")
+	testing.expect_value(t, l.values.font_size, 18)
+	testing.expect_value(t, l.values.font_weight, 300)
+	testing.expect_value(t, l.values.line_height, 1.6)
+	testing.expect_value(t, l.values.letter_spacing, 0.5)
+	testing.expect_value(t, l.problems, "")
+
+	// A project's file too
+	project := settings_parse("[font]\nsize = 13\n", .Project)
+	defer loaded_settings_destroy(&project)
+	testing.expect(t, .Font_Size in project.set, "a project's old [font] size wasn't taken")
+
+	// A bad value, reported where it is
+	bad := settings_parse("[font]\nsize = 99\n", .User)
+	defer loaded_settings_destroy(&bad)
+	testing.expect(t, strings.contains(bad.problems, "font.size"), bad.problems)
+
+	both := "[font]\nsize = 18\n[appearance]\neditor_font_size = 20\n"
+	l2 := settings_parse(both, .User)
+	defer loaded_settings_destroy(&l2)
+	testing.expect_value(t, l2.values.font_size, 20)
+	testing.expect_value(t, setting_path(.Font_Size), "appearance.editor_font_size")
 }
 
 
