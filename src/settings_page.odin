@@ -813,7 +813,7 @@ Row_Look :: struct {
 // caller's) in the controls' column on the right, or under them in a narrow
 // window. A click moves the keys to it; the focus ring shows only when the
 // keys did. Use as: if setting_row(...) { control }
-@(private, deferred_none = end_setting_row)
+@(private, deferred_none = close_row)
 setting_row :: proc(
 	item: Setting_Item,
 	name, description: string,
@@ -885,13 +885,6 @@ setting_row :: proc(
 		},
 	})
 	return true
-}
-
-
-@(private = "file")
-end_setting_row :: proc() {
-	clay._CloseElement()
-	clay._CloseElement()
 }
 
 

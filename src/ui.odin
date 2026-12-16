@@ -344,7 +344,7 @@ LIST_ROW_RIGHT :: 4
 // A row of a sidebar list, inset from the list's sides, with a rounded
 // highlight while selected, or hovered where the pointer may act (as clicked
 // does). Use as: if list_row(...) { contents }
-@(deferred_none = end_list_row)
+@(deferred_none = close_row)
 list_row :: proc(
 	id: clay.ElementId,
 	selected: bool,
@@ -383,8 +383,10 @@ list_row :: proc(
 }
 
 
-@(private = "file")
-end_list_row :: proc() {
+// Closes the two elements a row (list_row, setting_row) leaves open for its
+// contents
+@(private)
+close_row :: proc() {
 	clay._CloseElement()
 	clay._CloseElement()
 }
@@ -847,7 +849,7 @@ element_at :: proc(id: clay.ElementId, r: gfx.Rect) -> bool {
 
 // Clay's ease-out, noting that a transition is still running so the frame loop
 // keeps drawing (g.animating, cleared before each clay.EndLayout)
-@(private = "file")
+@(private)
 ease_out :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
 	done := clay.EaseOut(args)
 	if !done do g.animating = true

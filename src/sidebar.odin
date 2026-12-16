@@ -999,9 +999,7 @@ panel_ease :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
 		return true
 	}
 
-	done := clay.EaseOut(args)
-	if !done do g.animating = true
-	return done
+	return ease_out(args)
 }
 
 

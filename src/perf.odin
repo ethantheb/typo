@@ -7016,12 +7016,13 @@ focus_item :: proc(item: Setting_Item) {
 }
 
 
-// A press at the center of an element of last frame's layout
-@(private = "file")
-click_element :: proc(id: clay.ElementId) {
-	at, ok := element_center(id)
-	if !ok do return
+// A press at the center of an element of last frame's layout; false if it
+// wasn't laid out
+@(private)
+click_element :: proc(id: clay.ElementId) -> bool {
+	at := element_center(id) or_return
 	g.mouse_pos, g.mouse_pressed = at, true
+	return true
 }
 
 
