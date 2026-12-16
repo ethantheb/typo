@@ -115,10 +115,11 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     for Direct3D 11 (set in `create_renderer`). Flip-model presents aren't synchronized
     with the window's size, so on an integrated GPU the content trailed the edges
     during a live resize. A present failing with `DXGI_ERROR_DEVICE_RESET` recovers
-    the device as `DXGI_ERROR_DEVICE_REMOVED` does (Microsoft's DeviceResources does
-    both). `SDL_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED` ("1", or "2" for a failed
+    the device as `DXGI_ERROR_DEVICE_REMOVED` does, in Direct3D 11 and 12
+    (Microsoft's DeviceResources does both). The renderer property
+    `SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER` (1, or 2 for a failed
     recovery) makes the next present act as though the device was removed, for the
-    perf suite.
+    perf suite; a property, as a hint could come from the environment.
   - `patches/sdl_ttf.patch`: glyphs at quarter-pixel positions with text measured as
     it is drawn (`Glyph_Pixel_X`); `TTF_SetFontHinting` really enabling subpixel
     rendering and `TTF_SetFontSubpixelPositioning` working whatever the hinting
@@ -753,8 +754,13 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   and the next frame starts by rebuilding everything made with the renderer
   (`render_device_frame`: `gfx.renderer_release`/`renderer_restore`, the text engine
   with its text objects and atlases and the box glyph atlases; `mdview.images_release`),
-  on a new renderer from `create_renderer` if it was lost. Anything new made with the
-  renderer joins that path. The log names the renderer and its GPU (`log_renderer`).
+  on a new renderer if it was lost: its own driver, tried a few times a second for
+  `LOST_DRIVER_TIME` (no frames meanwhile), then SDL's others. While another driver
+  than the one typo started with draws, a thread checks every `PROBE_EVERY` whether
+  that one works again (`renderer_driver_works`, Direct3D 11 only) and typo goes back
+  to it. Fonts follow the settings while no renderer is attached (`Text_System.ready`)
+  and reopen on a new one. Anything new made with the renderer joins that path. The
+  log names the renderer and its GPU (`log_renderer`).
 - Strings used by a frame's render commands must outlive its drawing: per-frame strings
   use the temp allocator, and actions that change the panes are deferred via
   `g.pending` (`defer_action`). A click found while declaring a list that would free or

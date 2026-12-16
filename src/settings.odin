@@ -1501,7 +1501,7 @@ antialiasing_setting :: proc() -> gfx.Antialiasing {
 // family, like apply_editor_font. Clay keeps what it measured with the old
 // faces; that is reset at the start of the next frame, outside any layout
 apply_ui_font :: proc() {
-	if gfx.text_system.engine == nil do return
+	if !gfx.text_system.ready do return
 
 	ts := &gfx.text_system
 	regular, semibold, bold, italic, bold_italic, found := gfx.ui_family_sources(
@@ -1522,7 +1522,7 @@ apply_ui_font :: proc() {
 
 // Points rendered Markdown at the configured family, like apply_editor_font
 apply_markdown_font :: proc() {
-	if gfx.text_system.engine == nil do return
+	if !gfx.text_system.ready do return
 
 	sources, found := gfx.markdown_family_sources(&g.fonts, g.settings.markdown_font)
 	if !found do gfx.fonts_scan(&g.fonts, walk_files)
@@ -1537,7 +1537,7 @@ apply_markdown_font :: proc() {
 // bundled needs the installed fonts scanned; this runs again once that is done
 // (see app_iterate)
 apply_editor_font :: proc() {
-	if gfx.text_system.engine == nil do return
+	if !gfx.text_system.ready do return
 
 	regular, bold, italic, found := gfx.font_family_sources(
 		&g.fonts,

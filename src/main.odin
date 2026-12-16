@@ -329,8 +329,9 @@ prefetch_default_shell :: proc() {
 }
 
 
-// The named SDL backend, or SDL's default when it can't be created. At startup,
-// and when the renderer's device was lost (render_device.odin)
+// The named SDL backend, or SDL's default when it can't be created. A renderer
+// made again after one was lost is render_device.odin's
+@(private = "file")
 create_renderer :: proc(name: string) -> bool {
 	// Direct3D 11 presents through a blit-model swap chain (patches/sdl.patch): a
 	// flip-model present isn't synchronized with the window's size, so on an
@@ -352,9 +353,17 @@ create_renderer :: proc(name: string) -> bool {
 		return false
 	}
 
-	_ = sdl.SetRenderVSync(gfx.renderer, g.perf != nil ? 0 : 1)
-	_ = sdl.SetRenderDrawBlendMode(gfx.renderer, {.BLEND})
+	renderer_set_up()
 	return true
+}
+
+
+// What every renderer is set to: vsync (not in the perf suite, nor during the
+// system's size loop: window_frame_windows.odin) and blending
+renderer_set_up :: proc() {
+	vsync := !window_frame.size_move && g.perf == nil
+	_ = sdl.SetRenderVSync(gfx.renderer, vsync ? 1 : 0)
+	_ = sdl.SetRenderDrawBlendMode(gfx.renderer, {.BLEND})
 }
 
 
@@ -434,6 +443,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	// After the renderer's device was reset or lost, everything made with the
 	// renderer is made again before anything draws
 	if !render_device_frame() {
+		free_all(context.temp_allocator)
 		return g.quit ? .SUCCESS : .CONTINUE
 	}
 
@@ -882,6 +892,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	workspace_destroy(&g.workspace)
 	gfx.text_destroy(&gfx.text_system)
 	gfx.box_glyphs_destroy()
+	render_device_destroy()
 	delete(g.clay_memory)
 
 	if g.perf != nil do perf_end()
@@ -908,8 +919,9 @@ update_window_metrics :: proc() {
 
 	if scale == gfx.scale do return
 
+	// Clay measures again next frame (at startup, its first)
 	gfx.set_scale(&gfx.text_system, scale)
-	if gfx.text_system.engine != nil do clay.ResetMeasureTextCache()
+	g.measure_stale = true
 }
 
 

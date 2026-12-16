@@ -1,8 +1,8 @@
 diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
-index 857dfce..3fa9bc8 100644
+index 857dfce..bcbed94 100644
 --- a/include/SDL3/SDL_hints.h
 +++ b/include/SDL3/SDL_hints.h
-@@ -3187,6 +3187,44 @@ extern "C" {
+@@ -3187,6 +3187,24 @@ extern "C" {
   */
  #define SDL_HINT_RENDER_DIRECT3D11_WARP "SDL_RENDER_DIRECT3D11_WARP"
  
@@ -24,31 +24,41 @@ index 857dfce..3fa9bc8 100644
 + */
 +#define SDL_HINT_RENDER_DIRECT3D11_BLIT_MODEL "SDL_RENDER_DIRECT3D11_BLIT_MODEL"
 +
-+/**
-+ * A variable for testing how an application copes with the Direct3D 11
-+ * renderer losing its device, as when a driver is updated or crashes or a GPU
-+ * is switched off.
-+ *
-+ * The next present acts as though the device had been removed: instead of
-+ * presenting, the renderer releases every device resource and creates them
-+ * again on a new device, as it does when the device is really removed, and
-+ * sends SDL_EVENT_RENDER_DEVICE_RESET (every texture's contents are gone), or
-+ * SDL_EVENT_RENDER_DEVICE_LOST when the new device isn't made. The hint is
-+ * reset once used.
-+ *
-+ * The variable can be set to the following values:
-+ *
-+ * - "0": Present normally. (default)
-+ * - "1": The device is removed, and the renderer recovers.
-+ * - "2": The device is removed, and the renderer can't recover.
-+ */
-+#define SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED "SDL_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED"
-+
  /**
   * A variable controlling whether to enable Vulkan Validation Layers.
   *
+diff --git a/include/SDL3/SDL_render.h b/include/SDL3/SDL_render.h
+index 87257d1..8af58a8 100644
+--- a/include/SDL3/SDL_render.h
++++ b/include/SDL3/SDL_render.h
+@@ -507,6 +507,15 @@ extern SDL_DECLSPEC const char * SDLCALL SDL_GetRendererName(SDL_Renderer *rende
+  *   with the renderer
+  * - `SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER`: the IDXGISwapChain1
+  *   associated with the renderer. This may change when the window is resized.
++ * - `SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER`: set by the
++ *   application to test how it copes with the renderer losing its device, as
++ *   when a driver is updated or crashes or a GPU is switched off. The next
++ *   present acts as though the device had been removed: instead of
++ *   presenting, the renderer releases every device resource and creates them
++ *   again on a new device, as it does when the device is really removed, and
++ *   sends SDL_EVENT_RENDER_DEVICE_RESET (every texture's contents are gone),
++ *   or SDL_EVENT_RENDER_DEVICE_LOST when the new device isn't made. 1: the
++ *   renderer recovers, 2: it can't. The property is cleared once used.
+  *
+  * With the direct3d12 renderer:
+  *
+@@ -564,7 +573,8 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetRendererProperties(SDL_Rende
+ #define SDL_PROP_RENDERER_D3D9_DEVICE_POINTER                       "SDL.renderer.d3d9.device"
+ #define SDL_PROP_RENDERER_D3D11_DEVICE_POINTER                      "SDL.renderer.d3d11.device"
+ #define SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER                   "SDL.renderer.d3d11.swap_chain"
+-#define SDL_PROP_RENDERER_D3D12_DEVICE_POINTER                      "SDL.renderer.d3d12.device"
++#define SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER          "SDL.renderer.d3d11.test_device_removed"
++#define SDL_PROP_RENDERER_D3D12_DEVICE_POINTER                     "SDL.renderer.d3d12.device"
+ #define SDL_PROP_RENDERER_D3D12_SWAPCHAIN_POINTER                   "SDL.renderer.d3d12.swap_chain"
+ #define SDL_PROP_RENDERER_D3D12_COMMAND_QUEUE_POINTER               "SDL.renderer.d3d12.command_queue"
+ #define SDL_PROP_RENDERER_VULKAN_INSTANCE_POINTER                   "SDL.renderer.vulkan.instance"
 diff --git a/src/render/direct3d11/SDL_render_d3d11.c b/src/render/direct3d11/SDL_render_d3d11.c
-index 14d4f1e..ab257bb 100644
+index 14d4f1e..e788a26 100644
 --- a/src/render/direct3d11/SDL_render_d3d11.c
 +++ b/src/render/direct3d11/SDL_render_d3d11.c
 @@ -516,6 +516,15 @@ static ID3D11BlendState *D3D11_CreateBlendState(SDL_Renderer *renderer, SDL_Blen
@@ -99,7 +109,7 @@ index 14d4f1e..ab257bb 100644
  
 -    if (SUCCEEDED(D3D11_CreateDeviceResources(renderer)) &&
 +    if (fail) {
-+        SDL_SetError("Device removed for a test (SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED)");
++        SDL_SetError("Device removed for a test (SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER)");
 +    }
 +    if (!fail &&
 +        SUCCEEDED(D3D11_CreateDeviceResources(renderer)) &&
@@ -111,20 +121,20 @@ index 14d4f1e..ab257bb 100644
  }
  
 +/* Whether this present tests losing the device
-+ * (SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED): 0 not, 1 the device is
++ * (SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER, a property so that it
++ * can't come from the environment as a hint could): 0 not, 1 the device is
 + * removed, 2 and can't be recreated
 + */
-+static int D3D11_TestDeviceRemoved(void)
++static int D3D11_TestDeviceRemoved(SDL_Renderer *renderer)
 +{
-+    const char *hint = SDL_GetHint(SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED);
-+    int test;
++    SDL_PropertiesID props = SDL_GetRendererProperties(renderer);
++    Sint64 test = SDL_GetNumberProperty(props, SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER, 0);
 +
-+    if (!hint || !*hint || SDL_strcmp(hint, "0") == 0) {
++    if (test == 0) {
 +        return 0;
 +    }
-+    test = SDL_strcmp(hint, "2") == 0 ? 2 : 1;
-+    SDL_ResetHint(SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED);
-+    return test;
++    SDL_ClearProperty(props, SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER);
++    return test == 2 ? 2 : 1;
 +}
 +
  static bool D3D11_RenderPresent(SDL_Renderer *renderer)
@@ -141,7 +151,7 @@ index 14d4f1e..ab257bb 100644
       * rects to improve efficiency in certain scenarios.
       */
 -    result = IDXGISwapChain1_Present1(data->swapChain, data->syncInterval, data->presentFlags, &parameters);
-+    test_removed = D3D11_TestDeviceRemoved();
++    test_removed = D3D11_TestDeviceRemoved(renderer);
 +    if (test_removed) {
 +        result = DXGI_ERROR_DEVICE_REMOVED;
 +    } else {
@@ -164,3 +174,21 @@ index 14d4f1e..ab257bb 100644
                  SDL_SetError("Present failed, device lost");
              } else {
                  // Recovering from device lost failed, error is already set
+diff --git a/src/render/direct3d12/SDL_render_d3d12.c b/src/render/direct3d12/SDL_render_d3d12.c
+index e86aed1..ce94f90 100644
+--- a/src/render/direct3d12/SDL_render_d3d12.c
++++ b/src/render/direct3d12/SDL_render_d3d12.c
+@@ -3399,10 +3399,10 @@ static bool D3D12_RenderPresent(SDL_Renderer *renderer)
+ #endif
+ 
+     if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+-        /* If the device was removed either by a disconnect or a driver upgrade, we
+-         * must recreate all device resources.
++        /* If the device was removed either by a disconnect or a driver upgrade, or
++         * reset after a badly formed command, we must recreate all device resources.
+          */
+-        if (result == DXGI_ERROR_DEVICE_REMOVED) {
++        if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
+             if (D3D12_HandleDeviceLost(renderer)) {
+                 SDL_SetError("Present failed, device lost");
+             } else {

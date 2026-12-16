@@ -166,6 +166,8 @@ Text_System :: struct {
 	cleartype:      bool, // the system draws subpixel text
 	subpixel_order: i32,  // 1 (RGB) or 2 (BGR)
 	lcd_blend:      bool, // the renderer has the blend modes subpixel text is drawn with
+	// Set up (text_init): settings apply whether or not a renderer is attached
+	ready:          bool,
 }
 
 // The app's fonts and text objects
@@ -207,6 +209,7 @@ text_init :: proc(ts: ^Text_System) -> bool {
 		.Italic         = bundled_sans(500, italic = true),
 		.Bold_Italic    = bundled_sans(700, italic = true),
 	}
+	ts.ready = true
 	return true
 }
 
@@ -254,6 +257,7 @@ text_destroy :: proc(ts: ^Text_System) {
 	delete(ts.widths)
 	ttf.DestroyRendererTextEngine(ts.engine)
 	ttf.Quit()
+	ts.ready = false
 }
 
 
@@ -262,7 +266,7 @@ set_scale :: proc(ts: ^Text_System, display_scale: f32) {
 	if display_scale == scale do return
 
 	scale = display_scale
-	if ts.engine != nil do text_clear_caches(ts)
+	if ts.ready do text_clear_caches(ts)
 }
 
 
@@ -290,7 +294,8 @@ text_clear_caches :: proc(ts: ^Text_System) {
 
 // --- The renderer ------------------------------------------------------------------
 // The text engine draws through gfx.renderer, its glyphs in atlas textures. The
-// fonts don't depend on the renderer and stay open
+// fonts don't depend on the renderer and stay open, following the settings
+// while none is attached
 
 // Makes the text engine on gfx.renderer. Fonts are rasterized again if they
 // were for blend modes this renderer lacks, or that it has (subpixel text)
@@ -327,7 +332,7 @@ text_detach_renderer :: proc(ts: ^Text_System) {
 // color, with contrast enhanced by `contrast` (0 = none). Re-rasterizes
 // everything when that changes
 text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
-	if ts.engine == nil do return
+	if !ts.ready do return
 
 	// Rec. 601 brightness, in tenths so that similar themes share a mapping
 	b := math.round((0.30 * c.r + 0.59 * c.g + 0.11 * c.b) / 255 * 10) / 10
@@ -341,7 +346,7 @@ text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 // Sets how glyph edges are smoothed, re-rasterizing everything when that
 // changes. Asks the system for its subpixel settings again
 text_set_antialiasing :: proc(ts: ^Text_System, aa: Antialiasing) {
-	if ts.engine == nil do return
+	if !ts.ready do return
 
 	cleartype, order := system_subpixel()
 	same := aa == ts.antialiasing && cleartype == ts.cleartype && order == ts.subpixel_order

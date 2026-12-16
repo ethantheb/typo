@@ -3,10 +3,43 @@ package editor
 
 import win "core:sys/windows"
 
+import d3d11 "vendor:directx/d3d11"
 import dxgi "vendor:directx/dxgi"
 
 import sdl "../vendor/sdl3"
 import "gfx"
+
+
+// Whether renderer_driver_works can check a driver
+renderer_driver_probed :: proc(driver: string) -> bool {
+	return driver == "direct3d11"
+}
+
+
+// Whether a renderer with `driver` could be made now, without a window: a
+// Direct3D 11 device on the default adapter, as SDL's renderer makes it. Any
+// thread
+renderer_driver_works :: proc(driver: string) -> bool {
+	if driver != "direct3d11" do return false
+
+	device: ^d3d11.IDevice
+	result := d3d11.CreateDevice(
+		nil,
+		.HARDWARE,
+		nil,
+		{.BGRA_SUPPORT},
+		nil,
+		0,
+		d3d11.SDK_VERSION,
+		&device,
+		nil,
+		nil,
+	)
+	if win.FAILED(result) do return false
+
+	device->Release()
+	return true
+}
 
 
 // The GPU a Direct3D 11 renderer draws on (temp), "" for other renderers
