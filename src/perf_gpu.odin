@@ -111,7 +111,7 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 			if time.tick_since(pg.since) < STILL_LIMIT do return false
 
 			check(p, "the window holds still", false)
-			return end_phase()
+			return end_phase(p)
 		}
 
 		// The device goes in this frame's present
@@ -148,7 +148,7 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, name, still && differ == 0)
 		if differ > 0 do save_gpu_frames(pg.lost)
 
-		if pg.lost do return end_phase()
+		if pg.lost do return end_phase(p)
 
 		// Then the device is lost for good
 		pg.lost = true
@@ -161,11 +161,13 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 
 
 // A file with box glyphs and fallback characters, beside rendered Markdown
-// with an image
+// with an image. In a folder of their own, deleted at the end, so later
+// phases' tree has the rows it had
 @(private = "file")
 open_gpu_files :: proc(p: ^Perf) {
-	text_path := path_in_dir(p, "gpu.odin")
-	md_path := path_in_dir(p, "gpu.md")
+	_ = os.make_directory_all(gpu_path(p, ""))
+	text_path := gpu_path(p, "gpu.odin")
+	md_path := gpu_path(p, "gpu.md")
 	_ = os.write_entire_file(text_path, transmute([]u8)string(GPU_TEXT))
 	_ = os.write_entire_file(md_path, transmute([]u8)string(GPU_MARKDOWN))
 
@@ -179,13 +181,22 @@ open_gpu_files :: proc(p: ^Perf) {
 			pixels[y * W + x] = on_line ? [4]u8{255, 255, 255, 255} : shade
 		}
 	}
-	png := strings.clone_to_cstring(path_in_dir(p, "gpu.png"), context.temp_allocator)
+	png := strings.clone_to_cstring(gpu_path(p, "gpu.png"), context.temp_allocator)
 	_ = stbi.write_png(png, W, H, 4, &pixels[0], W * 4)
 
 	close_files()
 	open_loaded(text_path)
 	panes_open_file_beside(md_path)
 	_ = pane_loaded(md_path)
+}
+
+
+// A path in the phase's folder (temp), or the folder itself
+@(private = "file")
+gpu_path :: proc(p: ^Perf, name: string) -> string {
+	folder := path_in_dir(p, "gpu")
+	if name == "" do return folder
+	return fmt.tprintf("%s%c%s", folder, os.Path_Separator, name)
 }
 
 
@@ -231,8 +242,9 @@ want_window :: proc(p: ^Perf) {
 
 
 @(private = "file")
-end_phase :: proc() -> bool {
+end_phase :: proc(p: ^Perf) -> bool {
 	close_files()
+	_ = os.remove_all(gpu_path(p, ""))
 	delete(pg.before)
 	delete(pg.last)
 	pg = {}
