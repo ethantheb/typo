@@ -81,7 +81,7 @@ Watch_Pending :: struct {
 // --- Results, handed to the UI thread ---
 
 Folder_Listing :: struct {
-	dir:     string,      // owned
+	dir:     string,             // owned
 	entries: []listing.Dir_Entry, // owned, names too; in tree order
 }
 

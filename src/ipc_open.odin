@@ -213,4 +213,5 @@ ipc_busy :: proc() -> bool {
 }
 
 
+// Frees a list of paths and each path in it (the app's name for owned.delete_all)
 delete_paths :: owned.delete_all

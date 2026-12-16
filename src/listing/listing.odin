@@ -21,7 +21,7 @@ Dir_Entry :: struct {
 // The entries of one directory, without "." and "..", in the temp allocator
 list_directory :: proc(dir: string) -> (entries: []Dir_Entry, ok: bool) {
 	when ODIN_OS == .Windows {
-		return list_directory_windows(dir) // fs_walk_windows.odin
+		return list_directory_windows(dir) // listing_windows.odin
 	} else {
 		return list_directory_generic(dir)
 	}

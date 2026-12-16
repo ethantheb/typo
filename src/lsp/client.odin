@@ -15,6 +15,7 @@ import "core:thread"
 import "core:time"
 
 import "../buffer"
+import "../owned"
 
 
 State :: enum {
@@ -359,8 +360,7 @@ client_destroy :: proc(c: ^Client, wait_ms := 500) {
 
 	delete(c.name)
 	delete(c.root)
-	for arg in c.command do delete(arg)
-	delete(c.command)
+	owned.delete_all(c.command)
 	delete(c.settings)
 	delete(c.init_options)
 	delete(c.log_path)
@@ -409,11 +409,11 @@ client_open :: proc(c: ^Client, uri, language: string, text: buffer.Snapshot) {
 
 // A document's edits, in order, bringing it to `version`
 client_change :: proc(c: ^Client, uri: string, version: u64, edits: []Edit) {
-	owned := make([]Edit, len(edits), c.allocator)
+	copies := make([]Edit, len(edits), c.allocator)
 	for edit, i in edits {
-		owned[i] = {edit.offset, edit.old_len, strings.clone(edit.text, c.allocator)}
+		copies[i] = {edit.offset, edit.old_len, strings.clone(edit.text, c.allocator)}
 	}
-	push(c, Change_Command{strings.clone(uri, c.allocator), version, owned})
+	push(c, Change_Command{strings.clone(uri, c.allocator), version, copies})
 }
 
 
@@ -684,8 +684,7 @@ command_destroy :: proc(cmd: ^Command) {
 		delete(x.id)
 		delete(x.reason)
 	case Files_Changed_Command:
-		for path in x.paths do delete(path)
-		delete(x.paths)
+		owned.delete_all(x.paths)
 	}
 	cmd^ = nil
 }

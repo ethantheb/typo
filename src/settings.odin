@@ -762,6 +762,7 @@ setting_path :: proc(x: Setting) -> string {
 }
 
 
+// Replaces an owned string with a copy (the app's name for owned.set)
 set_string :: owned.set
 
 

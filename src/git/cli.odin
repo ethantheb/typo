@@ -11,6 +11,7 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 
+import "../owned"
 import "../process"
 
 
@@ -268,8 +269,7 @@ cli_proc :: proc(c: ^Cli) {
 		line   = strings.join(c.args, " "),
 	}
 
-	for a in c.args do delete(a)
-	delete(c.args)
+	owned.delete_all(c.args)
 	delete(c.input)
 	delete(c.cwd)
 

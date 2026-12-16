@@ -139,10 +139,8 @@ dialog_close :: proc() {
 	case Git_Remote_Failed: delete(p.line)
 	case Opening_Link:    delete(p.url)
 	case Git_Discarding:
-		for path in p.tracked do delete(path)
-		for path in p.untracked do delete(path)
-		delete(p.tracked)
-		delete(p.untracked)
+		delete_paths(p.tracked)
+		delete_paths(p.untracked)
 	}
 
 	serial := d.serial
