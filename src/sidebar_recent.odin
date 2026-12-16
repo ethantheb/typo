@@ -106,19 +106,18 @@ recent_section :: proc(max_height: f32) {
 }
 
 
-// A file: a pin if pinned, else its kind's icon, then its name and, dimmer, its
-// folder in the project. Its whole path shows in a tooltip
+// A file: its kind's icon, with a pin on it if pinned (as a pinned terminal's
+// has), then its name and, dimmer, its folder in the project. Its whole path
+// shows in a tooltip
 @(private = "file")
 recent_row :: proc(row: Recent_Row, selected: bool) {
 	id := recent_row_id(row.path)
 	rel := project_rel(row.path)
 
 	if list_row(id, selected, SHELF_ROW_HEIGHT, 8, 7) {
-		if row.pinned {
-			icon(.Pin, row_icon_color(selected), 14)
-		} else {
-			icon(file_icon(row.path), row_icon_color(selected), 14)
-		}
+		badge: Maybe(gfx.Icon_Badge)
+		if row.pinned do badge = gfx.Icon_Badge{.Pin, gfx.theme.accent_text}
+		icon(file_icon(row.path), row_icon_color(selected), 14, badge)
 
 		// Clipped, so a long name cuts off instead of widening the sidebar
 		if clay.UI()({

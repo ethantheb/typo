@@ -1,9 +1,10 @@
 package fuzzy
 
 // A small fzy-style scorer (the finder's lists, completions): the query must
-// appear as a case-insensitive subsequence; consecutive matches and matches at
-// word/path boundaries score higher, gaps cost a little. Byte-based, which suits
-// file names and identifiers. One thread only (the score matrices are shared)
+// appear as a case-insensitive subsequence, either path separator matching
+// the other; consecutive matches and matches at word/path boundaries score
+// higher, gaps cost a little. Byte-based, which suits file names and
+// identifiers. One thread only (the score matrices are shared)
 
 
 @(private = "file") SCORE_GAP_LEADING       :: -0.005
@@ -18,8 +19,11 @@ package fuzzy
 @(private = "file") MAX_MATCH_LEN           :: 512
 
 
+// A character as matching compares it: ASCII case ignored, and either path
+// separator the other's ("src/main" finds src\main.odin on Windows)
 @(private = "file")
-lower :: proc(c: u8) -> u8 {
+fold :: proc(c: u8) -> u8 {
+	if c == '\\' do return '/'
 	return c >= 'A' && c <= 'Z' ? c + 32 : c
 }
 
@@ -45,7 +49,7 @@ bonus :: proc(prev, c: u8) -> f32 {
 is_subsequence :: proc(needle, haystack: string) -> bool #no_bounds_check {
 	i := 0
 	for j in 0 ..< len(haystack) {
-		if i < len(needle) && lower(needle[i]) == lower(haystack[j]) {
+		if i < len(needle) && fold(needle[i]) == fold(haystack[j]) {
 			i += 1
 		}
 	}
@@ -66,7 +70,7 @@ compute :: proc(needle, haystack: string, D, M: []f32) #no_bounds_check {
 
 		for j in 0 ..< m {
 			c := haystack[j]
-			if lower(needle[i]) == lower(c) {
+			if fold(needle[i]) == fold(c) {
 				score: f32 = SCORE_MIN
 				b := bonus(prev_char, c)
 				if i == 0 {

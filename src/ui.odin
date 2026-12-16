@@ -336,8 +336,14 @@ icon_button :: proc(
 }
 
 
+// A list row's inset from each side of its list, and its padding at the right
+LIST_ROW_INSET :: 6
+LIST_ROW_RIGHT :: 4
+
+
 // A row of a sidebar list, inset from the list's sides, with a rounded
-// highlight while selected or hovered. Use as: if list_row(...) { contents }
+// highlight while selected, or hovered where the pointer may act (as clicked
+// does). Use as: if list_row(...) { contents }
 @(deferred_none = end_list_row)
 list_row :: proc(
 	id: clay.ElementId,
@@ -351,7 +357,7 @@ list_row :: proc(
 	clay.ConfigureOpenElement({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = 6, right = 6},
+			padding = {left = LIST_ROW_INSET, right = LIST_ROW_INSET},
 		},
 	})
 
@@ -360,13 +366,13 @@ list_row :: proc(
 	background: clay.Color
 	if selected {
 		background = gfx.theme.selected
-	} else if clay.Hovered() {
+	} else if clay.Hovered() && ui_interactive() {
 		background = gfx.theme.hover
 	}
 	clay.ConfigureOpenElement({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingFixed(height)},
-			padding = {left = left, right = 4},
+			padding = {left = left, right = LIST_ROW_RIGHT},
 			childGap = gap,
 			childAlignment = {y = .Center},
 		},

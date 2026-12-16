@@ -25,4 +25,19 @@ test_fuzzy :: proc(t: ^testing.T) {
 		if m do strings.write_byte(&picked, path[i])
 	}
 	testing.expect_value(t, strings.to_string(picked), "ted")
+
+	// Either path separator matches the other, both ways
+	_, ok = score("src/main", "src\\main.odin")
+	testing.expect(t, ok)
+	_, ok = score("src\\main", "src/main.odin")
+	testing.expect(t, ok)
+
+	windows := "src\\gfx\\theme.odin"
+	slashes := 0
+	for m, i in positions("gfx/th", windows) {
+		if m && windows[i] == '\\' {
+			slashes += 1
+		}
+	}
+	testing.expect_value(t, slashes, 1)
 }

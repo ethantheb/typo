@@ -222,7 +222,8 @@ PHASES := [?]Phase {
 	{name = "settings sections collapsing", step = phase_settings_collapse, frame_limit = 8},
 	{name = "several bindings for a command", step = phase_settings_bindings},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
-	{name = "bracket marks, popup and border looks", step = phase_polish}, // perf_polish.odin
+	// perf_polish.odin
+	{name = "bracket marks, search panel and border looks", step = phase_polish},
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
 	{name = "sidebar behind the panes, its search", step = phase_sidebar, frame_limit = 8},
 	// perf_sidebar_size.odin
@@ -2783,9 +2784,11 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 // panes still cover don't react.
 // A press on the field opens its panel, growing out of the field into the
 // sidebar's column, level with the panes, over the tree (whose rows under it
-// don't react); typed keys list the files matching, a press on one opens it
-// and the panel shrinks back into the field, and Escape empties and closes
-// it. Each step waits for the panes to settle
+// don't react); Page Down scrolls the row it selects into view, whole; typed
+// keys list the files matching, a press on one opens it and the panel shrinks
+// back into the field, keeping what it holds as it was open (a press on the
+// field's place meanwhile opens it again), and Escape empties and closes it.
+// Each step waits for the panes to settle
 @(private = "file")
 phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -2810,6 +2813,10 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.make_directory_all(parent_dir(target))
 		_ = os.write_entire_file(target, transmute([]u8)string("target\n"))
 		_ = os.write_entire_file(below, transmute([]u8)string("below\n"))
+		for i in 0 ..< SIDEBAR_PAGE_FILES {
+			page := sidebar_page_file(p, i)
+			_ = os.write_entire_file(page, transmute([]u8)string("page\n"))
+		}
 		workspace_refresh(&g.workspace)
 		finder_invalidate()
 
@@ -2818,8 +2825,9 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		p.mark_frame = frame
 		return false
 	}
-	// Step 4 looks while the panes slide back, step 6 while the panel opens
-	sliding := step == 4 || step == 6
+	// Step 4 looks while the panes slide back, step 6 while the panel opens,
+	// steps 10 and 15 while it closes
+	sliding := step == 4 || step == 6 || step == 10 || step == 15
 	if (g.animating && !sliding) || frame < p.mark_frame + 2 {
 		return false
 	}
@@ -2928,10 +2936,28 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		check(p, "with no query it lists the open files first", open_first)
 
+		// A page down, past the rows in view
+		press(sdl.K_PAGEDOWN)
+		next_step(p, &step, frame)
+
+	case 8: // the row selected scrolled into view, whole; then a query
+		if sidebar_search_busy() do return false
+
+		list, _ := element_rect(clay.ID("SidebarResults"))
+		results := s.search.results
+		row: gfx.Rect
+		if s.selected < len(results) {
+			row, _ = element_rect(search_row_id(g.finder.files[results[s.selected].index]))
+		}
+		scroll := clay.GetScrollContainerData(clay.ID("SidebarResults"))
+		scrolled := scroll.found && scroll.scrollPosition.y < 0
+		whole := row.y >= list.y && row.y + row.h <= list.y + list.h
+		check(p, "Page Down scrolls its row into view, whole", scrolled && whole)
+
 		type_text("sidebar_target")
 		next_step(p, &step, frame)
 
-	case 8: // the files match in the panel, the tree stays; press the one found
+	case 9: // the files match in the panel, the tree stays; press the one found
 		if sidebar_search_busy() do return false
 
 		_, listed := element_rect(clay.ID("SidebarResults"))
@@ -2962,11 +2988,24 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_pos, g.mouse_pressed, g.mouse_down, g.mouse_clicks = at, true, true, 1
 		next_step(p, &step, frame)
 
-	case 9:
+	case 10: // closing: the box shrinks, what it holds keeps its size
 		g.mouse_down = false
+
+		// The frame the press closed it laid it out where it was
+		panel, closing := element_rect(panel_id)
+		if s.shown && panel.h >= area.h && frame < p.mark_frame + 10 {
+			return false
+		}
+		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+		field, _ := element_rect(clay.ID("SidebarSearch"))
+		_, rows := element_rect(clay.ID("SidebarResults"))
+		shrinking := closing && !s.open && panel.h < area.h && panel.h > slot.h
+		check(p, "closing, the panel shrinks back over frames", shrinking)
+		kept := field.h == PANE_HEADER_HEIGHT - 1 && rows
+		check(p, "and keeps its field and rows as they were open", kept)
 		next_step(p, &step, frame)
 
-	case 10: // opened and focused; the panel shrank back into the field; then
+	case 11: // opened and focused; the panel shrank back into the field; then
 		// Enter on a query
 		if s.shown do return false
 
@@ -2988,13 +3027,13 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		type_text("sidebar_target")
 		next_step(p, &step, frame)
 
-	case 11: // Enter opens the first match
+	case 12: // Enter opens the first match
 		if sidebar_search_busy() do return false
 
 		press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
-	case 12: // opened, and the panel closed; then Escape on a query
+	case 13: // opened, and the panel closed; then a query
 		e := focused_editor()
 		opened := e != nil && same_path(e.path, target)
 		check(p, "Enter opens the first match", opened)
@@ -3010,10 +3049,28 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 
 		sidebar_search_open()
 		type_text("sidebar")
+		next_step(p, &step, frame)
+
+	case 14: // open: Escape
 		press(sdl.K_ESCAPE)
 		next_step(p, &step, frame)
 
-	case 13:
+	case 15: // closing, the panel covers the field: a press on its place
+		check(p, "Escape starts closing the panel", s.shown && !s.open)
+
+		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+		g.mouse_pos = {slot.x + slot.w / 2, slot.y + slot.h / 2}
+		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
+		next_step(p, &step, frame)
+
+	case 16:
+		g.mouse_down = false
+		check(p, "a press on the field while the panel closes opens it again", s.open)
+
+		press(sdl.K_ESCAPE)
+		next_step(p, &step, frame)
+
+	case 17:
 		if s.shown do return false
 
 		_, panel := element_rect(panel_id)
@@ -3028,7 +3085,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
 		next_step(p, &step, frame)
 
-	case 14:
+	case 18:
 		g.mouse_down = false
 		if s.shown do return false
 
@@ -3051,6 +3108,11 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 				pane_close(pane, ask = false)
 			}
 		}
+		for i in 0 ..< SIDEBAR_PAGE_FILES {
+			_ = os.remove(sidebar_page_file(p, i))
+		}
+		workspace_refresh(&g.workspace)
+		finder_invalidate()
 		g.mouse_pos = mouse
 		if before != "" do open_loaded(before)
 		delete(before)
@@ -3058,6 +3120,18 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		return true
 	}
 	return false
+}
+
+
+// Files enough for the search's panel to page through, whatever the window's
+// height
+@(private = "file")
+SIDEBAR_PAGE_FILES :: 60
+
+
+@(private = "file")
+sidebar_page_file :: proc(p: ^Perf, i: int) -> string {
+	return path_in_dir(p, fmt.tprintf("sidebar_dir%csidebar_page_%02d.txt", os.Path_Separator, i))
 }
 
 

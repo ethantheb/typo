@@ -117,16 +117,22 @@ list_scrollbar :: proc(
 }
 
 
-// Scrolls a list so its row `index` (rows `row_h` tall from the list's top) is
-// in view. `scroll` is the list's data, as last laid out
-list_reveal_row :: proc(scroll: clay.ScrollContainerData, index: int, row_h: f32) {
+// Scrolls a list so its row `index` is in view: rows `row_h` tall, after `pad`
+// at the list's top (its padding, shown again above the first row). `scroll`
+// is the list's data, as last laid out
+list_reveal_row :: proc(
+	scroll: clay.ScrollContainerData,
+	index: int,
+	row_h: f32,
+	pad: f32 = 0,
+) {
 	if !scroll.found do return
 
 	// scrollPosition is negative: content offset upward
-	top := f32(index) * row_h
+	top := pad + f32(index) * row_h
 	view := scroll.scrollContainerDimensions.height
-	if top < -scroll.scrollPosition.y {
-		scroll.scrollPosition.y = -top
+	if top - pad < -scroll.scrollPosition.y {
+		scroll.scrollPosition.y = -(top - pad)
 	} else if top + row_h > -scroll.scrollPosition.y + view {
 		scroll.scrollPosition.y = -(top + row_h - view)
 	}

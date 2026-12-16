@@ -7,17 +7,25 @@ import "gfx"
 
 // The icons files and folders show in the sidebar, the finder and the panes'
 // headers: Lucide's file glyphs (assets/fonts/lucide.ttf), monochrome as the
-// rest of typo's icons, picked by the file's name or extension. FILE_ICONS is
-// the table; an icon theme could put its own in its place (file_icons_set)
+// rest of typo's icons, picked by the file's name or extension, as Material
+// Icon Theme picks them. FILE_ICONS is the table; an icon theme could put its
+// own in its place (file_icons_set)
 
 
-// The files an icon is for: whole names, names a prefix starts (README.md,
-// LICENSE-MIT, .env.local) and extensions, all lowercase, extensions without
-// their dot
+// The files an icon is for, all lowercase:
+//  - names: whole names (package.json)
+//  - stems: documents named so, alone, after a dash, or with a document's
+//    extension (README, readme.md, LICENSE-MIT, CHANGELOG.txt)
+//  - families: names that are it, or it and a dot or dash and anything
+//    (Dockerfile.dev, docker-compose.prod.yml, .env.local)
+//  - extensions, without their dot
+// A whole name wins over anything; a code extension (code_icon) wins over
+// stems and families, so license.ts and dockerfile_lint.py are code
 File_Icon_Rule :: struct {
 	icon:       gfx.Icon,
 	names:      []string,
-	prefixes:   []string,
+	stems:      []string,
+	families:   []string,
 	extensions: []string,
 }
 
@@ -25,7 +33,7 @@ File_Icon_Rule :: struct {
 // A file's icon when no rule names it; a dotfile's (.gitignore, .npmrc) is
 // configuration's
 FILE_ICON_DEFAULT :: gfx.Icon.File
-DOTFILE_ICON      :: gfx.Icon.File_Cog
+DOTFILE_ICON      :: gfx.Icon.File_Sliders
 
 
 FILE_ICONS := [?]File_Icon_Rule {
@@ -39,7 +47,7 @@ FILE_ICONS := [?]File_Icon_Rule {
 			"build.gradle.kts", "settings.gradle", "mix.exs", "compose.yaml",
 			"compose.yml",
 		},
-		prefixes = {"dockerfile", "containerfile", "docker-compose"},
+		families = {"dockerfile", "containerfile", "docker-compose"},
 		extensions = {"dockerfile", "containerfile", "nuspec", "gemspec"},
 	},
 	{
@@ -50,7 +58,7 @@ FILE_ICONS := [?]File_Icon_Rule {
 		extensions = {"lock", "lockb"},
 	},
 	{
-		icon = .File_Cog, // building and tools' settings
+		icon = .File_Sliders, // building and tools' settings
 		names = {
 			"makefile", "gnumakefile", "justfile", "cmakelists.txt", "build.ninja",
 			"meson.build", "meson_options.txt", "rakefile", "build", "build.bazel",
@@ -66,23 +74,23 @@ FILE_ICONS := [?]File_Icon_Rule {
 	},
 	{
 		icon = .File_Key, // secrets, keys and certificates
-		prefixes = {".env"},
+		families = {".env"},
 		extensions = {
 			"env", "pem", "key", "crt", "cer", "der", "csr", "p12", "pfx", "pub", "gpg",
 			"asc", "jks", "keystore", "kdbx",
 		},
 	},
 	{
-		icon = .Book_Open,
-		prefixes = {"readme"},
+		icon = .File_Question,
+		stems = {"readme"},
 	},
 	{
 		icon = .File_Badge,
-		prefixes = {"license", "licence", "copying", "unlicense", "notice"},
+		stems = {"license", "licence", "copying", "unlicense", "notice", "copyright"},
 	},
 	{
 		icon = .File_Clock,
-		prefixes = {"changelog", "changes.", "history."},
+		stems = {"changelog", "changes", "history"},
 	},
 
 	// Then extensions
@@ -127,7 +135,7 @@ FILE_ICONS := [?]File_Icon_Rule {
 		},
 	},
 	{
-		icon = .File_Spreadsheet,
+		icon = .File_Sheet,
 		extensions = {"csv", "tsv", "xls", "xlsx", "xlsm", "ods", "numbers"},
 	},
 	{
@@ -183,18 +191,27 @@ FILE_ICONS := [?]File_Icon_Rule {
 }
 
 
-// FILE_ICONS as maps, lowercase keys: built at startup, never changed after
+// The extensions a document named by a stem may have
+@(private = "file")
+DOCUMENT_EXTENSIONS := [?]string {
+	"md", "markdown", "mdown", "mkd", "txt", "text", "rst", "adoc", "asciidoc", "org", "rdoc",
+}
+
+// FILE_ICONS as maps and lists, lowercase keys: built at startup, never changed
+// after
 @(private = "file")
 File_Icons :: struct {
 	names:      map[string]gfx.Icon,
-	prefixes:   [dynamic]File_Prefix,
+	stems:      [dynamic]File_Start,
+	families:   [dynamic]File_Start,
 	extensions: map[string]gfx.Icon,
 }
 
+// A stem or family and its icon
 @(private = "file")
-File_Prefix :: struct {
-	prefix: string,
-	icon:   gfx.Icon,
+File_Start :: struct {
+	start: string,
+	icon:  gfx.Icon,
 }
 
 @(private = "file")
@@ -215,8 +232,8 @@ file_icons_fini :: proc "contextless" () {
 }
 
 
-// Puts `rules` in effect: a name or prefix in two rules is the first's, an
-// extension too
+// Puts `rules` in effect: a name, stem or family in two rules is the first's,
+// an extension too
 file_icons_set :: proc(rules: []File_Icon_Rule) {
 	file_icons_clear()
 
@@ -226,8 +243,11 @@ file_icons_set :: proc(rules: []File_Icon_Rule) {
 				icons.names[name] = rule.icon
 			}
 		}
-		for prefix in rule.prefixes {
-			append(&icons.prefixes, File_Prefix{prefix, rule.icon})
+		for stem in rule.stems {
+			append(&icons.stems, File_Start{stem, rule.icon})
+		}
+		for family in rule.families {
+			append(&icons.families, File_Start{family, rule.icon})
 		}
 		for ext in rule.extensions {
 			if ext not_in icons.extensions {
@@ -241,38 +261,90 @@ file_icons_set :: proc(rules: []File_Icon_Rule) {
 @(private = "file")
 file_icons_clear :: proc() {
 	delete(icons.names)
-	delete(icons.prefixes)
+	delete(icons.stems)
+	delete(icons.families)
 	delete(icons.extensions)
 	icons = {}
 }
 
 
-// A file's icon, by its name (the last part of `path`): a whole name, then a
-// prefix, then its extension, case ignored
+// A file's icon, by its name (the last part of `path`), case ignored: a whole
+// name, a code extension, a stem or family, then any extension
 file_icon :: proc(path: string) -> gfx.Icon {
 	buf: [128]u8
 	name, whole := lower_name(path, buf[:])
 
-	// By name, then by what it starts with
 	if whole {
 		icon, named := icons.names[name]
 		if named do return icon
+	}
 
-		for p in icons.prefixes {
-			if strings.has_prefix(name, p.prefix) do return p.icon
+	// Its extension; code's wins over the name's start
+	dot := strings.last_index_byte(name, '.')
+	ext := dot > 0 ? name[dot + 1:] : ""
+	by_ext, known := icons.extensions[ext]
+	if known && code_icon(by_ext) {
+		return by_ext
+	}
+
+	// What the name starts with
+	if whole {
+		for s in icons.stems {
+			if is_stem(name, s.start, ext) do return s.icon
+		}
+		for f in icons.families {
+			if is_family(name, f.start) do return f.icon
 		}
 	}
 
-	// By extension; a dotfile without one is configuration
-	dot := strings.last_index_byte(name, '.')
-	if dot > 0 {
-		icon, known := icons.extensions[name[dot + 1:]]
-		if known do return icon
-	}
+	// Else the extension; a dotfile without one is configuration
+	if known do return by_ext
 	if dot == 0 && whole {
 		return DOTFILE_ICON
 	}
 	return FILE_ICON_DEFAULT
+}
+
+
+// Whether an extension's icon says code (a script too), which a name's start
+// doesn't override
+@(private = "file")
+code_icon :: proc(icon: gfx.Icon) -> bool {
+	return icon == .File_Code || icon == .File_Terminal
+}
+
+
+// Whether `name` is a document named `stem`: the stem alone, after a dash with
+// no extension (license-mit), or followed by a dot or dash and ending in a
+// document's extension (readme.md, readme.zh-cn.md, license-apache.txt)
+@(private = "file")
+is_stem :: proc(name, stem, ext: string) -> bool {
+	if name == stem do return true
+	if !strings.has_prefix(name, stem) do return false
+
+	rest := name[len(stem):]
+	if rest[0] != '.' && rest[0] != '-' {
+		return false
+	}
+	if rest[0] == '-' && strings.index_byte(rest, '.') < 0 {
+		return true
+	}
+
+	for doc in DOCUMENT_EXTENSIONS {
+		if ext == doc do return true
+	}
+	return false
+}
+
+
+// Whether `name` is `family`, or it and a dot or a dash and anything
+@(private = "file")
+is_family :: proc(name, family: string) -> bool {
+	if name == family do return true
+	if !strings.has_prefix(name, family) do return false
+
+	next := name[len(family)]
+	return next == '.' || next == '-'
 }
 
 

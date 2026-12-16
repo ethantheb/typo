@@ -37,7 +37,9 @@ Tree_Step :: enum {
 	Dragged,   // let go; a notch with smooth scrolling off
 	Notch,     // a touchpad's input over several frames
 	Touchpad,  // once it rests; the last file focused, from the top
-	Revealed,  // its row in view
+	Revealed,  // its row in view; a terminal focused
+	Terminal,  // the tree scrolled to its top; the file focused again
+	Back,      // the tree still at its top
 	Create,    // naming a new file in the folder, from the tree's top
 	Away,      // scrolled back to the top
 	Collapsed, // naming a new folder in the folder collapsed
@@ -57,6 +59,8 @@ ts: struct {
 	at:       f32,  // the list's scroll before a step moved it
 	notch:    f32,  // how far a notch scrolls it
 	before:   string, // owned; the file focused before the last file took its place
+	file:     ^Pane,  // the last file's
+	terminal: ^Pane,  // one opened here, as none was
 }
 
 // The p95 CPU (ms) of a frame while the tree scrolls a notch a frame
@@ -241,13 +245,37 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 				ts.before = strings.clone(e.path)
 			}
 		}
-		open_loaded(last)
+		ts.file = open_loaded(last)
 		tree_next(.Revealed, frame)
 
 	case .Revealed:
 		row, laid_out := element_rect(tree_row_id(last))
 		in_view := laid_out && in_list(row, area)
 		check(p, "focusing a file far down scrolls its row into view", in_view)
+
+		// A terminal takes the keys, one opened if none is
+		terminal := tree_terminal()
+		if terminal == nil {
+			terminal = panes_new_terminal()
+			ts.terminal = terminal
+		}
+		pane_focus(terminal)
+		tree_next(.Terminal, frame)
+
+	case .Terminal: // scrolled away from the file's row, which gets the keys back
+		tree_scroll_top()
+		pane_focus(ts.file)
+		tree_next(.Back, frame)
+
+	case .Back:
+		kept := tree_scroll() == 0 && g.panes.focused == ts.file
+		check(p, "the file's keys back from a terminal leave the tree's scroll", kept)
+		ts.file = nil
+
+		if ts.terminal != nil {
+			pane_close(ts.terminal, ask = false)
+			ts.terminal = nil
+		}
 
 		// The file before back in its place
 		if ts.before != "" {
@@ -414,6 +442,20 @@ set_window_height :: proc(height: i32) {
 tree_scroll_top :: proc() {
 	scroll := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
 	if scroll.found do scroll.scrollPosition^ = {}
+}
+
+
+// A terminal to focus: one in view, else one on the shelf
+@(private = "file")
+tree_terminal :: proc() -> ^Pane {
+	shelved: ^Pane
+	for q in g.panes.open {
+		if !is_terminal(q) do continue
+
+		if pane_shown(q) do return q
+		shelved = q
+	}
+	return shelved
 }
 
 

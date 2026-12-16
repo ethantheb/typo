@@ -301,36 +301,38 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   lists scroll on their own, each with its scroll bar (`list_scrollbar` faded with the
   sidebar, `g.sidebar_lists`; rows leave the bar room only while their list scrolls,
   `sidebar_list_gutter`): RECENT and the shelf are as tall as their rows up to a share
-  of the column, the tree takes the rest, and the focused file's row is scrolled into
-  view when it changes (`reveal_focused`, over a few frames as the column settles).
-  Files and folders show icons by name and extension (file_icons.odin: `FILE_ICONS`,
-  a table of Lucide's file glyphs an icon theme could replace with `file_icons_set`;
-  `file_icon`, `folder_icon`), in `text_dim` or `accent_text` on the selected row
-  (`row_icon_color`), in the tree, RECENT, the search, the finder and panes' headers.
-  Its width
-  (sidebar_size.odin, `g.sidebar_size`, `sidebar_width()`: everything in it follows)
-  is dragged by its edge, the gap beside the panes reaching a little into both
-  (`sidebar_edge_rect`, `sidebar_edge_frame` before the panes' drags; a resize arrow,
-  nothing else reacts while held, panes snap as for a divider), between
+  of the column, the tree takes the rest. When another editor is focused its file's
+  row is scrolled into view (`reveal_focused`, keyed on `last_editor`, so a terminal
+  taking the keys and giving them back leaves the tree as scrolled; over a few frames
+  as the column settles). Files and folders show icons (file_icons.odin: `FILE_ICONS`,
+  a table of Lucide's file glyphs by whole name, document stem, name family and
+  extension, a code extension winning over a name's start, as Material Icon Theme
+  picks them; an icon theme could replace it with `file_icons_set`; `file_icon`,
+  `folder_icon`), in `text_dim` or `accent_text` on the selected row
+  (`row_icon_color`), in the tree (a renamed file's following the name typed), RECENT
+  (pinned files with a pin badge), the search, the finder and panes' headers. Its
+  width (sidebar_size.odin, `g.sidebar_size`, `sidebar_width()`: everything in it
+  follows) is dragged by its edge, the gap beside the panes reaching a little into
+  both (`sidebar_edge_rect`, `sidebar_edge_frame` before the panes' drags; a resize
+  arrow, nothing else reacts while held, panes snap as for a divider), between
   `SIDEBAR_MIN_WIDTH` and what leaves the panes `SIDEBAR_PANES_ROOM` or their least
-  widths (`panes_min_width`); a double press
-  puts `SIDEBAR_WIDTH` back; state.json keeps it (`App_State.sidebar_width`, the
-  user's, not per project). Toggle sidebar
+  widths (`panes_min_width`); a double press puts `SIDEBAR_WIDTH` back; state.json
+  keeps it (`App_State.sidebar_width`, the user's, not per project). Toggle sidebar
   only moves `work_rect`'s near edge: the panes ease over the sidebar while it fades
   into the window (`sidebar_fade`, an overlay transitioned with the panes; its floating
   parts, the search field's clear button, the search panel and the lists' scroll bar
-  thumbs, take it too), and hiding it drops a rename in it. "WorkArea" (`work_area`: floating under the panes, easing as they do) marks
-  what covers it: the sidebar's own pointer checks go through `pointer_on_sidebar`, and
-  `ui_interactive` refuses while building it (`g.in_sidebar`) elsewhere. RECENT
-  (sidebar_recent.odin, `recent_rows`): the project's pinned files, then its recent
-  ones up to the `recent_files` setting; rows act as tree rows, a right-click on one or
-  on a file in the tree pins or unpins (`project_pin`), and it isn't laid out while
-  empty. The tree marks open files with unsaved changes, and every folder they are in,
-  with a dot (`unsaved_marks`). The right-click menus of files, folders, RECENT rows
-  and the space under the tree (the project root) have Open in Explorer
-  (fs_reveal*.odin, `reveal_path`: on a thread, a file selected in its folder with
-  `SHOpenFolderAndSelectItems`, a folder opened; `open -R` or `xdg-open` elsewhere;
-  `reveal_hook` stands in for it in the perf suite).
+  thumbs, take it too), and hiding it drops a rename in it. "WorkArea" (`work_area`:
+  floating under the panes, easing as they do) marks what covers it: the sidebar's own
+  pointer checks go through `pointer_on_sidebar`, and `ui_interactive` refuses while
+  building it (`g.in_sidebar`) elsewhere. RECENT (sidebar_recent.odin, `recent_rows`):
+  the project's pinned files, then its recent ones up to the `recent_files` setting;
+  rows act as tree rows, a right-click on one or on a file in the tree pins or unpins
+  (`project_pin`), and it isn't laid out while empty. The tree marks open files with
+  unsaved changes, and every folder they are in, with a dot (`unsaved_marks`). The
+  right-click menus of files, folders, RECENT rows and the space under the tree (the
+  project root) have Open in Explorer (fs_reveal*.odin, `reveal_path`: on a thread, a
+  file selected in its folder with `SHOpenFolderAndSelectItems`, a folder opened;
+  `open -R` or `xdg-open` elsewhere; `reveal_hook` stands in for it in the perf suite).
 - **Sidebar search** (sidebar.odin, `g.sidebar_search`): a field above the tree that
   opens a panel, as if a pane for the moment. Find file (Ctrl+E) or a press on the
   field opens it (`sidebar_search_open`) while the sidebar shows, else Find file opens
@@ -339,16 +341,23 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   from "SidebarSearchSlot") to the sidebar's column level with the panes
   (`search_panel_rect`: `work_rect`'s top and height, a `PANE_GAP` from the window's
   edge, `sidebar_width()` wide, either side), drawn as a pane is, over the tree, which
-  stays laid out. The field is its header (an accent line under it while open), the
-  results below it, two lines a row (name, then folder), scrolled with a scroll bar:
-  the finder's index scored by its own `Search` (stepped in `sidebar_frame` within
-  `SEARCH_BUDGET`), open and recent files first, as the finder does. Closing, it
-  shrinks back into the field (`shown` until it is there), then the sidebar's field
+  stays laid out. While it has the keys its edge is a focused pane's
+  (`pane_focused_border`) and the focused pane doesn't look focused. Its content is
+  laid out at its open size whatever the box's (`panel_content`): the field as its
+  header (an accent line under it while open), the results below it, two lines a row
+  (the name cut in its middle keeping the extension, the folder cut from its start:
+  `highlighted_fit`'s `Text_Cut`), scrolled with a scroll bar: the finder's index
+  scored by its own `Search` (stepped in `sidebar_frame` within `SEARCH_BUDGET`; a new
+  query selects and reveals the first row), open and recent files first, as the
+  finder does. Closing, it shrinks back into the field, its content fading, the rows
+  kept and drawn with the query they had (`emptied`; `shown` until it is there; a
+  press on the field's place meanwhile opens it again), then the sidebar's field
   shows again; dragging the sidebar's edge leaves it open and it follows at once
   (`panel_ease`). It covers what is under it (`search_panel_covers_pointer`,
   `g.in_search_panel`). Enter or a click opens through `Open_File`; opening or Escape
-  empties and closes it (`sidebar_search_close`); a press outside, hiding the sidebar,
-  another shortcut or the finder opening closes it and keeps the query.
+  empties and closes it (`sidebar_search_close`); a press outside, hiding the
+  sidebar, another shortcut or the finder opening closes it and keeps the query.
+  Either path separator matches the other in it and the finder (`fuzzy`).
 - **Zoom** (zoom.odin): each pane's text has its own size, a step of
   `textedit.ZOOM_LEVELS` (`textedit.View.zoom`, `Terminal.zoom`); the interface doesn't
   zoom. The metrics take it: `editor_font_size(zoom)`, `editor_char_width(zoom)`,

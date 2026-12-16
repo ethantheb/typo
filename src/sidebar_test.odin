@@ -4,11 +4,14 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
+import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "fuzzy"
+import "gfx"
 
-// The sidebar: the folders marked for unsaved files in them, and the search
-// field's keys replayed through its handler over a small file index
+// The sidebar: the folders marked for unsaved files in them, the search
+// field's keys replayed through its handler over a small file index, and how
+// its panel's rows cut what doesn't fit
 
 
 @(test)
@@ -150,12 +153,88 @@ test_sidebar_search_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.field.text), 0)
 	testing.expect(t, !s.open)
 
+	// Typing selects the first row again, to be scrolled to
+	sidebar_search_open()
+	s.selected = 2
+	s.reveal = false // as the panel's layout takes it
+	testing.expect(t, send_text("s"))
+	testing.expect_value(t, s.selected, 0)
+	testing.expect(t, s.reveal)
+	testing.expect(t, send_key(sdl.K_ESCAPE))
+
 	// A shortcut closes it and runs
 	sidebar_search_open()
 	visible := g.sidebar_visible
 	testing.expect(t, send_chord(.B, sdl.KMOD_LCTRL)) // Toggle sidebar
 	testing.expect(t, g.sidebar_visible != visible)
 	testing.expect(t, !s.open)
+}
+
+
+// The panel's rows cut what doesn't fit: a folder from its start, keeping
+// the deepest folders, a name in its middle, keeping its extension, else at
+// its end; matched characters (bold) measured as drawn. Without a text engine
+// every character is half the font size wide: 5 pixels at 10, "…" too
+@(test)
+test_search_row_cuts :: proc(t: ^testing.T) {
+	assert(gfx.text_system.engine == nil)
+	SIZE :: 10
+
+	// A folder keeps its end: 45 pixels after "…", 9 characters
+	folder := "pkg/deep/folder"
+	fit := fit_highlighted(folder, 0, len(folder), nil, SIZE, 50, .Start)
+	testing.expect_value(t, fit, Text_Fit{0, 6, true})
+
+	// The same with "folder" matched: its run measured whole, then the rest
+	matched := make([]bool, len(folder), context.temp_allocator)
+	for i in 9 ..< len(folder) do matched[i] = true
+	fit = fit_highlighted(folder, 0, len(folder), matched, SIZE, 50, .Start)
+	testing.expect_value(t, fit, Text_Fit{0, 6, true})
+
+	// A name keeps its extension, and as much of its start as fits
+	name := "a_very_long_name.tsx"
+	fit = fit_highlighted(name, 0, len(name), nil, SIZE, 60, .Middle)
+	testing.expect_value(t, fit, Text_Fit{7, 16, true})
+
+	// An extension too long for half the room: cut at the end
+	long_ext := "name.extension_too_long"
+	fit = fit_highlighted(long_ext, 0, len(long_ext), nil, SIZE, 60, .Middle)
+	testing.expect_value(t, fit, Text_Fit{11, len(long_ext), true})
+
+	// At the end, no space left before "…"; all of it when it fits
+	spaced := "one two three"
+	fit = fit_highlighted(spaced, 0, len(spaced), nil, SIZE, 25, .End)
+	testing.expect_value(t, fit, Text_Fit{3, len(spaced), true})
+	fit = fit_highlighted(name, 0, len(name), nil, SIZE, 100, .Middle)
+	testing.expect_value(t, fit, Text_Fit{len(name), len(name), false})
+
+	// Part of a string: the name after its folder
+	path := "src/a_very_long_name.tsx"
+	fit = fit_highlighted(path, 4, len(path), nil, SIZE, 60, .Middle)
+	testing.expect_value(t, fit, Text_Fit{11, 20, true})
+}
+
+
+// A list with padding above its rows scrolls a row below the view into it
+// whole, and back up to show the padding above the first row
+@(test)
+test_list_reveal_row_padding :: proc(t: ^testing.T) {
+	ROW :: 38
+	PAD :: 4
+	pos: [2]f32
+	scroll := clay.ScrollContainerData {
+		scrollPosition            = &pos,
+		scrollContainerDimensions = {width = 100, height = 3 * ROW},
+		found                     = true,
+	}
+
+	// Row 3's bottom at the view's bottom: padding and four rows, less the view
+	list_reveal_row(scroll, 3, ROW, PAD)
+	testing.expect_value(t, -pos.y, f32(PAD + 4 * ROW - 3 * ROW))
+
+	// Back to the first: the padding shows
+	list_reveal_row(scroll, 0, ROW, PAD)
+	testing.expect_value(t, pos.y, 0)
 }
 
 

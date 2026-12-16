@@ -1532,6 +1532,12 @@ pane_ease :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
 }
 
 
+// A focused pane's outline (beside others): a lighter grey
+pane_focused_border :: proc() -> clay.Color {
+	return gfx.mix(gfx.theme.border, gfx.theme.text, 0.22)
+}
+
+
 // A pane's floating layer: a maximized pane over the others, with a layer
 // between for what floats on a pane's content (a list's scroll bar thumb)
 pane_layer :: proc(p: ^Pane) -> i16 {
@@ -1543,13 +1549,16 @@ pane_layer :: proc(p: ^Pane) -> i16 {
 pane_element :: proc(p: ^Pane) {
 	ps := &g.panes
 	r := p.rect
-	focused := p == ps.focused
 	dragged := ps.drag.active && ps.drag.pane == p
+
+	// It doesn't look focused while the sidebar search's panel, drawn as a
+	// pane, has the keys
+	focused := p == ps.focused && !g.sidebar_search.open
 
 	// The focused pane's outline is a lighter grey, unless it is the only one in view
 	border := gfx.theme.border
 	if focused && pane_fill(p) == .Shared {
-		border = gfx.mix(gfx.theme.border, gfx.theme.text, 0.22)
+		border = pane_focused_border()
 	}
 
 	// The pane clips what it holds: header and body are laid out at least their

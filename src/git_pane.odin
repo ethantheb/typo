@@ -875,7 +875,7 @@ file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	if list_row(id, selected && focused, GIT_ROW_HEIGHT, FILE_INSET, FILE_GAP) {
 		hovered := clay.Hovered()
 		name_color := e.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
-		icon(file_icon(e.path), selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
+		icon(file_icon(e.path), row_icon_color(selected), 14)
 
 		folder := git_file_folder(e.path)
 		if e.old_path != "" do folder = fmt.tprintf("from %s", e.old_path)
@@ -1082,7 +1082,7 @@ commit_file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.Elemen
 
 	if list_row(id, selected && focused, GIT_ROW_HEIGHT, COMMIT_FILE_INSET, FILE_GAP) {
 		name_color := f.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
-		icon(file_icon(f.path), selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
+		icon(file_icon(f.path), row_icon_color(selected), 14)
 
 		if clay.UI()({
 			layout = {

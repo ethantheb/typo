@@ -20,9 +20,9 @@ import "gfx"
 //
 // The search field opens a panel in the sidebar's column, drawn as a pane is
 // and level with the panes beside it: the field grows into it, the files that
-// match listed under it (open and recent ones first, and with no query only
-// those, as the finder lists them), over the tree, which stays laid out
-// beneath. Closing, it shrinks back into the field
+// match listed under it (open and recent ones first, as the finder lists
+// them), over the tree, which stays laid out beneath. Closing, it shrinks back
+// into the field
 
 
 FONT_SIZE_SIDEBAR :: 13
@@ -68,10 +68,6 @@ RESULT_PAGE_ROWS :: 10 // what Page Up/Down move by while the panel has no room
 @(private = "file")
 RESULTS_TOP :: 4 // space above the list's first row
 
-// A list row's inset from each side of its list (list_row)
-@(private = "file")
-ROW_INSET :: 6
-
 // The search field above the tree, and its panel
 Sidebar_Search :: struct {
 	field:    Line_Edit,
@@ -82,18 +78,19 @@ Sidebar_Search :: struct {
 	reveal:   bool,       // scroll the selected row into view when next laid out
 	clicked:  Maybe(int), // a file (in g.finder.files) clicked in the panel, opened next frame
 	drag:     Maybe(f32), // the results' scroll bar (see list_scrollbar)
+	emptied:  string,     // owned: the query its field had when closing emptied it
 }
 
-// The scroll bars of the sidebar's own lists, and the focused file the tree
-// scrolls to
+// The scroll bars of the sidebar's own lists, and the file being edited, whose
+// row the tree scrolls to
 Sidebar_Lists :: struct {
 	tree, recent, shelf: Maybe(f32), // see list_scrollbar
-	revealed:            string,     // owned: the focused file, its row scrolled into view
+	revealed:            string,     // owned: the last focused editor's file, scrolled to
 	revealing:           int,        // frames left to keep it in view, as the column settles
 }
 
-// Frames the focused file's row is kept in view after it is focused: RECENT
-// gaining its row, or the panes' first frame, can shorten the tree after
+// Frames a newly focused file's row is kept in view: RECENT gaining its row,
+// or the panes' first frame, can shorten the tree after
 @(private = "file")
 REVEAL_FRAMES :: 3
 
@@ -120,10 +117,19 @@ sidebar_frame :: proc() {
 		s.open = false
 	}
 
+	// Shrinking back, the panel covers the field: a press on the field's place
+	// opens it again, as a press on the field would
+	closing := !s.open && s.shown && g.sidebar_visible
+	if closing && g.mouse_pressed && pointer_in(clay.ID("SidebarSearchSlot")) {
+		sidebar_search_open()
+	}
+
 	if s.open {
 		s.shown = true
 	} else if s.shown && panel_in_field() {
 		s.shown = false
+		delete(s.emptied)
+		s.emptied = ""
 	}
 
 	// Its fields fade with it, so they can't keep the keys
@@ -173,6 +179,8 @@ sidebar_search_open :: proc() {
 
 	s.open = true
 	s.clicked = nil
+	delete(s.emptied)
+	s.emptied = ""
 	search_rank_files(&s.search)
 	sidebar_search_restart()
 }
@@ -201,11 +209,13 @@ search_panel_shown :: proc() -> bool {
 }
 
 
-// Scores the files again: the query or the index changed
+// Scores the files again: the query or the index changed. The first row is
+// selected, scrolled to
 sidebar_search_restart :: proc() {
 	s := &g.sidebar_search
 	search_restart(&s.search)
 	s.selected = 0
+	s.reveal = true
 }
 
 
@@ -213,6 +223,8 @@ sidebar_search_destroy :: proc() {
 	s := &g.sidebar_search
 	line_edit_destroy(&s.field)
 	search_destroy(&s.search)
+	delete(s.emptied)
+	s.emptied = ""
 
 	l := &g.sidebar_lists
 	delete(l.revealed)
@@ -329,7 +341,7 @@ row_icon_color :: proc(selected: bool) -> clay.Color {
 // (as last laid out), past its rows' own inset
 sidebar_list_gutter :: proc(list: clay.ElementId) -> u16 {
 	if !list_scrolls(list) do return 0
-	return SCROLLBAR_GUTTER - ROW_INSET
+	return SCROLLBAR_GUTTER - LIST_ROW_INSET
 }
 
 
@@ -424,11 +436,14 @@ open_file :: proc(file: int) {
 
 
 // Empties the search field and closes its panel, giving back the keys (Escape,
-// or a file opened)
+// or a file opened). The rows stay as they were while the panel shrinks back
+// into the field, drawn with the query they were found with (`emptied`);
+// opening it again scores the files afresh
 sidebar_search_close :: proc() {
 	s := &g.sidebar_search
+	delete(s.emptied)
+	s.emptied = strings.clone(line_edit_string(&s.field))
 	line_edit_clear(&s.field)
-	sidebar_search_restart()
 	s.open = false
 }
 
@@ -626,7 +641,7 @@ tree :: proc() {
 		g.rename.reveal = false
 		list_reveal_row(scroll, new_at, TREE_ROW_HEIGHT)
 	}
-	reveal_focused(scroll, selected_file, moves = !creating)
+	reveal_focused(scroll, last_editor_file(), moves = !creating)
 
 	// Only the rows in view (and one more) are laid out, with spacers for the
 	// rest. Rows count a new entry's, all TREE_ROW_HEIGHT. A row being renamed
@@ -684,10 +699,12 @@ tree :: proc() {
 }
 
 
-// Scrolls the focused file's row into view when another file is focused (it
-// was opened, or its pane focused), as VS Code and Zed reveal the active file,
-// for a few frames while the column settles. While a new entry is named
-// (`moves` false) its row has the tree: a change is only noted
+// Scrolls the row of the file being edited into view when another editor is
+// focused (a file was opened, or its pane focused), as VS Code and Zed reveal
+// the active file, for a few frames while the column settles. A terminal or
+// another pane taking the keys and giving them back changes nothing, so the
+// tree stays where it was scrolled. While a new entry is named (`moves`
+// false) its row has the tree: a change is only noted
 @(private = "file")
 reveal_focused :: proc(scroll: clay.ScrollContainerData, file: string, moves: bool) {
 	l := &g.sidebar_lists
@@ -711,6 +728,17 @@ reveal_focused :: proc(scroll: clay.ScrollContainerData, file: string, moves: bo
 		}
 	}
 	l.revealing = 0 // not in the tree
+}
+
+
+// The file of the editor focused last, whatever has the keys now
+@(private = "file")
+last_editor_file :: proc() -> string {
+	p := g.panes.last_editor
+	if p == nil do return ""
+
+	e, is_file := p.content.(^Editor)
+	return is_file ? e.path : ""
 }
 
 
@@ -794,17 +822,20 @@ tree_row :: proc(
 	indent := 2 + node.depth * TREE_INDENT
 
 	if list_row(id, selected, TREE_ROW_HEIGHT, u16(indent)) {
+		// A file's icon follows the name typed while it is renamed
 		color := row_icon_color(selected)
+		being_renamed := renaming(.Tree, node.path)
 		if node.is_dir {
 			icon(node.expanded ? .Chevron_Down : .Chevron_Right, gfx.theme.text_dim)
 			icon(folder_icon(node.expanded), color, TREE_ICON)
 		} else {
+			name := being_renamed ? line_edit_string(&g.rename.edit) : node.path
 			spacer_x(TREE_CHEVRON)
-			icon(file_icon(node.path), color, TREE_ICON)
+			icon(file_icon(name), color, TREE_ICON)
 		}
 		spacer_x(TREE_ICON_GAP)
 
-		if renaming(.Tree, node.path) {
+		if being_renamed {
 			rename_field(FONT_SIZE_SIDEBAR)
 		} else {
 			name := tree_name(node.name, f32(indent + int(gutter)), modified)
@@ -824,7 +855,7 @@ tree_name :: proc(name: string, taken: f32, modified: bool) -> string {
 	// The row's insets and padding, then the chevron, the icon and the gaps
 	// between them (list_row's)
 	before := TREE_CHEVRON + 2 + TREE_ICON + 2 + TREE_ICON_GAP + 2
-	room := sidebar_width() - 2 * ROW_INSET - taken - 4 - f32(before)
+	room := sidebar_width() - 2 * LIST_ROW_INSET - taken - LIST_ROW_RIGHT - f32(before)
 
 	ts := &gfx.text_system
 	if modified {
@@ -861,9 +892,10 @@ new_entry_row :: proc(depth: int) {
 
 // The search's panel: the sidebar's column from the panes' top to their bottom,
 // as far from the window's edge and from the panes as they are from each
-// other, drawn as a pane is. The field grows into it from its place in the
-// sidebar, at its top, and the files that match are listed under it. Closing,
-// it shrinks back into the field's place, then the field there takes over.
+// other, drawn as a pane is, its edge a focused pane's while it has the keys.
+// The field grows into it from its place in the sidebar, at its top, and the
+// files that match are listed under it. Closing, it shrinks back into the
+// field's place, its content fading, then the field there takes over.
 // Declared after the sidebar, over the tree and its scroll bar
 sidebar_search_panel :: proc() {
 	s := &g.sidebar_search
@@ -873,32 +905,29 @@ sidebar_search_panel :: proc() {
 	defer g.in_search_panel = false
 
 	// Open, where it rests; closing, the field's place
+	rest := search_panel_rect()
 	slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
-	target := s.open ? search_panel_rect() : slot
+	target := s.open ? rest : slot
 
 	// It grows out of the field, follows the sidebar's edge while dragged and
 	// fades with the sidebar
-	props := clay.TransitionPropertyBoundingBox + {.OverlayColor}
+	props := clay.TransitionPropertyBoundingBox + {.OverlayColor, .BorderColor}
 	grow := transition(props)
 	grow.handler = panel_ease
 	grow.enter.setInitialState = enter_from_field
 	panel_start = slot
 
-	// Its top is a pane's header, the field's own size while closing, so the
-	// text lands where the sidebar's field has it
-	inner_w := max(target.w - 2, 0)
-	field_h: f32 = s.open ? PANE_HEADER_HEIGHT - 1 : FIELD_HEIGHT - 2
+	edge := s.open ? pane_focused_border() : gfx.theme.border
 
 	if clay.UI(clay.ID("SidebarSearchPanel"))({
 		layout = {
 			sizing = {clay.SizingFixed(target.w), clay.SizingFixed(target.h)},
-			layoutDirection = .TopToBottom,
 			padding = {left = 1, right = 1, top = 1, bottom = PANE_RADIUS / 2},
 		},
 		backgroundColor = gfx.theme.bg,
 		overlayColor = sidebar_fade(),
 		cornerRadius = clay.CornerRadiusAll(PANE_RADIUS),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		border = {color = edge, width = clay.BorderOutside(1)},
 		clip = {horizontal = true, vertical = true},
 		floating = {
 			attachTo = .Root, // in the window's coordinates, as the panes are
@@ -907,15 +936,36 @@ sidebar_search_panel :: proc() {
 		},
 		transition = grow,
 	}) {
-		panel_field(inner_w, field_h)
-		if s.open do panel_results(inner_w, results_height())
+		panel_content(rest)
+	}
+}
+
+
+// What the panel holds, laid out at its size open (`rest`) whatever its box's,
+// which clips it as it grows and shrinks: the field at its top, as a pane's
+// header, and the files under it. Closing, it fades into the panel
+@(private = "file")
+panel_content :: proc(rest: gfx.Rect) {
+	s := &g.sidebar_search
+	inner_w := max(rest.w - 2, 0)
+
+	fade := gfx.theme.bg
+	fade.a = s.open ? 0 : 255
+
+	if clay.UI(clay.ID("SidebarSearchContent"))({
+		layout = {layoutDirection = .TopToBottom},
+		overlayColor = fade,
+		transition = transition({.OverlayColor}),
+	}) {
+		panel_field(inner_w, PANE_HEADER_HEIGHT - 1)
+		panel_results(inner_w, results_height())
 	}
 }
 
 
 // Where the search's panel rests: the sidebar's content column, level with
 // the panes
-@(private)
+@(private = "file")
 search_panel_rect :: proc() -> gfx.Rect {
 	work := work_rect()
 	x: f32 = PANE_GAP
@@ -992,11 +1042,15 @@ panel_field :: proc(width, height: f32) {
 
 
 // The files that match, open and recent ones marked, or why none is listed.
-// The list fills the panel's rest, scrolling with a scroll bar
+// The list fills the panel's rest, scrolling with a scroll bar. Closing, the
+// rows stay as they were and take no presses
 @(private = "file")
 panel_results :: proc(width, height: f32) {
 	s := &g.sidebar_search
 	if len(s.search.results) == 0 {
+		s.reveal = false
+		if !s.open do return
+
 		if clay.UI()({
 			layout = {
 				sizing = {clay.SizingFixed(width), clay.SizingFixed(RESULT_ROW_HEIGHT)},
@@ -1012,7 +1066,7 @@ panel_results :: proc(width, height: f32) {
 	list := clay.ID("SidebarResults")
 	scroll := clay.GetScrollContainerData(list)
 	if s.reveal {
-		list_reveal_row(scroll, s.selected, RESULT_ROW_HEIGHT)
+		list_reveal_row(scroll, s.selected, RESULT_ROW_HEIGHT, RESULTS_TOP)
 		s.reveal = false
 	}
 
@@ -1020,7 +1074,8 @@ panel_results :: proc(width, height: f32) {
 	count := len(s.search.results)
 	first := 0
 	if scroll.found {
-		first = clamp(int(-scroll.scrollPosition.y / RESULT_ROW_HEIGHT), 0, count)
+		below_top := max(-scroll.scrollPosition.y - RESULTS_TOP, 0)
+		first = clamp(int(below_top / RESULT_ROW_HEIGHT), 0, count)
 	}
 	last := min(first + int(height / RESULT_ROW_HEIGHT) + 2, count)
 
@@ -1034,7 +1089,7 @@ panel_results :: proc(width, height: f32) {
 		},
 		clip = {horizontal = true, vertical = true, childOffset = clay.GetScrollOffset()},
 	}) {
-		query := line_edit_string(&s.field)
+		query := rows_query()
 		rows_gap(first)
 		for i in first ..< last {
 			m := s.search.results[i]
@@ -1044,14 +1099,27 @@ panel_results :: proc(width, height: f32) {
 				mark = rank.open ? "open" : "recent"
 			}
 
-			if result_row(m.index, query, mark, i == s.selected, list, room) {
+			pressed := result_row(m.index, query, mark, i == s.selected, list, room)
+			if pressed && s.open {
 				s.clicked = m.index
 			}
 		}
 		rows_gap(count - last)
 	}
 
-	list_scrollbar(list, &s.drag, PANEL_LAYER, sidebar_fade())
+	if s.open do list_scrollbar(list, &s.drag, PANEL_LAYER, sidebar_fade())
+}
+
+
+// The query the rows are drawn with: the field's, or while the panel shrinks
+// after closing emptied the field, the one it had
+@(private = "file")
+rows_query :: proc() -> string {
+	s := &g.sidebar_search
+	if !s.open && s.emptied != "" {
+		return s.emptied
+	}
+	return line_edit_string(&s.field)
 }
 
 
@@ -1082,9 +1150,10 @@ results_message :: proc() -> string {
 
 // A file of the index: its icon, its name and, under it, its folder (none for
 // the project's own files, whose name is centered), with the matched
-// characters highlighted, each cut with "…" at the row's end, and "open" or
-// "recent" (`mark`) right of the name. `width` is the list's, less its
-// gutter. Returns true when clicked
+// characters highlighted, and "open" or "recent" (`mark`) right of the name.
+// A long name is cut in its middle, keeping its extension; a long folder
+// loses its start, keeping the deepest folders. `width` is the list's, less
+// its gutter. Returns true when clicked
 @(private = "file")
 result_row :: proc(
 	file: int,
@@ -1104,7 +1173,7 @@ result_row :: proc(
 		spacer_x(8)
 
 		// What the lines have: the row less its insets, padding and the icon
-		room := width - 2 * ROW_INSET - LEFT - 4 - TREE_ICON - 8
+		room := width - 2 * LIST_ROW_INSET - LEFT - LIST_ROW_RIGHT - TREE_ICON - 8
 		slash := strings.last_index_any(shown, "/\\")
 		matched := fuzzy.positions(query, shown, context.temp_allocator)
 
@@ -1122,9 +1191,10 @@ result_row :: proc(
 					childAlignment = {y = .Center},
 				},
 			}) {
-				name := selected ? gfx.theme.text_bright : gfx.theme.text
-				end := len(shown)
-				highlighted_fit(shown, slash + 1, end, matched, name, FONT_SIZE_SIDEBAR, name_room)
+				color := selected ? gfx.theme.text_bright : gfx.theme.text
+				name, end := slash + 1, len(shown)
+				size := u16(FONT_SIZE_SIDEBAR)
+				highlighted_fit(shown, name, end, matched, color, size, name_room, .Middle)
 				if mark != "" {
 					push_right()
 					label(mark, gfx.theme.text_faint, FONT_SIZE_SMALL)
@@ -1139,8 +1209,8 @@ result_row :: proc(
 						childAlignment = {y = .Center},
 					},
 				}) {
-					folder := selected ? gfx.theme.text : gfx.theme.text_dim
-					highlighted_fit(shown, 0, slash, matched, folder, FONT_SIZE_SMALL, room)
+					color := selected ? gfx.theme.text : gfx.theme.text_dim
+					highlighted_fit(shown, 0, slash, matched, color, FONT_SIZE_SMALL, room, .Start)
 				}
 			}
 		}
@@ -1149,8 +1219,23 @@ result_row :: proc(
 }
 
 
+// Where a highlighted text too long for its room loses characters to "…"
+Text_Cut :: enum {
+	End,    // its start kept
+	Start,  // its end kept: a folder's deepest folders
+	Middle, // its start and its extension kept: a file's name
+}
+
+// What highlighted_fit draws of s[lo:hi]: s[lo:head], then "…" and
+// s[tail:hi] when it is cut
+Text_Fit :: struct {
+	head, tail: int,
+	cut:        bool,
+}
+
+
 // s[lo:hi] as highlighted_text draws it (matched characters bold, in the
-// accent), cut with "…" where it would pass `room`
+// accent), cut with "…" as `cut` says where it would pass `room`
 @(private = "file")
 highlighted_fit :: proc(
 	s: string,
@@ -1159,37 +1244,120 @@ highlighted_fit :: proc(
 	color: clay.Color,
 	size: u16,
 	room: f32,
+	cut: Text_Cut,
 ) {
-	// Most fit
+	fit := fit_highlighted(s, lo, hi, matched, size, room, cut)
+	highlighted_text(s, lo, fit.head, matched, color, .Body, size)
+	if fit.cut {
+		label("…", color, size)
+		highlighted_text(s, fit.tail, hi, matched, color, .Body, size)
+	}
+}
+
+
+// Where highlighted_fit cuts s[lo:hi] to fit `room`, measured as
+// highlighted_text draws it
+@(private)
+fit_highlighted :: proc(
+	s: string,
+	lo, hi: int,
+	matched: []bool,
+	size: u16,
+	room: f32,
+	cut: Text_Cut,
+) -> Text_Fit {
 	if highlighted_width(s, lo, hi, matched, size) <= room {
-		highlighted_text(s, lo, hi, matched, color, .Body, size)
-		return
+		return {hi, hi, false}
+	}
+	left := room - gfx.text_width(&gfx.text_system, .Body, size, "…")
+
+	// A name keeps its extension when that takes at most half the room
+	if cut == .Middle {
+		dot := strings.last_index_byte(s[lo:hi], '.')
+		ext := lo + dot
+		ext_w := dot > 0 ? highlighted_width(s, ext, hi, matched, size) : 0
+		if dot > 0 && ext_w <= left / 2 {
+			return {head_end(s, lo, ext, matched, size, left - ext_w), ext, true}
+		}
 	}
 
-	// Else the runs that fit before "…", the last one cut
+	if cut == .Start {
+		return {lo, tail_start(s, lo, hi, matched, size, left), true}
+	}
+	return {head_end(s, lo, hi, matched, size, left), hi, true}
+}
+
+
+// Where the start of s[lo:hi] that fits in `room` ends: the runs that fit,
+// then as much of the next one as fits, without spaces at its end
+@(private = "file")
+head_end :: proc(s: string, lo, hi: int, matched: []bool, size: u16, room: f32) -> int {
 	ts := &gfx.text_system
-	left := room - gfx.text_width(ts, .Body, size, "…")
+	left := room
 	i := lo
-	for i < hi && left > 0 {
+	for i < hi {
 		j, hl := run_end(hi, i, matched)
 		font := hl ? gfx.Font_Id.Bold : .Body
-		run := s[i:j]
 
-		w := gfx.text_width(ts, font, size, run)
+		w := gfx.text_width(ts, font, size, s[i:j])
 		if w > left {
-			n := gfx.text_fit(ts, font, size, run, left)
-			run = strings.trim_right_space(run[:n])
-			if run != "" {
-				label(run, hl ? gfx.theme.accent_text : color, size, font)
+			// text_fit gives at least one character, which may not fit
+			n := left > 0 ? gfx.text_fit(ts, font, size, s[i:j], left) : 0
+			if gfx.text_width(ts, font, size, s[i:i + n]) > left {
+				n = 0
 			}
-			break
+			return i + len(strings.trim_right_space(s[i:i + n]))
 		}
-
-		label(run, hl ? gfx.theme.accent_text : color, size, font)
 		left -= w
 		i = j
 	}
-	label("…", color, size)
+	return hi
+}
+
+
+// Where the end of s[lo:hi] that fits in `room` starts: the runs that fit
+// from the end, then as much of the next one's end as fits
+@(private = "file")
+tail_start :: proc(s: string, lo, hi: int, matched: []bool, size: u16, room: f32) -> int {
+	ts := &gfx.text_system
+	left := room
+	j := hi
+	for j > lo {
+		i, hl := run_start(lo, j, matched)
+		font := hl ? gfx.Font_Id.Bold : .Body
+
+		w := gfx.text_width(ts, font, size, s[i:j])
+		if w > left {
+			return i + end_fit(s[i:j], font, size, left)
+		}
+		left -= w
+		j = i
+	}
+	return lo
+}
+
+
+// Where the longest end of `run` no wider than `room` starts, on a
+// character's start (len(run) if none fits)
+@(private = "file")
+end_fit :: proc(run: string, font: gfx.Font_Id, size: u16, room: f32) -> int {
+	starts := make([dynamic]int, 0, len(run), context.temp_allocator)
+	for _, i in run {
+		append(&starts, i)
+	}
+
+	// The first start whose end fits: ends get narrower further in
+	ts := &gfx.text_system
+	lo, hi := 0, len(starts)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if gfx.text_width(ts, font, size, run[starts[mid]:]) <= room {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo < len(starts) ? starts[lo] : len(run)
 }
 
 
@@ -1214,6 +1382,19 @@ run_end :: proc(hi, i: int, matched: []bool) -> (end: int, hl: bool) {
 	end = i + 1
 	for end < hi && (end < len(matched) && matched[end]) == hl {
 		end += 1
+	}
+	return
+}
+
+
+// The start of the run of matched (or unmatched) characters ending at `j`,
+// and which
+@(private = "file")
+run_start :: proc(lo, j: int, matched: []bool) -> (start: int, hl: bool) {
+	hl = j - 1 < len(matched) && matched[j - 1]
+	start = j - 1
+	for start > lo && (start - 1 < len(matched) && matched[start - 1]) == hl {
+		start -= 1
 	}
 	return
 }
