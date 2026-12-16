@@ -279,26 +279,26 @@ test_status_lists_each_area :: proc(t: ^testing.T) {
 }
 
 
-// A file whose times match its index entry's to the second is unchanged
-// without being hashed, as git compares them (patches/libgit2.patch): an index
-// written on another drive has sub-second parts a synced copy lost. A file
-// changed within the second the index was written is still hashed (racy)
+// A file's time matches its index entry's at the coarser of their
+// resolutions (patches/libgit2.patch, as JGit compares them): an entry written
+// where times keep 100 ns, its file read through a drive keeping milliseconds
+// (Google Drive), is unchanged without being hashed. A change of the same size
+// to another millisecond of that second is still found
 @(test)
-test_status_times_in_whole_seconds :: proc(t: ^testing.T) {
+test_status_times_at_coarser_resolution :: proc(t: ^testing.T) {
 	library_init()
 	defer library_shutdown()
-	dir, ok := temp_repo(t, "seconds")
+	dir, ok := temp_repo(t, "resolution")
 	if !ok do return
 	defer os.remove_all(dir)
 
-	// a.txt staged with a time long past; its entry's time then another
-	// sub-second part of the same second
+	// The entry's time in 100 ns, the file's that time cut to milliseconds
+	SECOND :: 1_700_000_000
 	path := fmt.tprintf("%s/a.txt", dir)
-	past := time.unix(1_700_000_000, 250_000_000)
-	_ = os.change_times(path, past, past)
+	set_file_time(path, SECOND, 250_000_000)
 	r := open_test_repo(t, dir)
 	testing.expect_value(t, stage(&r, {"a.txt"}), "")
-	set_entry_time(t, &r, "a.txt", {1_700_000_000, 750_000_000})
+	set_entry_time(t, &r, "a.txt", {SECOND, 250_123_400})
 	repo_close(&r)
 
 	r = open_test_repo(t, dir)
@@ -307,16 +307,9 @@ test_status_times_in_whole_seconds :: proc(t: ^testing.T) {
 	testing.expect_value(t, hashed, 0)
 	repo_close(&r)
 
-	// Changed without changing its size, its time, its entry's and the index's
-	// all in one second
+	// Rewritten at the same size, its time later in that second
 	write(dir, "a.txt", "one\nTWO\nthree\n")
-	second := i64(1_700_000_100)
-	_ = os.change_times(path, time.unix(second, 100_000_000), time.unix(second, 100_000_000))
-	r = open_test_repo(t, dir)
-	set_entry_time(t, &r, "a.txt", {i32(second), 900_000_000})
-	repo_close(&r)
-	index_path := fmt.tprintf("%s/.git/index", dir)
-	_ = os.change_times(index_path, time.unix(second, 950_000_000), time.unix(second, 950_000_000))
+	set_file_time(path, SECOND, 700_000_000)
 
 	r = open_test_repo(t, dir)
 	defer repo_close(&r)
@@ -324,7 +317,140 @@ test_status_times_in_whole_seconds :: proc(t: ^testing.T) {
 	testing.expect_value(t, hashed, 1)
 	s := status_of(t, &r)
 	defer status_destroy(&s)
-	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "a racy change is found")
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "a same-size change is found")
+}
+
+
+// After a checkout that writes files and then the index within one second, a
+// status hashes none of them: entries older than the index aren't racy, to
+// the nanosecond (libgit2's own check, which the patch keeps)
+@(test)
+test_status_after_a_checkout_in_one_second :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "checkout")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// a.txt and b.txt written, staged, then the index, all in one second
+	SECOND :: 1_700_000_100
+	write(dir, "b.txt", "b\n")
+	r := open_test_repo(t, dir)
+	testing.expect_value(t, stage(&r, {"b.txt"}), "")
+	for name, i in ([?]string{"a.txt", "b.txt"}) {
+		ns := u32(100_000_000 * (i + 1))
+		set_file_time(fmt.tprintf("%s/%s", dir, name), SECOND, ns)
+		set_entry_time(t, &r, name, {SECOND, ns})
+	}
+	repo_close(&r)
+	set_file_time(fmt.tprintf("%s/.git/index", dir), SECOND, 900_000_000)
+
+	r = open_test_repo(t, dir)
+	defer repo_close(&r)
+	listed, hashed := status_cost(t, &r)
+	testing.expect_value(t, listed, 1) // b.txt, staged
+	testing.expect_value(t, hashed, 0)
+}
+
+
+// A file whose stat differs from its entry's, its text the same, is hashed by
+// one status, whose refresh stays in the index in memory: the next status
+// hashes nothing, and the index file isn't written. A change after that is
+// still found
+@(test)
+test_status_refreshes_the_index_in_memory :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "refresh")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// a.txt's time moved, as a copy or a sync can
+	path := fmt.tprintf("%s/a.txt", dir)
+	set_file_time(path, 1_700_000_000, 500_000_000)
+	index_before := read(dir, ".git/index")
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	testing.expect_value(t, len(s.entries), 0)
+	status_destroy(&s)
+
+	listed, hashed := status_cost(t, &r)
+	testing.expect_value(t, listed, 0)
+	testing.expect_value(t, hashed, 0)
+	testing.expect(t, read(dir, ".git/index") == index_before, "the index file is unchanged")
+
+	// Rewritten at the same size, another time
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	set_file_time(path, 1_700_000_001, 0)
+	s = status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "a change after it is found")
+}
+
+
+// Staging a folder's files with a repository of its own among them stages
+// the others and names it; the status in memory is then what git sees on disk
+@(test)
+test_stage_around_a_nested_repository :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "nested")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "group/file.txt", "file\n")
+	write(dir, "group/inner/x.txt", "x\n")
+	git(t, fmt.tprintf("%s/group/inner", dir), "init", "-q")
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	testing.expect(t, has(&s, .Untracked, "group/inner/", .Untracked), "the nested repository")
+	status_destroy(&s)
+
+	problem := stage(&r, {"group/file.txt", "group/inner/"})
+	testing.expect(t, strings.contains(problem, "group/inner/"), "it names what it left")
+
+	// What typo shows is what git shows
+	s = status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Staged, "group/file.txt", .Added), "the file is staged")
+	cli := git(t, dir, "status", "--porcelain", "-uall")
+	testing.expect(t, strings.contains(cli, "A  group/file.txt"), "and on disk")
+	testing.expect(t, has(&s, .Untracked, "group/inner/", .Untracked), "the repository is left")
+}
+
+
+// A change of the index that can't be written leaves nothing in memory
+@(test)
+test_unwritten_stage_leaves_nothing_staged :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "locked")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "b.txt", "b\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+
+	// Another program holds the index's lock
+	write(dir, ".git/index.lock", "")
+	testing.expect(t, stage(&r, {"b.txt"}) != "", "the stage fails")
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Untracked, "b.txt", .Untracked), "nothing is staged")
+	_ = os.remove(fmt.tprintf("%s/.git/index.lock", dir))
+}
+
+
+// Sets a file's modification time
+@(private = "file")
+set_file_time :: proc(path: string, second: i64, nanoseconds: u32) {
+	at := time.unix(second, i64(nanoseconds))
+	_ = os.change_times(path, at, at)
 }
 
 

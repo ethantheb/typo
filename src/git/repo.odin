@@ -83,14 +83,18 @@ repo_close :: proc(r: ^Repo) {
 read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 	s.generation = generation
 
-	// The files, read before HEAD so a commit made meanwhile shows as clean
+	// The files, read before HEAD so a commit made meanwhile shows as clean.
+	// Files hashed and found unchanged have their stat cache refreshed in the
+	// index in memory, never written (a program in the background shouldn't
+	// take the index's lock), so the next status doesn't hash them again
 	opts: lg.Status_Options
 	lg.status_options_init(&opts, lg.STATUS_OPTIONS_VERSION)
 	opts.show = .Index_And_Workdir
 	opts.flags =
 		lg.STATUS_OPT_INCLUDE_UNTRACKED |
 		lg.STATUS_OPT_RECURSE_UNTRACKED_DIRS |
-		lg.STATUS_OPT_RENAMES_HEAD_TO_INDEX
+		lg.STATUS_OPT_RENAMES_HEAD_TO_INDEX |
+		lg.STATUS_OPT_UPDATE_INDEX_IN_MEMORY
 	when ODIN_OS == .Windows {
 		opts.flags |= lg.STATUS_OPT_SORT_CASE_INSENSITIVELY
 	}
@@ -383,7 +387,9 @@ blob_text :: proc(
 // --- Changing the index and the work tree ------------------------------------------
 
 // Stages files: their work tree versions go in the index (a file gone from the
-// work tree leaves it). Staging a conflicted file marks it resolved
+// work tree leaves it). Staging a conflicted file marks it resolved. Files that
+// can't be staged (a repository of its own inside the work tree) are left and
+// named; the rest are staged
 stage :: proc(r: ^Repo, paths: []string) -> string {
 	index: ^lg.Index
 	if lg.repository_index(&index, r.handle) != lg.OK {
@@ -392,6 +398,7 @@ stage :: proc(r: ^Repo, paths: []string) -> string {
 	defer lg.index_free(index)
 	lg.index_read(index, 0)
 
+	change: Index_Change
 	for rel in paths {
 		crel := strings.clone_to_cstring(rel, context.temp_allocator)
 		full := full_path(r.info.workdir, rel)
@@ -402,16 +409,15 @@ stage :: proc(r: ^Repo, paths: []string) -> string {
 		} else {
 			code = lg.index_remove_bypath(index, crel)
 		}
-		if code != lg.OK do return last_error(fmt.tprintf("%s can't be staged", rel))
+		change_tried(&change, rel, code)
 	}
 
-	if lg.index_write(index) != lg.OK do return last_error("the index can't be written")
-	return ""
+	return index_finish(index, change, "staged")
 }
 
 
 // Unstages files: the index takes HEAD's version of each again, or drops a
-// file HEAD hasn't
+// file HEAD hasn't. Files that can't be unstaged are left and named
 unstage :: proc(r: ^Repo, paths: []string) -> string {
 	index: ^lg.Index
 	if lg.repository_index(&index, r.handle) != lg.OK {
@@ -426,6 +432,7 @@ unstage :: proc(r: ^Repo, paths: []string) -> string {
 	}
 	defer if tree != nil do lg.object_free(tree)
 
+	change: Index_Change
 	for rel in paths {
 		crel := strings.clone_to_cstring(rel, context.temp_allocator)
 
@@ -443,11 +450,56 @@ unstage :: proc(r: ^Repo, paths: []string) -> string {
 		} else {
 			code = lg.index_remove_bypath(index, crel)
 		}
-		if code != lg.OK do return last_error(fmt.tprintf("%s can't be unstaged", rel))
+		change_tried(&change, rel, code)
 	}
 
-	if lg.index_write(index) != lg.OK do return last_error("the index can't be written")
-	return ""
+	return index_finish(index, change, "unstaged")
+}
+
+
+// What a change of the index did to its files
+@(private = "file")
+Index_Change :: struct {
+	tried:  int,
+	failed: int,
+	first:  string, // temp; the first file that failed
+	why:    string, // temp; libgit2's words for it
+}
+
+
+// Counts a file tried, naming the first that failed
+@(private = "file")
+change_tried :: proc(change: ^Index_Change, rel: string, code: c.int) {
+	change.tried += 1
+	if code == lg.OK do return
+
+	if change.failed == 0 {
+		change.first = rel
+		change.why = last_error("")
+	}
+	change.failed += 1
+}
+
+
+// Writes the index after a change, if any file took it, and says which
+// couldn't be `done`. On any failure the index is read again from its file,
+// so what is in memory (which the next status reads) is what is on disk
+@(private = "file")
+index_finish :: proc(index: ^lg.Index, change: Index_Change, done: string) -> string {
+	problem := ""
+	if change.failed < change.tried && lg.index_write(index) != lg.OK {
+		problem = last_error("the index can't be written")
+	} else if change.failed > 0 {
+		name := change.first
+		if change.failed > 1 {
+			name = fmt.tprintf("%s and %d more", change.first, change.failed - 1)
+		}
+		problem = fmt.tprintf("%s can't be %s", name, done)
+		if change.why != "" do problem = fmt.tprintf("%s (%s)", problem, change.why)
+	}
+
+	if problem != "" do lg.index_read(index, 1)
+	return problem
 }
 
 
@@ -559,11 +611,10 @@ splice_index :: proc(r: ^Repo, rel: string, base: lg.Oid, lo, hi: int, text: []u
 	clean, clean_problem := cleaned(r, crel, spliced[:])
 	if clean_problem != "" do return clean_problem
 
-	if lg.index_add_from_buffer(index, &entry, raw_data(clean), c.size_t(len(clean))) != lg.OK {
-		return last_error(fmt.tprintf("%s can't be staged", rel))
-	}
-	if lg.index_write(index) != lg.OK do return last_error("the index can't be written")
-	return ""
+	change: Index_Change
+	code := lg.index_add_from_buffer(index, &entry, raw_data(clean), c.size_t(len(clean)))
+	change_tried(&change, rel, code)
+	return index_finish(index, change, "staged")
 }
 
 

@@ -401,19 +401,21 @@ context_menu_frame :: proc() {
 	// and its Git items
 	if path, ok := recent_file_under_pointer(); ok {
 		item := project_pinned(path) ? UNPIN_ITEM : PIN_ITEM
-		items := with_git_items({item, REVEAL_ITEM}, path, folder = false)
+		items := with_git_items({item, REVEAL_ITEM}, path, .Recent_File)
 		menu_open(items, path, nil, .Tree)
 		return
 	}
 
-	// A file or folder in the tree, or the space under it
+	// A file or folder in the tree, or the space under it (the project's folder)
 	if index, ok := tree_row_under_pointer(); ok {
 		node := g.workspace.nodes[index]
 		items := node.is_dir ? FOLDER_ITEMS[:] : file_items(node.path)
-		items = with_git_items(items, node.path, node.is_dir)
+		place: Git_Menu_Place = node.is_dir ? .Folder : .Tree_File
+		items = with_git_items(items, node.path, place)
 		menu_open(items, node.path, nil, .Tree)
 	} else if pointer_on_sidebar() && pointer_in(clay.ID("SidebarFiles")) {
-		menu_open(ROOT_ITEMS[:], g.workspace.root, nil, .Tree)
+		root := g.workspace.root
+		menu_open(with_git_items(ROOT_ITEMS[:], root, .Folder), root, nil, .Tree)
 	}
 }
 
@@ -432,8 +434,12 @@ file_items :: proc(path: string) -> []Menu_Item {
 // A file's or folder's items with its Git items after their first group, set
 // apart (temp)
 @(private = "file")
-with_git_items :: proc(items: []Menu_Item, path: string, folder: bool) -> []Menu_Item {
-	git_items := git_menu_items(path, folder)
+with_git_items :: proc(
+	items: []Menu_Item,
+	path: string,
+	place: Git_Menu_Place,
+) -> []Menu_Item {
+	git_items := git_menu_items(path, place)
 	if len(git_items) == 0 do return items
 
 	// The first group ends at its separator, or with the items

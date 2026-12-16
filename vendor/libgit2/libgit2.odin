@@ -2,10 +2,9 @@ package libgit2
 
 // Bindings to libgit2 (the release pinned in build.py with patches/libgit2.patch,
 // built without SHA-256, so object ids are 20 bytes) for what typo uses: opening
-// a repository, its
-// status, HEAD and the upstream, the index (reading blobs, staging and
-// unstaging), and checking files out of the index. Check the struct layouts
-// against include/git2 when LIBGIT2_VERSION changes
+// a repository, its status, HEAD and the upstream, the index (reading blobs,
+// staging and unstaging), and checking files out of the index. Check the struct
+// layouts against include/git2 when LIBGIT2_VERSION changes
 
 import "core:c"
 
@@ -120,13 +119,14 @@ Status_Show :: enum c.int {
 	Workdir_Only      = 2,
 }
 
-// git_status_opt_t
+// git_status_opt_t; UPDATE_INDEX_IN_MEMORY is patches/libgit2.patch's
 STATUS_OPT_INCLUDE_UNTRACKED       :: 1 << 0
 STATUS_OPT_EXCLUDE_SUBMODULES      :: 1 << 3
 STATUS_OPT_RECURSE_UNTRACKED_DIRS  :: 1 << 4
 STATUS_OPT_DISABLE_PATHSPEC_MATCH  :: 1 << 5
 STATUS_OPT_RENAMES_HEAD_TO_INDEX   :: 1 << 7
 STATUS_OPT_SORT_CASE_INSENSITIVELY :: 1 << 10
+STATUS_OPT_UPDATE_INDEX_IN_MEMORY  :: 1 << 16
 
 STATUS_OPTIONS_VERSION :: 1
 

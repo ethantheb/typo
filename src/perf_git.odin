@@ -855,8 +855,10 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 
 // The sidebar's Git items on a folder of untracked files and on one of them:
 // the folder's Stage all, then the file's items as staged and its Open changes,
-// the folder's Unstage all, and its Discard all changes asking first
-// (cancelled). The folder goes at the end, so the repository is as it was
+// the folder's Unstage all, the project's Stage all (under the files), and the
+// folder's Discard all changes asking first (cancelled). The folder leaves the
+// index and the work tree at the end, however the phase ends, so the
+// repository is as it was
 phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) sidebar_was: bool
@@ -954,6 +956,15 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		if git_waiting(untracked) do return false
 
 		check(p, "Unstage all unstages the folder's files", untracked)
+		files, _ := element_rect(clay.ID("SidebarFiles"))
+		g.mouse_pos = {files.x + 40, files.y + files.h - 10}
+		g.right_pressed = true
+		step = 11
+
+	case 11: // the project's menu (under the files): Stage all; the folder's menu
+		root := g.menu.open && g.menu.path == g.workspace.root
+		check(p, "the project's menu has Stage all", root && menu_item_index(.Git_Stage) >= 0)
+		menu_close()
 		right_click_row(folder)
 		step = 8
 
@@ -1024,8 +1035,8 @@ right_click_row :: proc(path: string) -> bool {
 }
 
 
-// Closes the diff phase_git_menus opened, removes its folder and puts the
-// sidebar back as it was
+// Closes the diff phase_git_menus opened, takes its folder out of the index
+// and the work tree, and puts the sidebar back as it was
 @(private = "file")
 git_menus_end :: proc(sidebar_was: bool) -> bool {
 	menu_close()
@@ -1033,6 +1044,10 @@ git_menus_end :: proc(sidebar_was: bool) -> bool {
 	if diff_pane, _ := perf_diff_view(); diff_pane != nil {
 		pane_close(diff_pane, ask = false)
 	}
+
+	// Out of the index first (a check that failed may have left it staged),
+	// so the phases after it find the repository as it was
+	perf_git(git_perf.repo, "reset", "-q", "--", MENU_FOLDER)
 	_ = os.remove_all(repo_file(MENU_FOLDER))
 	workspace_refresh(&g.workspace)
 	git_workspace_changed()

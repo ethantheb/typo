@@ -130,12 +130,19 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     get grayscale text (`renderer_has_lcd_blend`).
   - `patches/ghostty.patch`: when scrollback isn't pulled on resize (set on Windows),
     reflow also trims trailing spaces, as ConPTY does (see Terminal).
-  - `patches/libgit2.patch`: index entries' times match files' in whole seconds, the
-    racy check too, as git compares them (Git for Windows isn't built with USE_NSEC).
-    A drive or sync that keeps less than the index's 100 ns (Google Drive keeps
-    milliseconds), or an index written on another machine, otherwise had libgit2 hash
-    those files again at every status, for good, as git never rewrites entries it
-    finds unchanged (`test_status_times_in_whole_seconds`).
+  - `patches/libgit2.patch`: an index entry's time matches a file's at the coarser of
+    their resolutions (judged from the nanoseconds' trailing zeros), as JGit compares
+    them, so a drive keeping milliseconds (Google Drive) doesn't make entries written
+    with 100 ns stat-dirty; the racy check stays libgit2's, to the nanosecond. And
+    `GIT_STATUS_OPT_UPDATE_INDEX_IN_MEMORY`: a status refreshes the stat cache of the
+    files it hashed and found unchanged in the index in memory, never writing it (a
+    program in the background shouldn't take the index's lock, as git's
+    --no-optional-locks advises), so only the first status after the index is read
+    hashes them. On a synced work tree whose times drifted (Google Drive also changes
+    creation times and moves modification times by milliseconds) libgit2 otherwise
+    hashed those files at every status, as nothing rewrote the index
+    (`test_status_times_at_coarser_resolution`, `..._after_a_checkout_in_one_second`,
+    `test_status_refreshes_the_index_in_memory`).
 - libghostty-vt is a pinned release (`GHOSTTY_VERSION`, Zig `ZIG_VERSION`) built from
   source with the patch. `GHOSTTY_PATCH = False` uses the release as it is (on Windows
   x64 its prebuilt library, linked with `-linker:lld` as MSVC's link.exe rejects its
@@ -634,12 +641,19 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   the repository's files (`git.POLL`), so a commit in a terminal shows up; refreshes
   are never closer together than the last one took. A failed push, pull or fetch shows
   git's words in a dialog that can rerun it in a terminal. `git_ui` is the UI thread's
-  share (`git_limit`). The sidebar's right-click menus have Git items for what the
-  status lists (git_menu.odin, `git_menu_items`): a file's Open changes (its diff,
-  conflicts first, then changes, then staged), Mark resolved, Stage, Unstage and
-  Discard changes (none for a lone untracked file: Delete does it); a folder's Stage
-  all, Unstage all and Discard all changes, on the files under it. Only those that
-  apply show; they post what the Git pane's buttons post, discarding asking first.
+  share (`git_limit`). Staging or unstaging stages what it can and names the rest; a
+  change of the index that fails reads the index again, so the status never shows
+  what isn't on disk. The sidebar's right-click menus have Git items for what the
+  status lists (git_menu.odin, `git_menu_items`, `Git_Menu_Place`): a file's Open
+  changes (its diff: a conflict, else changes, an untracked file, else staged), Mark
+  resolved, Stage, Unstage and Discard changes (an untracked file in the tree has
+  Delete instead, one under RECENT Discard changes); a folder's, and the project's
+  under the files, Stage all, Unstage all and Discard all changes, on the files under
+  it (a rename where it came from too). A repository inside the work tree (libgit2
+  lists it as its folder with a '/') is left out, and discarding leaves it as git
+  clean does. Only items that apply show; they post what the Git pane's buttons post
+  with `notice`, so a failure shows in a dialog (`Op_Failed.title`), discarding
+  asking first.
 - **Git pane** (git_pane.odin, `Git_View`, one at most): the upstream and an operation
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in

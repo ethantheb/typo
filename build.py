@@ -27,10 +27,10 @@ to build/obj/logs/<name>.log; a failure shows the end of its log.
      positions, and a glyph coverage table for gamma and contrast). Rebuilt
      only when SDL_VERSION, SDL_TTF_VERSION or a patch changes; these must
      match the bindings in vendor/sdl3. libgit2 is built the same way, with
-     patches/libgit2.patch (index entries' times compared in whole seconds,
-     as git compares them), when LIBGIT2_VERSION or its patch changes. CMake
-     runs in Visual Studio's environment on Windows (vcvars64.bat, found with
-     vswhere), with Ninja when there is one.
+     patches/libgit2.patch (index times compared as JGit does, and a status
+     that refreshes the index in memory), when LIBGIT2_VERSION or its patch
+     changes. CMake runs in Visual Studio's environment on Windows
+     (vcvars64.bat, found with vswhere), with Ninja when there is one.
   4. On Windows, fetch Microsoft's ConPTY package (conpty.dll + OpenConsole.exe,
      the pseudo console host Windows Terminal ships). It is newer and faster
      than the one built into Windows. The executable embeds both files and
@@ -191,9 +191,9 @@ else:
 # libgit2, built with CMake as a static library with nothing that reaches the
 # network (the git CLI pushes, pulls and fetches): no HTTPS, no SSH, with the
 # bundled zlib, regex and http parser. vendor/libgit2 links LIBGIT2_LIB.
-# LIBGIT2_PATCH compares index entries' times with files' in whole seconds, as
-# git does: sub-second parts lost by a drive or a sync made it hash files again
-# at every status
+# LIBGIT2_PATCH compares index entries' times with files' at the coarser of their
+# resolutions (as JGit does) and adds a status option that refreshes the index in
+# memory only: times a drive or a sync changed made it hash files at every status
 LIBGIT2_VERSION = "1.9.7"
 LIBGIT2_REPO    = "https://github.com/libgit2/libgit2.git"
 LIBGIT2_SRC     = OUT / "deps" / "libgit2"

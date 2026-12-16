@@ -2,6 +2,7 @@ package editor
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -27,11 +28,11 @@ commands_of :: proc(items: []Menu_Item) -> []Menu_Command {
 expect_items :: proc(
 	t: ^testing.T,
 	path: string,
-	folder: bool,
+	place: Git_Menu_Place,
 	want: []Menu_Command,
 	loc := #caller_location,
 ) {
-	got := commands_of(git_menu_items(path, folder))
+	got := commands_of(git_menu_items(path, place))
 	same := len(got) == len(want)
 	for cmd, i in want {
 		if !same do break
@@ -60,43 +61,73 @@ test_git_menu_items_follow_the_status :: proc(t: ^testing.T) {
 		{path = "b.txt", area = .Untracked, kind = .Untracked},
 		{path = "src/sub/g.txt", area = .Untracked, kind = .Untracked},
 		{path = "new/i.txt", area = .Untracked, kind = .Untracked},
+		{path = "group/file.txt", area = .Untracked, kind = .Untracked},
+		{path = "group/inner/", area = .Untracked, kind = .Untracked}, // a repository
+		{path = "only/repo/", area = .Untracked, kind = .Untracked},
+		{path = "moved/r.txt", old_path = "old/r.txt", area = .Staged, kind = .Renamed},
 	}
 	g.git.info.workdir = "repo"
 	g.git.status.entries = entries[:]
 	g.git.loaded = true
 
-	// A file's: what fits its changes; a lone untracked file has Delete instead
-	// of Discard, a conflict is marked resolved
-	expect_items(t, "repo/a.txt", false, {.Git_Open_Changes, .Git_Stage, .Git_Discard})
-	expect_items(t, "repo/b.txt", false, {.Git_Open_Changes, .Git_Stage})
-	expect_items(t, "repo/c.txt", false, {.Git_Open_Changes, .Git_Unstage})
+	// A file's: what fits its changes; an untracked file in the tree has Delete
+	// instead of Discard (one under RECENT has none), a conflict is marked
+	// resolved
+	changed := []Menu_Command{.Git_Open_Changes, .Git_Stage, .Git_Discard}
+	expect_items(t, "repo/a.txt", .Tree_File, changed)
+	expect_items(t, "repo/b.txt", .Tree_File, {.Git_Open_Changes, .Git_Stage})
+	expect_items(t, "repo/b.txt", .Recent_File, changed)
+	expect_items(t, "repo/c.txt", .Tree_File, {.Git_Open_Changes, .Git_Unstage})
 	both := []Menu_Command{.Git_Open_Changes, .Git_Stage, .Git_Unstage, .Git_Discard}
-	expect_items(t, "repo/d.txt", false, both)
-	expect_items(t, "repo/e.txt", false, {.Git_Open_Changes, .Git_Mark_Resolved})
-	expect_items(t, "repo/unchanged.txt", false, {})
-	expect_items(t, "repo\\src\\f.txt", false, {.Git_Open_Changes, .Git_Stage, .Git_Discard})
+	expect_items(t, "repo/d.txt", .Tree_File, both)
+	expect_items(t, "repo/e.txt", .Tree_File, {.Git_Open_Changes, .Git_Mark_Resolved})
+	expect_items(t, "repo/unchanged.txt", .Tree_File, {})
+	expect_items(t, "repo\\src\\f.txt", .Tree_File, changed)
 	when ODIN_OS == .Windows {
-		expect_items(t, "REPO/A.TXT", false, {.Git_Open_Changes, .Git_Stage, .Git_Discard})
+		expect_items(t, "REPO/A.TXT", .Tree_File, changed)
 	}
 
-	// A folder's act on the files under it, conflicts left out of Stage all
+	// A folder's act on the files under it, conflicts left out of Stage all; a
+	// rename counts in the folder it came from
 	all := []Menu_Command{.Git_Stage, .Git_Unstage, .Git_Discard}
-	expect_items(t, "repo/src", true, all)
-	expect_items(t, "repo/src/sub", true, {.Git_Stage, .Git_Discard})
-	expect_items(t, "repo/new", true, {.Git_Stage, .Git_Discard})
-	expect_items(t, "repo/conflicts", true, {})
-	expect_items(t, "repo/docs", true, {})
-	labels := git_menu_items("repo/src", true)
+	expect_items(t, "repo/src", .Folder, all)
+	expect_items(t, "repo/src/sub", .Folder, {.Git_Stage, .Git_Discard})
+	expect_items(t, "repo/new", .Folder, {.Git_Stage, .Git_Discard})
+	expect_items(t, "repo/conflicts", .Folder, {})
+	expect_items(t, "repo/docs", .Folder, {})
+	expect_items(t, "repo/old", .Folder, {.Git_Unstage})
+	labels := git_menu_items("repo/src", .Folder)
 	testing.expect_value(t, labels[0].label, "Stage all")
 
+	// The project's folder, the work tree's top, has everything under it
+	expect_items(t, "repo", .Folder, all)
+
+	// A repository of its own is left out
+	expect_items(t, "repo/group", .Folder, {.Git_Stage, .Git_Discard})
+	expect_items(t, "repo/group/inner", .Folder, {})
+	expect_items(t, "repo/only", .Folder, {})
+
 	// Nothing outside the work tree, before the status or without a repository
-	expect_items(t, "elsewhere/a.txt", false, {})
-	expect_items(t, "repo", true, {})
+	expect_items(t, "elsewhere/a.txt", .Tree_File, {})
+	expect_items(t, "repository", .Folder, {})
 	g.git.loaded = false
-	expect_items(t, "repo/a.txt", false, {})
+	expect_items(t, "repo/a.txt", .Tree_File, {})
 	g.git.loaded = true
 	g.git.info.workdir = ""
-	expect_items(t, "repo/a.txt", false, {})
+	expect_items(t, "repo/a.txt", .Tree_File, {})
+}
+
+
+// A repository inside the work tree is named by its folder, in the Git pane
+// and the discard dialog
+@(test)
+test_git_names_a_nested_repository :: proc(t: ^testing.T) {
+	testing.expect_value(t, git_file_name("group/inner/"), "inner")
+	testing.expect_value(t, git_file_folder("group/inner/"), "group")
+	testing.expect_value(t, git_file_name("top/"), "top")
+	testing.expect_value(t, git_file_folder("top/"), "")
+	testing.expect_value(t, git_file_name("src/a.txt"), "a.txt")
+	testing.expect_value(t, git_file_folder("src/a.txt"), "src")
 }
 
 
@@ -235,4 +266,67 @@ test_git_menu_items_run :: proc(t: ^testing.T) {
 	menu_settle()
 	testing.expect(t, listed(.Staged, "dir/new.txt"), "the folder's untracked file staged")
 	dialog_close()
+}
+
+
+// A folder holding a repository of its own: Stage all and Discard all leave it
+// and act on the rest, the Git pane's discard of it says why nothing happens,
+// and a change the worker can't make shows in a dialog
+@(test)
+test_git_menu_items_around_a_nested_repository :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	dir := menu_repo(t)
+	if dir == "" do return
+	defer os.remove_all(dir)
+
+	// group/file.txt untracked, group/inner a repository
+	_ = os.make_directory_all(fmt.tprintf("%s/group/inner", dir))
+	menu_write(dir, "group/file.txt", "file\n")
+	menu_write(dir, "group/inner/x.txt", "x\n")
+	menu_git(t, fmt.tprintf("%s/group/inner", dir), "init", "-q")
+
+	git_init()
+	defer git_destroy()
+	defer dialog_close()
+	git_open_folder(dir)
+	if !wait_listed(.Untracked, "group/inner/") {
+		testing.fail_now(t, "the status arrives")
+	}
+
+	// Stage all stages the file alone, without a failure, on disk too
+	git_menu_run(.Git_Stage, git_full_path("group"))
+	menu_settle()
+	testing.expect(t, listed(.Staged, "group/file.txt"), "the file is staged")
+	testing.expect(t, listed(.Untracked, "group/inner/"), "the repository is left")
+	testing.expect(t, !g.dialog.open, "nothing failed")
+	on_disk := menu_git(t, dir, "status", "--porcelain", "-uall")
+	testing.expect(t, strings.contains(on_disk, "A  group/file.txt"), "staged on disk")
+
+	// Discard all asks about the file alone
+	git_menu_run(.Git_Unstage, git_full_path("group"))
+	menu_settle()
+	git_menu_run(.Git_Discard, git_full_path("group"))
+	purpose, asking := g.dialog.purpose.(Git_Discarding)
+	testing.expect(t, g.dialog.open && asking, "discarding asks first")
+	testing.expect(t, len(purpose.untracked) == 1 && len(purpose.tracked) == 0)
+	testing.expect_value(t, g.dialog.title, "Discard file.txt?")
+	dialog_close()
+
+	// The repository's folder has no Git items; the Git pane's discard of it
+	// says it is left
+	testing.expect_value(t, len(git_menu_items(git_full_path("group/inner"), .Folder)), 0)
+	inner, _ := git.find_entry(&g.git.status, .Untracked, "group/inner/")
+	git_discard_ask({inner})
+	testing.expect_value(t, g.dialog.title, "Nothing to discard")
+	dialog_close()
+
+	// Another program holds the index's lock: the failure shows in a dialog
+	lock := fmt.tprintf("%s/.git/index.lock", dir)
+	menu_write(dir, ".git/index.lock", "")
+	git_menu_run(.Git_Stage, git_full_path("group"))
+	menu_settle()
+	_ = os.remove(lock)
+	testing.expect(t, g.dialog.open, "a failure shows")
+	testing.expect_value(t, g.dialog.title, "Staging failed")
+	testing.expect(t, listed(.Untracked, "group/file.txt"), "and nothing is staged")
 }
