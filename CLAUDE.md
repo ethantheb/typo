@@ -166,10 +166,11 @@ imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `ls
 servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
 `toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
 imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
-`term` imports `herdr`; `words` imports `buffer` and `textedit`; `plugins` imports
-`process`, `toml`, `uitime`, `syntax`, `diff`, `markdown` and vendor/luajit, reaching
-the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
-`ipc`, `diff`, `trash`, `savefile` and `uitime` stand alone.
+`term` imports `herdr` and `process` (a shell's startup info and environment); `words`
+imports `buffer` and `textedit`; `plugins` imports `process`, `toml`, `uitime`,
+`syntax`, `diff`, `markdown` and vendor/luajit, reaching the app only through
+`plugins.env` (plugin_host.odin). `process`, `fuzzy`, `ipc`, `diff`, `trash`,
+`savefile` and `uitime` stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
