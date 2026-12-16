@@ -182,17 +182,18 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
 
 Packages import downward only: `editor` (src/) -> `mdview` -> `textedit` -> `gfx`, with
 `markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors and
-`listing` to find fonts; syntax imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `lsp`:
-`lsp` imports only core, `buffer`, `process` and `savefile`; `langs` (the app's
-servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
-`toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
-imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
-`term` imports `herdr` and `process` (a shell's startup info and environment); `words`
+`listing` to find fonts; syntax imports `buffer` and `uitime`). For language
+servers, `editor` -> `langs` -> `lsp`: `lsp` imports only core, `buffer`, `process`,
+`savefile` and `owned`; `langs` (the app's servers, documents, problems and requests,
+no UI) imports `lsp`, `textedit`, `buffer`, `toml`, `owned` and `uitime`, and reaches
+the app only through `langs.env` (lsp.odin). `git` imports `process`, `trash`,
+`owned` and vendor/libgit2; `herdr` imports `process`, `owned` and `uitime`; `term`
+imports `herdr` and `process` (a shell's startup info and environment); `words`
 imports `buffer` and `textedit`; `plugins` imports `process`, `toml`, `uitime`,
-`syntax`, `diff`, `markdown` and vendor/luajit, reaching the app only through
-`plugins.env` (plugin_host.odin); `cli` (the command line, before SDL starts)
-imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`, `listing` and
-`uitime` stand alone.
+`syntax`, `diff`, `markdown`, `owned` and vendor/luajit, reaching the app only
+through `plugins.env` (plugin_host.odin); `cli` (the command line, before SDL
+starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
+`listing`, `owned` and `uitime` stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
@@ -927,6 +928,8 @@ src/listing/         Listing folders without opening each file (FindFirstFileW o
                      Windows), in the tree's order, and walking a folder's files
 src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the
                      system's trash from any thread; a feature's UI-thread share
+src/owned/           Owned strings: replacing one (`set_string` in the app), copying
+                     and freeing lists of them
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
                      static libraries; libgit2 bindings and license; luajit bindings
 ref/clay_docs.md     Clay API reference

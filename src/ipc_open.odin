@@ -21,6 +21,7 @@ import "core:sync"
 import "core:thread"
 
 import "ipc"
+import "owned"
 
 
 @(private = "file")
@@ -212,7 +213,4 @@ ipc_busy :: proc() -> bool {
 }
 
 
-delete_paths :: proc(paths: []string) {
-	for p in paths do delete(p)
-	delete(paths)
-}
+delete_paths :: owned.delete_all

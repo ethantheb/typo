@@ -16,6 +16,7 @@ import "core:sync"
 import "core:time"
 
 import "../buffer"
+import "../owned"
 import "../process"
 
 
@@ -1307,15 +1308,15 @@ update_progress :: proc(c: ^Client, params: json.Value) {
 			index = len(w.progress) - 1
 		}
 		p := &w.progress[index]
-		set_owned(&p.title, get_string(value, "title"))
-		set_owned(&p.message, get_string(value, "message"))
+		owned.set(&p.title, get_string(value, "title"))
+		owned.set(&p.message, get_string(value, "message"))
 		p.percentage = get_int(value, "percentage") or_else -1
 
 	case "report":
 		if index < 0 do return
 		p := &w.progress[index]
 		if message := get_string(value, "message"); message != "" {
-			set_owned(&p.message, message)
+			owned.set(&p.message, message)
 		}
 		if pct, ok := get_int(value, "percentage"); ok {
 			p.percentage = pct
@@ -1341,13 +1342,6 @@ update_progress :: proc(c: ^Client, params: json.Value) {
 		}
 	}
 	append(&w.events, Progress_Change{list})
-}
-
-
-@(private = "file")
-set_owned :: proc(dst: ^string, value: string) {
-	delete(dst^)
-	dst^ = strings.clone(value)
 }
 
 

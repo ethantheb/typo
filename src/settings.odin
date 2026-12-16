@@ -12,6 +12,7 @@ import "toml"
 import sdl "../vendor/sdl3"
 import "gfx"
 import "langs"
+import "owned"
 import "textedit"
 
 // Settings, in two layers of TOML: the user's settings.toml in the per-user
@@ -761,12 +762,7 @@ setting_path :: proc(x: Setting) -> string {
 }
 
 
-set_string :: proc(dst: ^string, value: string) {
-	if dst^ == value do return
-
-	delete(dst^)
-	dst^ = strings.clone(value)
-}
+set_string :: owned.set
 
 
 setting_reset :: proc(s: ^Setting_Values, x: Setting) {

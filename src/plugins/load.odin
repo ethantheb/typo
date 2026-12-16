@@ -13,6 +13,8 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 
+import "../owned"
+
 
 // Plugins shipped with typo, each a folder of src/plugins/builtin
 @(private = "file")
@@ -74,10 +76,10 @@ find :: proc(disabled, skip: []string) {
 		thread.destroy(found.thread)
 	}
 
-	delete_strings(found.disabled)
-	delete_strings(found.skip)
-	found.disabled = clone_strings(disabled)
-	found.skip = clone_strings(skip)
+	owned.delete_all(found.disabled, runtime.heap_allocator())
+	owned.delete_all(found.skip, runtime.heap_allocator())
+	found.disabled = owned.clone_all(disabled, runtime.heap_allocator())
+	found.skip = owned.clone_all(skip, runtime.heap_allocator())
 
 	sync.guard(&found.mutex)
 	found.finding = true
@@ -190,8 +192,8 @@ shutdown :: proc() {
 	for p in found.list do destroy(p)
 	delete(found.list)
 	delete(found.dir)
-	delete_strings(found.disabled)
-	delete_strings(found.skip)
+	owned.delete_all(found.disabled, runtime.heap_allocator())
+	owned.delete_all(found.skip, runtime.heap_allocator())
 	for &f in found.catalog do found_free(&f)
 	delete(found.catalog)
 	found = {}
@@ -318,19 +320,4 @@ contains_name :: proc(list: []string, name: string) -> bool {
 		if x == name do return true
 	}
 	return false
-}
-
-
-@(private = "file")
-clone_strings :: proc(list: []string) -> []string {
-	out := make([]string, len(list), runtime.heap_allocator())
-	for s, i in list do out[i] = strings.clone(s, runtime.heap_allocator())
-	return out
-}
-
-
-@(private = "file")
-delete_strings :: proc(list: []string) {
-	for s in list do delete(s, runtime.heap_allocator())
-	delete(list, runtime.heap_allocator())
 }

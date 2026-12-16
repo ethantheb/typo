@@ -20,6 +20,8 @@ import "core:time"
 
 import lg "../../vendor/libgit2"
 
+import "../owned"
+
 
 POLL        :: 500 * time.Millisecond
 REFRESH_GAP :: 100 * time.Millisecond
@@ -266,23 +268,16 @@ event_destroy :: proc(e: ^Event) {
 
 request_destroy :: proc(r: ^Request) {
 	switch &x in r {
-	case Stage:            delete_paths(x.paths)
-	case Unstage:          delete_paths(x.paths)
-	case Discard:          delete_paths(x.paths)
-	case Delete_Untracked: delete_paths(x.paths)
+	case Stage:            owned.delete_all(x.paths)
+	case Unstage:          owned.delete_all(x.paths)
+	case Discard:          owned.delete_all(x.paths)
+	case Delete_Untracked: owned.delete_all(x.paths)
 	case Splice_Index:
 		delete(x.path)
 		delete(x.text)
 	case Read_Log, Read_Commit:
 	}
 	r^ = nil
-}
-
-
-@(private = "file")
-delete_paths :: proc(paths: []string) {
-	for p in paths do delete(p)
-	delete(paths)
 }
 
 
