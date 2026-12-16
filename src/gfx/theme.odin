@@ -523,6 +523,206 @@ THEMES := [?]Theme_Spec {
 			0x706b6e, 0xe14775, 0x269d69, 0xcc7a0a, 0xe16032, 0x7058be, 0x1c8ca8, 0xa59fa0,
 		},
 	},
+	// Kanagawa Wave and Lotus (rebelot/kanagawa.nvim: its palette and theme roles);
+	// the brightest text, which the palette has no color for, a step beyond the text
+	{
+		key = "kanagawa-wave", name = "Kanagawa Wave", family = "Kanagawa", dark = true,
+		bg = 0x1f1f28, panel = 0x16161d, border = 0x2e2e3b, hover = 0x2a2a37, selected = 0x2d4f67,
+		text = 0xdcd7ba, text_dim = 0xc8c093, text_faint = 0x7e7f9a, text_bright = 0xece7ca,
+		accent = 0x7e9cd8, error = 0xfb3c36, selection = 0x223249,
+		current_line = 0x363646, caret = 0xdcd7ba,
+		syntax = {
+			.None             = 0xdcd7ba, .Comment   = 0x7f7e75, .Keyword     = 0xa58ec8,
+			.String           = 0x98bb6c, .Escape    = 0xc0a36e, .Number      = 0xd4809b,
+			.Constant         = 0xffa066, .Type      = 0x7aa89f, .Function    = 0x7e9cd8,
+			.Variable_Builtin = 0xee717f, .Parameter = 0xb8b4d0, .Property    = 0xe6c384,
+			.Namespace        = 0x7aa89f, .Operator  = 0xc0a36e, .Punctuation = 0x9cabca,
+			.Attribute        = 0xffa066, .Label     = 0xa58ec8,
+		},
+		ansi = {
+			0x16161d, 0xc34043, 0x76946a, 0xc0a36e, 0x7e9cd8, 0x9680b9, 0x6a9589, 0xc8c093,
+			0x727169, 0xe82424, 0x98bb6c, 0xe6c384, 0x7fb4ca, 0x938aa9, 0x7aa89f, 0xdcd7ba,
+		},
+	},
+	{
+		key = "kanagawa-lotus", name = "Kanagawa Lotus", family = "Kanagawa",
+		bg = 0xf2ecbc, panel = 0xdcd5ac, border = 0xd5cea3, hover = 0xe8dca1, selected = 0x9fb5c9,
+		text = 0x3f3e4e, text_dim = 0x5f5c50, text_faint = 0x757281, text_bright = 0x2c2b52,
+		accent = 0x4d699b, error = 0xb61517, selection = 0xc9cbd1,
+		current_line = 0xe4d794, caret = 0x545464, accent_text = 0x405c8d,
+		syntax = {
+			.None             = 0x4c4c5c, .Comment   = 0x84837a, .Keyword     = 0x624c83,
+			.String           = 0x4e662c, .Escape    = 0x705c38, .Number      = 0x974261,
+			.Constant         = 0x924d02, .Type      = 0x446560, .Function    = 0x445f91,
+			.Variable_Builtin = 0xb22941, .Parameter = 0x5b55a1, .Property    = 0x66602e,
+			.Namespace        = 0x446560, .Operator  = 0x705c38, .Punctuation = 0x4d8ba1,
+			.Attribute        = 0x924d02, .Label     = 0x624c83,
+		},
+		ansi = {
+			0x1f1f28, 0xc84053, 0x667f45, 0x77713f, 0x4d699b, 0xb35b79, 0x597b75, 0x545464,
+			0x88877e, 0xd7474b, 0x6d905e, 0x836f4a, 0x5e8ab6, 0x624c83, 0x5e857a, 0x43436c,
+		},
+	},
+	// Everforest Dark and Light, medium contrast (sainnhe/everforest: its palette and
+	// highlight groups); the brightest text a step beyond the text
+	{
+		key = "everforest-dark", name = "Everforest Dark", family = "Everforest", dark = true,
+		bg = 0x2d353b, panel = 0x232a2e, border = 0x4f585e, hover = 0x343f44, selected = 0x475258,
+		text = 0xd3c6aa, text_dim = 0x9da9a0, text_faint = 0x808a7e, text_bright = 0xe7d9bd,
+		accent = 0xa7c080, error = 0xe67e80, selection = 0x563c4a,
+		current_line = 0x343f44, caret = 0xd3c6aa,
+		syntax = {
+			.None             = 0xd3c6aa, .Comment   = 0x859289, .Keyword     = 0xe98082,
+			.String           = 0x83c092, .Escape    = 0xa7c080, .Number      = 0xd699b6,
+			.Constant         = 0xd699b6, .Type      = 0xdbbc7f, .Function    = 0xa7c080,
+			.Variable_Builtin = 0xd699b6, .Parameter = 0xd3c6aa, .Property    = 0x7fbbb3,
+			.Namespace        = 0xdbbc7f, .Operator  = 0xe69875, .Punctuation = 0xd3c6aa,
+			.Attribute        = 0xd699b6, .Label     = 0xe69875,
+		},
+		ansi = {
+			0x475258, 0xe67e80, 0xa7c080, 0xdbbc7f, 0x7fbbb3, 0xd699b6, 0x83c092, 0xd3c6aa,
+			0x737f85, 0xe67e80, 0xa7c080, 0xdbbc7f, 0x7fbbb3, 0xd699b6, 0x83c092, 0xd3c6aa,
+		},
+	},
+	{
+		key = "everforest-light", name = "Everforest Light", family = "Everforest",
+		bg = 0xfdf6e3, panel = 0xefebd4, border = 0xe0dcc7, hover = 0xe6e2cc, selected = 0xdad6c2,
+		text = 0x424f57, text_dim = 0x5f6e5e, text_faint = 0x80897a, text_bright = 0x2d3a41,
+		accent = 0x69780f, error = 0xcb262d, selection = 0xdddfbb,
+		current_line = 0xf4f0d9, caret = 0x5c6a72, accent_text = 0x637015,
+		syntax = {
+			.None             = 0x49565e, .Comment   = 0x869284, .Keyword     = 0xd43135,
+			.String           = 0x0e815c, .Escape    = 0x69780f, .Number      = 0xb74496,
+			.Constant         = 0xb74496, .Type      = 0x936a0c, .Function    = 0x69780f,
+			.Variable_Builtin = 0xb74496, .Parameter = 0x5c6a72, .Property    = 0x1478a8,
+			.Namespace        = 0x936a0c, .Operator  = 0xb55501, .Punctuation = 0x5c6a72,
+			.Attribute        = 0xb74496, .Label     = 0xb55501,
+		},
+		ansi = {
+			0x5c6a72, 0xef4c4b, 0x7d8f00, 0xad7e1d, 0x338ebf, 0xd05bac, 0x2ca076, 0xe6e2cc,
+			0x5c6a72, 0xf85552, 0x859715, 0xb98512, 0x3a94c5, 0xd964b5, 0x2ca076, 0xe6e2cc,
+		},
+	},
+	// Ayu Dark and Light (ayu-theme/vscode-ayu, made from ayu-theme/ayu-colors), its
+	// translucent colors composited over what they are drawn on
+	{
+		key = "ayu-dark", name = "Ayu Dark", family = "Ayu", dark = true,
+		bg = 0x10141c, panel = 0x0d1017, border = 0x222630, hover = 0x1c212b, selected = 0x1f242e,
+		text = 0xbfbdb6, text_dim = 0x747e94, text_faint = 0x5a6274, text_bright = 0xfcf8ec,
+		accent = 0xe6b450, error = 0xd95757, selection = 0x193155,
+		current_line = 0x161a24, caret = 0xe6b450,
+		syntax = {
+			.None             = 0xbfbdb6, .Comment   = 0x5a6673, .Keyword     = 0xff8f40,
+			.String           = 0xaad94c, .Escape    = 0x95e6cb, .Number      = 0xd2a6ff,
+			.Constant         = 0xd2a6ff, .Type      = 0x59c2ff, .Function    = 0xffb454,
+			.Variable_Builtin = 0x39bae6, .Parameter = 0xd2a6ff, .Property    = 0xf07178,
+			.Namespace        = 0x59c2ff, .Operator  = 0xf29668, .Punctuation = 0x8a8a88,
+			.Attribute        = 0xe6c08a, .Label     = 0xe6c08a,
+		},
+		ansi = {
+			0x1b1f29, 0xf06b73, 0x70bf56, 0xfdb04c, 0x4fbfff, 0xd0a1ff, 0x93e2c8, 0xc7c7c7,
+			0x686868, 0xf07178, 0xaad94c, 0xffb454, 0x59c2ff, 0xd2a6ff, 0x95e6cb, 0xffffff,
+		},
+	},
+	{
+		key = "ayu-light", name = "Ayu Light", family = "Ayu",
+		bg = 0xfcfcfc, panel = 0xf8f9fa, border = 0xe3e6e9, hover = 0xe4e7eb, selected = 0xe1e4e8,
+		text = 0x51565b, text_dim = 0x687384, text_faint = 0x8c9197, text_bright = 0x020a12,
+		accent = 0xca7f1f, error = 0xd13b3f, selection = 0xd6e3f5,
+		current_line = 0xf0f1f3, caret = 0xc47a16, accent_text = 0xa26517,
+		syntax = {
+			.None             = 0x53585c, .Comment   = 0x919295, .Keyword     = 0xb85a0f,
+			.String           = 0x5e7f00, .Escape    = 0x078464, .Number      = 0x8b63b3,
+			.Constant         = 0x8b63b3, .Type      = 0x0b7cb1, .Function    = 0x9a6b0a,
+			.Variable_Builtin = 0x0c7e9d, .Parameter = 0x8b63b3, .Property    = 0xc64b4e,
+			.Namespace        = 0x0b7cb1, .Operator  = 0xab6052, .Punctuation = 0x8c9093,
+			.Attribute        = 0xa96410, .Label     = 0xa96410,
+		},
+		ansi = {
+			0x000000, 0xea6567, 0x50a220, 0xbe8510, 0x1099da, 0xa176cb, 0x2ca480, 0xc7c7c7,
+			0x686868, 0xe96b6b, 0x779f00, 0xc18710, 0x0e9bdd, 0xa37acc, 0x2ba580, 0xd1d1d1,
+		},
+	},
+	// Night Owl and Light Owl (sdras/night-owl-vscode-theme)
+	{
+		key = "night-owl", name = "Night Owl", family = "Night Owl", dark = true,
+		bg = 0x011627, panel = 0x01111d, border = 0x122d42, hover = 0x0e293f, selected = 0x14324b,
+		text = 0xd6deeb, text_dim = 0x89a4bb, text_faint = 0x4d677c, text_bright = 0xffffff,
+		accent = 0x7e57c2, error = 0xef5350, selection = 0x1d3b53,
+		current_line = 0x072435, caret = 0x80a4c2, accent_text = 0xc792ea,
+		syntax = {
+			.None             = 0xd6deeb, .Comment   = 0x637777, .Keyword     = 0xc792ea,
+			.String           = 0xecc48d, .Escape    = 0xf78c6c, .Number      = 0xf78c6c,
+			.Constant         = 0xff5874, .Type      = 0xffcb8b, .Function    = 0x82aaff,
+			.Variable_Builtin = 0x7fdbca, .Parameter = 0xd7dbe0, .Property    = 0xbaebe2,
+			.Namespace        = 0xc5e478, .Operator  = 0xc792ea, .Punctuation = 0xd6deeb,
+			.Attribute        = 0xc5e478, .Label     = 0x7fdbca,
+		},
+		ansi = {
+			0x011627, 0xef5350, 0x22da6e, 0xc5e478, 0x82aaff, 0xc792ea, 0x21c7a8, 0xffffff,
+			0x636262, 0xef5350, 0x22da6e, 0xffeb95, 0x82aaff, 0xc792ea, 0x7fdbca, 0xffffff,
+		},
+	},
+	{
+		key = "light-owl", name = "Light Owl", family = "Night Owl",
+		bg = 0xfbfbfb, panel = 0xf0f0f0, border = 0xd9d9d9, hover = 0xe0e7ea, selected = 0xcadeee,
+		text = 0x403f53, text_dim = 0x527189, text_faint = 0x778e99, text_bright = 0x111111,
+		accent = 0x1d9a90, error = 0xcb3233, selection = 0xe0e0e0,
+		current_line = 0xf0f0f0, caret = 0x778e99, accent_text = 0x157a72,
+		syntax = {
+			.None             = 0x403f53, .Comment   = 0x8b92a3, .Keyword     = 0x994cc3,
+			.String           = 0xb65655, .Escape    = 0xaa0982, .Number      = 0xaa0982,
+			.Constant         = 0xbb5353, .Type      = 0x111111, .Function    = 0x4370d0,
+			.Variable_Builtin = 0x1c8084, .Parameter = 0x403f53, .Property    = 0x1c8084,
+			.Namespace        = 0x4370d0, .Operator  = 0x994cc3, .Punctuation = 0x403f53,
+			.Attribute        = 0x4370d0, .Label     = 0x1c8084,
+		},
+		ansi = {
+			0x403f53, 0xde3d3b, 0x08916a, 0xa98518, 0x278dd6, 0xd6438a, 0x2aa298, 0x93a1a1,
+			0x403f53, 0xde3d3b, 0x08916a, 0xb38c10, 0x288ed7, 0xd6438a, 0x2aa298, 0x93a1a1,
+		},
+	},
+	// Vitesse Dark and Light (antfu/vscode-theme-vitesse), its translucent colors
+	// composited over what they are drawn on; panels on its input and list color, and
+	// the light theme's brightest text a step beyond the text
+	{
+		key = "vitesse-dark", name = "Vitesse Dark", family = "Vitesse", dark = true,
+		bg = 0x121212, panel = 0x181818, border = 0x252525, hover = 0x1f1f1f, selected = 0x292929,
+		text = 0xcecabe, text_dim = 0x888783, text_faint = 0x666462, text_bright = 0xdbd7ca,
+		accent = 0x4d9375, error = 0xcb7676, selection = 0x282828,
+		current_line = 0x181818, caret = 0xdbd7ca,
+		syntax = {
+			.None             = 0xcecabe, .Comment   = 0x687668, .Keyword     = 0x4d9375,
+			.String           = 0xc98a7d, .Escape    = 0xc99076, .Number      = 0x4c9a91,
+			.Constant         = 0xc99076, .Type      = 0x5da994, .Function    = 0x80a665,
+			.Variable_Builtin = 0xc99076, .Parameter = 0xcecabe, .Property    = 0xb8a965,
+			.Namespace        = 0xdb889a, .Operator  = 0xcb7676, .Punctuation = 0x666666,
+			.Attribute        = 0xbd976a, .Label     = 0xbd976a,
+		},
+		ansi = {
+			0x393a34, 0xcb7676, 0x4d9375, 0xe6cc77, 0x6394bf, 0xd9739f, 0x5eaab5, 0xdbd7ca,
+			0x777777, 0xcb7676, 0x4d9375, 0xe6cc77, 0x6394bf, 0xd9739f, 0x5eaab5, 0xffffff,
+		},
+	},
+	{
+		key = "vitesse-light", name = "Vitesse Light", family = "Vitesse",
+		bg = 0xffffff, panel = 0xf7f7f7, border = 0xe9e9e9, hover = 0xefefef, selected = 0xe1e1e1,
+		text = 0x393a34, text_dim = 0x71716f, text_faint = 0x8f8f8d, text_bright = 0x252620,
+		accent = 0x1c6b48, error = 0xab5959, selection = 0xe4e4e4,
+		current_line = 0xf7f7f7, caret = 0x393a34,
+		syntax = {
+			.None             = 0x393a34, .Comment   = 0x8b988b, .Keyword     = 0x1e754f,
+			.String           = 0xad6252, .Escape    = 0xa65e2b, .Number      = 0x2f798a,
+			.Constant         = 0xa65e2b, .Type      = 0x1f8478, .Function    = 0x558235,
+			.Variable_Builtin = 0xa65e2b, .Parameter = 0x393a34, .Property    = 0x887514,
+			.Namespace        = 0xb05a78, .Operator  = 0xab5959, .Punctuation = 0x949494,
+			.Attribute        = 0x9e6c37, .Label     = 0x9e6c37,
+		},
+		ansi = {
+			0x121212, 0xab5959, 0x1e754f, 0xa68e16, 0x296aa3, 0xa13865, 0x2993a3, 0xdbd7ca,
+			0x949494, 0xab5959, 0x1e754f, 0xac9320, 0x296aa3, 0xa13865, 0x2993a3, 0xdddddd,
+		},
+	},
 }
 
 // The theme keys, for the setting's allowed values

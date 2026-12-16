@@ -797,6 +797,18 @@ setting_copy :: proc(dst, src: ^Setting_Values, x: Setting) {
 }
 
 
+// Whether two sets of values hold the same value for a setting
+setting_same :: proc(a, b: ^Setting_Values, x: Setting) -> bool {
+	switch v in setting_value(a, x) {
+	case ^bool:   return v^ == setting_value(b, x).(^bool)^
+	case ^int:    return v^ == setting_value(b, x).(^int)^
+	case ^f64:    return v^ == setting_value(b, x).(^f64)^
+	case ^string: return v^ == setting_value(b, x).(^string)^
+	}
+	return false
+}
+
+
 setting_values_destroy :: proc(s: ^Setting_Values) {
 	for x in Setting {
 		v, is_string := setting_value(s, x).(^string)
@@ -1446,14 +1458,10 @@ settings_file_read :: proc(file: Watched_File, l: ^Loaded_Settings) {
 
 
 apply_settings :: proc() {
+	// The theme, with glyphs drawn for its text (each theme the theme list
+	// previews too, so it shows as it will be)
 	gfx.theme = gfx.theme_by_name(g.settings.theme)
-
-	// Not for each theme the theme list previews: that re-rasterizes all text
-	w := &g.settings_window
-	previewing_theme := w.picking && w.picker == .Theme
-	if !previewing_theme {
-		gfx.text_set_contrast(&gfx.text_system, gfx.theme.text, f32(g.settings.text_contrast))
-	}
+	gfx.text_set_contrast(&gfx.text_system, gfx.theme.text, f32(g.settings.text_contrast))
 
 	// A new antialiasing reopens every font: Clay measures again next frame
 	before := gfx.text_system.generation

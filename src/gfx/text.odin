@@ -296,8 +296,10 @@ text_clear_caches :: proc(ts: ^Text_System) {
 // --- Fonts -------------------------------------------------------------------------
 
 // Sets what glyph coverage is mapped for (see set_coverage): text of the given
-// color, with contrast enhanced by `contrast` (0 = none). Re-rasterizes
-// everything when that changes
+// color, with contrast enhanced by `contrast` (0 = none). When that changes,
+// the open fonts take the new mapping as they are, as fonts opened from now
+// on do: SDL_ttf lays their text objects out again and rasterizes their
+// glyphs again, while the sizes measured (ours and Clay's) stay
 text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 	if ts.engine == nil do return
 
@@ -306,7 +308,24 @@ text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 	if ts.coverage_for == {b, contrast} do return
 
 	ts.coverage_for = {b, contrast}
-	text_clear_caches(ts)
+
+	// The renderer's atlas keeps a fallback's glyphs under the font it backs
+	// up, dropped only with that font's own glyphs: they go even where its own
+	// mapping stays (a bold face, when only the contrast changed)
+	for font, list in ts.fallbacks {
+		_ = ttf.SetFontCoverageTable(font, nil)
+		for fallback in list do set_coverage(ts, fallback)
+	}
+
+	// Each font drops its glyphs, and its text objects their layouts
+	for _, font in ts.fonts do set_coverage(ts, font)
+
+	// The texts drawn last frame are laid out and their glyphs uploaded now,
+	// before a frame draws: the renderer flushes what it queued before each
+	// upload, which is slower and holds more memory
+	for _, entry in ts.texts {
+		if entry.last_used + 1 >= ts.frame do _ = ttf.UpdateText(entry.text)
+	}
 }
 
 
