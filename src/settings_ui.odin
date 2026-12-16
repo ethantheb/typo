@@ -1,7 +1,6 @@
 package editor
 
 import "core:fmt"
-import "core:math"
 import "core:slice"
 import "core:strings"
 
@@ -12,9 +11,10 @@ import sdl "../vendor/sdl3"
 import "gfx"
 import "langs"
 
-// The settings window: a modal with a search field, then the settings grouped
-// into sections, which collapse (kept in collapsed_sections). Every change is
-// applied immediately and written to settings.toml.
+// The settings window: a modal with the categories (the sections) on the left
+// and the chosen one's settings on the right (settings_page.odin). A search
+// shows what matches in every category. Every change is applied immediately
+// and written to settings.toml.
 //
 // A switch by the title shows the user's settings or the project's (scope).
 // In Project scope a change is written to the project's .typo/settings.toml,
@@ -30,7 +30,6 @@ import "langs"
 // to the settings
 
 
-SETTINGS_WIDTH    :: 640
 PICKER_WIDTH      :: 320
 PICKER_MARGIN     :: 12
 PICKER_ROW_HEIGHT :: 32
@@ -40,6 +39,7 @@ Settings_Window :: struct {
 	opened_at:       u64, // frame it was opened on
 	scope:           Settings_Scope, // the settings shown and changed
 	search:          Line_Edit,
+	category:        Section, // the category shown, kept while the window is closed
 
 	// Keybindings: each binding is a chip. A focused keybinding row's chips
 	// take the focus with ←→ (the row itself is chip -1)
@@ -49,14 +49,23 @@ Settings_Window :: struct {
 	bind_note:       string,         // owned; what the last binding added did, or ""
 	bind_note_for:   Command,        // the row it shows under
 
-	// Keyboard focus: an index into `items`, or -1 for the search field.
-	// `items` lists the rows shown last frame, in order
-	focus:           int,
+	// Keyboard focus: the search field, the categories or a row, `focus`, an
+	// index into `items`. `items` lists the rows of what the list shows (laid
+	// out or not), in order
+	zone:            Settings_Zone,
+	focus:           int,  // the focused row while `zone` is .Rows, else -1
+	nav_ring:        bool, // the categories have the keys from the keyboard (not a click)
 	items:           [dynamic]Setting_Item,
-	reveal:          bool, // scroll the focused row (or server field) into view
+	counts:          [Section]int, // each category's rows in `items`
+	reveal:          int,  // frames left to scroll the focused row (or server field) into view
+	nav_reveal:      bool, // scroll the chosen category into view
+	group_reveal:    bool, // scroll the search results to the chosen category's
 	list_scroll:     f32,  // the list's scroll position, kept while another page shows
-	refocus:         Maybe(Setting_Item), // focused once listed (rows above it may come or go)
-	collapse_to:     Maybe(bit_set[Section]), // clicked; applied before the next frame's rows
+	list_top:        bool, // the list starts from its top next frame (another category)
+	list_laid:       f32,  // the list's scroll position its last layout used
+	bindings_at:     Bindings_Place, // where the keybindings' rows were laid out
+	stacked:         bool, // rows put their controls under their text (a narrow window)
+	nav_drag:        Maybe(f32), // the categories' scroll bar (see list_scrollbar)
 
 	editing:         Maybe(Setting), // text setting being typed into
 	edit:            Line_Edit, // the text setting or server field being typed into
@@ -79,6 +88,13 @@ Settings_Window :: struct {
 	server_focus:    langs.Server_Field,
 	server_editing:  Maybe(langs.Server_Field), // being typed into, in edit
 	server_ops:      [dynamic]Server_Op,  // applied next frame
+}
+
+// What has the settings window's keys
+Settings_Zone :: enum {
+	Search,
+	Categories,
+	Rows,
 }
 
 // A click in a picker's page. It is applied at the start of the next frame
@@ -108,7 +124,6 @@ Setting_Item :: union {
 	Server_Item,
 	Add_Server_Item,
 	Plugin_Item,
-	Section, // its header, which collapses it
 }
 
 // Settings adjusted in a picker's panel along with its list, shown below it, so
@@ -134,7 +149,7 @@ MISSING_FONT_TIP :: "Not installed; showing " + gfx.BUNDLED_FAMILY
 MISSING_SANS_FONT_TIP :: "Not installed; showing " + gfx.BUNDLED_MD_FAMILY
 
 // segmented's ids for the scope switch: past the settings', before the servers'
-@(private = "file")
+@(private)
 SCOPE_SWITCH_ID :: 4000
 
 
@@ -148,7 +163,7 @@ scope_switch_side :: proc(scope: Settings_Scope) -> clay.ElementId {
 
 // The values the window shows for a setting: the scope's, or the user's for
 // one the project doesn't set (it follows them)
-@(private = "file")
+@(private)
 shown_values :: proc(x: Setting) -> ^Setting_Values {
 	s := &g.settings
 	if g.settings_window.scope == .Project && x in s.project.set {
@@ -161,7 +176,7 @@ shown_values :: proc(x: Setting) -> ^Setting_Values {
 // The values a change to a setting goes to: the user's, or the project's,
 // which then sets it, starting from the value it followed. Called only for a
 // change
-@(private = "file")
+@(private)
 edit_values :: proc(x: Setting) -> ^Setting_Values {
 	s := &g.settings
 	if g.settings_window.scope == .User do return &s.user
@@ -176,7 +191,7 @@ edit_values :: proc(x: Setting) -> ^Setting_Values {
 
 // A change made in the window: the values in effect are worked out again, the
 // scope's file saved, and the change applied
-@(private = "file")
+@(private)
 scope_changed :: proc() {
 	if g.settings_window.scope == .Project {
 		project_settings_changed()
@@ -195,7 +210,7 @@ scope_previewed :: proc() {
 
 
 // Shows the user's settings or the project's
-@(private = "file")
+@(private)
 set_scope :: proc(scope: Settings_Scope) {
 	w := &g.settings_window
 	if w.scope == scope do return
@@ -203,14 +218,15 @@ set_scope :: proc(scope: Settings_Scope) {
 	finish_text_edit(commit = true)
 	w.scope = scope
 	w.recording = nil
-	w.focus = -1
-	w.refocus = nil
+	focus_search()
+	w.list_top = true
 	set_string(&w.bind_note, "")
+	refresh_items()
 }
 
 
 // Whether a row is listed in the scope shown
-@(private = "file")
+@(private)
 in_scope :: proc(x: Setting) -> bool {
 	return g.settings_window.scope == .User || !SETTINGS[x].user_only
 }
@@ -220,7 +236,7 @@ in_scope :: proc(x: Setting) -> bool {
 // stand where the project sets a value: in Project scope, the user's value it
 // replaces (in the accent); in User scope, the project's in its place. A
 // setting it doesn't set has none
-@(private = "file")
+@(private)
 scope_note :: proc(x: Setting) -> (note: string, color: clay.Color) {
 	s := &g.settings
 	if x not_in s.project.set do return "", {}
@@ -271,10 +287,11 @@ settings_window_toggle :: proc() {
 	w.chip = -1
 	set_string(&w.bind_note, "")
 	w.editing = nil
-	w.focus = -1
-	w.refocus = nil
-	w.collapse_to = nil
+	focus_search()
 	w.list_scroll = 0
+	w.list_top = true
+	w.nav_reveal = true
+	w.bindings_at = {}
 	line_edit_clear(&w.search)
 
 	if w.open {
@@ -315,7 +332,7 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 		if event.type == .KEY_DOWN {
 			if cmd, ok := command_for_key(event.key); ok && cmd == .Find {
 				finish_text_edit(commit = true)
-				w.focus = -1
+				focus_search()
 				return true
 			}
 
@@ -357,42 +374,134 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 		}
 	}
 
-	// The search field has the keys while no row is focused. Typing or
-	// Backspace on a row goes back to it
+	// Typing or Backspace goes to the search field, which has the keys while
+	// neither the categories nor a row do
 	if event.type == .TEXT_INPUT || backspace {
-		w.focus = -1
+		focus_search()
 	}
-	if w.focus < 0 {
-		handled, _ := line_edit_event(&w.search, event)
+	if w.zone == .Search {
+		handled, changed := line_edit_event(&w.search, event)
+		if changed do search_changed()
 		if handled do return true
 	}
 	if event.type != .KEY_DOWN do return event.type == .TEXT_INPUT
 
-	// Keys on the focused row
+	// Keys anywhere in the window
 	key := event.key
+	ctrl := key.mod & sdl.KMOD_CTRL != {}
+	switch {
+	case key.key == sdl.K_ESCAPE:
+		// A search is cleared first, then the window closes
+		if len(w.search.text) > 0 {
+			line_edit_clear(&w.search)
+			search_changed()
+			focus_search()
+		} else {
+			settings_window_toggle()
+		}
+		return true
+
+	case ctrl && (key.key == sdl.K_PAGEUP || key.key == sdl.K_PAGEDOWN):
+		step_category(key.key == sdl.K_PAGEUP ? -1 : +1)
+		return true
+
+	case key.key == sdl.K_TAB:
+		cycle_zone(key.mod & sdl.KMOD_SHIFT != {} ? -1 : +1)
+		return true
+	}
+
+	// Then those of what has the focus
+	handled: bool
+	switch w.zone {
+	case .Search:     handled = search_key(key)
+	case .Categories: handled = categories_key(key)
+	case .Rows:       handled = rows_key(key)
+	}
+	if handled do return true
+
+	// Find goes to the search field. Let the "open settings" shortcut close the
+	// window; swallow the rest
+	if cmd, ok := command_for_key(key); ok {
+		#partial switch cmd {
+		case .Find:
+			focus_search()
+			line_edit_select_all(&w.search)
+		case .Open_Settings:
+			return false
+		}
+	}
+	return true
+}
+
+
+// A key in the search field: Down or Enter goes to the first row
+@(private = "file")
+search_key :: proc(key: sdl.KeyboardEvent) -> bool {
+	w := &g.settings_window
+	switch key.key {
+	case sdl.K_DOWN, sdl.K_PAGEDOWN, sdl.K_RETURN, sdl.K_KP_ENTER:
+		if len(w.items) > 0 do focus_row(0)
+		return true
+	}
+	return false
+}
+
+
+// A key on the categories: Up and Down show the one before or after, Home and
+// End the first and last; Right or Enter goes to its rows
+@(private = "file")
+categories_key :: proc(key: sdl.KeyboardEvent) -> bool {
+	w := &g.settings_window
+	switch key.key {
+	case sdl.K_UP:
+		step_category(-1)
+	case sdl.K_DOWN:
+		step_category(+1)
+	case sdl.K_HOME:
+		step_category(-len(Section))
+	case sdl.K_END:
+		step_category(+len(Section))
+	case sdl.K_RIGHT, sdl.K_RETURN, sdl.K_KP_ENTER:
+		if len(w.items) > 0 do focus_row(0)
+	case:
+		return false
+	}
+	return true
+}
+
+
+// A key on the focused row
+@(private = "file")
+rows_key :: proc(key: sdl.KeyboardEvent) -> bool {
+	w := &g.settings_window
 	focused: Setting_Item
 	if w.focus >= 0 && w.focus < len(w.items) {
 		focused = w.items[w.focus]
 	}
 
 	switch key.key {
-	case sdl.K_ESCAPE:
-		settings_window_toggle()
-
 	case sdl.K_DOWN:
-		move_focus(+1, wrap = false)
+		focus_row(min(w.focus + 1, len(w.items) - 1))
 
 	case sdl.K_UP:
-		move_focus(-1, wrap = false)
+		// Above the first row is the search field
+		if w.focus <= 0 {
+			focus_search()
+		} else {
+			focus_row(w.focus - 1)
+		}
+
+	case sdl.K_HOME:
+		focus_row(0)
+
+	case sdl.K_END:
+		focus_row(len(w.items) - 1)
 
 	case sdl.K_PAGEDOWN:
 		page_focus(+1)
 
 	case sdl.K_PAGEUP:
 		page_focus(-1)
-
-	case sdl.K_TAB:
-		move_focus(key.mod & sdl.KMOD_SHIFT != {} ? -1 : +1, wrap = true)
 
 	case sdl.K_LEFT, sdl.K_RIGHT:
 		// A picker setting is only changed in its list (Enter)
@@ -407,20 +516,12 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 			server_item_step(x, dir)
 		case Plugin_Item:
 			plugin_item_toggle(x, dir > 0)
-		case Section:
-			set_collapsed(x, dir < 0)
 		case Command:
 			move_chip(x, dir)
 		}
 
 	case sdl.K_RETURN, sdl.K_KP_ENTER:
-		if focused == nil && len(w.items) > 0 {
-			// Enter in the search field jumps to the first result
-			w.focus = 0
-			w.reveal = true
-		} else if focused != nil {
-			activate_item(focused)
-		}
+		if focused != nil do activate_item(focused)
 
 	case sdl.K_DELETE:
 		if cmd, i, on_chip := focused_chip(); on_chip {
@@ -430,17 +531,7 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 		}
 
 	case:
-		// Find goes to the search field. Let the "open settings" shortcut close
-		// the window; swallow the rest
-		if cmd, ok := command_for_key(key); ok {
-			#partial switch cmd {
-			case .Find:
-				w.focus = -1
-				line_edit_select_all(&w.search)
-			case .Open_Settings:
-				return false
-			}
-		}
+		return false
 	}
 	return true
 }
@@ -457,7 +548,7 @@ start_text_edit :: proc(x: Setting) {
 }
 
 
-@(private = "file")
+@(private)
 finish_text_edit :: proc(commit: bool) {
 	w := &g.settings_window
 	x, editing := w.editing.?
@@ -474,56 +565,156 @@ finish_text_edit :: proc(commit: bool) {
 }
 
 
-// Moves keyboard focus through the rows; -1 is the search field
+// --- Focus -------------------------------------------------------------------------
+
+// How many frames a row is scrolled into view for: one it moved to may not be
+// laid out yet (only the keybindings in view are)
 @(private = "file")
-move_focus :: proc(dir: int, wrap: bool) {
+REVEAL_FRAMES :: 3
+
+
+// The search field takes the keys
+@(private)
+focus_search :: proc() {
 	w := &g.settings_window
-	n := len(w.items)
-	if n == 0 {
-		w.focus = -1
-		return
-	}
-
-	next := w.focus + dir
-	if wrap {
-		// Cycle search field -> rows -> search field
-		next = (next + 1 + (n + 1)) % (n + 1) - 1
-	} else {
-		next = clamp(next, -1, n - 1)
-	}
-
-	w.focus = next
-	w.reveal = true
+	w.zone = .Search
+	w.focus = -1
+	w.nav_ring = false
 }
 
 
-// Page Up/Down: moves focus to the row about one list height away (rows differ
-// in height), using last frame's layout
-@(private = "file")
-page_focus :: proc(dir: int) {
+// The categories take the keys: `ring` shows it (from the keyboard), a click
+// doesn't
+@(private)
+focus_categories :: proc(ring: bool) {
 	w := &g.settings_window
-	l, ok := element_rect(clay.ID("SettingsList"))
-	if !ok || len(w.items) == 0 {
+	w.zone = .Categories
+	w.focus = -1
+	w.nav_ring = ring
+	w.nav_reveal = true
+}
+
+
+// A row takes the keys, and is scrolled into view
+@(private)
+focus_row :: proc(i: int) {
+	w := &g.settings_window
+	if i < 0 || i >= len(w.items) {
 		return
 	}
 
-	from := clamp(w.focus, 0, len(w.items) - 1)
-	r, _ := element_rect(item_row_id(w.items[from]))
-	target := r.y + f32(dir) * l.h
+	w.zone = .Rows
+	w.focus = i
+	w.nav_ring = false
+	w.reveal = REVEAL_FRAMES
+}
 
-	// The row nearest the target
-	best, best_d := from, max(f32)
-	for item, i in w.items {
-		ir, found := element_rect(item_row_id(item))
-		d := abs(ir.y - target)
-		if found && d < best_d {
-			best = i
-			best_d = d
+
+// Gives a row the keys, showing its category unless the search lists it.
+// Returns false if the scope shown has no such row
+settings_focus_item :: proc(item: Setting_Item) -> bool {
+	w := &g.settings_window
+	refresh_items()
+	if item_listed(item) < 0 {
+		line_edit_clear(&w.search)
+		w.category = item_section(item)
+		w.list_top = true
+		w.nav_reveal = true
+		refresh_items()
+	}
+
+	i := item_listed(item)
+	if i < 0 do return false
+	focus_row(i)
+	return true
+}
+
+
+// Where `items` lists a row, or -1
+@(private)
+item_listed :: proc(item: Setting_Item) -> int {
+	for x, i in g.settings_window.items {
+		if x == item do return i
+	}
+	return -1
+}
+
+
+// Tab and Shift+Tab: the search field, the categories, then the rows (if any)
+@(private = "file")
+cycle_zone :: proc(dir: int) {
+	w := &g.settings_window
+	zones := len(w.items) > 0 ? 3 : 2
+	next := Settings_Zone((int(w.zone) + dir + zones) % zones)
+
+	switch next {
+	case .Search:     focus_search()
+	case .Categories: focus_categories(ring = true)
+	case .Rows:       focus_row(0)
+	}
+}
+
+
+// Shows the category `dir` from the one shown, or the first or last past the
+// ends. While searching, it skips those without matches
+@(private)
+step_category :: proc(dir: int) {
+	w := &g.settings_window
+	searching := len(w.search.text) > 0
+
+	at := int(w.category)
+	step := dir > 0 ? 1 : -1
+	for _ in 0 ..< abs(dir) {
+		// The next one with something to show
+		next := at
+		for {
+			next += step
+			if next < 0 || next >= len(Section) {
+				break
+			}
+			if !searching || w.counts[Section(next)] > 0 {
+				at = next
+				break
+			}
 		}
 	}
 
-	w.focus = best
-	w.reveal = true
+	choose_category(Section(at))
+	if w.zone == .Categories do w.nav_ring = true
+}
+
+
+// Shows a category. While searching, one with matches scrolls the results to
+// them; one without leaves the search
+@(private)
+choose_category :: proc(section: Section) {
+	w := &g.settings_window
+	if w.server_page != "" do close_server_page()
+	finish_text_edit(commit = true)
+	w.recording = nil
+	w.category = section
+	w.nav_reveal = true
+	w.chip = -1
+
+	if len(w.search.text) > 0 && w.counts[section] > 0 {
+		w.group_reveal = true
+		return
+	}
+	if len(w.search.text) > 0 {
+		line_edit_clear(&w.search)
+	}
+	w.list_top = true
+	refresh_items() // for the keys still to come this frame
+}
+
+
+// The search changed: its results show from their top
+@(private)
+search_changed :: proc() {
+	w := &g.settings_window
+	w.list_top = true
+	w.chip = -1
+	refresh_items()
 }
 
 
@@ -569,16 +760,13 @@ activate_item :: proc(item: Setting_Item) {
 
 	case Plugin_Item:
 		plugin_item_toggle(x)
-
-	case Section:
-		set_collapsed(x, x not_in collapsed_set())
 	}
 }
 
 
 // Delete on a row: put it back to its default, or in Project scope have it
 // follow the user's setting again
-@(private = "file")
+@(private)
 reset_item :: proc(item: Setting_Item) {
 	switch x in item {
 	case Setting:
@@ -596,12 +784,12 @@ reset_item :: proc(item: Setting_Item) {
 		server_item_reset(x)
 	case Plugin_Item:
 		plugin_item_toggle(x, true)
-	case Add_Server_Item, Section:
+	case Add_Server_Item:
 	}
 }
 
 
-@(private = "file")
+@(private)
 confirm_reset_all :: proc() {
 	ask_reset_settings(g.settings_window.scope)
 }
@@ -650,7 +838,7 @@ settings_context_menu :: proc() {
 
 		#partial switch x in item {
 		case Command:
-			w.focus = i
+			focus_row(i)
 			full := bindings_count(g.settings.bindings[x]) >= MAX_CHORDS
 			open_binding_menu(x, bindings_changed(x), full)
 
@@ -658,7 +846,7 @@ settings_context_menu :: proc() {
 			rows := server_rows()
 			if int(x) >= len(rows) do return
 
-			w.focus = i
+			focus_row(i)
 			row := rows[x]
 			_, builtin := langs.builtin_server(row.name)
 			open_server_menu(row.name, builtin, row.override != nil)
@@ -750,7 +938,7 @@ set_bind_note :: proc(cmd: Command, note: string) {
 
 
 // The focused binding chip, if the focused row has one focused
-@(private = "file")
+@(private)
 focused_chip :: proc() -> (cmd: Command, i: int, ok: bool) {
 	w := &g.settings_window
 	row, is_command := focused_row_command()
@@ -813,19 +1001,6 @@ scroll_into_view :: proc(list, row: clay.ElementId) -> bool {
 }
 
 
-@(private = "file")
-reveal_focus :: proc() {
-	w := &g.settings_window
-	if !w.reveal do return
-
-	w.reveal = false
-	if w.focus < 0 || w.focus >= len(w.items) {
-		return
-	}
-	scroll_into_view(clay.ID("SettingsList"), item_row_id(w.items[w.focus]))
-}
-
-
 @(private)
 item_row_id :: proc(item: Setting_Item) -> clay.ElementId {
 	switch x in item {
@@ -834,102 +1009,19 @@ item_row_id :: proc(item: Setting_Item) -> clay.ElementId {
 	case Server_Item:     return clay.ID("ServerRow", u32(x))
 	case Add_Server_Item: return clay.ID("AddServerRow")
 	case Plugin_Item:     return clay.ID("PluginRow", u32(x))
-	case Section:         return clay.ID("SectionHeader", u32(x))
 	}
 	return {}
 }
 
 
-// Lists a row as shown this frame (for keyboard focus). Returns its index
-@(private = "file")
-add_item :: proc(item: Setting_Item) -> int {
-	w := &g.settings_window
-	append(&w.items, item)
-	index := len(w.items) - 1
-
-	if w.refocus == item {
-		w.focus = index
-		w.refocus = nil
-		w.reveal = true
-	}
-	return index
-}
-
-
-// --- Collapsed sections ------------------------------------------------------------
-
-// The sections collapsed_sections lists
+// The section, and the window's category, a row is in
 @(private)
-collapsed_set :: proc() -> (set: bit_set[Section]) {
-	list := g.settings.collapsed_sections
-	for key in strings.split_iterator(&list, ",") {
-		for k, section in SECTION_KEYS {
-			if strings.trim_space(key) == k do set += {section}
-		}
-	}
-	return
-}
-
-
-// The collapsed sections with one collapsed or expanded
-@(private = "file")
-with_collapsed :: proc(section: Section, collapsed: bool) -> bit_set[Section] {
-	set := collapsed_set()
-	if collapsed {
-		set += {section}
-	} else {
-		set -= {section}
-	}
-	return set
-}
-
-
-// Collapses or expands a section from the keyboard
-@(private = "file")
-set_collapsed :: proc(section: Section, collapsed: bool) {
-	set_collapsed_sections(with_collapsed(section, collapsed), clicked = false)
-}
-
-
-// Makes `set` the collapsed sections, saved to settings.toml. Keyboard focus
-// stays on its row; on a row a section collapsing hides, it goes to that
-// section's header, or after a click, back to the search field (a click
-// doesn't highlight anything). Needs last frame's rows (`items`)
-@(private = "file")
-set_collapsed_sections :: proc(set: bit_set[Section], clicked: bool) {
-	w := &g.settings_window
-	if w.focus >= 0 && w.focus < len(w.items) {
-		item := w.items[w.focus]
-		section := item_section(item)
-		hidden := section in set && item != Setting_Item(section)
-
-		switch {
-		case hidden && clicked: w.focus = -1
-		case hidden:            w.refocus = Setting_Item(section)
-		case:                   w.refocus = item
-		}
-	}
-
-	keys := make([dynamic]string, context.temp_allocator)
-	for section in set {
-		append(&keys, SECTION_KEYS[section])
-	}
-	joined := strings.join(keys[:], ", ", context.temp_allocator)
-	set_string(&g.settings.user.collapsed_sections, joined)
-	settings_resolve(&g.settings)
-	settings_save_later(&g.settings)
-}
-
-
-// The section a row is in
-@(private = "file")
 item_section :: proc(item: Setting_Item) -> Section {
 	switch x in item {
 	case Setting:                      return SETTINGS[x].section
 	case Command:                      return .Keybindings
 	case Server_Item, Add_Server_Item: return .Language_Servers
 	case Plugin_Item:                  return .Plugins
-	case Section:                      return x
 	}
 	return .General
 }
@@ -1311,10 +1403,10 @@ settings_window_ui :: proc() {
 	// editor scrolled to see the change on other text (see ui_interactive)
 	panel := clay.ID("Settings")
 	if modal_at(panel, r, backdrop, modal = !w.picking) {
-		switch {
-		case w.picking:          picker_page(r.w, r.h)
-		case w.server_page != "": server_page(r.w, r.h)
-		case:                    settings_page(r.w, r.h)
+		if w.picking {
+			picker_page(r.w, r.h)
+		} else {
+			settings_page(r.w, r.h)
 		}
 	}
 
@@ -1331,408 +1423,12 @@ settings_window_docked :: proc() -> bool {
 }
 
 
-@(private = "file")
-settings_rect :: proc() -> gfx.Rect {
-	w := min(SETTINGS_WIDTH, f32(g.window_w) - 32)
-	h := max(f32(g.window_h) - 96, 200)
-	x := math.floor((f32(g.window_w) - w) / 2) // modal_at places it on whole pixels
-	return {x, 48, w, h}
-}
-
-
 // At the right edge, above the status bar
 @(private = "file")
 picker_rect :: proc() -> gfx.Rect {
 	w := min(PICKER_WIDTH, f32(g.window_w) - 2 * PICKER_MARGIN)
 	h := max(f32(g.window_h) - STATUSBAR_HEIGHT - 2 * PICKER_MARGIN, 200)
 	return {f32(g.window_w) - w - PICKER_MARGIN, PICKER_MARGIN, w, h}
-}
-
-
-@(private = "file")
-settings_page :: proc(width, height: f32) {
-	w := &g.settings_window
-	reveal_focus()
-
-	// A click's collapsing, with last frame's rows still listed
-	if set, clicked := w.collapse_to.?; clicked {
-		set_collapsed_sections(set, clicked = true)
-		w.collapse_to = nil
-	}
-	clear(&w.items)
-
-	if clay.UI(clay.ID("SettingsPage"))({
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		transition = transition({.OverlayColor}, enter = .Fade),
-		layout = {
-			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
-			layoutDirection = .TopToBottom,
-			padding = {left = 20, right = 20, top = 16, bottom = 14},
-			childGap = 14,
-		},
-	}) {
-		// Title, the scope switch and the close button
-		if clay.UI()({
-			layout = {
-				sizing = {width = clay.SizingGrow()},
-				childAlignment = {y = .Center},
-				childGap = 14,
-			},
-		}) {
-			label("Settings", gfx.theme.text_bright, 16, .SemiBold)
-			scope_switch()
-			push_right()
-			if len(w.search.text) == 0 do collapse_all_button() // a search shows every section
-			close_id := clay.ID("SettingsClose")
-			if icon_button(close_id, .Close, 26, 18, "Close", "Esc") {
-				settings_window_toggle()
-			}
-		}
-
-		search_field()
-		problem := w.scope == .User ? g.settings.error : g.settings.project_error
-		if problem != "" do error_banner(problem)
-		settings_list()
-		footer()
-	}
-}
-
-
-// User or Project: whose settings the window shows. The project's name is in
-// the tooltip of its side
-@(private = "file")
-scope_switch :: proc() {
-	w := &g.settings_window
-	choice, changed := segmented(SCOPE_SWITCH_ID, {"User", "Project"}, int(w.scope))
-	if changed do set_scope(Settings_Scope(choice))
-
-	name := folder_name(g.project.root)
-	tooltip(scope_switch_side(.Project), fmt.tprintf("Settings for %s only, over yours", name))
-}
-
-
-// "Collapse all", or "Expand all" once every section is collapsed
-@(private = "file")
-collapse_all_button :: proc() {
-	none := bit_set[Section]{} // spelled out: a bare {} would be a nil Maybe below
-	all := ~none
-	expand := collapsed_set() == all
-
-	text := expand ? "Expand all" : "Collapse all"
-	tip := expand ? "Show every section's settings" : "Show only the sections' names"
-	if button(clay.ID("SettingsCollapseAll"), text, tip) {
-		g.settings_window.collapse_to = expand ? none : all
-	}
-}
-
-
-@(private = "file")
-search_field :: proc() {
-	w := &g.settings_window
-	id := clay.ID("SettingsSearch")
-	if clicked(id) {
-		w.focus = -1
-		w.recording = nil
-		finish_text_edit(commit = true)
-	}
-
-	focused := w.recording == nil && w.editing == nil && w.focus < 0
-	text_field(id, &w.search, "Search settings", focused, {height = 34})
-}
-
-
-@(private = "file")
-error_banner :: proc(msg: string) {
-	if clay.UI()({
-		layout = {
-			sizing = {width = clay.SizingGrow()},
-			padding = clay.PaddingAll(10),
-		},
-		backgroundColor = gfx.theme.hover,
-		cornerRadius = clay.CornerRadiusAll(6),
-		border = {color = gfx.theme.error, width = {left = 3}},
-	}) {
-		paragraph(msg)
-	}
-}
-
-
-// The list scrolls as the user left it: back from a server's page or a picker's
-// list (Clay forgets a scroll container not declared for a frame), it is laid
-// out where it was from its first frame
-@(private = "file")
-settings_list :: proc() {
-	w := &g.settings_window
-	list := clay.ID("SettingsList")
-	returning := !clay.GetScrollContainerData(list).found
-
-	if clay.UI(list)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			padding = {right = SCROLLBAR_GUTTER},
-			childGap = 18,
-		},
-		clip = {
-			vertical = true,
-			childOffset = returning ? {0, w.list_scroll} : clay.GetScrollOffset(),
-		},
-	}) {
-		search := line_edit_string(&w.search)
-		query := strings.to_lower(search, context.temp_allocator)
-		collapsed := query == "" ? collapsed_set() : {} // a search shows what it finds
-		user := w.scope == .User
-		shown := 0
-		for key, section in SECTION_KEYS {
-			// The section's rows that match the search, of those in the scope
-			rows := make([dynamic]Setting_Item, context.temp_allocator)
-			if section == .Keybindings && user {
-				for info, cmd in COMMANDS {
-					bound := bindings_label(g.settings.bindings[cmd], " ")
-					if matches(query, key, info.name, bound) do append(&rows, cmd)
-				}
-			} else if section != .Keybindings {
-				for info, x in SETTINGS {
-					in_window := info.section == section && info.name != "" && in_scope(x)
-					if in_window && matches(query, key, info.name, info.keywords) {
-						append(&rows, x)
-					}
-				}
-			}
-			servers := user && section == .Language_Servers && servers_match(query)
-			plugins_shown := user && section == .Plugins && plugins_match(query)
-			if len(rows) == 0 && !servers && !plugins_shown {
-				continue
-			}
-
-			// The section, with its rows unless collapsed
-			shown += 1
-			count := len(rows)
-			if servers do count += len(server_rows())
-			if plugins_shown do count += plugins_count(query)
-			header := Section_Header {
-				section   = section,
-				title     = SECTION_TITLES[section],
-				count     = count,
-				collapsed = section in collapsed,
-				toggles   = query == "",
-			}
-			if section_header(header, list) {
-				for item in rows {
-					#partial switch x in item {
-					case Setting:
-						info := SETTINGS[x]
-						detail, color := setting_detail(x)
-						if setting_row(
-							x,
-							info.name,
-							info.description,
-							list,
-							detail = detail,
-							detail_color = color,
-						) {
-							setting_control(x)
-						}
-					case Command:
-						// The note copied: a click in the row may replace it
-						note := ""
-						if w.bind_note_for == x {
-							note = strings.clone(w.bind_note, context.temp_allocator)
-						}
-						if setting_row(x, COMMANDS[x].name, "", list, detail = note) {
-							keybinding_control(x, list)
-						}
-					}
-				}
-				if servers do servers_list(query, list)
-				if plugins_shown do plugins_list(query, list)
-			}
-		}
-
-		if shown == 0 {
-			if clay.UI()({layout = {padding = {left = 4, top = 8}}}) {
-				label("No settings match your search", gfx.theme.text_dim)
-			}
-		}
-	}
-
-	// Where it is, or after a return where it was
-	if scroll := clay.GetScrollContainerData(list); scroll.found {
-		if returning do scroll.scrollPosition.y = w.list_scroll
-		w.list_scroll = scroll.scrollPosition.y
-	}
-	list_scrollbar(list, &w.scrollbar_drag, POPUP_LAYER)
-}
-
-
-// Whether a lower-case query is in one of the parts (any case)
-@(private)
-matches :: proc(query: string, parts: ..string) -> bool {
-	if query == "" do return true
-
-	for p in parts {
-		if strings.contains(strings.to_lower(p, context.temp_allocator), query) {
-			return true
-		}
-	}
-	return false
-}
-
-
-// A section's header: what it shows, and whether it collapses
-@(private = "file")
-Section_Header :: struct {
-	section:   Section,
-	title:     string,
-	count:     int, // its rows, shown while collapsed
-	collapsed: bool,
-	toggles:   bool, // a click or Enter collapses or expands it (not while searching)
-}
-
-
-// A titled group of rows. Use as: if section_header(...) { rows }; false while
-// it is collapsed
-@(private = "file", deferred_none = close_element)
-section_header :: proc(h: Section_Header, list: clay.ElementId) -> bool {
-	clay._OpenElement()
-	clay.ConfigureOpenElement({
-		layout = {
-			sizing = {width = clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			childGap = 2,
-		},
-	})
-
-	upper := strings.to_upper(h.title, context.temp_allocator)
-	if !h.toggles {
-		if clay.UI()({layout = {padding = {left = 4, bottom = 6}}}) {
-			label(upper, gfx.theme.text_dim, FONT_SIZE_SMALL, .Bold)
-		}
-		return true
-	}
-
-	// A row of its own, which collapses or expands the section
-	w := &g.settings_window
-	index := add_item(h.section)
-	focused := index == w.focus
-	id := item_row_id(h.section)
-	if clicked(id, list) {
-		w.collapse_to = with_collapsed(h.section, !h.collapsed)
-	}
-
-	if clay.UI(id)({
-		layout = {
-			sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(26)},
-			padding = {left = 2, right = 8},
-			childGap = 4,
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = focused || clay.Hovered() ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(5),
-		border = {
-			color = focused ? gfx.theme.accent : {},
-			width = focused ? clay.BorderOutside(1) : {},
-		},
-	}) {
-		icon(h.collapsed ? .Chevron_Right : .Chevron_Down, gfx.theme.text_dim, 14)
-		label(upper, gfx.theme.text_dim, FONT_SIZE_SMALL, .Bold)
-		if h.collapsed {
-			spacer_x(4)
-			label(fmt.tprintf("%d", h.count), gfx.theme.text_faint, FONT_SIZE_SMALL)
-		}
-	}
-	return !h.collapsed
-}
-
-
-// One row: name and description on the left (after a dot of `mark`'s color,
-// if any), its control on the right. `detail` is one more line, cut off where
-// the row ends (it may hold a path, which can't wrap), dim unless given a
-// color. Use as: if setting_row(...) { control }
-@(private, deferred_none = close_element)
-setting_row :: proc(
-	item: Setting_Item,
-	name, description: string,
-	list: clay.ElementId,
-	mark := clay.Color{},
-	detail := "",
-	detail_color := clay.Color{},
-) -> bool {
-	w := &g.settings_window
-	index := add_item(item)
-	focused := index == w.focus
-
-	id := item_row_id(item)
-	if clicked(id, list) do w.focus = index // clicking a row moves keyboard focus there
-
-	clay._OpenElementWithId(id)
-	clay.ConfigureOpenElement({
-		layout = {
-			sizing = {width = clay.SizingGrow(), height = clay.SizingFit({min = 40})},
-			padding = {left = 10, right = 6, top = 6, bottom = 6},
-			childAlignment = {y = .Center},
-			childGap = 12,
-		},
-		backgroundColor = focused || clay.Hovered() ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(6),
-		border = {
-			color = focused ? gfx.theme.accent : {},
-			width = focused ? clay.BorderOutside(1) : {},
-		},
-	})
-
-	// Name, description, and the detail line
-	state_mark(mark)
-	if clay.UI()({
-		layout = {
-			sizing = {width = clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			childGap = 2,
-		},
-	}) {
-		label(name, gfx.theme.text)
-		if description != "" do paragraph(description, gfx.theme.text_dim)
-		if detail != "" {
-			color := detail_color.a > 0 ? detail_color : gfx.theme.text_dim
-			clipped_line(detail, color)
-		}
-	}
-	return true
-}
-
-
-// A line under a setting, or "" (temp): where the project sets it, else how
-// things stand for it. No color is the row's default
-@(private = "file")
-setting_detail :: proc(x: Setting) -> (detail: string, color: clay.Color) {
-	if note, note_color := scope_note(x); note != "" {
-		return note, note_color
-	}
-
-	#partial switch x {
-	case .Terminal_Backend: return persist_status_note(), {}
-	}
-	return "", {}
-}
-
-
-// A line of small text, clipped: its width doesn't widen what holds it
-@(private = "file")
-clipped_line :: proc(text: string, color: clay.Color) {
-	if clay.UI()({
-		layout = {sizing = {width = clay.SizingGrow()}},
-		clip = row_clip(),
-	}) {
-		label(text, color, FONT_SIZE_SMALL)
-	}
-}
-
-
-@(private)
-close_element :: proc() {
-	clay._CloseElement()
 }
 
 
@@ -1749,7 +1445,7 @@ row_fill :: proc(selected: bool) -> clay.Color {
 
 // A setting's control, showing its value in the scope; a change goes to the
 // scope's values
-@(private = "file")
+@(private)
 setting_control :: proc(x: Setting) {
 	info := SETTINGS[x]
 	list := clay.ID("SettingsList")
@@ -1808,9 +1504,13 @@ segmented :: proc(
 	changed: bool,
 ) {
 	if clay.UI()({
-		layout = {padding = clay.PaddingAll(2), childGap = 2},
+		layout = {
+			sizing = {height = clay.SizingFixed(CONTROL_HEIGHT)},
+			padding = clay.PaddingAll(2),
+			childGap = 2,
+		},
 		backgroundColor = gfx.theme.bg,
-		cornerRadius = clay.CornerRadiusAll(6),
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
 		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 	}) {
 		for option, i in options {
@@ -1820,16 +1520,17 @@ segmented :: proc(
 			if clay.UI(id)({
 				layout = {
 					sizing = {
-						width = clay.SizingFit({min = 64}),
-						height = clay.SizingFixed(26),
+						width = clay.SizingFit({min = SEGMENT_MIN_WIDTH}),
+						height = clay.SizingGrow(),
 					},
 					padding = {left = 10, right = 10},
 					childAlignment = {x = .Center, y = .Center},
 				},
 				backgroundColor = row_fill(is_selected),
-				cornerRadius = clay.CornerRadiusAll(4),
+				cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS - 2),
 			}) {
-				label(option, is_selected ? gfx.theme.text_bright : gfx.theme.text_dim)
+				color := is_selected ? gfx.theme.text_bright : gfx.theme.text_dim
+				label(option, color, CONTROL_FONT_SIZE)
 			}
 
 			if clicked(id, within) && !is_selected {
@@ -1842,8 +1543,15 @@ segmented :: proc(
 }
 
 
-// "-" value "+" for a number setting. Returns the direction clicked, or 0.
-// `within` is the scroll area it sits in, if any
+// The narrowest option of a segmented control, and a stepper's value
+@(private = "file")
+SEGMENT_MIN_WIDTH :: 56
+@(private = "file")
+STEPPER_VALUE_WIDTH :: 56
+
+
+// One box of "-" value "+" for a number setting. Returns the direction
+// clicked, or 0. `within` is the scroll area it sits in, if any
 @(private = "file")
 stepper :: proc(x: Setting, within: clay.ElementId) -> (dir: int) {
 	value: string
@@ -1852,34 +1560,51 @@ stepper :: proc(x: Setting, within: clay.ElementId) -> (dir: int) {
 	case ^f64: value = format_decimal(v^)
 	}
 
-	if clay.UI()({layout = {childGap = 6, childAlignment = {y = .Center}}}) {
-		if stepper_button(clay.ID("Decrease", u32(x)), "-", within) do dir = -1
+	if clay.UI()({
+		layout = {
+			sizing = {height = clay.SizingFixed(CONTROL_HEIGHT)},
+			childAlignment = {y = .Center},
+		},
+		backgroundColor = gfx.theme.bg,
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
+		border = {color = gfx.theme.border, width = clay.BorderAll(1)},
+	}) {
+		if stepper_button(clay.ID("Decrease", u32(x)), "-", within, left = true) do dir = -1
 
 		if clay.UI()({
 			layout = {
-				sizing = {width = clay.SizingFixed(44)},
+				sizing = {width = clay.SizingFixed(STEPPER_VALUE_WIDTH)},
 				childAlignment = {x = .Center},
 			},
 		}) {
-			label(value, gfx.theme.text_bright)
+			label(value, gfx.theme.text_bright, CONTROL_FONT_SIZE)
 		}
 
-		if stepper_button(clay.ID("Increase", u32(x)), "+", within) do dir = +1
+		if stepper_button(clay.ID("Increase", u32(x)), "+", within, left = false) do dir = +1
 	}
 	return
 }
 
 
+// A stepper's end, rounded on its outer side
 @(private = "file")
-stepper_button :: proc(id: clay.ElementId, text: string, within: clay.ElementId) -> bool {
+stepper_button :: proc(
+	id: clay.ElementId,
+	text: string,
+	within: clay.ElementId,
+	left: bool,
+) -> bool {
+	r: f32 = CONTROL_RADIUS
+	corners := clay.CornerRadius{topRight = r, bottomRight = r}
+	if left do corners = {topLeft = r, bottomLeft = r}
+
 	if clay.UI(id)({
 		layout = {
-			sizing = {clay.SizingFixed(28), clay.SizingFixed(26)},
+			sizing = {clay.SizingFixed(CONTROL_HEIGHT), clay.SizingGrow()},
 			childAlignment = {x = .Center, y = .Center},
 		},
-		backgroundColor = clay.Hovered() ? gfx.theme.hover : gfx.theme.bg,
-		cornerRadius = clay.CornerRadiusAll(5),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		backgroundColor = clay.Hovered() ? gfx.theme.hover : {},
+		cornerRadius = corners,
 	}) {
 		label(text, gfx.theme.text)
 	}
@@ -1906,20 +1631,20 @@ picker_button :: proc(x: Setting, value: string) {
 
 	if clay.UI(id)({
 		layout = {
-			sizing = {clay.SizingFixed(220), clay.SizingFixed(28)},
+			sizing = {clay.SizingFixed(CONTROL_WIDTH), clay.SizingFixed(CONTROL_HEIGHT)},
 			padding = {left = 10, right = 6},
 			childGap = 6,
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = clay.Hovered() ? gfx.theme.hover : gfx.theme.bg,
-		cornerRadius = clay.CornerRadiusAll(5),
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
 		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 	}) {
 		if clay.UI()({
 			layout = {sizing = {width = clay.SizingGrow()}},
 			clip = row_clip(),
 		}) {
-			label(text, missing ? gfx.theme.error : gfx.theme.text_bright, 13)
+			label(text, missing ? gfx.theme.error : gfx.theme.text_bright, CONTROL_FONT_SIZE)
 		}
 		icon(.Chevron_Right, gfx.theme.text_dim, 15)
 	}
@@ -1950,7 +1675,13 @@ text_setting_field :: proc(x: Setting, value: string) {
 	editing = w.editing == x
 
 	default := x == .Terminal_Shell ? fmt.tprintf("%s (default)", term.default_shell()) : ""
-	look := Field_Look{width = 260, height = 28, size = 13, within = list}
+	look := Field_Look {
+		width = CONTROL_WIDTH,
+		height = CONTROL_HEIGHT,
+		size = CONTROL_FONT_SIZE,
+		radius = CONTROL_RADIUS,
+		within = list,
+	}
 	text_field(id, editing ? &w.edit : nil, default, editing, look, value)
 	if !editing do tooltip(id, "Edit", "Enter")
 }
@@ -1964,7 +1695,7 @@ RECORDING_PROMPT :: "Press a key or side button…  (Esc cancels)"
 // A command's bindings, each a chip with an x on hover that removes it, then
 // Add (the prompt while recording), whether it works in terminals and, when
 // any of it isn't the default, Reset
-@(private = "file")
+@(private)
 keybinding_control :: proc(cmd: Command, list: clay.ElementId) {
 	w := &g.settings_window
 	recording := w.recording == cmd
@@ -1972,11 +1703,11 @@ keybinding_control :: proc(cmd: Command, list: clay.ElementId) {
 	in_terminals := cmd in g.settings.terminal_commands
 	changed := bindings_changed(cmd)
 
-	if clay.UI()({layout = {childGap = 6, childAlignment = {y = .Center}}}) {
+	if clay.UI()({layout = {childGap = CONTROL_SPACING, childAlignment = {y = .Center}}}) {
 		// Reset, when changed
 		if !recording && changed {
 			reset_id := clay.ID("BindingReset", u32(cmd))
-			if button(reset_id, "Reset", "Reset to default", "Del", list) {
+			if control_button(reset_id, "Reset", "Reset to default", "Del", list) {
 				reset_item(cmd)
 			}
 		}
@@ -2019,7 +1750,7 @@ terminal_toggle :: proc(cmd: Command, on: bool, list: clay.ElementId) {
 	if clay.UI(id)({
 		layout = {sizing = {slot, slot}, childAlignment = {x = .Center, y = .Center}},
 		backgroundColor = hovered ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(5),
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
 	}) {
 		icon(.Terminal, color, 14)
 	}
@@ -2045,7 +1776,7 @@ set_terminal_command :: proc(cmd: Command, on: bool) {
 
 // The height of a binding chip and the add button, and the slot for a chip's x
 @(private = "file")
-BINDING_CHIP_HEIGHT :: 26
+BINDING_CHIP_HEIGHT :: CONTROL_HEIGHT
 @(private = "file")
 BINDING_X_SLOT :: 16
 
@@ -2072,7 +1803,7 @@ binding_chip :: proc(cmd: Command, i: int, chord: Chord, list: clay.ElementId) {
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = hovered ? gfx.theme.hover : gfx.theme.bg,
-		cornerRadius = clay.CornerRadiusAll(5),
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
 		border = {
 			color = focused ? gfx.theme.accent : gfx.theme.border,
 			width = clay.BorderOutside(1),
@@ -2081,7 +1812,7 @@ binding_chip :: proc(cmd: Command, i: int, chord: Chord, list: clay.ElementId) {
 		// The chord between two slots of the same width, so it is centered
 		x_slot := clay.SizingFixed(BINDING_X_SLOT)
 		if clay.UI(clay.ID("BindingBalance", n))({layout = {sizing = {x_slot, x_slot}}}) {}
-		label(format_chord(chord), gfx.theme.text, FONT_SIZE_SMALL)
+		label(format_chord(chord), gfx.theme.text, CONTROL_FONT_SIZE)
 
 		// The x, in a slot that is there either way so chips don't move
 		if clay.UI(remove)({
@@ -2127,8 +1858,8 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 			childGap = 4,
 			childAlignment = {x = .Center, y = .Center},
 		},
-		backgroundColor = clay.Hovered() || recording ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(5),
+		backgroundColor = clay.Hovered() || recording ? gfx.theme.hover : gfx.theme.bg,
+		cornerRadius = clay.CornerRadiusAll(CONTROL_RADIUS),
 		border = {
 			color = recording ? gfx.theme.accent : gfx.theme.border,
 			width = clay.BorderOutside(1),
@@ -2136,10 +1867,10 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 	}) {
 		switch {
 		case recording:
-			label(RECORDING_PROMPT, gfx.theme.accent_text, FONT_SIZE_SMALL)
+			label(RECORDING_PROMPT, gfx.theme.accent_text, CONTROL_FONT_SIZE)
 		case count == 0:
 			icon(.Plus, gfx.theme.text_dim, 13)
-			label("Add binding", gfx.theme.text_dim, FONT_SIZE_SMALL)
+			label("Add binding", gfx.theme.text_dim, CONTROL_FONT_SIZE)
 		case:
 			icon(.Plus, gfx.theme.text_dim, 13)
 		}
@@ -2160,101 +1891,10 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 @(private = "file")
 focused_row_command :: proc() -> (cmd: Command, ok: bool) {
 	w := &g.settings_window
-	if w.focus < 0 || w.focus >= len(w.items) {
+	if w.zone != .Rows || w.focus < 0 || w.focus >= len(w.items) {
 		return
 	}
 	return w.items[w.focus].(Command)
-}
-
-
-// The keys that do something on the focused row
-@(private = "file")
-footer_hint :: proc() -> string {
-	w := &g.settings_window
-	if w.editing != nil do return "Enter save  Esc cancel"
-	if w.focus < 0 || w.focus >= len(w.items) {
-		return "↑↓ select  Enter first result"
-	}
-
-	switch x in w.items[w.focus] {
-	case Section:
-		if x in collapsed_set() do return "↑↓ select  Enter or → expand"
-		return "↑↓ select  Enter or ← collapse"
-	case Server_Item:
-		return "↑↓ select  ←→ off/on  Enter configure  Del reset"
-	case Add_Server_Item:
-		return "↑↓ select  Enter add a server"
-	case Plugin_Item:
-		return "↑↓ select  ←→ off/on  Enter switch  Del turn on"
-	case Command:
-		if _, _, on_chip := focused_chip(); on_chip {
-			return "←→ choose  Del remove  Enter add a binding"
-		}
-		return "↑↓ select  Enter add a binding  → choose one  Del reset"
-	case Setting:
-		// In Project scope Delete makes a set value follow the user's
-		reset := "  Del reset"
-		if w.scope == .Project {
-			reset = x in g.settings.project.set ? "  Del use yours" : ""
-		}
-
-		info := SETTINGS[x]
-		switch _ in setting_value(&g.settings, x) {
-		case ^string:
-			if info.picker do return fmt.tprintf("↑↓ select  Enter choose%s", reset)
-			if info.choices == nil do return fmt.tprintf("↑↓ select  Enter edit%s", reset)
-		case ^bool, ^int, ^f64:
-		}
-		return fmt.tprintf("↑↓ select  ←→ change%s", reset)
-	}
-	return "↑↓ select  ←→ change  Del reset"
-}
-
-
-@(private = "file")
-footer :: proc() {
-	if clay.UI()({
-		layout = {
-			sizing = {width = clay.SizingGrow()},
-			childAlignment = {y = .Center},
-			childGap = 8,
-		},
-	}) {
-		// The keys for the focused row
-		if clay.UI()({
-			layout = {sizing = {width = clay.SizingGrow()}},
-			clip = {horizontal = true},
-		}) {
-			label(footer_hint(), gfx.theme.text_dim, FONT_SIZE_SMALL)
-		}
-
-		// Buttons: the scope's reset and file
-		w := &g.settings_window
-		reset_id := clay.ID("SettingsResetAll")
-		edit_id := clay.ID("SettingsEditFile")
-		switch w.scope {
-		case .User:
-			if button(reset_id, "Reset all", "Reset every setting to its default") {
-				confirm_reset_all()
-			}
-			if g.settings.path != "" {
-				if button(edit_id, "Edit settings.toml", g.settings.path) {
-					defer_action(Open_File(strings.clone(g.settings.path)))
-					settings_window_toggle()
-				}
-			}
-
-		case .Project:
-			if button(reset_id, "Reset all", "Have every setting follow yours") {
-				confirm_reset_all()
-			}
-			path := project_file(g.project.root, PROJECT_SETTINGS)
-			if button(edit_id, "Edit .typo/settings.toml", path) {
-				project_edit_settings()
-				settings_window_toggle()
-			}
-		}
-	}
 }
 
 

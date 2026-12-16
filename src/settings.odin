@@ -47,7 +47,6 @@ Settings :: struct {
 Setting_Values :: struct {
 	restore_session:      bool,
 	ask_above_mb:         int, // a larger file is asked about before it is read; 0 = never
-	collapsed_sections:   string, // settings window sections shown collapsed: keys, ", "-separated
 	theme:                string,
 	ui_font:              string,
 	sidebar_side:         string, // "left" or "right" of the panes
@@ -111,7 +110,6 @@ Setting :: enum {
 	Restore_Session,
 	Recent_Files,
 	Ask_Above_Mb,
-	Collapsed_Sections,
 
 	// Appearance
 	Theme,
@@ -119,9 +117,7 @@ Setting :: enum {
 	Text_Antialiasing,
 	Text_Contrast,
 	Sidebar_Side,
-
-	// Editor font
-	Font_Family,
+	Font_Family, // the editor font, under its own heading
 	Font_Size,
 	Font_Weight,
 	Line_Height,
@@ -173,11 +169,10 @@ Setting :: enum {
 	Show_Fps,
 }
 
-// Sections of settings.toml and the settings window, in order
+// Sections of settings.toml, and the settings window's categories, in order
 Section :: enum u8 {
 	General,
 	Appearance,
-	Font,
 	Editing,
 	Scrolling,
 	Markdown,
@@ -189,11 +184,10 @@ Section :: enum u8 {
 	Advanced,
 }
 
-// Each section's table in settings.toml (and its name in collapsed_sections)
+// Each section's table in settings.toml
 SECTION_KEYS := [Section]string {
 	.General          = "general",
 	.Appearance       = "appearance",
-	.Font             = "font",
 	.Editing          = "editing",
 	.Scrolling        = "scrolling",
 	.Markdown         = "markdown",
@@ -209,7 +203,6 @@ SECTION_KEYS := [Section]string {
 SECTION_TITLES := [Section]string {
 	.General          = "General",
 	.Appearance       = "Appearance",
-	.Font             = "Editor font",
 	.Editing          = "Editing",
 	.Scrolling        = "Scrolling",
 	.Markdown         = "Markdown",
@@ -224,6 +217,11 @@ SECTION_TITLES := [Section]string {
 // Where settings that moved were read before, still read when the new place
 // is missing
 MOVED_SETTINGS := #partial [Setting]string {
+	.Font_Family       = "font.family",
+	.Font_Size         = "font.size",
+	.Font_Weight       = "font.weight",
+	.Line_Height       = "font.line_height",
+	.Letter_Spacing    = "font.letter_spacing",
 	.Smooth_Scroll     = "appearance.smooth_scroll",
 	.Scroll_Lines      = "appearance.scroll_lines",
 	.Touchpad_Speed    = "appearance.touchpad_speed",
@@ -245,6 +243,7 @@ Setting_Info :: struct {
 	min, max:    f64,      // range of a number setting
 	step:        f64,      // of a number setting in the settings window; 0 = 1
 	section:     Section,
+	heading:     string, // a subheading above it in its section in the settings window
 	picker:      bool, // a string setting chosen from a list (see settings_ui.odin)
 	user_only:   bool, // not set per project: it applies before or across projects
 }
@@ -299,13 +298,6 @@ SETTINGS := [Setting]Setting_Info {
 		min         = 0,
 		max         = 65536,
 		step        = 64,
-	},
-	.Collapsed_Sections = {
-		section     = .General,
-		key         = "collapsed_sections",
-		description = "Sections the settings window shows collapsed, e.g. \"keybindings, lsp\".",
-		default     = "",
-		user_only   = true,
 	},
 	.Smooth_Scroll = {
 		section     = .Scrolling,
@@ -371,8 +363,9 @@ SETTINGS := [Setting]Setting_Info {
 		choices     = []string{"left", "right"},
 	},
 	.Font_Family = {
-		section     = .Font,
-		key         = "family",
+		section     = .Appearance,
+		heading     = "Editor font",
+		key         = "editor_font",
 		name        = "Font",
 		description = "Editor and terminal font, bundled or installed (monospace).",
 		keywords    = "font family typeface monospace",
@@ -380,8 +373,8 @@ SETTINGS := [Setting]Setting_Info {
 		picker      = true,
 	},
 	.Font_Size = {
-		section     = .Font,
-		key         = "size",
+		section     = .Appearance,
+		key         = "editor_font_size",
 		name        = "Font size",
 		description = "Editor and terminal text size.",
 		keywords    = "font text zoom",
@@ -390,8 +383,8 @@ SETTINGS := [Setting]Setting_Info {
 		max         = 40,
 	},
 	.Font_Weight = {
-		section     = .Font,
-		key         = "weight",
+		section     = .Appearance,
+		key         = "editor_font_weight",
 		name        = "Font weight",
 		description = "100 (thin) to 900 (black); the font's nearest weight is used.",
 		keywords    = "font thickness bold light thin heavy",
@@ -401,8 +394,8 @@ SETTINGS := [Setting]Setting_Info {
 		step        = 100,
 	},
 	.Line_Height = {
-		section     = .Font,
-		key         = "line_height",
+		section     = .Appearance,
+		key         = "editor_line_height",
 		name        = "Line height",
 		description = "Space between lines, as a multiple of the font size.",
 		keywords    = "font spacing leading",
@@ -412,8 +405,8 @@ SETTINGS := [Setting]Setting_Info {
 		step        = 0.05,
 	},
 	.Letter_Spacing = {
-		section     = .Font,
-		key         = "letter_spacing",
+		section     = .Appearance,
+		key         = "editor_letter_spacing",
 		name        = "Letter spacing",
 		description = "Extra space between characters, in pixels. Columns stay on whole " +
 		              "pixels, so small steps can round away.",
@@ -524,6 +517,7 @@ SETTINGS := [Setting]Setting_Info {
 	},
 	.Terminal_Smooth = {
 		section     = .Scrolling,
+		heading     = "Terminals",
 		key         = "terminal_smooth",
 		name        = "Smooth terminal scrolling",
 		description = "The same through a terminal's history.",
@@ -714,7 +708,6 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Restore_Session:      return &s.restore_session
 	case .Recent_Files:         return &s.recent_files
 	case .Ask_Above_Mb:         return &s.ask_above_mb
-	case .Collapsed_Sections:   return &s.collapsed_sections
 	case .Theme:                return &s.theme
 	case .Ui_Font:              return &s.ui_font
 	case .Sidebar_Side:         return &s.sidebar_side
@@ -968,18 +961,21 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 		l.set = ~bit_set[Setting]{}
 	}
 	for x in Setting {
-		v, found := toml.get(doc.root, setting_path(x))
+		// Where it is, or where it was before it moved
+		path := setting_path(x)
+		v, found := toml.get(doc.root, path)
 		if !found && MOVED_SETTINGS[x] != "" {
-			v, found = toml.get(doc.root, MOVED_SETTINGS[x])
+			path = MOVED_SETTINGS[x]
+			v, found = toml.get(doc.root, path)
 		}
 		if !found do continue
 
 		switch {
 		case scope == .Project && SETTINGS[x].user_only:
-			problem := fmt.tprintf("%s is set in your own settings.toml", setting_path(x))
+			problem := fmt.tprintf("%s is set in your own settings.toml", path)
 			append(&problems, problem)
 		case !set_from_toml(&l.values, x, v):
-			append(&problems, setting_problem(&l.values, x))
+			append(&problems, setting_problem(&l.values, x, path))
 		case:
 			l.set += {x}
 		}
@@ -1205,10 +1201,10 @@ set_from_toml :: proc(s: ^Setting_Values, x: Setting, v: toml.Value) -> bool {
 }
 
 
+// What is wrong with a setting's value, read at `path`
 @(private = "file")
-setting_problem :: proc(s: ^Setting_Values, x: Setting) -> string {
+setting_problem :: proc(s: ^Setting_Values, x: Setting, path: string) -> string {
 	info := SETTINGS[x]
-	path := setting_path(x)
 
 	switch _ in setting_value(s, x) {
 	case ^bool:

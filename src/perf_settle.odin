@@ -143,15 +143,17 @@ phase_scroll_settle :: proc(p: ^Perf, frame: int) -> bool {
 			settle_begin(EVERY_SCROLL)
 			waited = 0
 		} else {
-			// Nothing behind it to follow instead of the list
+			// Nothing behind it to follow instead of the list, which shows the
+			// keybindings (the longest)
 			close_files()
 			settings_window_toggle()
+			choose_category(.Keybindings)
 			waited = 0
 		}
 
 	case 2:
-		// The settings window opens, then its list scrolls by notches and a
-		// slow touchpad
+		// The settings window opens, then its keybindings scroll by notches
+		// and a slow touchpad
 		waited += 1
 		opening := g.animating || waited < 3
 		if opening && waited < 600 {

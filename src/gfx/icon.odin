@@ -54,6 +54,13 @@ Icon :: enum u8 {
 	App_Window,
 	Columns,
 	Rows,
+	Palette,
+	Mouse,
+	Text_Cursor,
+	Server,
+	Puzzle,
+	Keyboard,
+	Sliders,
 }
 
 // Codepoints in assets/fonts/lucide.ttf (see lucide-static's font/codepoints.json)
@@ -109,6 +116,13 @@ ICON_GLYPHS := [Icon]string {
 	.App_Window      = "\ue426", // app-window
 	.Columns         = "\ue098", // columns-2
 	.Rows            = "\ue439", // rows-2
+	.Palette         = "\ue1dd", // palette
+	.Mouse           = "\ue28e", // mouse
+	.Text_Cursor     = "\ue265", // text-cursor-input
+	.Server          = "\ue153", // server
+	.Puzzle          = "\ue29c", // puzzle
+	.Keyboard        = "\ue284", // keyboard
+	.Sliders         = "\ue29a", // sliders-horizontal
 }
 
 // The color lives here rather than in backgroundColor, which Clay would draw

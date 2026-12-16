@@ -219,7 +219,7 @@ PHASES := [?]Phase {
 	{name = "open and recent files in the finder", step = phase_finder_ranks},
 	{name = "settings window", step = phase_settings, frame_limit = 8},
 	{name = "settings scrolling at any size", step = phase_settings_scrolls},
-	{name = "settings sections collapsing", step = phase_settings_collapse, frame_limit = 8},
+	{name = "settings categories", step = phase_settings_categories, frame_limit = 8},
 	{name = "several bindings for a command", step = phase_settings_bindings},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
 	{name = "bracket marks, popup and border looks", step = phase_polish}, // perf_polish.odin
@@ -1998,33 +1998,67 @@ file_rank_of :: proc(path: string) -> (rank: Rank, ranked: bool, current: bool) 
 }
 
 
-// Opens the settings window, searches it, moves through the rows, scrolls it with
-// the wheel (over a row's label, and over a horizontally clipped element such
-// as an input box, which is a Clay scroll container of its own), and closes it
-// while the list may still be easing
+// Opens the settings window, searches it (finding settings in several
+// categories), goes through every category with Ctrl+PgDn, moves through the
+// keybindings by keys (End and Page Up: only those in view are laid out),
+// scrolls a long search's results with the wheel (over a row's label, and
+// over a horizontally clipped element such as a picker's value, which is a
+// Clay scroll container of its own), and closes it while the list may still
+// be easing
 @(private = "file")
 phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 	WHEEL_FRAMES :: 10
 	w := &g.settings_window
 	@(static) scrolled, start: int
 	@(static) mouse: [2]f32
+	@(static) laid_most: int
 
 	switch {
 	case frame == 0:
 		settings_window_toggle()
 		scrolled = 0
 		start = 0
+		laid_most = 0
 
 	case frame <= 4:
 		search := "font"
 		type_text(search[frame - 1:frame])
 
 	case frame == 5:
-		line_edit_clear(&w.search)
+		found := w.counts[.Appearance] > 0 && w.counts[.Markdown] > 0
+		check(p, "a search finds settings in several categories", found)
+		press(sdl.K_ESCAPE)
+		check(p, "Esc clears the search first", w.open && len(w.search.text) == 0)
+		w.category = .General
 
-	case frame <= 30:
-		w.focus = (frame - 6) % max(len(w.items), 1)
-		w.reveal = true
+	case frame <= 16:
+		// Every category, one a frame
+		press_chord(.PAGEDOWN, sdl.KMOD_LCTRL)
+
+	case frame == 17:
+		switching := slowest_frame(p, 6, 17)
+		name := "showing another category, slowest frame CPU"
+		result(p, name, switching, "ms", SETTINGS_FRAME_MAX)
+		check(p, "Ctrl+PgDn goes through the categories", w.category == .Advanced)
+		press_chord(.PAGEUP, sdl.KMOD_LCTRL)
+		check(p, "Ctrl+PgUp goes back", w.category == .Keybindings)
+
+	case frame == 18:
+		press(sdl.K_DOWN)
+		check(p, "Down from the search field focuses the first row", w.zone == .Rows)
+		press(sdl.K_END)
+
+	case frame < 30:
+		laid_most = max(laid_most, laid_rows(Command))
+		press(sdl.K_PAGEUP)
+
+	case frame == 30:
+		keys := slowest_frame(p, 18, 30)
+		result(p, "keys through the keybindings, slowest frame CPU", keys, "ms", SETTINGS_FRAME_MAX)
+
+		// A search listing most rows, the theme's picker among the first
+		line_edit_set(&w.search, "e", 1, 1)
+		search_changed()
 
 	// The pointer reaches elements only once they stop moving
 	case start == 0 && g.animating:
@@ -2058,20 +2092,25 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 	case:
+		searching := slowest_frame(p, 30, frame)
+		name := "a search listing most settings, slowest frame CPU"
+		result(p, name, searching, "ms", SETTINGS_FRAME_MAX)
+
 		g.mouse_pos = mouse
 		check(p, "the wheel scrolls the settings", scrolled == 2)
+		some := laid_most > 0 && laid_most < len(Command) / 2
+		check(p, "only the keybindings in view are laid out", some)
+		line_edit_clear(&w.search)
+		search_changed()
 
 		file_only := 0
 		for info in SETTINGS {
 			if info.name == "" do file_only += 1
 		}
 		listed := len(Command) + len(Setting) - file_only + len(server_rows()) + 1
-		listed += len(Section) // their headers
-
-		// The plugins found, under a header only when there are some
-		found := plugins_count("")
-		listed += found > 0 ? found : -1
-		check(p, "lists every setting, command, server and plugin", len(w.items) == listed)
+		listed += len(plugin_host.catalog)
+		all := every_category_items()
+		check(p, "lists every setting, command, server and plugin", len(all) == listed)
 
 		settings_window_toggle()
 		return true
@@ -2080,14 +2119,65 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
+// The most a settings window's frame may take that shows another category,
+// moves through the keybindings or lists a search's results
+@(private = "file")
+SETTINGS_FRAME_MAX :: 16
+
+
+// The CPU time of the slowest of the phase's frames from..<to
+@(private = "file")
+slowest_frame :: proc(p: ^Perf, from, to: int) -> f64 {
+	most: f64
+	for f in p.frames[min(from, len(p.frames)):min(to, len(p.frames))] {
+		most = max(most, f[.Update] + f[.Render])
+	}
+	return most
+}
+
+
+// The rows of every category in the settings window's scope (temp)
+@(private = "file")
+every_category_items :: proc() -> []Setting_Item {
+	w := &g.settings_window
+	shown := w.category
+	all := make([dynamic]Setting_Item, context.temp_allocator)
+	for section in Section {
+		w.category = section
+		refresh_items()
+		append(&all, ..w.items[:])
+	}
+
+	w.category = shown
+	refresh_items()
+	return all[:]
+}
+
+
+// How many rows of `items` that are a T were laid out last frame
+@(private = "file")
+laid_rows :: proc($T: typeid) -> int {
+	n := 0
+	for item in g.settings_window.items {
+		_, ok := item.(T)
+		_, laid := element_rect(item_row_id(item))
+		if ok && laid {
+			n += 1
+		}
+	}
+	return n
+}
+
+
 // A window short enough that a language server's page has to scroll
 @(private = "file")
 SHORT_WINDOW_H :: 420
 
 
-// The settings window's pages fit its panel and scroll: the list at an odd
-// window width, while the panel moves back from the theme picker, and at a new
-// window size; a language server's page in a short window
+// The settings window's pages fit its panel and scroll: the keybindings at an
+// odd window width; the list while the panel moves back from the theme picker,
+// and the keybindings again at a new window size; a language server's page in
+// a short window
 @(private = "file")
 phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -2111,10 +2201,11 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 	last_panel = panel
 
 	switch step {
-	case 1: // the window at its odd width: open the settings
+	case 1: // the window at its odd width: open the settings at the keybindings
 		if !resized_for_check(p, waited) do return false
 
 		settings_window_toggle()
+		choose_category(.Keybindings)
 		next_step(p, &step, frame)
 
 	case 2: // open: the theme's picker
@@ -2156,9 +2247,9 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		if waited < 2 do return false // the list's first layout
 		if panel_moved && waited < 600 {
 			// The panel grows into the list, laid out at its final size
-			_, more := list_scrolls(clay.ID("SettingsList"))
+			fits, _ := list_scrolls(clay.ID("SettingsList"))
 			moving_frames += 1
-			if more do moving_ok += 1
+			if fits do moving_ok += 1
 			return false
 		}
 		if g.animating && waited < 600 {
@@ -2166,8 +2257,9 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		moving := moving_frames > 0 && moving_ok == moving_frames
-		check(p, "it scrolls while the panel moves", moving)
+		check(p, "it is laid out at its size while the panel moves", moving)
 		resize_for_check({p.window_size.x | 1, p.window_size.y - 100})
+		choose_category(.Keybindings)
 		next_step(p, &step, frame)
 
 	case 6: // the new size: a server's page in a short window
@@ -2255,99 +2347,180 @@ list_scrolls :: proc(list: clay.ElementId) -> (fits, more: bool) {
 }
 
 
-// Collapses the keybindings from their header (Enter), the first section by a
-// click (which leaves nothing focused), then every section (Collapse all); a
-// search still finds settings in collapsed sections; Expand all shows them
-// again, and ← and → collapse and expand the focused section
+// The settings window's categories: a click shows one, and doesn't ring it;
+// Tab gives them the keys, Up/Down move through them and Right goes to the
+// rows; Ctrl+PgUp from a row. A search dims the categories without matches,
+// and a click on one with matches scrolls the results to them. In Project
+// scope the keybindings say they are the user's. In a narrow window the
+// categories are icons, the search moves over the settings and rows put
+// their controls under their text, nothing cut off; in a short one the
+// categories scroll, the chosen one in view
 @(private = "file")
-phase_settings_collapse :: proc(p: ^Perf, frame: int) -> bool {
+phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	w := &g.settings_window
 	if frame == 0 {
-		settings_window_toggle()
-		step, p.mark_frame = 1, frame
+		step, p.mark_frame = 0, frame
 		return false
 	}
 	waited := frame - p.mark_frame
 
 	switch step {
-	case 1: // once the panel has arrived: Enter on the keybindings' header
+	case 0: // the size the phase before put back, once it is there
+		if wanted_size != {} && !resized_for_check(p, waited) {
+			return false
+		}
+
+		p.window_size = {g.window_w, g.window_h}
+		settings_window_toggle()
+		next_step(p, &step, frame)
+
+	case 1: // once the panel has arrived: every category listed; click one
 		if g.animating && waited < 600 {
 			return false
 		}
 
-		focus_item(Section.Keybindings)
-		press(sdl.K_RETURN)
+		listed := 0
+		for section in Section {
+			_, shown := element_rect(category_row_id(section))
+			if shown do listed += 1
+		}
+		check(p, "every category is listed", listed == len(Section))
+		click_element(category_row_id(.Scrolling))
 		next_step(p, &step, frame)
 
-	case 2: // its rows go, focus stays on it
+	case 2: // shown, its rows only; Tab twice to the categories
 		if waited < 2 do return false
 
-		collapsed := g.settings.collapsed_sections == "keybindings"
-		check(p, "a section collapses", collapsed && count_items(Command) == 0)
-		on_header := w.focus >= 0 && w.focus < len(w.items)
-		on_header = on_header && w.items[w.focus] == Setting_Item(Section.Keybindings)
-		check(p, "focus stays on its header", on_header)
+		only := len(w.items) > 0
+		for item in w.items {
+			only &&= item_section(item) == .Scrolling
+		}
+		check(p, "a click shows a category's settings", w.category == .Scrolling && only)
+		check(p, "and doesn't ring it", !w.nav_ring)
 
-		// The list at its top, for the first section's header
-		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
-		if data.found do data.scrollPosition.y = 0
-		next_step(p, &step, frame)
-
-	case 3: // with a row in it focused, click the first section's header
-		if waited < 2 do return false
-
-		focus_item(Setting.Restore_Session)
-		click_element(clay.ID("SectionHeader", u32(Section.General)))
-		next_step(p, &step, frame)
-
-	case 4: // it collapses, and nothing is focused; then Collapse all
-		if waited < 2 do return false
-
-		collapsed := g.settings.collapsed_sections == "general, keybindings"
-		check(p, "a click collapses a section", collapsed)
-		check(p, "a click doesn't focus the header", w.open && w.focus == -1)
-		click_element(clay.ID("SettingsCollapseAll"))
-		next_step(p, &step, frame)
-
-	case 5: // only the headers; a search still finds settings
-		if waited < 2 do return false
-
-		check(p, "Collapse all leaves only the headers", count_items(Section) == len(w.items))
-		line_edit_set(&w.search, "font", 4, 4)
-		next_step(p, &step, frame)
-
-	case 6: // then Expand all
-		if waited < 2 do return false
-
-		found := count_items(Setting) > 0 && count_items(Section) == 0
-		check(p, "a search shows settings in collapsed sections", found)
-		line_edit_clear(&w.search)
-		next_step(p, &step, frame)
-
-	case 7:
-		if waited < 2 do return false
-		click_element(clay.ID("SettingsCollapseAll"))
-		next_step(p, &step, frame)
-
-	case 8: // everything again; ← collapses the focused section and → expands it
-		if waited < 2 do return false
-
-		expanded := g.settings.collapsed_sections == "" && count_items(Command) == len(Command)
-		check(p, "Expand all shows every section", expanded)
-		focus_item(Section.Font)
-		press(sdl.K_LEFT)
-		check(p, "← collapses a section", g.settings.collapsed_sections == "font")
+		focus_search()
+		press(sdl.K_TAB)
+		check(p, "Tab from the search field goes to the categories", w.zone == .Categories)
+		press(sdl.K_DOWN)
+		press(sdl.K_DOWN)
+		check(p, "Down shows the next category", w.category == .Terminal)
+		press(sdl.K_UP)
+		check(p, "Up the one before", w.category == .Markdown)
 		press(sdl.K_RIGHT)
-		check(p, "→ expands it", g.settings.collapsed_sections == "")
-		if w.open do settings_window_toggle()
+		focused := w.zone == .Rows && w.focus == 0
+		check(p, "Right goes to its first row", focused)
+		press_chord(.PAGEUP, sdl.KMOD_LCTRL)
+		check(p, "Ctrl+PgUp from a row shows the category before", w.category == .Scrolling)
+		next_step(p, &step, frame)
+
+	case 3: // a search
+		if waited < 2 do return false
+
+		type_text("line")
+		next_step(p, &step, frame)
+
+	case 4: // categories without matches dimmed; a click on Markdown's
+		if waited < 2 do return false
+
+		matched, dimmed := 0, 0
+		for section in Section {
+			if w.counts[section] > 0 {
+				matched += 1
+			} else {
+				dimmed += 1
+			}
+		}
+		check(p, "a search counts each category's matches", matched > 1 && dimmed > 0)
+		click_element(category_row_id(.Markdown))
+		next_step(p, &step, frame)
+
+	case 5: // its results at the top of the list
+		if waited < 3 do return false
+
+		r, found := element_rect(clay.ID("SettingsGroup", u32(Section.Markdown)))
+		l, _ := element_rect(clay.ID("SettingsList"))
+		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
+		at_end := data.found && data.scrollPosition.y <= -(data.contentDimensions.height -
+			data.scrollContainerDimensions.height) + 1
+		on_top := found && (abs(r.y - l.y) < 1 || at_end)
+		still := len(w.search.text) > 0
+		check(p, "a click on a category scrolls the results to it", on_top && still)
+
+		// Esc clears the search, then Project scope's keybindings
+		press(sdl.K_ESCAPE)
+		check(p, "Esc clears the search", w.open && len(w.search.text) == 0)
+		click_element(scope_switch_side(.Project))
+		next_step(p, &step, frame)
+
+	case 6:
+		if waited < 2 do return false
+
+		choose_category(.Keybindings)
+		next_step(p, &step, frame)
+
+	case 7: // they say they are the user's; back to User, then a narrow window
+		if waited < 2 do return false
+
+		_, says := element_rect(clay.ID("SettingsShowUser"))
+		check(p, "in Project scope the keybindings point to the user's", says)
+		click_element(clay.ID("SettingsShowUser"))
+		resize_for_check({560, p.window_size.y})
+		next_step(p, &step, frame)
+
+	case 8: // narrow: icons, the search over the settings, nothing cut off
+		if !resized_for_check(p, waited) do return false
+		if (g.animating || waited < 3) && waited < 600 {
+			return false
+		}
+
+		check(p, "the button shows the user's settings", w.scope == .User)
+		nav, _ := element_rect(clay.ID("SettingsNav"))
+		search, _ := element_rect(clay.ID("SettingsSearch"))
+		check(p, "in a narrow window the categories are icons", nav.w == NAV_RAIL_WIDTH)
+		check(p, "and the search is over the settings", search.x > nav.x + nav.w)
+		check(p, "rows put their controls under their text", w.stacked)
+		check(p, "keybindings fit the list", rows_fit_list())
+		choose_category(.Appearance)
+		next_step(p, &step, frame)
+
+	case 9: // settings too; then a short window
+		if waited < 3 do return false
+
+		check(p, "settings fit the list", rows_fit_list())
+		resize_for_check({p.window_size.x, SHORT_WINDOW_H})
+		next_step(p, &step, frame)
+
+	case 10: // the categories scroll; End shows the last, in view
+		if !resized_for_check(p, waited) do return false
+		if waited < 3 do return false
+
+		fits, more := list_scrolls(clay.ID("SettingsNavList"))
+		check(p, "in a short window the categories fit and scroll", fits && more)
+		focus_categories(ring = true)
+		press(sdl.K_END)
+		next_step(p, &step, frame)
+
+	case 11:
+		if waited < 3 do return false
+
+		r, _ := element_rect(category_row_id(.Advanced))
+		l, _ := element_rect(clay.ID("SettingsNavList"))
+		shown := r.y >= l.y - 0.5 && r.y + r.h <= l.y + l.h + 0.5
+		check(p, "the chosen category scrolls into view", w.category == .Advanced && shown)
+
+		settings_window_toggle()
+		resize_for_check(p.window_size)
+		next_step(p, &step, frame)
+
+	case 12:
+		if !resized_for_check(p, waited) do return false
 		return true
 	}
 	return false
 }
 
 
-// How many rows of the settings list shown last frame are a T
 // Several bindings for Toggle sidebar, in the settings window: Enter on its
 // row records a second (Ctrl+Shift+B), shown as a chip; Ctrl+G is taken from
 // Go to line and the row says so. Ctrl+B and Ctrl+Shift+B both run it. Then
@@ -2375,7 +2548,6 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 	switch step {
 	case 1: // Enter on the row, then Ctrl+Shift+B
 		focus_item(Command.Toggle_Sidebar)
-		w.reveal = true
 		press(sdl.K_RETURN)
 		check(p, "Enter on a keybinding records one more", w.recording == .Toggle_Sidebar)
 		press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
@@ -2416,7 +2588,6 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 4: // → → and Delete remove the second
 		focus_item(Command.Toggle_Sidebar)
-		w.reveal = true
 		press(sdl.K_RIGHT)
 		press(sdl.K_RIGHT)
 		press(sdl.K_DELETE)
@@ -2485,17 +2656,6 @@ chip_centered :: proc(n: u32) -> bool {
 	left_gap := left.x - chip.x
 	right_gap := chip.x + chip.w - (right.x + right.w)
 	return abs(left.w - right.w) < 0.5 && abs(left_gap - right_gap) < 0.5
-}
-
-
-@(private = "file")
-count_items :: proc($T: typeid) -> int {
-	n := 0
-	for item in g.settings_window.items {
-		_, ok := item.(T)
-		if ok do n += 1
-	}
-	return n
 }
 
 
@@ -3226,11 +3386,9 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 		since = time.tick_now()
 		next_step(p, &step, frame)
 
-	case 5: // shown a moment; then the settings in Project scope, every section open
+	case 5: // shown a moment; then the settings in Project scope
 		if menu_still_showing(since) do return false
 
-		set_string(&s.user.collapsed_sections, "")
-		settings_resolve(s)
 		settings_window_toggle()
 		next_step(p, &step, frame)
 
@@ -3240,12 +3398,16 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 7: // only what a project may set; its recent files down to 0
 		check(p, "the switch shows the project's settings", w.scope == .Project)
-		check(p, "Project scope lists no keybindings", count_items(Command) == 0)
+		all := every_category_items()
+		commands := 0
 		users := false
-		for item in w.items {
+		for item in all {
 			x, is_setting := item.(Setting)
 			users ||= is_setting && SETTINGS[x].user_only
+			_, is_command := item.(Command)
+			if is_command do commands += 1
 		}
+		check(p, "Project scope lists no keybindings", commands == 0)
 		check(p, "nor settings that are the user's only", !users)
 
 		focus_item(Setting.Recent_Files)
@@ -3659,13 +3821,8 @@ open_settings_at :: proc(x: Setting, frame: int) -> bool {
 		return false
 	}
 
-	for item, i in w.items {
-		s, is_setting := item.(Setting)
-		if is_setting && s == x {
-			w.focus = i
-		}
-	}
-	return true
+	settings_focus_item(x)
+	return w.zone == .Rows
 }
 
 
@@ -4598,7 +4755,7 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 13: // and a drag to its end
 		w := &g.settings_window
-		placed := w.search.anchor == 4 && w.search.caret == 4 && w.focus < 0
+		placed := w.search.anchor == 4 && w.search.caret == 4 && w.zone == .Search
 		check(p, "a press in the settings search places the caret", placed)
 		search := clay.ID("SettingsSearch")
 		g.mouse_pos.x = field_x(search, 10, FONT_SIZE_UI, PERF_SEARCH, len(PERF_SEARCH))
@@ -6364,13 +6521,10 @@ count_terminals :: proc() -> int {
 }
 
 
-// Moves the settings window's keyboard focus to a row shown last frame
+// Moves the settings window's keyboard focus to a row, showing its category
 @(private = "file")
 focus_item :: proc(item: Setting_Item) {
-	w := &g.settings_window
-	for x, i in w.items {
-		if x == item do w.focus = i
-	}
+	settings_focus_item(item)
 }
 
 
