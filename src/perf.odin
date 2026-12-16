@@ -280,8 +280,7 @@ PHASES := [?]Phase {
 		max_limit    = 30,
 		plugin_limit = 1,
 	},
-	// Each theme shown maps the glyphs in view anew, as a font shown loads its own
-	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 25},
+	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 15},
 	// perf_themes.odin
 	{name = "a theme switch draws text as a fresh start", step = phase_theme_switch},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
@@ -3679,10 +3678,19 @@ open_settings_at :: proc(x: Setting, frame: int) -> bool {
 // Opens the theme list, switches to the light themes and moves down through
 // them, switches back and moves up through the dark ones (each theme applied as
 // it is selected, its text drawn for it), then one down: Esc keeps that one,
-// saved. The default theme is put back for the phases after
+// saved. Each key with the frame after it is a result. The default theme is
+// put back for the phases after
 @(private = "file")
 phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 	w := &g.settings_window
+
+	// The last step's presses and the frame after them, timed together
+	keys := &picker_keys
+	if n := len(p.frames); n > 0 && keys.pressed_ms > 0 {
+		last := p.frames[n - 1]
+		append(&keys.times, keys.pressed_ms + last[.Update] + last[.Render])
+	}
+	keys.pressed_ms = 0
 
 	// How many of each, and the ends of the walk
 	darks, lights: int
@@ -3705,25 +3713,25 @@ phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch {
 	case frame <= 1:
-		if open_settings_at(.Theme, frame) do press(sdl.K_RETURN)
+		if open_settings_at(.Theme, frame) do picker_press(sdl.K_RETURN)
 
 	case step == 0:
-		press(sdl.K_RIGHT)
+		picker_press(sdl.K_RIGHT)
 
 	case step < lights:
-		press(sdl.K_DOWN)
+		picker_press(sdl.K_DOWN)
 
 	case step == lights:
 		check(p, "steps through the light themes", g.settings.theme == last_light)
-		press(sdl.K_LEFT)
+		picker_press(sdl.K_LEFT)
 
 	case step < lights + darks:
-		press(sdl.K_UP)
+		picker_press(sdl.K_UP)
 
 	case step == lights + darks:
 		check(p, "steps through the dark themes", g.settings.theme == first_dark)
-		press(sdl.K_DOWN)
-		press(sdl.K_ESCAPE)
+		picker_press(sdl.K_DOWN)
+		picker_press(sdl.K_ESCAPE)
 
 	case g.animating:
 
@@ -3734,12 +3742,39 @@ phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "Esc keeps the theme shown", kept && !w.picking)
 		check(p, "and saves it", saved)
 
+		// A theme shown maps the glyphs in view anew as its key is handled
+		// (gfx.text_set_contrast), so its time is the key's and the frame's
+		if len(keys.times) > 0 {
+			slice.sort(keys.times[:])
+			shown := percentile(keys.times[:], 0.95)
+			result(p, "a key and its frame, p95", shown, "ms", theme_switch_limit())
+		}
+		delete(keys.times)
+		keys^ = {}
+
 		set_string(&g.settings.user.theme, gfx.DEFAULT_THEME)
 		settings_changed()
 		settings_window_toggle()
 		return !w.open
 	}
 	return false
+}
+
+
+// The theme list's keys, timed: a step's presses (ms), then each step's with
+// the frame after it
+@(private = "file")
+picker_keys: struct {
+	pressed_ms: f64,
+	times:      [dynamic]f64,
+}
+
+
+@(private = "file")
+picker_press :: proc(key: sdl.Keycode) {
+	t := time.tick_now()
+	press(key)
+	picker_keys.pressed_ms += ms_since(t)
 }
 
 

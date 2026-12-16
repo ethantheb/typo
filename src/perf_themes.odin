@@ -147,7 +147,7 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 			frame_ms = last[.Update] + last[.Render]
 		}
 		name := fmt.tprintf("%s, and its frame", ROUND_NAMES[s.round])
-		result(p, name, s.switch_ms + frame_ms, "ms", SWITCH_LIMIT)
+		result(p, name, s.switch_ms + frame_ms, "ms", theme_switch_limit())
 		theme_step(.Switched, frame)
 
 	case .Switched:
@@ -200,10 +200,18 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// A switch, and the frame that draws it, may take this long (ms): every glyph
-// in view is rasterized again, as in the first frame (its limit)
+// A switch, and the frame that draws it, may take this long (ms) at 1x scale.
+// Every glyph in view is rasterized again, in time with the pixels they cover,
+// so the limit grows with the scale's square
 @(private = "file")
-SWITCH_LIMIT :: 50
+SWITCH_LIMIT :: 30
+
+
+// The limit on a theme switch and its frame at the window's scale
+@(private)
+theme_switch_limit :: proc() -> f64 {
+	return SWITCH_LIMIT * f64(gfx.scale * gfx.scale)
+}
 
 
 // The files beside each other in the default theme, the sidebar showing
