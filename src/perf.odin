@@ -57,16 +57,8 @@ Perf :: struct {
 	phase_t0:         time.Tick,
 	cpu0:             i64,
 	frames:           [dynamic]Frame_Time, // of the current phase
-	lsp_times:        [dynamic]f64,        // language server work on the UI thread, per frame
-	words_times:      [dynamic]f64,        // word completion work on the UI thread, per frame
-	herdr_times:      [dynamic]f64,        // herdr-core client work on the UI thread, per frame
-	git_times:        [dynamic]f64,        // Git and diff view work on the UI thread, per frame
-	control_times:    [dynamic]f64,        // control requests' work on the UI thread, per frame
-	terminal_times:   [dynamic]f64,        // terminals' work on the UI thread, per frame
-	syntax_times:     [dynamic]f64,        // highlighting's work on the UI thread, per frame
-	marks_times:      [dynamic]f64,        // the text view's word and bracket marks, per frame
-	plugin_times:     [dynamic]f64,        // plugins' work on the UI thread, per frame
 	frame_t0:         time.Tick,           // when the current frame's work began
+	share_times:      [Share_Kind][dynamic]f64, // each feature's UI thread work, per frame
 	marks:            [Frame_Part]time.Tick,
 	first_present_ns: i64,
 
@@ -95,6 +87,19 @@ Frame_Part :: enum {
 }
 
 Frame_Time :: [Frame_Part]f64 // ms
+
+// The features whose share of the UI thread (`uitime.Share`) a phase may limit
+Share_Kind :: enum {
+	Lsp,
+	Words,
+	Herdr,
+	Git,
+	Control,
+	Terminal,
+	Syntax,
+	Marks,
+	Plugin,
+}
 
 Phase :: struct {
 	name:        string,
@@ -416,15 +421,7 @@ perf_end :: proc() {
 	delete(p.md_text)
 	delete(p.large_text)
 	delete(p.frames)
-	delete(p.lsp_times)
-	delete(p.words_times)
-	delete(p.herdr_times)
-	delete(p.git_times)
-	delete(p.control_times)
-	delete(p.terminal_times)
-	delete(p.syntax_times)
-	delete(p.marks_times)
-	delete(p.plugin_times)
+	for times in p.share_times do delete(times)
 	for f in p.failures do delete(f)
 	delete(p.failures)
 	delete(p.read_back)
@@ -483,30 +480,14 @@ perf_frame :: proc() -> (done, ok: bool) {
 		}
 		append(&p.frames, t)
 		p.most_clips = max(p.most_clips, g.frame_clips)
-		append(&p.lsp_times, time.duration_milliseconds(langs.ui_share.total))
-		append(&p.words_times, time.duration_milliseconds(words_ui.total))
-		append(&p.herdr_times, time.duration_milliseconds(herdr.ui_share.total))
-		append(&p.git_times, time.duration_milliseconds(git_ui.total))
-		append(&p.control_times, time.duration_milliseconds(control_ui.total))
-		append(&p.terminal_times, time.duration_milliseconds(terminal_ui.total))
-		append(&p.syntax_times, time.duration_milliseconds(syntax.ui_share.total))
-		append(&p.marks_times, time.duration_milliseconds(marks_ui.total))
-		append(&p.plugin_times, time.duration_milliseconds(plugins.ui_share.total))
 	}
 
-	// Each frame's from zero
-	shares := []^uitime.Share {
-		&langs.ui_share,
-		&words_ui,
-		&herdr.ui_share,
-		&git_ui,
-		&control_ui,
-		&terminal_ui,
-		&syntax.ui_share,
-		&marks_ui,
-		&plugins.ui_share,
+	// Each feature's share of the previous frame, each frame's from zero
+	for kind in Share_Kind {
+		share, _ := share_of(kind)
+		took := time.duration_milliseconds(uitime.take(share))
+		if p.frame_t0 != {} do append(&p.share_times[kind], took)
 	}
-	for share in shares do uitime.take(share)
 
 	// This frame's step, moving on to the next phase when one finishes. With
 	// TYPO_PERF_PHASES set, only the phases whose names contain it (or one of
@@ -558,15 +539,7 @@ phase_chosen :: proc(name, only: string) -> bool {
 start_phase :: proc(p: ^Perf) {
 	fmt.printfln("\n%s", PHASES[p.phase].name)
 	clear(&p.frames)
-	clear(&p.lsp_times)
-	clear(&p.words_times)
-	clear(&p.herdr_times)
-	clear(&p.git_times)
-	clear(&p.control_times)
-	clear(&p.terminal_times)
-	clear(&p.syntax_times)
-	clear(&p.marks_times)
-	clear(&p.plugin_times)
+	for &times in p.share_times do clear(&times)
 
 	p.clay_errors = g.clay_errors.count
 	p.most_clips = 0
@@ -600,41 +573,15 @@ finish_phase :: proc(p: ^Perf) {
 	}
 	check(p, "and with clipping elements to spare", p.most_clips < CLIP_LIMIT)
 
-	if phase.lsp_limit > 0 {
-		worst := slice.max(p.lsp_times[:]) if len(p.lsp_times) > 0 else 0
-		result(p, "language servers, UI thread, worst", worst, "ms", phase.lsp_limit)
-	}
-	if phase.words_limit > 0 {
-		worst := slice.max(p.words_times[:]) if len(p.words_times) > 0 else 0
-		result(p, "word completions, UI thread, worst", worst, "ms", phase.words_limit)
-	}
-	if phase.herdr_limit > 0 {
-		worst := slice.max(p.herdr_times[:]) if len(p.herdr_times) > 0 else 0
-		result(p, "herdr-core client, UI thread, worst", worst, "ms", phase.herdr_limit)
-	}
-	if phase.git_limit > 0 {
-		worst := slice.max(p.git_times[:]) if len(p.git_times) > 0 else 0
-		result(p, "Git, UI thread, worst", worst, "ms", phase.git_limit)
-	}
-	if phase.control_limit > 0 {
-		worst := slice.max(p.control_times[:]) if len(p.control_times) > 0 else 0
-		result(p, "control requests, UI thread, worst", worst, "ms", phase.control_limit)
-	}
-	if phase.terminal_limit > 0 {
-		worst := slice.max(p.terminal_times[:]) if len(p.terminal_times) > 0 else 0
-		result(p, "terminals, UI thread, worst", worst, "ms", phase.terminal_limit)
-	}
-	if phase.syntax_limit > 0 {
-		worst := slice.max(p.syntax_times[:]) if len(p.syntax_times) > 0 else 0
-		result(p, "highlighting, UI thread, worst", worst, "ms", phase.syntax_limit)
-	}
-	if phase.marks_limit > 0 {
-		worst := slice.max(p.marks_times[:]) if len(p.marks_times) > 0 else 0
-		result(p, "word and bracket marks, UI thread, worst", worst, "ms", phase.marks_limit)
-	}
-	if phase.plugin_limit > 0 {
-		worst := slice.max(p.plugin_times[:]) if len(p.plugin_times) > 0 else 0
-		result(p, "plugins, UI thread, worst", worst, "ms", phase.plugin_limit)
+	// The worst frame of each share the phase limits
+	limits := share_limits(phase)
+	for kind in Share_Kind {
+		if limits[kind] == 0 do continue
+
+		times := p.share_times[kind][:]
+		worst := slice.max(times) if len(times) > 0 else 0
+		_, name := share_of(kind)
+		result(p, fmt.tprintf("%s, UI thread, worst", name), worst, "ms", limits[kind])
 	}
 
 	limit := phase.frame_limit
@@ -671,6 +618,42 @@ finish_phase :: proc(p: ^Perf) {
 @(private = "file")
 percentile :: proc(sorted: []f64, q: f64) -> f64 {
 	return sorted[min(int(f64(len(sorted)) * q), len(sorted) - 1)]
+}
+
+
+// A feature's share (thread-local: the calling thread's) and what its results
+// are called
+@(private = "file")
+share_of :: proc(kind: Share_Kind) -> (share: ^uitime.Share, name: string) {
+	switch kind {
+	case .Lsp:      return &langs.ui_share, "language servers"
+	case .Words:    return &words_ui, "word completions"
+	case .Herdr:    return &herdr.ui_share, "herdr-core client"
+	case .Git:      return &git_ui, "Git"
+	case .Control:  return &control_ui, "control requests"
+	case .Terminal: return &terminal_ui, "terminals"
+	case .Syntax:   return &syntax.ui_share, "highlighting"
+	case .Marks:    return &marks_ui, "word and bracket marks"
+	case .Plugin:   return &plugins.ui_share, "plugins"
+	}
+	return nil, ""
+}
+
+
+// A phase's limits on the shares, 0 where it sets none
+@(private = "file")
+share_limits :: proc(phase: Phase) -> [Share_Kind]f64 {
+	return {
+		.Lsp      = phase.lsp_limit,
+		.Words    = phase.words_limit,
+		.Herdr    = phase.herdr_limit,
+		.Git      = phase.git_limit,
+		.Control  = phase.control_limit,
+		.Terminal = phase.terminal_limit,
+		.Syntax   = phase.syntax_limit,
+		.Marks    = phase.marks_limit,
+		.Plugin   = phase.plugin_limit,
+	}
 }
 
 
