@@ -312,32 +312,48 @@ plugin_settings_rows :: proc(f: plugins.Found) {
 }
 
 
-// A plugin setting's key and value, and its description
+// A plugin setting's key and description, and its value in the controls'
+// column, so descriptions wrap where the other rows' do (under them in a
+// narrow window, as a row's control)
 @(private = "file")
 plugin_setting_row :: proc(f: plugins.Found, spec: plugins.Setting_Spec, table: ^Plugin_Table) {
 	value, set := plugin_value(table, spec)
+	stacked := g.settings_window.stacked
 
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			childGap = TEXT_GAP,
+			layoutDirection = stacked ? .TopToBottom : .LeftToRight,
+			childGap = stacked ? TEXT_GAP : CONTROL_GAP,
 		},
 	}) {
+		// The key and its description
 		if clay.UI()({
 			layout = {
 				sizing = {width = clay.SizingGrow()},
-				childGap = CONTROL_GAP,
-				childAlignment = {y = .Center},
+				layoutDirection = .TopToBottom,
+				childGap = TEXT_GAP,
 			},
 		}) {
 			label(fmt.tprintf("%s.%s", f.name, spec.key), gfx.theme.text_dim)
-			push_right()
+			if spec.description != "" {
+				paragraph(spec.description, gfx.theme.text_faint)
+			}
+		}
+
+		// The value at the column's right, its start shown if it is too wide
+		width := stacked ? clay.SizingGrow() : clay.SizingFixed(CONTROL_WIDTH)
+		value_width := gfx.text_width(&gfx.text_system, .Editor, FONT_SIZE_SMALL, value)
+		right := !stacked && value_width <= CONTROL_WIDTH
+		if clay.UI()({
+			layout = {
+				sizing = {width = width},
+				childAlignment = {x = right ? .Right : .Left},
+			},
+			clip = row_clip(),
+		}) {
 			color := set ? gfx.theme.text : gfx.theme.text_faint
 			label(value, color, FONT_SIZE_SMALL, .Editor)
-		}
-		if spec.description != "" {
-			paragraph(spec.description, gfx.theme.text_faint)
 		}
 	}
 }

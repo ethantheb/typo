@@ -11,8 +11,8 @@ import "langs"
 // A perf phase for the right-click menus beyond the tree's basics: Open in
 // Explorer on a file and on the space under the tree (the file manager replaced
 // by reveal_hook), a keybinding's Reset and a server's Remove in the settings
-// window, and the settings list kept where it was scrolled across a server's
-// page
+// window, and a search's results kept where they were scrolled across a
+// server's page
 
 
 @(private = "file")
@@ -141,18 +141,24 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		right_click_at(r)
 		menus_next(p, frame)
 
-	case 10: // Reset is off; then the list scrolled down
+	case 10: // Reset is off; then a search's results, which a server's row is among
 		reset := menu_index(.Reset_Binding)
 		off := g.menu.open && reset >= 0 && g.menu.items[reset].disabled
 		check(p, "a keybinding at its defaults has Reset off", off)
 		menu_close()
 
-		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
-		if data.found do data.scrollPosition.y = -600
+		line_edit_set(&w.search, "e", 1, 1)
+		search_changed()
 		menus_next(p, frame)
 
-	case 11: // a server's page from there, after noting a row in view
+	case 11: // scrolled down: a server's page from there, after noting a row in view
 		if waited < 2 do return false
+		if waited == 2 {
+			data := clay.GetScrollContainerData(clay.ID("SettingsList"))
+			if data.found do data.scrollPosition.y = -600
+			return false
+		}
+		if waited < 4 do return false
 
 		list, _ := element_rect(clay.ID("SettingsList"))
 		for cmd in Command {

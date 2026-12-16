@@ -243,7 +243,7 @@ Setting_Info :: struct {
 	min, max:    f64,      // range of a number setting
 	step:        f64,      // of a number setting in the settings window; 0 = 1
 	section:     Section,
-	heading:     string, // a subheading above it in its section in the settings window
+	heading:     string, // starts a group under this subheading (to the next one)
 	picker:      bool, // a string setting chosen from a list (see settings_ui.odin)
 	user_only:   bool, // not set per project: it applies before or across projects
 }
@@ -366,7 +366,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		heading     = "Editor font",
 		key         = "editor_font",
-		name        = "Font",
+		name        = "Editor font",
 		description = "Editor and terminal font, bundled or installed (monospace).",
 		keywords    = "font family typeface monospace",
 		default     = gfx.BUNDLED_FAMILY,

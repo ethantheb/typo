@@ -221,6 +221,7 @@ PHASES := [?]Phase {
 	{name = "settings scrolling at any size", step = phase_settings_scrolls},
 	{name = "settings categories", step = phase_settings_categories, frame_limit = 8},
 	{name = "several bindings for a command", step = phase_settings_bindings},
+	{name = "keybindings too wide for their row", step = phase_settings_binding_room},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
 	{name = "bracket marks, popup and border looks", step = phase_polish}, // perf_polish.odin
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
@@ -2122,7 +2123,7 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 // The most a settings window's frame may take that shows another category,
 // moves through the keybindings or lists a search's results
 @(private = "file")
-SETTINGS_FRAME_MAX :: 16
+SETTINGS_FRAME_MAX :: 8
 
 
 // The CPU time of the slowest of the phase's frames from..<to
@@ -2175,9 +2176,9 @@ SHORT_WINDOW_H :: 420
 
 
 // The settings window's pages fit its panel and scroll: the keybindings at an
-// odd window width; the list while the panel moves back from the theme picker,
-// and the keybindings again at a new window size; a language server's page in
-// a short window
+// odd window width; a search's results while the panel moves back from the
+// theme picker (which is below the caption strip), and the keybindings again
+// at a new window size; a language server's page in a short window
 @(private = "file")
 phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -2215,15 +2216,20 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 
 		fits, more := list_scrolls(clay.ID("SettingsList"))
 		check(p, "the settings list fits and scrolls", fits && more)
+
+		// From a search's results, which are longer than the list
+		line_edit_set(&g.settings_window.search, "e", 1, 1)
+		search_changed()
 		focus_item(Setting.Theme)
 		press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
-	case 3: // the picker shown: click the first theme
+	case 3: // the picker shown, below the caption strip: click the first theme
 		if (g.animating || waited < 2) && waited < 600 {
 			return false
 		}
 
+		check(p, "the picker is below the caption strip", panel.y >= frame_top())
 		set_string(&theme_before, g.settings.theme)
 		click_element(clay.ID("PickerRow", 0))
 		clicked_rows = 1
@@ -2247,9 +2253,11 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		if waited < 2 do return false // the list's first layout
 		if panel_moved && waited < 600 {
 			// The panel grows into the list, laid out at its final size
-			fits, _ := list_scrolls(clay.ID("SettingsList"))
+			fits, more := list_scrolls(clay.ID("SettingsList"))
 			moving_frames += 1
-			if fits do moving_ok += 1
+			if fits && more {
+				moving_ok += 1
+			}
 			return false
 		}
 		if g.animating && waited < 600 {
@@ -2257,8 +2265,10 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		moving := moving_frames > 0 && moving_ok == moving_frames
-		check(p, "it is laid out at its size while the panel moves", moving)
+		check(p, "it fits and scrolls while the panel moves", moving)
 		resize_for_check({p.window_size.x | 1, p.window_size.y - 100})
+		line_edit_clear(&g.settings_window.search)
+		search_changed()
 		choose_category(.Keybindings)
 		next_step(p, &step, frame)
 
@@ -2347,14 +2357,20 @@ list_scrolls :: proc(list: clay.ElementId) -> (fits, more: bool) {
 }
 
 
-// The settings window's categories: a click shows one, and doesn't ring it;
-// Tab gives them the keys, Up/Down move through them and Right goes to the
-// rows; Ctrl+PgUp from a row. A search dims the categories without matches,
-// and a click on one with matches scrolls the results to them. In Project
-// scope the keybindings say they are the user's. In a narrow window the
-// categories are icons, the search moves over the settings and rows put
-// their controls under their text, nothing cut off; in a short one the
-// categories scroll, the chosen one in view
+// The settings window's categories: the first level with the first row of
+// settings; servers' switches end where the settings' do, and a server's page
+// chooses their category. A click shows one, and doesn't ring it, nor a click
+// on a row; Tab gives them the keys, Up/Down move through them and Right goes
+// to the rows; Ctrl+PgUp from a row. A search finds settings by their group's
+// name too, showing it over them; it dims the categories without matches, and
+// a click on one with matches scrolls the results to them; the
+// keys choose only categories with matches, Right goes to the chosen one's
+// first result, and scrolling the results chooses the category at the top.
+// In Project scope the keybindings say they are the user's, a button the keys
+// reach. In a narrow window the categories are icons, the search moves over
+// the settings and rows put their controls under their text, nothing cut off,
+// and the key hints that fit are whole; in a short one the categories scroll,
+// the chosen one in view, also when the settings open or the window shrinks
 @(private = "file")
 phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -2386,10 +2402,30 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 			if shown do listed += 1
 		}
 		check(p, "every category is listed", listed == len(Section))
+		check(p, "the first category is level with the first row", first_rows_level())
+		choose_category(.Language_Servers)
+		next_step(p, &step, frame)
+
+	case 2: // servers' switches end where the settings' do; a server's page
+		if waited < 2 do return false
+
+		// The On sides of the settings' switch and the first server's
+		setting_on := clay.ID("SettingOption", u32(Setting.Lsp_Enabled) * 64 + 1)
+		server_on := clay.ID("SettingOption", SERVER_SWITCH_IDS * 64 + 1)
+		setting, setting_ok := element_rect(setting_on)
+		server, server_ok := element_rect(server_on)
+		ends := setting.x + setting.w
+		lined_up := setting_ok && server_ok && abs(server.x + server.w - ends) < 0.5
+		check(p, "servers' switches end where the settings' do", lined_up)
+
+		choose_category(.General)
+		open_server_page(server_rows()[0].name)
+		check(p, "a server's page chooses Language servers", w.category == .Language_Servers)
+		close_server_page()
 		click_element(category_row_id(.Scrolling))
 		next_step(p, &step, frame)
 
-	case 2: // shown, its rows only; Tab twice to the categories
+	case 3: // shown, its rows only; Tab twice to the categories
 		if waited < 2 do return false
 
 		only := len(w.items) > 0
@@ -2412,17 +2448,36 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "Right goes to its first row", focused)
 		press_chord(.PAGEUP, sdl.KMOD_LCTRL)
 		check(p, "Ctrl+PgUp from a row shows the category before", w.category == .Scrolling)
+		click_element(item_row_id(w.items[1]))
 		next_step(p, &step, frame)
 
-	case 3: // a search
+	case 4: // the row clicked has the keys, without the ring; a search
 		if waited < 2 do return false
 
-		type_text("line")
+		clicked_row := w.zone == .Rows && w.focus == 1
+		check(p, "a click on a row gives it the keys without the ring", clicked_row && !w.row_ring)
+		type_text("editor font")
 		next_step(p, &step, frame)
 
-	case 4: // categories without matches dimmed; a click on Markdown's
+	case 5: // a group's name finds its settings; then a setting in a group
 		if waited < 2 do return false
 
+		check(p, "a search finds settings by their group's name", item_listed(.Font_Weight) >= 0)
+		line_edit_set(&w.search, "weight", 6, 6)
+		search_changed()
+		next_step(p, &step, frame)
+
+	case 6: // its group's name over it; categories without matches dimmed
+		if waited < 2 do return false
+
+		i := item_listed(.Font_Weight)
+		heading, heading_ok := element_rect(clay.ID("SettingsSubheading", u32(i)))
+		row, row_ok := element_rect(item_row_id(Setting.Font_Weight))
+		above := heading_ok && row_ok && heading.y + heading.h <= row.y + 0.5
+		check(p, "a setting found shows its group's name over it", i >= 0 && above)
+
+		line_edit_set(&w.search, "line", 4, 4)
+		search_changed()
 		matched, dimmed := 0, 0
 		for section in Section {
 			if w.counts[section] > 0 {
@@ -2435,7 +2490,7 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		click_element(category_row_id(.Markdown))
 		next_step(p, &step, frame)
 
-	case 5: // its results at the top of the list
+	case 7: // its results at the top of the list; the keys on the categories
 		if waited < 3 do return false
 
 		r, found := element_rect(clay.ID("SettingsGroup", u32(Section.Markdown)))
@@ -2446,52 +2501,86 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		on_top := found && (abs(r.y - l.y) < 1 || at_end)
 		still := len(w.search.text) > 0
 		check(p, "a click on a category scrolls the results to it", on_top && still)
+		search_category_keys(p)
+		next_step(p, &step, frame)
 
-		// Esc clears the search, then Project scope's keybindings
+	case 8: // once the focused row is in view: the results scrolled to their end
+		if waited < 6 do return false
+
+		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
+		if data.found {
+			lowest := data.contentDimensions.height - data.scrollContainerDimensions.height
+			data.scrollPosition.y = -lowest
+		}
+		next_step(p, &step, frame)
+
+	case 9: // they choose the last category; then back to the top
+		if waited < 2 do return false
+
+		_, last := matched_categories()
+		check(p, "scrolling the results to their end chooses the last category", w.category == last)
+		data := clay.GetScrollContainerData(clay.ID("SettingsList"))
+		if data.found do data.scrollPosition.y = 0
+		next_step(p, &step, frame)
+
+	case 10: // the first; Esc clears the search, then Project scope's keybindings
+		if waited < 2 do return false
+
+		first, _ := matched_categories()
+		check(p, "and to their top the first", w.category == first)
 		press(sdl.K_ESCAPE)
 		check(p, "Esc clears the search", w.open && len(w.search.text) == 0)
 		click_element(scope_switch_side(.Project))
 		next_step(p, &step, frame)
 
-	case 6:
+	case 11:
 		if waited < 2 do return false
 
 		choose_category(.Keybindings)
 		next_step(p, &step, frame)
 
-	case 7: // they say they are the user's; back to User, then a narrow window
+	case 12: // they say they are the user's: the keys reach the button; then narrow
 		if waited < 2 do return false
 
 		_, says := element_rect(clay.ID("SettingsShowUser"))
 		check(p, "in Project scope the keybindings point to the user's", says)
-		click_element(clay.ID("SettingsShowUser"))
+		focus_search()
+		press(sdl.K_DOWN)
+		press(sdl.K_RETURN)
+		check(p, "Down and Enter show the user's settings", w.scope == .User)
 		resize_for_check({560, p.window_size.y})
 		next_step(p, &step, frame)
 
-	case 8: // narrow: icons, the search over the settings, nothing cut off
+	case 13: // narrow: icons, the search over the settings, nothing cut off
 		if !resized_for_check(p, waited) do return false
 		if (g.animating || waited < 3) && waited < 600 {
 			return false
 		}
 
-		check(p, "the button shows the user's settings", w.scope == .User)
 		nav, _ := element_rect(clay.ID("SettingsNav"))
 		search, _ := element_rect(clay.ID("SettingsSearch"))
 		check(p, "in a narrow window the categories are icons", nav.w == NAV_RAIL_WIDTH)
 		check(p, "and the search is over the settings", search.x > nav.x + nav.w)
+		check(p, "the first category is still level with the first row", first_rows_level())
 		check(p, "rows put their controls under their text", w.stacked)
 		check(p, "keybindings fit the list", rows_fit_list())
+		check(p, "their terminal toggles are in a column", terminal_toggles_lined_up())
+
+		hints := clay.GetScrollContainerData(clay.ID("SettingsHints"))
+		room := hints.scrollContainerDimensions.width + 0.5
+		whole := hints.found && hints.contentDimensions.width <= room
+		check(p, "the key hints shown fit whole", whole)
 		choose_category(.Appearance)
 		next_step(p, &step, frame)
 
-	case 9: // settings too; then a short window
+	case 14: // settings too; then a short window
 		if waited < 3 do return false
 
 		check(p, "settings fit the list", rows_fit_list())
 		resize_for_check({p.window_size.x, SHORT_WINDOW_H})
 		next_step(p, &step, frame)
 
-	case 10: // the categories scroll; End shows the last, in view
+	case 15: // the categories scroll; End shows the last, in view
 		if !resized_for_check(p, waited) do return false
 		if waited < 3 do return false
 
@@ -2501,23 +2590,143 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		press(sdl.K_END)
 		next_step(p, &step, frame)
 
-	case 11:
+	case 16: // in view; closed
 		if waited < 3 do return false
 
-		r, _ := element_rect(category_row_id(.Advanced))
-		l, _ := element_rect(clay.ID("SettingsNavList"))
-		shown := r.y >= l.y - 0.5 && r.y + r.h <= l.y + l.h + 0.5
+		shown := category_in_view(.Advanced)
 		check(p, "the chosen category scrolls into view", w.category == .Advanced && shown)
+		settings_window_toggle()
+		next_step(p, &step, frame)
 
+	case 17: // gone: opened again in the short window
+		_, laid := element_rect(clay.ID("Settings"))
+		if (laid || waited < 2) && waited < 600 {
+			return false
+		}
+
+		settings_window_toggle()
+		next_step(p, &step, frame)
+
+	case 18: // the chosen category in view; a taller window
+		if (g.animating || waited < 4) && waited < 600 {
+			return false
+		}
+
+		shown := category_in_view(.Advanced)
+		check(p, "opened in a short window, the chosen category is in view", shown)
+		resize_for_check(p.window_size)
+		next_step(p, &step, frame)
+
+	case 19: // a shorter one again
+		if !resized_for_check(p, waited) do return false
+		if waited < 3 do return false
+
+		resize_for_check({p.window_size.x, SHORT_WINDOW_H})
+		next_step(p, &step, frame)
+
+	case 20: // in view again; closed, at the size it was
+		if !resized_for_check(p, waited) do return false
+		if (g.animating || waited < 4) && waited < 600 {
+			return false
+		}
+
+		shown := category_in_view(.Advanced)
+		check(p, "and once the window gets shorter", shown)
 		settings_window_toggle()
 		resize_for_check(p.window_size)
 		next_step(p, &step, frame)
 
-	case 12:
+	case 21:
 		if !resized_for_check(p, waited) do return false
 		return true
 	}
 	return false
+}
+
+
+// While searching, the keys on the categories: Tab from a category without
+// matches chooses the first with them; Down goes through those only, the
+// search kept, stopping at the last; Right focuses the chosen one's first
+// result
+@(private = "file")
+search_category_keys :: proc(p: ^Perf) {
+	w := &g.settings_window
+	first, last := matched_categories()
+	for section in Section {
+		if w.counts[section] == 0 do w.category = section
+	}
+
+	focus_search()
+	press(sdl.K_TAB)
+	chosen := w.zone == .Categories && w.category == first
+	check(p, "Tab to the categories while searching chooses the first with matches", chosen)
+
+	matching := true
+	for _ in Section {
+		press(sdl.K_DOWN)
+		matching &&= w.counts[w.category] > 0 && len(w.search.text) > 0
+	}
+	stopped := matching && w.category == last
+	check(p, "Down goes through the categories with matches, stopping at the last", stopped)
+
+	press(sdl.K_UP)
+	press(sdl.K_RIGHT)
+	i := w.focus
+	starts := i > 0 && item_section(w.items[i - 1]) != w.category
+	on_first := w.zone == .Rows && i < len(w.items) && item_section(w.items[i]) == w.category
+	check(p, "Right focuses the chosen category's first result", on_first && starts)
+}
+
+
+// The first and last categories with matches for the search
+@(private = "file")
+matched_categories :: proc() -> (first, last: Section) {
+	w := &g.settings_window
+	found := false
+	for section in Section {
+		if w.counts[section] == 0 do continue
+		if !found do first = section
+		last = section
+		found = true
+	}
+	return
+}
+
+
+// Whether the settings window's first category is level with its first row
+@(private = "file")
+first_rows_level :: proc() -> bool {
+	category, category_ok := element_rect(category_row_id(Section(0)))
+	list, list_ok := element_rect(clay.ID("SettingsList"))
+	return category_ok && list_ok && abs(category.y - list.y) < 0.5
+}
+
+
+// Whether a category's row is all in view in the categories' list
+@(private = "file")
+category_in_view :: proc(section: Section) -> bool {
+	r, found := element_rect(category_row_id(section))
+	l, _ := element_rect(clay.ID("SettingsNavList"))
+	return found && r.y >= l.y - 0.5 && r.y + r.h <= l.y + l.h + 0.5
+}
+
+
+// Whether the keybindings' terminal toggles laid out end at one x
+@(private = "file")
+terminal_toggles_lined_up :: proc() -> bool {
+	n := 0
+	least, most := max(f32), min(f32)
+	for item in g.settings_window.items {
+		cmd, is_cmd := item.(Command)
+		if !is_cmd do continue
+		r, found := element_rect(clay.ID("BindingTerminal", u32(cmd)))
+		if !found do continue
+
+		least = min(least, r.x + r.w)
+		most = max(most, r.x + r.w)
+		n += 1
+	}
+	return n >= 2 && most - least < 0.5
 }
 
 
@@ -2615,10 +2824,19 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		click_element(clay.ID("BindingTerminal", u32(Command.Toggle_Sidebar)))
 		next_step(p, &step, frame)
 
-	case 7:
+	case 7: // the toggle set; a key that types recorded, then the text it typed
 		on := .Toggle_Sidebar in g.settings.terminal_commands
 		_, reset := element_rect(clay.ID("BindingReset", u32(Command.Toggle_Sidebar)))
 		check(p, "a press on the terminal toggle sets it, and Reset shows", on && reset)
+
+		focus_item(Command.Toggle_Sidebar)
+		press(sdl.K_RETURN)
+		press_chord(.K, sdl.KMOD_LSHIFT)
+		type_text("K")
+		recorded := bindings_label(b[.Toggle_Sidebar], " ") == "Ctrl+B Shift+K"
+		kept := w.zone == .Rows && len(w.search.text) == 0
+		name := "a key that types is recorded, and its text doesn't reach the search"
+		check(p, name, recorded && kept)
 
 		// The defaults back
 		set_terminal_command(.Toggle_Sidebar, false)
@@ -2630,6 +2848,149 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		return true
 	}
 	return false
+}
+
+
+// The command with the longest name gets four long bindings, then Reset: wider
+// than the room beside its name at the window's size, at a medium one and in
+// a narrow one, where they go on two lines. Its name is never under them, its
+// row holds them and ends before the next, and nothing widens the list; a
+// short binding stays beside its name
+@(private = "file")
+phase_settings_binding_room :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) sizes := [3]string{"at the window's size", "at a medium size", "in a narrow window"}
+	@(static) widths := [3]i32{0, 880, 560}
+	@(static) step: int
+	@(static) cmd: Command
+	@(static) focused: bool // its row focused at this size
+	if frame == 0 {
+		p.window_size = {g.window_w, g.window_h}
+		cmd = longest_named_command()
+		g.settings.bindings[cmd] = {
+			{key = sdl.K_PAGEDOWN, ctrl = true, shift = true, alt = true},
+			{key = sdl.K_PAGEUP, ctrl = true, shift = true, alt = true},
+			{key = sdl.K_BACKSPACE, ctrl = true, shift = true, alt = true},
+			{key = sdl.K_INSERT, ctrl = true, shift = true, alt = true},
+		}
+		settings_changed()
+		settings_window_toggle()
+		step, focused, p.mark_frame = 0, false, frame
+		return false
+	}
+	waited := frame - p.mark_frame
+
+	switch step {
+	case 0, 1, 2: // at each size: its row focused, then room for its bindings
+		if wanted_size != {} && !resized_for_check(p, waited) {
+			return false
+		}
+		if (g.animating || waited < 3) && waited < 600 {
+			return false
+		}
+		if !focused {
+			focus_item(cmd)
+			focused = true
+			p.mark_frame = frame
+			return false
+		}
+
+		at := sizes[step]
+		check(p, fmt.tprintf("long bindings leave their name clear %s", at), binding_room_ok(cmd))
+		check(p, fmt.tprintf("and the rows fit the list %s", at), rows_fit_list())
+		if step == 0 {
+			check(p, "a short binding stays beside its name", !binding_stacked(.Find))
+		}
+		if step == 2 {
+			check(p, "in a narrow window they take more lines", binding_line_count(cmd) > 1)
+		}
+
+		next_step(p, &step, frame)
+		focused = false
+		if step < len(widths) {
+			resize_for_check({widths[step], p.window_size.y})
+			return false
+		}
+
+		// The defaults back
+		g.settings.bindings[cmd] = default_bindings(cmd)
+		settings_changed()
+		settings_window_toggle()
+		resize_for_check(p.window_size)
+
+	case 3:
+		return resized_for_check(p, waited)
+	}
+	return false
+}
+
+
+// The command whose name is widest
+@(private = "file")
+longest_named_command :: proc() -> Command {
+	widest: Command
+	most: f32
+	for info, cmd in COMMANDS {
+		width := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_UI, info.name)
+		if width > most {
+			widest = cmd
+			most = width
+		}
+	}
+	return widest
+}
+
+
+// Whether a keybinding's row, laid out last frame, leaves its name clear of
+// its controls, holds them, and ends before the next row starts
+@(private = "file")
+binding_room_ok :: proc(cmd: Command) -> bool {
+	w := &g.settings_window
+	row, row_ok := element_rect(item_row_id(cmd))
+	text, text_ok := element_rect(item_text_id(cmd))
+	if !row_ok || !text_ok {
+		return false
+	}
+
+	name_width := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_UI, COMMANDS[cmd].name)
+	name := gfx.Rect{text.x, text.y, name_width, UI_LINE_HEIGHT}
+
+	// Its controls
+	n := u32(cmd) * MAX_CHORDS
+	ids := [?]clay.ElementId {
+		clay.ID("BindingReset", u32(cmd)),
+		clay.ID("BindingChip", n),
+		clay.ID("BindingChip", n + 1),
+		clay.ID("BindingChip", n + 2),
+		clay.ID("BindingChip", n + 3),
+		clay.ID("BindingTerminal", u32(cmd)),
+	}
+	laid := 0
+	for id in ids {
+		r, found := element_rect(id)
+		if !found do continue
+
+		laid += 1
+		over_name := rects_overlap(r, name)
+		held := r.x >= row.x && r.x + r.w <= row.x + row.w + 0.5
+		held &&= r.y >= row.y && r.y + r.h <= row.y + row.h + 0.5
+		if over_name || !held {
+			return false
+		}
+	}
+
+	// The next row
+	i := item_listed(cmd)
+	if i < 0 || i + 1 >= len(w.items) {
+		return laid >= 5
+	}
+	next, next_ok := element_rect(item_row_id(w.items[i + 1]))
+	return laid >= 5 && next_ok && next.y >= row.y + row.h - 0.5
+}
+
+
+@(private = "file")
+rects_overlap :: proc(a, b: gfx.Rect) -> bool {
+	return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 

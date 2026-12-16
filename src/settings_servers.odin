@@ -90,7 +90,7 @@ SERVER_FIELD_HELP := [langs.Server_Field]string {
 }
 
 // segmented's ids for the servers' switches start here, past the settings'
-@(private = "file")
+@(private)
 SERVER_SWITCH_IDS :: 4096
 
 @(private = "file")
@@ -196,8 +196,9 @@ add_server_row :: proc(list: clay.ElementId) {
 }
 
 
-// A server's name and state, Install and Locate… when its program isn't
-// found, its switch, and the chevron that opens its page
+// A server's name, with a chevron, and its state; Install and Locate… when its
+// program isn't found, and its switch, which ends where the other rows'
+// controls do. A click on its name or state opens its page
 @(private)
 server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 	state := server_state(row)
@@ -207,11 +208,15 @@ server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 	}
 
 	item := Server_Item(index)
+	text := item_text_id(item)
+	if clicked(text, list) do open_server_page(row.name)
+
 	look := Row_Look {
 		detail       = detail,
 		mark         = state.color,
 		clip_detail  = true,
 		wide_control = true,
+		chevron      = true,
 	}
 	if setting_row(item, row.name, "", list, look) {
 		if state.missing do missing_buttons(row, index, list)
@@ -222,12 +227,8 @@ server_row :: proc(row: Server_Row, index: int, list: clay.ElementId) {
 		if changed {
 			queue_server_op(choice == 1 ? .Turn_On : .Turn_Off, row.name)
 		}
-
-		configure := clay.ID("ServerConfigure", u32(index))
-		if icon_button(configure, .Chevron_Right, CONTROL_HEIGHT, 16, "Configure", "Enter") {
-			open_server_page(row.name)
-		}
 	}
+	tooltip(text, "Configure", "Enter")
 }
 
 
@@ -534,12 +535,22 @@ settings_remove_server :: proc(name: string) {
 
 // --- A server's page ---------------------------------------------------------------
 
+// A server's page, in its category: back from it, the list shows the servers
 open_server_page :: proc(name: string) {
 	w := &g.settings_window
 	finish_server_edit(commit = true)
 	set_string(&w.server_page, name)
 	w.server_focus = .Path
 	w.server_editing = nil
+
+	if w.category != .Language_Servers {
+		w.category = .Language_Servers
+		w.nav_reveal = true
+		if len(w.search.text) == 0 {
+			w.list_scroll = 0
+			w.list_top = true
+		}
+	}
 
 	_, builtin := langs.builtin_server(name)
 	if !builtin do w.server_focus = .Name
@@ -1018,13 +1029,11 @@ page_footer :: proc(row: Server_Row) {
 				childGap = CONTROL_SPACING,
 			},
 		}) {
-			hint := "↑↓ field  Enter edit  Del clear  ←→ off/on  Esc back"
-			if w.server_editing != nil do hint = "Enter save  Tab next  Esc cancel"
-			if clay.UI()({
-				layout = {sizing = {width = clay.SizingGrow()}},
-				clip = {horizontal = true},
-			}) {
-				label(hint, gfx.theme.text_dim, FONT_SIZE_SMALL)
+			hints := clay.ID("ServerHints")
+			if w.server_editing != nil {
+				key_hints(hints, "Enter save", "Tab next", "Esc cancel")
+			} else {
+				key_hints(hints, "↑↓ field", "Enter edit", "Del clear", "←→ off/on", "Esc back")
 			}
 
 			if g.settings.path != "" {

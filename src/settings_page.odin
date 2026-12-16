@@ -1,23 +1,23 @@
 package editor
 
 // The settings window's page (settings_ui.odin has its state and keys): on the
-// left the window's title, the search field and the categories (the sections
-// of settings.toml); on the right the chosen category's settings, or while
-// searching what matches in every category, under each category's name. A
-// language server's page shows in place of the settings, the categories
-// staying beside it.
+// left the search field and the categories (the sections of settings.toml); on
+// the right the chosen category's settings, or while searching what matches in
+// every category, under each category's name, the category scrolled to being
+// the one chosen. A language server's page shows in place of the settings, the
+// categories staying beside it.
 //
 // One set of sizes below spaces the whole window: every row has the same
 // padding, every control the same height and radius, and a row's control sits
 // at its right in a column of one width, so controls line up and descriptions
 // wrap at one width. In a narrow window the categories show as icons (the
 // search field moving over the settings), and rows put their control under
-// their text.
+// their text; so does a keybinding whose chips don't fit beside its name.
 //
 // `items` lists the rows of what the list shows, laid out or not, for the
 // keys. Only the keybindings in view are laid out: they are most of the rows,
-// all of one height, so where they start says which are in view. The other
-// categories are short
+// and their heights are known from their text's widths, so where they start
+// says which are in view. The other categories are short
 
 import "core:fmt"
 import "core:hash"
@@ -60,6 +60,9 @@ CONTROL_SPACING   :: 6   // between controls side by side
 CONTROL_RADIUS    :: 5
 CONTROL_FONT_SIZE :: 13
 TEXT_MIN_WIDTH    :: 200 // a row's text narrower than this puts its control under it
+TEXT_SLACK        :: 2   // a measured width's margin over Clay's (which measures each word)
+
+HINT_GAP          :: 12  // between the key hints' groups
 
 // The least a row is: its control and padding
 ROW_MIN_HEIGHT :: CONTROL_HEIGHT + 2 * ROW_PAD_Y
@@ -105,7 +108,18 @@ settings_rect :: proc() -> gfx.Rect {
 // The categories at the left, then the settings or a server's page
 settings_page :: proc(width, height: f32) {
 	w := &g.settings_window
+	if w.show_user {
+		w.show_user = false
+		set_scope(.User)
+	}
 	refresh_items()
+
+	// A new size shows the chosen category again
+	resized := w.page_size != {width, height}
+	if resized {
+		w.page_size = {width, height}
+		w.nav_reveal = true
+	}
 
 	rail := width < NAV_RAIL_BELOW
 	nav_width: f32 = rail ? NAV_RAIL_WIDTH : NAV_WIDTH
@@ -118,7 +132,7 @@ settings_page :: proc(width, height: f32) {
 		transition = transition({.OverlayColor}, enter = .Fade),
 		layout = {sizing = {clay.SizingFixed(width), clay.SizingFixed(height)}},
 	}) {
-		settings_nav(nav_width, height, rail)
+		settings_nav(nav_width, height, rail, resized)
 
 		// The line between the two
 		if clay.UI()({
@@ -162,6 +176,11 @@ refresh_items :: proc() {
 		w.counts[section] = len(w.items) - before
 	}
 
+	// In Project scope, a category with nothing a project sets says so
+	if query == "" && w.scope == .Project && len(w.items) == 0 {
+		append(&w.items, Show_User_Item{})
+	}
+
 	if w.zone != .Rows do return
 	w.focus = -1
 	for item, i in w.items {
@@ -196,7 +215,10 @@ section_items :: proc(section: Section, query: string, servers: []Server_Row) {
 
 	for info, x in SETTINGS {
 		listed := info.section == section && info.name != "" && in_scope(x)
-		if listed && matches(query, key, title, info.name, info.keywords, info.heading) {
+		if !listed do continue
+
+		group := setting_group(x)
+		if matches(query, key, title, info.name, info.keywords, group) {
 			append(&w.items, x)
 		}
 	}
@@ -216,10 +238,30 @@ section_items :: proc(section: Section, query: string, servers: []Server_Row) {
 
 	case .Keybindings:
 		for info, cmd in COMMANDS {
+			if query == "" {
+				append(&w.items, cmd)
+				continue
+			}
+
 			bound := bindings_label(g.settings.bindings[cmd], " ")
 			if matches(query, key, info.name, bound) do append(&w.items, cmd)
 		}
 	}
+}
+
+
+// The group a setting is in, under its subheading in the window: the heading
+// of the nearest setting of its section, before it or it, that has one
+@(private)
+setting_group :: proc(x: Setting) -> string {
+	section := SETTINGS[x].section
+	for s := int(x); s >= 0; s -= 1 {
+		info := SETTINGS[Setting(s)]
+		if info.section == section && info.heading != "" {
+			return info.heading
+		}
+	}
+	return ""
 }
 
 
@@ -252,12 +294,18 @@ view_key :: proc() -> u64 {
 
 // --- Categories --------------------------------------------------------------------
 
-// The title, the search field (here unless the categories are icons) and the
-// categories, which scroll in a short window
+// The search field (here unless the categories are icons) and the categories,
+// which scroll in a short window. The first category is level with the first
+// row of settings: above it is as much as above the settings (the header's
+// rows, beside the search field or the room it leaves). `resized`: last
+// frame's layout, which shows whether the chosen category is in view, was at
+// another size
 @(private = "file")
-settings_nav :: proc(width, height: f32, rail: bool) {
+settings_nav :: proc(width, height: f32, rail, resized: bool) {
 	w := &g.settings_window
 	pad: u16 = rail ? 10 : SETTINGS_PAD
+	header_rows := rail && w.server_page == "" ? 2 : 1
+	header := f32(header_rows) * HEADER_HEIGHT + f32(header_rows - 1) * HEADER_GAP
 
 	if clay.UI(clay.ID("SettingsNav"))({
 		layout = {
@@ -267,28 +315,21 @@ settings_nav :: proc(width, height: f32, rail: bool) {
 			childGap = HEADER_GAP,
 		},
 	}) {
-		// The title, beside the category's own; the list starts level with the
-		// settings
-		if clay.UI()({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(HEADER_HEIGHT)},
-				padding = {left = 4},
-				childAlignment = {y = .Center},
-			},
-		}) {
-			if !rail do label("Settings", gfx.theme.text_bright, HEADER_FONT, .SemiBold)
+		if rail {
+			if clay.UI()({layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(header)}}}) {}
+		} else {
+			search_field()
 		}
-		if !rail do search_field()
 
 		// The categories, with room for a scroll bar only when they scroll
-		above := 2 * SETTINGS_PAD + (rail ? 1 : 2) * (HEADER_HEIGHT + HEADER_GAP)
+		above := 2 * SETTINGS_PAD + header + HEADER_GAP
 		rows := f32(len(Section)) * (NAV_ROW_HEIGHT + ROW_GAP)
-		scrolls := rows > height - f32(above)
+		scrolls := rows > height - above
 
+		// The chosen one into view, once it is laid out at this size
 		list := clay.ID("SettingsNavList")
-		if w.nav_reveal {
+		if w.nav_reveal && scroll_into_view(list, category_row_id(w.category)) && !resized {
 			w.nav_reveal = false
-			scroll_into_view(list, category_row_id(w.category))
 		}
 
 		if clay.UI(list)({
@@ -563,13 +604,15 @@ error_banner :: proc(msg: string) {
 settings_list :: proc(width: f32) {
 	w := &g.settings_window
 	list := clay.ID("SettingsList")
-	text_width := width - SCROLLBAR_GUTTER - 2 * ROW_PAD_X - CONTROL_WIDTH - CONTROL_GAP
-	w.stacked = text_width < TEXT_MIN_WIDTH
+	w.row_room = width - SCROLLBAR_GUTTER - 2 * ROW_PAD_X
+	w.stacked = w.row_room - CONTROL_WIDTH - CONTROL_GAP < TEXT_MIN_WIDTH
 
-	// Moves asked for, on last frame's layout
+	// Moves asked for, on last frame's layout; while searching, a scroll by
+	// the user chooses the category scrolled to
 	data := clay.GetScrollContainerData(list)
 	returning := !data.found
 	if !returning && !w.list_top {
+		if data.scrollPosition.y != w.list_laid do follow_scroll(list, data)
 		reveal_group(list, data)
 		reveal_focused(list, data)
 	}
@@ -622,23 +665,24 @@ list_rows :: proc(list: clay.ElementId, offset: f32) {
 	for i := 0; i < len(w.items); {
 		item := w.items[i]
 		first := i == 0
+		under_heading := first // nothing above it, or a heading
 
 		// A category's name over its results
 		section := item_section(item)
 		if searching && (first || section != item_section(w.items[i - 1])) {
 			category_heading(section, first)
 			group = ""
-			first = false
+			under_heading = true
 		}
 
 		// A group's name over its first row
 		heading := ""
 		#partial switch x in item {
-		case Setting:     heading = SETTINGS[x].heading
+		case Setting:     heading = setting_group(x)
 		case Server_Item: heading = servers[x].group
 		}
 		if heading != "" && heading != group {
-			group_heading(heading, first)
+			group_heading(heading, i, under_heading)
 		}
 		group = heading
 
@@ -664,6 +708,9 @@ list_rows :: proc(list: clay.ElementId, offset: f32) {
 
 		case Plugin_Item:
 			plugin_row(plugin_host.catalog[x], x, list)
+
+		case Show_User_Item:
+			show_user_row(list)
 		}
 		i += 1
 	}
@@ -677,31 +724,32 @@ is_command :: proc(item: Setting_Item) -> bool {
 }
 
 
-// Nothing to list: nothing matches the search, or a project sets nothing in
-// this category, which says so with a way to the user's settings
+// Nothing matches the search
 @(private = "file")
 empty_list :: proc() {
-	w := &g.settings_window
-	text := "No settings match your search"
-	project := len(w.search.text) == 0 && w.scope == .Project
-	if project {
-		title := SECTION_TITLES[w.category]
-		text = fmt.tprintf("%s apply to every project: they are set in your own settings.", title)
-	}
-
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
 			padding = {left = ROW_PAD_X, right = ROW_PAD_X, top = ROW_PAD_Y},
-			childGap = HEADER_GAP,
 		},
 	}) {
-		paragraph(text, gfx.theme.text_dim)
-		if project {
-			if control_button(clay.ID("SettingsShowUser"), "Show your settings") {
-				set_scope(.User)
-			}
+		paragraph("No settings match your search", gfx.theme.text_dim)
+	}
+}
+
+
+// In Project scope, a category with nothing a project sets: it says so, with
+// a button to the user's settings (applied next frame, as it replaces the rows)
+@(private = "file")
+show_user_row :: proc(list: clay.ElementId) {
+	w := &g.settings_window
+	title := SECTION_TITLES[w.category]
+	note := fmt.tprintf("%s apply to every project: they are set in your own settings.", title)
+
+	if setting_row(Show_User_Item{}, "", note, list) {
+		id := clay.ID("SettingsShowUser")
+		if control_button(id, "Show your settings", within = list) {
+			w.show_user = true
 		}
 	}
 }
@@ -725,13 +773,15 @@ category_heading :: proc(section: Section, first: bool) {
 }
 
 
-// A group's name in a category: the editor font's settings, a language's servers
+// A group's name in a category, over items[i]: the editor font's settings, a
+// language's servers. No gap above it right under another heading
 @(private = "file")
-group_heading :: proc(text: string, first: bool) {
-	if clay.UI()({
+group_heading :: proc(text: string, i: int, under_heading: bool) {
+	top: u16 = under_heading ? 0 : GROUP_GAP
+	if clay.UI(clay.ID("SettingsSubheading", u32(i)))({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = ROW_PAD_X, top = first ? 0 : GROUP_GAP, bottom = HEADING_GAP},
+			padding = {left = ROW_PAD_X, top = top, bottom = HEADING_GAP},
 		},
 	}) {
 		upper := strings.to_upper(text, context.temp_allocator)
@@ -744,7 +794,9 @@ group_heading :: proc(text: string, first: bool) {
 
 // How a row looks beyond its name and description: a line under them, dim
 // unless given a color, after a dot of `mark`'s color if any; a fixed height;
-// and a control as wide as it is rather than the controls' column
+// a control as wide as it is rather than the controls' column, or under the
+// text however wide the row is; a chevron after the name, for a row whose
+// text opens a page
 Row_Look :: struct {
 	detail:       string,
 	detail_color: clay.Color,
@@ -752,12 +804,15 @@ Row_Look :: struct {
 	clip_detail:  bool, // cut off where the row ends rather than wrapped (a path can't wrap)
 	height:       f32,  // 0: as tall as it is
 	wide_control: bool,
+	stack:        bool,
+	chevron:      bool,
 }
 
 
 // One row: name, description and detail line on the left, its control (the
 // caller's) in the controls' column on the right, or under them in a narrow
-// window. A click moves the keys to it. Use as: if setting_row(...) { control }
+// window. A click moves the keys to it; the focus ring shows only when the
+// keys did. Use as: if setting_row(...) { control }
 @(private, deferred_none = end_setting_row)
 setting_row :: proc(
 	item: Setting_Item,
@@ -771,14 +826,15 @@ setting_row :: proc(
 		index = item_listed(item)
 	}
 	focused := w.zone == .Rows && index >= 0 && index == w.focus
+	ring := focused && w.row_ring
 
 	id := item_row_id(item)
 	if clicked(id, list) && index >= 0 {
-		focus_row(index)
+		focus_row(index, ring = false)
 		w.reveal = 0 // it was in view
 	}
 
-	stacked := w.stacked
+	stacked := w.stacked || look.stack
 	height := clay.SizingFit({min = ROW_MIN_HEIGHT})
 	if look.height > 0 do height = clay.SizingFixed(look.height)
 
@@ -794,20 +850,20 @@ setting_row :: proc(
 		backgroundColor = focused || clay.Hovered() ? gfx.theme.hover : {},
 		cornerRadius = clay.CornerRadiusAll(ROW_RADIUS),
 		border = {
-			color = focused ? gfx.theme.accent : {},
-			width = focused ? clay.BorderOutside(1) : {},
+			color = ring ? gfx.theme.accent : {},
+			width = ring ? clay.BorderOutside(1) : {},
 		},
 	})
 
 	// Name, description, and the detail line
-	if clay.UI()({
+	if clay.UI(item_text_id(item))({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
 			childGap = TEXT_GAP,
 		},
 	}) {
-		label(name, gfx.theme.text)
+		if name != "" do row_name(name, look.chevron)
 		if description != "" do paragraph(description, gfx.theme.text_dim)
 		if look.detail != "" {
 			color := look.detail_color.a > 0 ? look.detail_color : gfx.theme.text_dim
@@ -836,6 +892,21 @@ setting_row :: proc(
 end_setting_row :: proc() {
 	clay._CloseElement()
 	clay._CloseElement()
+}
+
+
+// A row's name, and its chevron if it has one
+@(private = "file")
+row_name :: proc(name: string, chevron: bool) {
+	if !chevron {
+		label(name, gfx.theme.text)
+		return
+	}
+
+	if clay.UI()({layout = {childGap = 4, childAlignment = {y = .Center}}}) {
+		label(name, gfx.theme.text)
+		icon(.Chevron_Right, gfx.theme.text_dim, 14)
+	}
 }
 
 
@@ -873,14 +944,11 @@ setting_detail :: proc(x: Setting) -> (detail: string, color: clay.Color) {
 }
 
 
-// The keybindings, which are together in `items`: all of one height but the
-// one showing what adding a binding did
+// The keybindings, which are together in `items`, and where each row starts
 @(private = "file")
 Bindings_Run :: struct {
-	start, n: int, // items[start:][:n]
-	note:     int, // the row with the note, in the run, or -1
-	stride:   f32, // from one row to the next, but after the note's
-	extra:    f32, // how much taller the note's row is
+	start, n: int,   // items[start:][:n]
+	tops:     []f32, // from the run's top, each row's and then the run's end (temp)
 }
 
 
@@ -888,44 +956,80 @@ Bindings_Run :: struct {
 @(private = "file")
 bindings_run :: proc(start: int) -> Bindings_Run {
 	w := &g.settings_window
-	r := Bindings_Run{start = start, note = -1}
+	r := Bindings_Run{start = start}
 	for start + r.n < len(w.items) && is_command(w.items[start + r.n]) {
-		cmd := w.items[start + r.n].(Command)
-		if cmd == w.bind_note_for && w.bind_note != "" {
-			r.note = r.n
-		}
 		r.n += 1
 	}
 
-	r.stride = binding_row_height(note = false) + ROW_GAP
-	r.extra = binding_row_height(note = true) - binding_row_height(note = false)
+	r.tops = make([]f32, r.n + 1, context.temp_allocator)
+	for k in 0 ..< r.n {
+		cmd := w.items[start + k].(Command)
+		r.tops[k + 1] = r.tops[k] + binding_row_height(cmd) + ROW_GAP
+	}
 	return r
 }
 
 
-// A keybinding's row: its name, and the note's line if it has one, beside its
-// chips, or above them in a narrow window
+// The rows of a run between two places in it, as k in first ..< last
 @(private = "file")
-binding_row_height :: proc(note: bool) -> f32 {
+run_rows_between :: proc(r: Bindings_Run, from, to: f32) -> (first, last: int) {
+	first = r.n
+	for k in 0 ..< r.n {
+		if r.tops[k + 1] > from {
+			first = k
+			break
+		}
+	}
+
+	last = first
+	for last < r.n && r.tops[last] < to {
+		last += 1
+	}
+	return
+}
+
+
+// A keybinding's row: its name, and the note's line if it has one, beside its
+// controls, or above their lines
+@(private = "file")
+binding_row_height :: proc(cmd: Command) -> f32 {
 	text: f32 = UI_LINE_HEIGHT
-	if note do text += TEXT_GAP + PARAGRAPH_LINE_HEIGHT
+	if row_note(cmd) != "" do text += TEXT_GAP + PARAGRAPH_LINE_HEIGHT
 
 	content := max(text, CONTROL_HEIGHT)
-	if g.settings_window.stacked {
-		content = text + 2 * TEXT_GAP + CONTROL_HEIGHT
+	if binding_stacked(cmd) {
+		lines := f32(binding_line_count(cmd))
+		controls := lines * CONTROL_HEIGHT + (lines - 1) * CONTROL_SPACING
+		content = text + 2 * TEXT_GAP + controls
 	}
 	return content + 2 * ROW_PAD_Y
 }
 
 
-// Where the run's row k starts, from the run's top
-@(private = "file")
-run_offset :: proc(r: Bindings_Run, k: int) -> f32 {
-	y := f32(k) * r.stride
-	if r.note >= 0 && r.note < k {
-		y += r.extra
+// Whether a keybinding's controls go under its name: in a narrow window, or
+// when they don't fit beside its name (or its note), whose text they would
+// cover
+@(private)
+binding_stacked :: proc(cmd: Command) -> bool {
+	w := &g.settings_window
+	if w.stacked do return true
+
+	ts := &gfx.text_system
+	text := gfx.text_width(ts, .Body, FONT_SIZE_UI, COMMANDS[cmd].name)
+	if note := row_note(cmd); note != "" {
+		text = max(text, gfx.text_width(ts, .Body, FONT_SIZE_SMALL, note))
 	}
-	return y
+
+	beside := text + TEXT_SLACK + CONTROL_GAP + binding_controls_width(cmd)
+	return beside > w.row_room
+}
+
+
+// What adding a binding did, if this keybinding's row says it, or ""
+@(private = "file")
+row_note :: proc(cmd: Command) -> string {
+	w := &g.settings_window
+	return cmd == w.bind_note_for ? w.bind_note : ""
 }
 
 
@@ -947,13 +1051,12 @@ binding_rows :: proc(start: int, list: clay.ElementId, offset: f32) -> int {
 	top, known := bindings_top(key, start)
 	switch {
 	case known:
-		above := int(math.floor((-offset - top) / r.stride))
-		below := int(math.ceil((-offset + view - top) / r.stride))
-		first = clamp(above - BINDINGS_OVERSCAN, 0, r.n)
-		last = clamp(below + BINDINGS_OVERSCAN, first, r.n)
+		first, last = run_rows_between(r, -offset - top, -offset - top + view)
 	case offset == 0:
-		last = min(int(math.ceil(view / r.stride)) + BINDINGS_OVERSCAN, r.n)
+		first, last = run_rows_between(r, 0, view)
 	}
+	first = max(first - BINDINGS_OVERSCAN, 0)
+	last = min(last + BINDINGS_OVERSCAN, r.n)
 	w.bindings_at = {view = key, scroll = offset}
 
 	if clay.UI(clay.ID("SettingsBindings"))({
@@ -963,11 +1066,11 @@ binding_rows :: proc(start: int, list: clay.ElementId, offset: f32) -> int {
 			childGap = ROW_GAP,
 		},
 	}) {
-		bindings_spacer(run_offset(r, first))
+		bindings_spacer(r.tops[first])
 		for k in first ..< last {
-			keybinding_row(w.items[start + k].(Command), k == r.note, list)
+			keybinding_row(w.items[start + k].(Command), list)
 		}
-		bindings_spacer(run_offset(r, r.n) - run_offset(r, last))
+		bindings_spacer(r.tops[r.n] - r.tops[last])
 	}
 	return r.n
 }
@@ -1003,50 +1106,68 @@ bindings_spacer :: proc(height: f32) {
 }
 
 
-// A command's row: its name, and what adding its last binding did; its chips
+// A command's row: its name, and what adding its last binding did; its chips,
+// under them if they don't fit beside them. The note's line is cut off where
+// the row ends, so the row's height stays what its run says
 @(private = "file")
-keybinding_row :: proc(cmd: Command, note: bool, list: clay.ElementId) {
-	w := &g.settings_window
-
+keybinding_row :: proc(cmd: Command, list: clay.ElementId) {
 	// The note copied: a click in the row may replace it
-	text := note ? strings.clone(w.bind_note, context.temp_allocator) : ""
+	note := strings.clone(row_note(cmd), context.temp_allocator)
+	stacked := binding_stacked(cmd)
 
-	look := Row_Look{detail = text, height = binding_row_height(note), wide_control = true}
+	look := Row_Look {
+		detail       = note,
+		clip_detail  = true,
+		height       = binding_row_height(cmd),
+		wide_control = true,
+		stack        = stacked,
+	}
 	if setting_row(cmd, COMMANDS[cmd].name, "", list, look) {
-		keybinding_control(cmd, list)
+		keybinding_control(cmd, list, stacked)
 	}
 }
 
 
 // --- Scrolling to a row ------------------------------------------------------------
 
-// A row's place in the list's content, from last frame's layout: a keybinding
-// not laid out is where the others say it is
+// A row's place in the list's content
 @(private = "file")
-row_place :: proc(i: int) -> (y, h: f32, ok: bool) {
+Row_Place :: struct {
+	y, h:  f32,
+	known: bool,
+}
+
+
+// Every row's place in the list's content, from last frame's layout: a
+// keybinding not laid out is where its run says (temp)
+@(private = "file")
+row_places :: proc() -> []Row_Place {
 	w := &g.settings_window
+	places := make([]Row_Place, len(w.items), context.temp_allocator)
 	l, list_ok := element_rect(clay.ID("SettingsList"))
-	if !list_ok || i < 0 || i >= len(w.items) {
-		return
-	}
+	if !list_ok do return places
 
-	item := w.items[i]
-	if r, found := element_rect(item_row_id(item)); found {
-		return r.y - l.y - w.list_laid, r.h, true
-	}
+	key := view_key()
+	run: Bindings_Run
+	run_top: f32
+	run_known: bool
+	for item, i in w.items {
+		// Where a run of keybindings starts
+		command := is_command(item)
+		if command && (i == 0 || !is_command(w.items[i - 1])) {
+			run = bindings_run(i)
+			run_top, run_known = bindings_top(key, i)
+		}
 
-	// A keybinding between the spacers
-	if !is_command(item) do return
-	start := i
-	for start > 0 && is_command(w.items[start - 1]) {
-		start -= 1
+		if r, found := element_rect(item_row_id(item)); found {
+			places[i] = {r.y - l.y - w.list_laid, r.h, true}
+		} else if command && run_known {
+			k := i - run.start
+			h := run.tops[k + 1] - run.tops[k] - ROW_GAP
+			places[i] = {run_top + run.tops[k], h, true}
+		}
 	}
-
-	top, known := bindings_top(view_key(), start)
-	if !known do return
-	run := bindings_run(start)
-	k := i - start
-	return top + run_offset(run, k), binding_row_height(k == run.note), true
+	return places
 }
 
 
@@ -1058,15 +1179,54 @@ reveal_focused :: proc(list: clay.ElementId, data: clay.ScrollContainerData) {
 	if w.reveal <= 0 do return
 	w.reveal -= 1
 
-	y, h, ok := row_place(w.focus)
-	if !ok do return
+	if w.focus < 0 || w.focus >= len(w.items) {
+		return
+	}
+	place := row_places()[w.focus]
+	if !place.known do return
 
+	y, h := place.y, place.h
 	top := -data.scrollPosition.y
 	view := data.scrollContainerDimensions.height
 	switch {
 	case y < top:            data.scrollPosition.y = -y
 	case y + h > top + view: data.scrollPosition.y = -(y + h - view)
 	case:                    w.reveal = 0 // in view
+	}
+}
+
+
+// While searching, a scroll by the user chooses the category whose results
+// are at the list's top, or the last at its end (`data` is where it is now,
+// last frame's layout where it was)
+@(private = "file")
+follow_scroll :: proc(list: clay.ElementId, data: clay.ScrollContainerData) {
+	w := &g.settings_window
+	if len(w.search.text) == 0 do return
+	l, ok := element_rect(list)
+	if !ok do return
+
+	top := -data.scrollPosition.y
+	lowest := data.contentDimensions.height - data.scrollContainerDimensions.height
+	at_end := lowest > 0 && top >= lowest - 1
+	shown: Section
+	found: bool
+	for section in Section {
+		if w.counts[section] == 0 do continue
+		r, laid := element_rect(clay.ID("SettingsGroup", u32(section)))
+		if !laid do continue
+
+		// Headings are in order: the last one at or above the top
+		y := r.y - l.y - w.list_laid
+		if found && y > top + 1 && !at_end {
+			break
+		}
+		shown, found = section, true
+	}
+
+	if found && shown != w.category {
+		w.category = shown
+		w.nav_reveal = true
 	}
 }
 
@@ -1100,16 +1260,15 @@ page_focus :: proc(dir: int) {
 		return
 	}
 
+	places := row_places()
 	from := clamp(w.focus, 0, len(w.items) - 1)
-	y, _, _ := row_place(from)
-	target := y + f32(dir) * l.h
+	target := places[from].y + f32(dir) * l.h
 
 	// The row nearest the target
 	best, best_d := from, max(f32)
-	for _, i in w.items {
-		ry, _, found := row_place(i)
-		d := abs(ry - target)
-		if found && d < best_d {
+	for place, i in places {
+		d := abs(place.y - target)
+		if place.known && d < best_d {
 			best = i
 			best_d = d
 		}
@@ -1135,13 +1294,7 @@ settings_footer :: proc() {
 		},
 		border = {color = gfx.theme.border, width = {top = 1}},
 	}) {
-		// The keys
-		if clay.UI()({
-			layout = {sizing = {width = clay.SizingGrow()}},
-			clip = {horizontal = true},
-		}) {
-			label(footer_hint(), gfx.theme.text_dim, FONT_SIZE_SMALL)
-		}
+		footer_hints(clay.ID("SettingsHints"))
 
 		reset_id := clay.ID("SettingsResetAll")
 		edit_id := clay.ID("SettingsEditFile")
@@ -1173,50 +1326,104 @@ settings_footer :: proc() {
 
 // The keys that do something where the focus is
 @(private = "file")
-footer_hint :: proc() -> string {
+footer_hints :: proc(id: clay.ElementId) {
 	w := &g.settings_window
-	if w.editing != nil do return "Enter save  Esc cancel"
-	if w.recording != nil do return "Esc cancel"
+	switch {
+	case w.editing != nil:
+		key_hints(id, "Enter save", "Esc cancel")
+		return
+	case w.recording != nil:
+		key_hints(id, "Esc cancel")
+		return
+	}
 
 	switch w.zone {
 	case .Search:
-		if len(w.search.text) > 0 do return "↓ results  Ctrl+PgUp/PgDn category  Esc clear"
-		return "↓ settings  Tab categories  Ctrl+PgUp/PgDn category"
+		if len(w.search.text) > 0 {
+			key_hints(id, "↓ results", "Ctrl+PgUp/PgDn category", "Esc clear")
+		} else {
+			key_hints(id, "↓ settings", "Tab categories", "Ctrl+PgUp/PgDn category")
+		}
+		return
 	case .Categories:
-		return "↑↓ category  → or Enter its settings  Tab settings"
+		key_hints(id, "↑↓ category", "→ or Enter its settings", "Tab settings")
+		return
 	case .Rows:
 	}
 	if w.focus < 0 || w.focus >= len(w.items) {
-		return "↑↓ select"
+		key_hints(id, "↑↓ select")
+		return
 	}
 
 	switch x in w.items[w.focus] {
 	case Server_Item:
-		return "↑↓ select  ←→ off/on  Enter configure  Del reset"
+		key_hints(id, "↑↓ select", "←→ off/on", "Enter configure", "Del reset")
 	case Add_Server_Item:
-		return "↑↓ select  Enter add a server"
+		key_hints(id, "↑↓ select", "Enter add a server")
 	case Plugin_Item:
-		return "↑↓ select  ←→ off/on  Enter switch  Del turn on"
+		key_hints(id, "↑↓ select", "←→ off/on", "Enter switch", "Del turn on")
+	case Show_User_Item:
+		key_hints(id, "Enter show your settings", "↑ search")
 	case Command:
 		if _, _, on_chip := focused_chip(); on_chip {
-			return "←→ choose  Del remove  Enter add a binding"
+			key_hints(id, "←→ choose", "Del remove", "Enter add a binding")
+		} else {
+			key_hints(id, "↑↓ select", "Enter add a binding", "→ choose one", "Del reset")
 		}
-		return "↑↓ select  Enter add a binding  → choose one  Del reset"
 	case Setting:
-		// In Project scope Delete makes a set value follow the user's
-		reset := "  Del reset"
-		if w.scope == .Project {
-			reset = x in g.settings.project.set ? "  Del use yours" : ""
-		}
-
-		info := SETTINGS[x]
-		switch _ in setting_value(&g.settings, x) {
-		case ^string:
-			if info.picker do return fmt.tprintf("↑↓ select  Enter choose%s", reset)
-			if info.choices == nil do return fmt.tprintf("↑↓ select  Enter edit%s", reset)
-		case ^bool, ^int, ^f64:
-		}
-		return fmt.tprintf("↑↓ select  ←→ change%s", reset)
+		key_hints(id, "↑↓ select", setting_keys(x), setting_reset_keys(x))
 	}
-	return "↑↓ select"
+}
+
+
+// What changes a setting from the keys
+@(private = "file")
+setting_keys :: proc(x: Setting) -> string {
+	info := SETTINGS[x]
+	if _, is_text := setting_value(&g.settings, x).(^string); is_text {
+		if info.picker do return "Enter choose"
+		if info.choices == nil do return "Enter edit"
+	}
+	return "←→ change"
+}
+
+
+// What Delete does to a setting: puts its default back, or in Project scope
+// has a value the project sets follow the user's (nothing for one it doesn't)
+@(private = "file")
+setting_reset_keys :: proc(x: Setting) -> string {
+	if g.settings_window.scope == .User do return "Del reset"
+	return x in g.settings.project.set ? "Del use yours" : ""
+}
+
+
+// Key hints, each group of words its own text with a gap between groups.
+// Groups that don't fit the room the hints had last frame are left out, from
+// the last; an empty one is skipped
+@(private)
+key_hints :: proc(id: clay.ElementId, hints: ..string) {
+	room := max(f32)
+	r, laid := element_rect(id)
+	if laid do room = r.w
+
+	if clay.UI(id)({
+		layout = {
+			sizing = {width = clay.SizingGrow()},
+			childGap = HINT_GAP,
+			childAlignment = {y = .Center},
+		},
+		clip = {horizontal = true},
+	}) {
+		used: f32
+		for hint in hints {
+			if hint == "" do continue
+
+			width := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_SMALL, hint)
+			if used > 0 do width += HINT_GAP
+			if used + width + TEXT_SLACK > room do break
+			used += width
+
+			label(hint, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		}
+	}
 }

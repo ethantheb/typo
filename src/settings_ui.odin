@@ -32,7 +32,8 @@ import "langs"
 
 PICKER_WIDTH      :: 320
 PICKER_MARGIN     :: 12
-PICKER_ROW_HEIGHT :: 32
+PICKER_ROW_HEIGHT :: NAV_ROW_HEIGHT // an option, as tall as a category
+EXTRA_ROW_HEIGHT  :: CONTROL_HEIGHT + 8 // a setting below the options
 
 Settings_Window :: struct {
 	open:            bool,
@@ -44,6 +45,7 @@ Settings_Window :: struct {
 	// Keybindings: each binding is a chip. A focused keybinding row's chips
 	// take the focus with ←→ (the row itself is chip -1)
 	recording:       Maybe(Command), // waiting for a key press to add as a binding
+	drop_text:       bool,           // the text the key just recorded types isn't typed
 	chip:            int,            // the focused row's focused chip, or -1
 	chip_command:    Command,        // the row `chip` is in
 	bind_note:       string,         // owned; what the last binding added did, or ""
@@ -55,16 +57,20 @@ Settings_Window :: struct {
 	zone:            Settings_Zone,
 	focus:           int,  // the focused row while `zone` is .Rows, else -1
 	nav_ring:        bool, // the categories have the keys from the keyboard (not a click)
+	row_ring:        bool, // the focused row has them from the keyboard (not a click)
 	items:           [dynamic]Setting_Item,
 	counts:          [Section]int, // each category's rows in `items`
 	reveal:          int,  // frames left to scroll the focused row (or server field) into view
-	nav_reveal:      bool, // scroll the chosen category into view
+	nav_reveal:      bool, // scroll the chosen category into view (once it is laid out)
 	group_reveal:    bool, // scroll the search results to the chosen category's
 	list_scroll:     f32,  // the list's scroll position, kept while another page shows
 	list_top:        bool, // the list starts from its top next frame (another category)
 	list_laid:       f32,  // the list's scroll position its last layout used
 	bindings_at:     Bindings_Place, // where the keybindings' rows were laid out
 	stacked:         bool, // rows put their controls under their text (a narrow window)
+	row_room:        f32,  // the width of a row's name and control, from the list's
+	page_size:       [2]f32, // the page's size last frame
+	show_user:       bool, // the Project scope note's button: User scope next frame
 	nav_drag:        Maybe(f32), // the categories' scroll bar (see list_scrollbar)
 
 	editing:         Maybe(Setting), // text setting being typed into
@@ -124,7 +130,12 @@ Setting_Item :: union {
 	Server_Item,
 	Add_Server_Item,
 	Plugin_Item,
+	Show_User_Item,
 }
+
+// In Project scope, a category with nothing a project sets: it says so, with a
+// button to the user's settings
+Show_User_Item :: struct {}
 
 // Settings adjusted in a picker's panel along with its list, shown below it, so
 // the editor can be watched while changing them
@@ -284,6 +295,8 @@ settings_window_toggle :: proc() {
 	w.open = !w.open
 	w.opened_at = g.frame
 	w.recording = nil
+	w.drop_text = false
+	w.show_user = false
 	w.chip = -1
 	set_string(&w.bind_note, "")
 	w.editing = nil
@@ -360,8 +373,17 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 				// Wait for the actual key
 			case:
 				settings_window_record(chord_from_event(event.key))
+				w.drop_text = true
 			}
 		}
+		return true
+	}
+
+	// The text the key recorded types comes after it (a key that types none is
+	// followed by the next key press)
+	if event.type == .KEY_DOWN do w.drop_text = false
+	if event.type == .TEXT_INPUT && w.drop_text {
+		w.drop_text = false
 		return true
 	}
 
@@ -448,7 +470,7 @@ search_key :: proc(key: sdl.KeyboardEvent) -> bool {
 
 
 // A key on the categories: Up and Down show the one before or after, Home and
-// End the first and last; Right or Enter goes to its rows
+// End the first and last; Right or Enter goes to its first row
 @(private = "file")
 categories_key :: proc(key: sdl.KeyboardEvent) -> bool {
 	w := &g.settings_window
@@ -462,11 +484,22 @@ categories_key :: proc(key: sdl.KeyboardEvent) -> bool {
 	case sdl.K_END:
 		step_category(+len(Section))
 	case sdl.K_RIGHT, sdl.K_RETURN, sdl.K_KP_ENTER:
-		if len(w.items) > 0 do focus_row(0)
+		first := first_row_in(w.category)
+		if first >= 0 do focus_row(first)
 	case:
 		return false
 	}
 	return true
+}
+
+
+// Where `items` lists a category's first row, or -1
+@(private = "file")
+first_row_in :: proc(section: Section) -> int {
+	for item, i in g.settings_window.items {
+		if item_section(item) == section do return i
+	}
+	return -1
 }
 
 
@@ -584,7 +617,7 @@ focus_search :: proc() {
 
 
 // The categories take the keys: `ring` shows it (from the keyboard), a click
-// doesn't
+// doesn't. While searching, the one chosen has matches
 @(private)
 focus_categories :: proc(ring: bool) {
 	w := &g.settings_window
@@ -592,12 +625,21 @@ focus_categories :: proc(ring: bool) {
 	w.focus = -1
 	w.nav_ring = ring
 	w.nav_reveal = true
+
+	searching := len(w.search.text) > 0
+	if searching && w.counts[w.category] == 0 {
+		if first, found := first_with_matches(); found {
+			choose_category(first)
+		}
+	}
 }
 
 
-// A row takes the keys, and is scrolled into view
+// A row takes the keys, and is scrolled into view; `ring` shows it (from the
+// keyboard), a click doesn't. In the search results its category is the one
+// chosen
 @(private)
-focus_row :: proc(i: int) {
+focus_row :: proc(i: int, ring := true) {
 	w := &g.settings_window
 	if i < 0 || i >= len(w.items) {
 		return
@@ -606,7 +648,14 @@ focus_row :: proc(i: int) {
 	w.zone = .Rows
 	w.focus = i
 	w.nav_ring = false
+	w.row_ring = ring
 	w.reveal = REVEAL_FRAMES
+
+	section := item_section(w.items[i])
+	if len(w.search.text) > 0 && section != w.category {
+		w.category = section
+		w.nav_reveal = true
+	}
 }
 
 
@@ -656,7 +705,8 @@ cycle_zone :: proc(dir: int) {
 
 
 // Shows the category `dir` from the one shown, or the first or last past the
-// ends. While searching, it skips those without matches
+// ends; at an end, nothing changes. While searching, it skips those without
+// matches
 @(private)
 step_category :: proc(dir: int) {
 	w := &g.settings_window
@@ -666,21 +716,29 @@ step_category :: proc(dir: int) {
 	step := dir > 0 ? 1 : -1
 	for _ in 0 ..< abs(dir) {
 		// The next one with something to show
-		next := at
-		for {
+		next := at + step
+		for next >= 0 && next < len(Section) && searching && w.counts[Section(next)] == 0 {
 			next += step
-			if next < 0 || next >= len(Section) {
-				break
-			}
-			if !searching || w.counts[Section(next)] > 0 {
-				at = next
-				break
-			}
 		}
+		if next < 0 || next >= len(Section) {
+			break
+		}
+		at = next
 	}
 
-	choose_category(Section(at))
 	if w.zone == .Categories do w.nav_ring = true
+	if at == int(w.category) do return
+	choose_category(Section(at))
+}
+
+
+// The first category with matches for the search, if any has
+@(private = "file")
+first_with_matches :: proc() -> (section: Section, found: bool) {
+	for n, s in g.settings_window.counts {
+		if n > 0 do return s, true
+	}
+	return
 }
 
 
@@ -708,13 +766,20 @@ choose_category :: proc(section: Section) {
 }
 
 
-// The search changed: its results show from their top
+// The search changed: its results show from their top, where the first
+// category with matches is the one chosen
 @(private)
 search_changed :: proc() {
 	w := &g.settings_window
 	w.list_top = true
 	w.chip = -1
 	refresh_items()
+
+	if len(w.search.text) == 0 do return
+	if first, found := first_with_matches(); found && first != w.category {
+		w.category = first
+		w.nav_reveal = true
+	}
 }
 
 
@@ -760,6 +825,9 @@ activate_item :: proc(item: Setting_Item) {
 
 	case Plugin_Item:
 		plugin_item_toggle(x)
+
+	case Show_User_Item:
+		set_scope(.User)
 	}
 }
 
@@ -784,7 +852,7 @@ reset_item :: proc(item: Setting_Item) {
 		server_item_reset(x)
 	case Plugin_Item:
 		plugin_item_toggle(x, true)
-	case Add_Server_Item:
+	case Add_Server_Item, Show_User_Item:
 	}
 }
 
@@ -838,7 +906,7 @@ settings_context_menu :: proc() {
 
 		#partial switch x in item {
 		case Command:
-			focus_row(i)
+			focus_row(i, ring = false)
 			full := bindings_count(g.settings.bindings[x]) >= MAX_CHORDS
 			open_binding_menu(x, bindings_changed(x), full)
 
@@ -846,7 +914,7 @@ settings_context_menu :: proc() {
 			rows := server_rows()
 			if int(x) >= len(rows) do return
 
-			focus_row(i)
+			focus_row(i, ring = false)
 			row := rows[x]
 			_, builtin := langs.builtin_server(row.name)
 			open_server_menu(row.name, builtin, row.override != nil)
@@ -1009,8 +1077,16 @@ item_row_id :: proc(item: Setting_Item) -> clay.ElementId {
 	case Server_Item:     return clay.ID("ServerRow", u32(x))
 	case Add_Server_Item: return clay.ID("AddServerRow")
 	case Plugin_Item:     return clay.ID("PluginRow", u32(x))
+	case Show_User_Item:  return clay.ID("ShowUserRow")
 	}
 	return {}
+}
+
+
+// The id of a row's name and description, beside its control
+@(private)
+item_text_id :: proc(item: Setting_Item) -> clay.ElementId {
+	return clay.ID("SettingRowText", item_row_id(item).id)
 }
 
 
@@ -1022,6 +1098,7 @@ item_section :: proc(item: Setting_Item) -> Section {
 	case Command:                      return .Keybindings
 	case Server_Item, Add_Server_Item: return .Language_Servers
 	case Plugin_Item:                  return .Plugins
+	case Show_User_Item:               return g.settings_window.category
 	}
 	return .General
 }
@@ -1423,12 +1500,13 @@ settings_window_docked :: proc() -> bool {
 }
 
 
-// At the right edge, above the status bar
-@(private = "file")
+// At the right edge, between the caption strip and the status bar
+@(private)
 picker_rect :: proc() -> gfx.Rect {
+	top := frame_top() + PICKER_MARGIN
 	w := min(PICKER_WIDTH, f32(g.window_w) - 2 * PICKER_MARGIN)
-	h := max(f32(g.window_h) - STATUSBAR_HEIGHT - 2 * PICKER_MARGIN, 200)
-	return {f32(g.window_w) - w - PICKER_MARGIN, PICKER_MARGIN, w, h}
+	h := max(f32(g.window_h) - top - STATUSBAR_HEIGHT - PICKER_MARGIN, 200)
+	return {f32(g.window_w) - w - PICKER_MARGIN, top, w, h}
 }
 
 
@@ -1484,7 +1562,7 @@ setting_control :: proc(x: Setting) {
 				scope_changed()
 			}
 		} else {
-			text_setting_field(x, v^)
+			text_setting_field(x)
 		}
 	}
 }
@@ -1661,7 +1739,7 @@ picker_button :: proc(x: Setting, value: string) {
 
 // A one-line text field; click or Enter to edit. Shows the default, dimmed, when empty
 @(private = "file")
-text_setting_field :: proc(x: Setting, value: string) {
+text_setting_field :: proc(x: Setting) {
 	w := &g.settings_window
 	id := clay.ID("SettingField", u32(x))
 	editing := w.editing == x
@@ -1674,6 +1752,8 @@ text_setting_field :: proc(x: Setting, value: string) {
 	}
 	editing = w.editing == x
 
+	// The value read after keeping what was typed, which replaced it
+	value := setting_value(shown_values(x), x).(^string)^
 	default := x == .Terminal_Shell ? fmt.tprintf("%s (default)", term.default_shell()) : ""
 	look := Field_Look {
 		width = CONTROL_WIDTH,
@@ -1694,37 +1774,168 @@ RECORDING_PROMPT :: "Press a key or side button…  (Esc cancels)"
 
 // A command's bindings, each a chip with an x on hover that removes it, then
 // Add (the prompt while recording), whether it works in terminals and, when
-// any of it isn't the default, Reset
+// any of it isn't the default, Reset. Under the row's name (`stacked`) the
+// terminal toggle keeps to the right, so the rows' toggles stay in a column,
+// and what doesn't fit the row goes on more lines (binding_lines)
 @(private)
-keybinding_control :: proc(cmd: Command, list: clay.ElementId) {
+keybinding_control :: proc(cmd: Command, list: clay.ElementId, stacked: bool) {
 	w := &g.settings_window
-	recording := w.recording == cmd
 	chords := g.settings.bindings[cmd] // a copy: a click below may change them
 	in_terminals := cmd in g.settings.terminal_commands
-	changed := bindings_changed(cmd)
+	parts := binding_parts(cmd)
+	starts := stacked ? binding_lines(parts, w.row_room) : []int{0}
 
-	if clay.UI()({layout = {childGap = CONTROL_SPACING, childAlignment = {y = .Center}}}) {
-		// Reset, when changed
-		if !recording && changed {
-			reset_id := clay.ID("BindingReset", u32(cmd))
-			if control_button(reset_id, "Reset", "Reset to default", "Del", list) {
-				reset_item(cmd)
+	if clay.UI()({
+		layout = {
+			sizing = {width = stacked ? clay.SizingGrow() : clay.SizingFit()},
+			layoutDirection = .TopToBottom,
+			childGap = CONTROL_SPACING,
+		},
+	}) {
+		for start, line in starts {
+			end := line + 1 < len(starts) ? starts[line + 1] : len(parts)
+			if clay.UI()({
+				layout = {
+					sizing = {
+						width = stacked ? clay.SizingGrow() : clay.SizingFit(),
+						height = clay.SizingFixed(CONTROL_HEIGHT),
+					},
+					childGap = CONTROL_SPACING,
+					childAlignment = {y = .Center},
+				},
+			}) {
+				for part in parts[start:end] {
+					binding_part(cmd, part, chords, list)
+				}
+
+				// The toggle ends the first line
+				if line > 0 do continue
+				if stacked do push_right()
+				terminal_toggle(cmd, in_terminals, list)
 			}
 		}
-
-		// The chips
-		for chord, i in chords {
-			if chord_bound(chord) do binding_chip(cmd, i, chord, list)
-		}
-
-		// Add, or the prompt
-		count := bindings_count(chords)
-		if count < MAX_CHORDS || recording {
-			add_binding_button(cmd, count, recording, list)
-		}
-
-		terminal_toggle(cmd, in_terminals, list)
 	}
+}
+
+
+// What a keybinding's controls show before its terminal toggle, with its width
+@(private = "file")
+Binding_Part :: struct {
+	kind:  enum {Reset, Chip, Add},
+	chord: int, // a chip's, in the command's chords
+	width: f32,
+}
+
+
+// The parts of a keybinding's controls before its terminal toggle, in order
+// (temp). Their widths are as Clay lays them out, but for Clay measuring text
+// by words, to a fraction of a pixel
+@(private = "file")
+binding_parts :: proc(cmd: Command) -> []Binding_Part {
+	w := &g.settings_window
+	recording := w.recording == cmd
+	chords := g.settings.bindings[cmd]
+	count := bindings_count(chords)
+	parts := make([dynamic]Binding_Part, 0, MAX_CHORDS + 2, context.temp_allocator)
+
+	// Reset, when changed
+	if !recording && bindings_changed(cmd) {
+		width := 2 * ROW_PAD_X + control_text_width("Reset")
+		append(&parts, Binding_Part{kind = .Reset, width = width})
+	}
+
+	// The chips: the chord between two slots for the x
+	for chord, i in chords {
+		if !chord_bound(chord) do continue
+
+		chip: f32 = 2 * BINDING_CHIP_PAD + 2 * BINDING_X_SLOT + 2 * BINDING_CHIP_GAP
+		width := chip + control_text_width(format_chord(chord))
+		append(&parts, Binding_Part{kind = .Chip, chord = i, width = width})
+	}
+
+	// Add, or the prompt
+	add: f32
+	switch {
+	case recording:
+		add = 2 * BINDING_ADD_PAD + control_text_width(RECORDING_PROMPT)
+	case count == 0:
+		add = 2 * BINDING_ADD_PAD + BINDING_PLUS_SIZE + 4 + control_text_width("Add binding")
+	case count < MAX_CHORDS:
+		add = BINDING_CHIP_HEIGHT
+	}
+	if add > 0 do append(&parts, Binding_Part{kind = .Add, width = add})
+	return parts[:]
+}
+
+
+@(private = "file")
+binding_part :: proc(
+	cmd: Command,
+	part: Binding_Part,
+	chords: [MAX_CHORDS]Chord,
+	list: clay.ElementId,
+) {
+	switch part.kind {
+	case .Reset:
+		reset_id := clay.ID("BindingReset", u32(cmd))
+		if control_button(reset_id, "Reset", "Reset to default", "Del", list) {
+			reset_item(cmd)
+		}
+	case .Chip:
+		binding_chip(cmd, part.chord, chords[part.chord], list)
+	case .Add:
+		recording := g.settings_window.recording == cmd
+		add_binding_button(cmd, bindings_count(chords), recording, list)
+	}
+}
+
+
+// Where each line of a keybinding's controls starts, in `parts`, when they
+// are under its name in `room` (temp): as many as fit on each, the first
+// line ending with the terminal toggle
+@(private = "file")
+binding_lines :: proc(parts: []Binding_Part, room: f32) -> []int {
+	starts := make([dynamic]int, 0, 2, context.temp_allocator)
+	append(&starts, 0)
+
+	used: f32 = BINDING_CHIP_HEIGHT // the toggle, or its slot
+	for part, i in parts {
+		width := part.width + CONTROL_SPACING
+		start := starts[len(starts) - 1]
+		if i > start && used + width + TEXT_SLACK > room {
+			append(&starts, i)
+			used = 0
+			width = part.width
+		}
+		used += width
+	}
+	return starts[:]
+}
+
+
+// The width of a keybinding's controls on one line, as keybinding_control
+// lays them out
+@(private)
+binding_controls_width :: proc(cmd: Command) -> f32 {
+	width: f32 = BINDING_CHIP_HEIGHT // the terminal toggle, or its slot
+	for part in binding_parts(cmd) {
+		width += CONTROL_SPACING + part.width
+	}
+	return width
+}
+
+
+// How many lines a keybinding's controls take under its name
+@(private)
+binding_line_count :: proc(cmd: Command) -> int {
+	return len(binding_lines(binding_parts(cmd), g.settings_window.row_room))
+}
+
+
+// A control's text width
+@(private = "file")
+control_text_width :: proc(s: string) -> f32 {
+	return gfx.text_width(&gfx.text_system, .Body, CONTROL_FONT_SIZE, s)
 }
 
 
@@ -1774,11 +1985,21 @@ set_terminal_command :: proc(cmd: Command, on: bool) {
 }
 
 
-// The height of a binding chip and the add button, and the slot for a chip's x
+// A binding chip's and the add button's sizes: the slot for a chip's x, its
+// padding and the gap beside its chord; the add button's padding with words
+// and its +
 @(private = "file")
 BINDING_CHIP_HEIGHT :: CONTROL_HEIGHT
 @(private = "file")
-BINDING_X_SLOT :: 16
+BINDING_X_SLOT      :: 16
+@(private = "file")
+BINDING_CHIP_PAD    :: 4
+@(private = "file")
+BINDING_CHIP_GAP    :: 2
+@(private = "file")
+BINDING_ADD_PAD     :: 8
+@(private = "file")
+BINDING_PLUS_SIZE   :: 13
 
 
 // A binding: the chord, centered between the x shown while the pointer is on
@@ -1798,8 +2019,8 @@ binding_chip :: proc(cmd: Command, i: int, chord: Chord, list: clay.ElementId) {
 	if clay.UI(id)({
 		layout = {
 			sizing = {height = clay.SizingFixed(BINDING_CHIP_HEIGHT)},
-			padding = {left = 4, right = 4},
-			childGap = 2,
+			padding = {left = BINDING_CHIP_PAD, right = BINDING_CHIP_PAD},
+			childGap = BINDING_CHIP_GAP,
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = hovered ? gfx.theme.hover : gfx.theme.bg,
@@ -1849,7 +2070,7 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 	icon_only := !recording && count > 0
 	height := clay.SizingFixed(BINDING_CHIP_HEIGHT)
 	width := icon_only ? height : clay.SizingFit()
-	padding: u16 = icon_only ? 0 : 8
+	padding: u16 = icon_only ? 0 : BINDING_ADD_PAD
 
 	if clay.UI(id)({
 		layout = {
@@ -1869,10 +2090,10 @@ add_binding_button :: proc(cmd: Command, count: int, recording: bool, list: clay
 		case recording:
 			label(RECORDING_PROMPT, gfx.theme.accent_text, CONTROL_FONT_SIZE)
 		case count == 0:
-			icon(.Plus, gfx.theme.text_dim, 13)
+			icon(.Plus, gfx.theme.text_dim, BINDING_PLUS_SIZE)
 			label("Add binding", gfx.theme.text_dim, CONTROL_FONT_SIZE)
 		case:
-			icon(.Plus, gfx.theme.text_dim, 13)
+			icon(.Plus, gfx.theme.text_dim, BINDING_PLUS_SIZE)
 		}
 	}
 
@@ -1924,23 +2145,23 @@ picker_page :: proc(width, height: f32) {
 		layout = {
 			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
 			layoutDirection = .TopToBottom,
-			padding = {left = 12, right = 12, top = 12, bottom = 10},
-			childGap = 10,
+			padding = clay.PaddingAll(SETTINGS_PAD),
+			childGap = HEADER_GAP,
 		},
 	}) {
 		// Back button and title
 		if clay.UI()({
 			layout = {
-				sizing = {width = clay.SizingGrow()},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(HEADER_HEIGHT)},
 				childAlignment = {y = .Center},
-				childGap = 4,
+				childGap = CONTROL_SPACING,
 			},
 		}) {
 			back_id := clay.ID("PickerBack")
-			if icon_button(back_id, .Chevron_Left, 26, 18, "Back to settings", "Esc") {
+			if icon_button(back_id, .Chevron_Left, CONTROL_HEIGHT, 18, "Back to settings", "Esc") {
 				queue_picker_click(Picker_Back{})
 			}
-			label(SETTINGS[x].name, gfx.theme.text_bright, 16, .SemiBold)
+			label(SETTINGS[x].name, gfx.theme.text_bright, HEADER_FONT, .SemiBold)
 		}
 
 		// Dark or light themes, and the filter
@@ -1953,7 +2174,8 @@ picker_page :: proc(width, height: f32) {
 		placeholder := x == .Theme ? "Filter themes" : "Filter fonts"
 		filter_id := clay.ID("PickerFilter")
 		if clicked(filter_id) do w.extra_focus = -1
-		text_field(filter_id, &w.filter, placeholder, w.extra_focus < 0)
+		look := Field_Look{height = HEADER_HEIGHT}
+		text_field(filter_id, &w.filter, placeholder, w.extra_focus < 0, look)
 
 		// The options
 		if clay.UI(list)({
@@ -1961,7 +2183,7 @@ picker_page :: proc(width, height: f32) {
 				sizing = {clay.SizingGrow(), clay.SizingGrow()},
 				layoutDirection = .TopToBottom,
 				padding = {right = SCROLLBAR_GUTTER},
-				childGap = 2,
+				childGap = ROW_GAP,
 			},
 			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
 		}) {
@@ -1974,7 +2196,7 @@ picker_page :: proc(width, height: f32) {
 			case len(options) == 0: note = "No matches"
 			}
 			if note != "" {
-				if clay.UI()({layout = {padding = {left = 8, top = 8}}}) {
+				if clay.UI()({layout = {padding = {left = ROW_PAD_X, top = ROW_PAD_Y}}}) {
 					label(note, gfx.theme.text_dim, FONT_SIZE_SMALL)
 				}
 			}
@@ -1988,8 +2210,8 @@ picker_page :: proc(width, height: f32) {
 				layout = {
 					sizing = {width = clay.SizingGrow()},
 					layoutDirection = .TopToBottom,
-					padding = {top = 8},
-					childGap = 2,
+					padding = {top = CONTROL_SPACING},
+					childGap = ROW_GAP,
 				},
 				border = {color = gfx.theme.border, width = {top = 1}},
 			}) {
@@ -1998,18 +2220,12 @@ picker_page :: proc(width, height: f32) {
 		}
 
 		// The keys
-		hint: string
+		hints := clay.ID("PickerHints")
 		switch {
-		case w.extra_focus >= 0: hint = "←→ adjust  ↑↓ row  Enter apply"
-		case len(extras) > 0:    hint = "↑↓ font  Tab size  Enter apply  Esc back"
-		case x == .Theme:        hint = "↑↓ preview  ←→ dark/light  Enter apply"
-		case:                    hint = "↑↓ preview  Enter apply  Esc back"
-		}
-		if clay.UI()({
-			layout = {sizing = {width = clay.SizingGrow()}},
-			clip = {horizontal = true},
-		}) {
-			label(hint, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		case w.extra_focus >= 0: key_hints(hints, "←→ adjust", "↑↓ row", "Enter apply")
+		case len(extras) > 0:    key_hints(hints, "↑↓ font", "Tab size", "Enter apply", "Esc back")
+		case x == .Theme:        key_hints(hints, "↑↓ preview", "←→ dark/light", "Enter apply")
+		case:                    key_hints(hints, "↑↓ preview", "Enter apply", "Esc back")
 		}
 	}
 }
@@ -2025,12 +2241,12 @@ extra_row :: proc(x: Setting, index: int) {
 
 	if clay.UI(id)({
 		layout = {
-			sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(34)},
-			padding = {left = 8, right = 4},
+			sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(EXTRA_ROW_HEIGHT)},
+			padding = {left = ROW_PAD_X, right = 4},
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = focused || clay.Hovered() ? gfx.theme.hover : {},
-		cornerRadius = clay.CornerRadiusAll(5),
+		cornerRadius = clay.CornerRadiusAll(ROW_RADIUS),
 		border = {
 			color = focused ? gfx.theme.accent : {},
 			width = focused ? clay.BorderOutside(1) : {},
@@ -2063,12 +2279,12 @@ option_row :: proc(
 	if clay.UI(id)({
 		layout = {
 			sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(PICKER_ROW_HEIGHT)},
-			padding = {left = 8, right = 8},
+			padding = {left = 10, right = 10},
 			childGap = 10,
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = row_fill(selected),
-		cornerRadius = clay.CornerRadiusAll(5),
+		cornerRadius = clay.CornerRadiusAll(ROW_RADIUS),
 		border = {
 			color = selected ? gfx.theme.accent : {},
 			width = selected ? clay.BorderOutside(1) : {},
