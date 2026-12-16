@@ -84,9 +84,10 @@ read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 	s.generation = generation
 
 	// The files, read before HEAD so a commit made meanwhile shows as clean.
-	// Files hashed and found unchanged have their stat cache refreshed in the
-	// index in memory, never written (a program in the background shouldn't
-	// take the index's lock), so the next status doesn't hash them again
+	// Files hashed and found unchanged, their time before the index's second,
+	// have their entry's stat refreshed in the index in memory, never written
+	// (a program in the background shouldn't take the index's lock), so the
+	// next status doesn't hash them again
 	opts: lg.Status_Options
 	lg.status_options_init(&opts, lg.STATUS_OPTIONS_VERSION)
 	opts.show = .Index_And_Workdir
@@ -593,8 +594,14 @@ splice_index :: proc(r: ^Repo, rel: string, base: lg.Oid, lo, hi: int, text: []u
 	if found == nil || found.id != base {
 		return fmt.tprintf("%s changed in the index meanwhile", rel)
 	}
-	entry := found^
-	entry.path = crel
+
+	// Without the file's stat, as git apply --cached leaves an entry: the old
+	// entry's would match the file while its text doesn't, hiding the change
+	entry := lg.Index_Entry {
+		mode = found.mode,
+		id   = found.id,
+		path = crel,
+	}
 
 	staged, problem := blob_text(r, &entry.id, crel, context.temp_allocator)
 	if problem != "" do return problem

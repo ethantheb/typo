@@ -1,14 +1,15 @@
 diff --git a/include/git2/diff.h b/include/git2/diff.h
-index b12e8ab..6effdc3 100644
+index b12e8ab..0c87ab2 100644
 --- a/include/git2/diff.h
 +++ b/include/git2/diff.h
-@@ -162,6 +162,12 @@ typedef enum {
+@@ -162,6 +162,13 @@ typedef enum {
  	 */
  	GIT_DIFF_SHOW_UNMODIFIED = (1u << 26),
  
-+	/** As GIT_DIFF_UPDATE_INDEX, but the stat information is only
-+	 *  corrected in the index in memory: the index file isn't written, so
-+	 *  a program in the background never takes its lock (typo's patch).
++	/** As GIT_DIFF_UPDATE_INDEX, but only the stat information of entries
++	 *  whose file's time is in a second before the index's is corrected,
++	 *  in the index in memory: the index file isn't written, so a program
++	 *  in the background never takes its lock (typo's patch).
 +	 */
 +	GIT_DIFF_UPDATE_INDEX_IN_MEMORY = (1u << 27),
 +
@@ -16,10 +17,10 @@ index b12e8ab..6effdc3 100644
  	GIT_DIFF_PATIENCE = (1u << 28),
  	/** Take extra time to find minimal diff */
 diff --git a/include/git2/status.h b/include/git2/status.h
-index e13783b..6f6c99c 100644
+index e13783b..c02c64e 100644
 --- a/include/git2/status.h
 +++ b/include/git2/status.h
-@@ -203,7 +203,14 @@ typedef enum {
+@@ -203,7 +203,15 @@ typedef enum {
  	 * Unreadable files will be detected and given the status
  	 * untracked instead of unreadable.
  	 */
@@ -28,15 +29,30 @@ index e13783b..6f6c99c 100644
 +
 +	/**
 +	 * As GIT_STATUS_OPT_UPDATE_INDEX, but the stat cache is only refreshed
-+	 * in the index in memory, never written: the next status of the same
++	 * in the index in memory, never written, and only for files whose time
++	 * is in a second before the index's: the next status of the same
 +	 * repository doesn't hash those files again (typo's patch).
 +	 */
 +	GIT_STATUS_OPT_UPDATE_INDEX_IN_MEMORY           = (1u << 16)
  } git_status_opt_t;
  
  /** Default `git_status_opt_t` values */
+diff --git a/src/libgit2/checkout.c b/src/libgit2/checkout.c
+index f4b1ea9..c24a9bd 100644
+--- a/src/libgit2/checkout.c
++++ b/src/libgit2/checkout.c
+@@ -216,7 +216,8 @@ static bool checkout_is_workdir_modified(
+ 	ie = git_index_get_bypath(data->index, wditem->path, 0);
+ 
+ 	if (ie != NULL &&
+-	    !git_index_entry_newer_than_index(ie, data->index) &&
++	    !git_index_entry_newer_than_index(ie, data->index,
++		git_index_times_unit(&wditem->mtime, &ie->mtime)) &&
+ 	    git_index_time_eq(&wditem->mtime, &ie->mtime) &&
+ 	    wditem->file_size == ie->file_size &&
+ 	    !is_filemode_changed(wditem->mode, ie->mode, data->respect_filemode)) {
 diff --git a/src/libgit2/diff_generate.c b/src/libgit2/diff_generate.c
-index 654145e..ee8fb28 100644
+index 654145e..de0b6b7 100644
 --- a/src/libgit2/diff_generate.c
 +++ b/src/libgit2/diff_generate.c
 @@ -550,12 +550,14 @@ static int diff_generated_apply_options(
@@ -56,7 +72,79 @@ index 654145e..ee8fb28 100644
  
  	/* if ignore_submodules not explicitly set, check diff config */
  	if (diff->base.opts.ignore_submodules <= 0) {
-@@ -912,9 +914,11 @@ static int maybe_modified(
+@@ -625,6 +627,45 @@ int git_diff__oid_for_file(
+ 	return git_diff__oid_for_entry(out, diff, &entry, mode, NULL);
+ }
+ 
++/*
++ * Refresh the stat data of the index entry of a file found unchanged in the
++ * repository's index in memory only (typo's patch): its path, id, mode and
++ * flags stay as they are, the index isn't written and its tree cache isn't
++ * touched. Only for a file whose time is in a second before the index's: a
++ * racy entry is hashed at every status anyway, and one written unsmudged
++ * would hide a change within its time's unit (from git too, which compares
++ * whole seconds).
++ */
++static int refresh_in_memory(
++	git_diff_generated *diff,
++	const git_index_entry *wd,
++	const git_oid *id)
++{
++	git_index *index;
++	git_index_entry *ie;
++	int error;
++
++	if ((error = git_repository_index__weakptr(&index, diff->base.repo)) < 0)
++		return error;
++
++	if (index->stamp.mtime.tv_sec == 0 ||
++	    wd->mtime.seconds >= (int32_t)index->stamp.mtime.tv_sec)
++		return 0;
++
++	ie = (git_index_entry *)git_index_get_bypath(index, wd->path, 0);
++	if (!ie || !git_oid_equal(&ie->id, id))
++		return 0;
++
++	ie->ctime = wd->ctime;
++	ie->mtime = wd->mtime;
++	ie->dev = wd->dev;
++	ie->ino = wd->ino;
++	ie->uid = wd->uid;
++	ie->gid = wd->gid;
++	ie->file_size = wd->file_size;
++	return 0;
++}
++
+ int git_diff__oid_for_entry(
+ 	git_oid *out,
+ 	git_diff *d,
+@@ -703,8 +744,14 @@ int git_diff__oid_for_entry(
+ 		git_filter_list_free(fl);
+ 	}
+ 
++	/* refresh the index entry's stat data in memory if requested */
++	if (!error && update_match && git_oid_equal(out, update_match) &&
++		DIFF_FLAG_IS_SET(diff, GIT_DIFF_UPDATE_INDEX_IN_MEMORY) &&
++		!DIFF_FLAG_IS_SET(diff, GIT_DIFF_UPDATE_INDEX))
++		error = refresh_in_memory(diff, &entry, out);
++
+ 	/* update index for entry if requested */
+-	if (!error && update_match && git_oid_equal(out, update_match)) {
++	else if (!error && update_match && git_oid_equal(out, update_match)) {
+ 		git_index *idx;
+ 		git_index_entry updated_entry;
+ 
+@@ -896,7 +943,8 @@ static int maybe_modified(
+ 			oitem->ino != nitem->ino ||
+ 			oitem->uid != nitem->uid ||
+ 			oitem->gid != nitem->gid ||
+-			git_index_entry_newer_than_index(nitem, index))
++			git_index_entry_newer_than_index(nitem, index,
++				git_index_times_unit(&oitem->mtime, &nitem->mtime)))
+ 		{
+ 			status = GIT_DELTA_MODIFIED;
+ 			modified_uncertain = true;
+@@ -912,9 +960,11 @@ static int maybe_modified(
  	 * haven't calculated the OID of the new item, then calculate it now
  	 */
  	if (modified_uncertain && git_oid_is_zero(&nitem->id)) {
@@ -70,11 +158,27 @@ index 654145e..ee8fb28 100644
  
  		if ((error = git_diff__oid_for_entry(
  				&noid, &diff->base, nitem, nmode, update_check)) < 0)
+diff --git a/src/libgit2/index.c b/src/libgit2/index.c
+index 9b0c746..0a412a3 100644
+--- a/src/libgit2/index.c
++++ b/src/libgit2/index.c
+@@ -731,7 +731,10 @@ static bool is_racy_entry(git_index *index, const git_index_entry *entry)
+ 	if (S_ISGITLINK(entry->mode))
+ 		return false;
+ 
+-	return git_index_entry_newer_than_index(entry, index);
++	/* In whole seconds, the coarsest unit times are compared at, as the
++	 * file's time isn't known here: the diff then decides at the unit the
++	 * times are compared at (typo's patch) */
++	return git_index_entry_newer_than_index(entry, index, GIT_INDEX_TIME_SECOND);
+ }
+ 
+ /*
 diff --git a/src/libgit2/index.h b/src/libgit2/index.h
-index de8a9cf..d41285d 100644
+index de8a9cf..dec2dd9 100644
 --- a/src/libgit2/index.h
 +++ b/src/libgit2/index.h
-@@ -79,15 +79,44 @@ extern int git_index_entry_icmp(const void *a, const void *b);
+@@ -79,42 +79,87 @@ extern int git_index_entry_icmp(const void *a, const void *b);
  extern int git_index_entry_srch(const void *a, const void *b);
  extern int git_index_entry_isrch(const void *a, const void *b);
  
@@ -90,17 +194,31 @@ index de8a9cf..d41285d 100644
 + * times are finer hashed again at every status, as an index isn't rewritten
 + * for entries found unchanged.
 + */
++
++/* A second in nanoseconds: the unit when only whole seconds count */
++#define GIT_INDEX_TIME_SECOND 1000000000
++
 +GIT_INLINE(uint32_t) git_index_time_unit(uint32_t nanoseconds)
 +{
 +	uint32_t unit = 1;
 +
 +	if (nanoseconds == 0)
-+		return 1000000000;
++		return GIT_INDEX_TIME_SECOND;
 +
 +	while (unit < 100000000 && nanoseconds % (unit * 10) == 0)
 +		unit *= 10;
 +
 +	return unit;
++}
++
++/* The unit two times are compared at: the coarser of theirs */
++GIT_INLINE(uint32_t) git_index_times_unit(
++	const git_index_time *one, const git_index_time *two)
++{
++	uint32_t unit_one = git_index_time_unit(one->nanoseconds);
++	uint32_t unit_two = git_index_time_unit(two->nanoseconds);
++
++	return unit_one > unit_two ? unit_one : unit_two;
 +}
 +
  GIT_INLINE(bool) git_index_time_eq(const git_index_time *one, const git_index_time *two)
@@ -112,9 +230,7 @@ index de8a9cf..d41285d 100644
 -	if (one->nanoseconds != two->nanoseconds)
 -		return false;
 +	{
-+		uint32_t unit_one = git_index_time_unit(one->nanoseconds);
-+		uint32_t unit_two = git_index_time_unit(two->nanoseconds);
-+		uint32_t unit = unit_one > unit_two ? unit_one : unit_two;
++		uint32_t unit = git_index_times_unit(one, two);
 +
 +		if (one->nanoseconds / unit != two->nanoseconds / unit)
 +			return false;
@@ -122,6 +238,45 @@ index de8a9cf..d41285d 100644
  #endif
  
  	return true;
+ }
+ 
+ /*
+- * Test if the given index time is newer than the given existing index entry.
+- * If the timestamps are exactly equivalent, then the given index time is
+- * considered "racily newer" than the existing index entry.
++ * Test if the given index time is newer than the given existing index entry,
++ * at `unit` nanoseconds: the unit times are compared at (typo's patch), as a
++ * change within the unit the entry's time is in can't be told by its time.
++ * If the index was written in the same unit as the entry's time, then the
++ * entry is considered "racily newer" than the index.
+  */
+ GIT_INLINE(bool) git_index_entry_newer_than_index(
+-	const git_index_entry *entry, git_index *index)
++	const git_index_entry *entry, git_index *index, uint32_t unit)
+ {
+ 	/* If we never read the index, we can't have this race either */
+ 	if (!index || index->stamp.mtime.tv_sec == 0)
+ 		return false;
+ 
+ 	/* If the timestamp is the same or newer than the index, it's racy */
+-#if defined(GIT_USE_NSEC)
+ 	if ((int32_t)index->stamp.mtime.tv_sec < entry->mtime.seconds)
+ 		return true;
+ 	else if ((int32_t)index->stamp.mtime.tv_sec > entry->mtime.seconds)
+ 		return false;
+-	else
+-		return (uint32_t)index->stamp.mtime.tv_nsec <= entry->mtime.nanoseconds;
++
++#if defined(GIT_USE_NSEC)
++	return (uint32_t)index->stamp.mtime.tv_nsec / unit <=
++		entry->mtime.nanoseconds / unit;
+ #else
+-	return ((int32_t)index->stamp.mtime.tv_sec) <= entry->mtime.seconds;
++	GIT_UNUSED(unit);
++	return true;
+ #endif
+ }
+ 
 diff --git a/src/libgit2/status.c b/src/libgit2/status.c
 index 06356ad..a8f5fc1 100644
 --- a/src/libgit2/status.c

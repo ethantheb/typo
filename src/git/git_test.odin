@@ -307,9 +307,10 @@ test_status_times_at_coarser_resolution :: proc(t: ^testing.T) {
 	testing.expect_value(t, hashed, 0)
 	repo_close(&r)
 
-	// Rewritten at the same size, its time later in that second
+	// Rewritten at the same size a millisecond later, which only a comparison
+	// to the millisecond tells apart
 	write(dir, "a.txt", "one\nTWO\nthree\n")
-	set_file_time(path, SECOND, 700_000_000)
+	set_file_time(path, SECOND, 251_000_000)
 
 	r = open_test_repo(t, dir)
 	defer repo_close(&r)
@@ -387,6 +388,262 @@ test_status_refreshes_the_index_in_memory :: proc(t: ^testing.T) {
 	s = status_of(t, &r)
 	defer status_destroy(&s)
 	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "a change after it is found")
+}
+
+
+// Times that compare equal at a coarse unit are racy at that unit: an entry
+// in whole seconds, its file rewritten at the same size later in that second
+// and the index written after that, still in that second. git, comparing
+// whole seconds, finds the change too
+@(test)
+test_status_racy_at_the_unit_compared :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "racy-unit")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// a.txt staged with its time a whole second
+	SECOND :: 1_700_000_000
+	path := fmt.tprintf("%s/a.txt", dir)
+	set_file_time(path, SECOND, 0)
+	r := open_test_repo(t, dir)
+	testing.expect_value(t, stage(&r, {"a.txt"}), "")
+	repo_close(&r)
+
+	// Rewritten at the same size at .7; the index written at .8
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	set_file_time(path, SECOND, 700_000_000)
+	write(dir, "b.txt", "b\n")
+	r = open_test_repo(t, dir)
+	testing.expect_value(t, stage(&r, {"b.txt"}), "")
+	repo_close(&r)
+	set_file_time(fmt.tprintf("%s/.git/index", dir), SECOND, 800_000_000)
+
+	r = open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "the change is found")
+	changed := git(t, dir, "diff", "--name-only")
+	testing.expect_value(t, changed, "a.txt")
+}
+
+
+// When typo writes the index after such a change, the entry's time in the
+// second of the index it read, the write smudges it (as racy in whole
+// seconds), so the change is still found once the index is newer
+@(test)
+test_index_write_smudges_at_the_unit_compared :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "smudge-unit")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// a.txt staged with its time a whole second; the index written at .5
+	SECOND :: 1_700_000_000
+	path := fmt.tprintf("%s/a.txt", dir)
+	set_file_time(path, SECOND, 0)
+	r := open_test_repo(t, dir)
+	testing.expect_value(t, stage(&r, {"a.txt"}), "")
+	repo_close(&r)
+	set_file_time(fmt.tprintf("%s/.git/index", dir), SECOND, 500_000_000)
+
+	// Rewritten at the same size at .7, then another file staged
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	set_file_time(path, SECOND, 700_000_000)
+	write(dir, "b.txt", "b\n")
+	r = open_test_repo(t, dir)
+	defer repo_close(&r)
+	testing.expect_value(t, stage(&r, {"b.txt"}), "")
+
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "the change is found")
+	changed := git(t, dir, "diff", "--name-only")
+	testing.expect_value(t, changed, "a.txt")
+}
+
+
+// A file hashed by a status while its entry is racy (its time not before the
+// index's second) isn't refreshed, so a later change of the same size in that
+// second is found, by typo and by git, after typo writes the index. Written
+// unsmudged, a refresh would hide it
+@(test)
+test_status_leaves_racy_entries :: proc(t: ^testing.T) {
+	// Times in whole seconds, as a file system keeping seconds has them
+	racy_change_found(t, "racy-seconds", 0, 0, 0)
+
+	// Times in milliseconds: git compares whole seconds
+	racy_change_found(t, "racy-ms", 100_000_000, 123_000_000, 789_000_000)
+}
+
+
+@(private = "file")
+racy_change_found :: proc(t: ^testing.T, name: string, index_ns, first_ns, then_ns: u32) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, name)
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// The index last written in this second, a.txt saved in it unchanged
+	SECOND :: 1_700_000_000
+	path := fmt.tprintf("%s/a.txt", dir)
+	set_file_time(fmt.tprintf("%s/.git/index", dir), SECOND, index_ns)
+	set_file_time(path, SECOND, first_ns)
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	testing.expect_value(t, len(s.entries), 0)
+	status_destroy(&s)
+
+	// Saved again at the same size in that second
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	set_file_time(path, SECOND, then_ns)
+	s = status_of(t, &r)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "the change is found")
+	status_destroy(&s)
+
+	// Another file staged: typo writes the index
+	write(dir, "b.txt", "b\n")
+	testing.expect_value(t, stage(&r, {"b.txt"}), "")
+	s = status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "and after the index is written")
+	changed := git(t, dir, "diff", "--name-only")
+	testing.expect_value(t, changed, "a.txt")
+}
+
+
+// A refresh changes only an entry's stat, and a write keeps the rest as it
+// was: the path's case as committed (the folder's differs on disk) and intent
+// to add (git add -N). The stat is written with them, so a status of the
+// written index hashes nothing
+@(test)
+test_refresh_keeps_the_entry :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "keeps")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// Docs/Notes.md committed, its folder now "docs" on disk
+	write(dir, "Docs/Notes.md", "notes\n")
+	git(t, dir, "add", "Docs/Notes.md")
+	git(t, dir, "commit", "-q", "-m", "notes")
+	_ = os.rename(fmt.tprintf("%s/Docs", dir), fmt.tprintf("%s/folder", dir))
+	_ = os.rename(fmt.tprintf("%s/folder", dir), fmt.tprintf("%s/docs", dir))
+
+	// empty.txt to be added; both files' times moved, as a sync does
+	write(dir, "empty.txt", "")
+	git(t, dir, "add", "-N", "empty.txt")
+	set_file_time(fmt.tprintf("%s/docs/Notes.md", dir), 1_700_000_000, 500_000_000)
+	set_file_time(fmt.tprintf("%s/empty.txt", dir), 1_700_000_000, 500_000_000)
+
+	// Two statuses: the second reads the refreshed entries
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	for _ in 0 ..< 2 {
+		s := status_of(t, &r)
+		renamed := false
+		for e in s.entries {
+			renamed ||= e.old_path != ""
+		}
+		testing.expect(t, !renamed, "no rename shows")
+		status_destroy(&s)
+	}
+
+	// Another file staged: typo writes the index
+	write(dir, "b.txt", "b\n")
+	testing.expect_value(t, stage(&r, {"b.txt"}), "")
+	files := git(t, dir, "ls-files")
+	testing.expect(t, strings.contains(files, "Docs/Notes.md"), "the path keeps its case")
+	staged := git(t, dir, "diff", "--cached", "--name-only")
+	testing.expect_value(t, staged, "b.txt") // empty.txt is still only to be added
+
+	// The refreshed stat was written too
+	written := open_test_repo(t, dir)
+	defer repo_close(&written)
+	_, hashed := status_cost(t, &written)
+	testing.expect_value(t, hashed, 0)
+}
+
+
+// An entry whose blob isn't in the object database (a partial clone, git
+// update-index --cacheinfo, an index synced before its objects) doesn't fail
+// the status, and its refresh lasts
+@(test)
+test_status_with_a_blob_missing :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "missing")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// h.txt's entry names its blob, which was never written
+	write(dir, "h.txt", "hello\n")
+	id := strings.trim_space(git(t, dir, "hash-object", "h.txt"))
+	git(t, dir, "update-index", "--add", "--cacheinfo", fmt.tprintf("100644,%s,h.txt", id))
+	set_file_time(fmt.tprintf("%s/h.txt", dir), 1_700_000_000, 500_000_000)
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Staged, "h.txt", .Added), "it shows as staged")
+	_, hashed := status_cost(t, &r)
+	testing.expect_value(t, hashed, 0)
+}
+
+
+// Unstaging a hunk of the same size leaves its entry no stat, so the file's
+// change from it shows, to typo and to git, whether the entry's stat was the
+// file's from staging it or from a status's refresh
+@(test)
+test_unstaged_hunk_shows_as_a_change :: proc(t: ^testing.T) {
+	unstaged_hunk_shows(t, "hunk-staged", refreshed = false)
+	unstaged_hunk_shows(t, "hunk-refreshed", refreshed = true)
+}
+
+
+@(private = "file")
+unstaged_hunk_shows :: proc(t: ^testing.T, name: string, refreshed: bool) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, name)
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// TWO staged, by typo, or by git and then a status's refresh
+	path := fmt.tprintf("%s/a.txt", dir)
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	if refreshed {
+		git(t, dir, "add", "a.txt")
+		set_file_time(path, 1_700_000_000, 123_456_700)
+		s := status_of(t, &r)
+		status_destroy(&s)
+	} else {
+		set_file_time(path, 1_700_000_000, 123_456_700)
+		testing.expect_value(t, stage(&r, {"a.txt"}), "")
+	}
+
+	// The hunk unstaged: two again in the index
+	_, staged, _, _ := read_version(&r, "a.txt", .Index, context.temp_allocator)
+	lo := len("one\n")
+	hi := lo + len("TWO\n")
+	two := transmute([]u8)string("two\n")
+	testing.expect_value(t, splice_index(&r, "a.txt", staged, lo, hi, two), "")
+
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "the unstaged change shows")
+	changed := git(t, dir, "diff", "--name-only")
+	testing.expect_value(t, changed, "a.txt")
 }
 
 

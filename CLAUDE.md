@@ -133,15 +133,23 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   - `patches/libgit2.patch`: an index entry's time matches a file's at the coarser of
     their resolutions (judged from the nanoseconds' trailing zeros), as JGit compares
     them, so a drive keeping milliseconds (Google Drive) doesn't make entries written
-    with 100 ns stat-dirty; the racy check stays libgit2's, to the nanosecond. And
-    `GIT_STATUS_OPT_UPDATE_INDEX_IN_MEMORY`: a status refreshes the stat cache of the
-    files it hashed and found unchanged in the index in memory, never writing it (a
-    program in the background shouldn't take the index's lock, as git's
-    --no-optional-locks advises), so only the first status after the index is read
-    hashes them. On a synced work tree whose times drifted (Google Drive also changes
+    with 100 ns stat-dirty. An entry is racy at the unit its times were compared at
+    (a status, a checkout), and in whole seconds when the index is written (which
+    smudges it if changed), as the file's time isn't known there. And
+    `GIT_STATUS_OPT_UPDATE_INDEX_IN_MEMORY`: a status refreshes the stat data (only)
+    of entries of files it hashed and found unchanged, in the index in memory, never
+    writing it (a program in the background shouldn't take the index's lock, as
+    git's --no-optional-locks advises), so only the first status after the index is
+    read hashes them; typo's next index write keeps it. Only for files whose time is
+    in a second before the index's: a racy entry is hashed anyway, and one written
+    unsmudged would hide a change in its second from git, which compares whole
+    seconds. On a synced work tree whose times drifted (Google Drive also changes
     creation times and moves modification times by milliseconds) libgit2 otherwise
-    hashed those files at every status, as nothing rewrote the index
-    (`test_status_times_at_coarser_resolution`, `..._after_a_checkout_in_one_second`,
+    hashed those files at every status, as nothing rewrote the index. With
+    `index.skipHash` (feature.manyFiles) libgit2 reads the index again at every
+    status, so the refresh doesn't last there (`test_status_times_at_coarser_*`,
+    `..._racy_at_the_unit_compared`, `test_index_write_smudges_*`,
+    `test_status_leaves_racy_entries`, `test_refresh_keeps_the_entry`,
     `test_status_refreshes_the_index_in_memory`).
 - libghostty-vt is a pinned release (`GHOSTTY_VERSION`, Zig `ZIG_VERSION`) built from
   source with the patch. `GHOSTTY_PATCH = False` uses the release as it is (on Windows
@@ -626,7 +634,8 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
 - **Git** (git/, git_state.odin): libgit2 does reads and the index in-process
   (git/repo.odin: status by `git.Area`, branch, upstream and ahead/behind, file versions
   as checked out, staging, unstaging, discarding, untracked files to the trash,
-  `splice_index` for a hunk; git/history.odin: the log, a commit's files and a file's
+  `splice_index` for a hunk, its entry without stat as git apply --cached leaves it;
+  git/history.odin: the log, a commit's files and a file's
   versions in a commit and its parent, read as `Read_Log`/`Read_Commit` requests that
   change nothing; the log marks the commits the upstream doesn't have, from a revwalk
   with the upstream hidden, `Commit_Info.unpushed`, and where the upstream's commit is,
