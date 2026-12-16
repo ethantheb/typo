@@ -210,7 +210,7 @@ open_list :: proc(x: Setting) -> bool {
 	w := &g.settings_window
 	clear(&w.items)
 	append(&w.items, Setting_Item(x))
-	w.focus = 0
+	focus_row(0)
 
 	settings_key(sdl.K_RETURN)
 	return w.picking && w.picker == x
