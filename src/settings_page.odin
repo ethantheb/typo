@@ -441,19 +441,7 @@ category_in_scope :: proc(section: Section) -> bool {
 settings_content :: proc(width: f32, rail: bool) {
 	w := &g.settings_window
 
-	if clay.UI(clay.ID("SettingsContent"))({
-		layout = {
-			sizing = {clay.SizingFixed(width), clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			padding = {
-				left = CONTENT_PAD,
-				right = CONTENT_PAD,
-				top = SETTINGS_PAD,
-				bottom = SETTINGS_PAD,
-			},
-			childGap = HEADER_GAP,
-		},
-	}) {
+	if clay.UI(clay.ID("SettingsContent"))({layout = page_column(width)}) {
 		// The category's name, the scope switch and the close button; with the
 		// categories as icons, the search field, and the name under it
 		if clay.UI()({
@@ -487,6 +475,38 @@ settings_content :: proc(width: f32, rail: bool) {
 
 		settings_list(width - 2 * CONTENT_PAD)
 		settings_footer()
+	}
+}
+
+
+// A page's column: the settings beside the categories, or a server's page
+@(private)
+page_column :: proc(width: f32) -> clay.LayoutConfig {
+	return {
+		sizing = {clay.SizingFixed(width), clay.SizingGrow()},
+		layoutDirection = .TopToBottom,
+		padding = {
+			left = CONTENT_PAD,
+			right = CONTENT_PAD,
+			top = SETTINGS_PAD,
+			bottom = SETTINGS_PAD,
+		},
+		childGap = HEADER_GAP,
+	}
+}
+
+
+// A page's rows, scrolled to `offset`, with room for the scroll bar
+@(private)
+page_list :: proc(offset: clay.Vector2) -> clay.ElementDeclaration {
+	return {
+		layout = {
+			sizing = {clay.SizingGrow(), clay.SizingGrow()},
+			layoutDirection = .TopToBottom,
+			padding = {right = SCROLLBAR_GUTTER},
+			childGap = ROW_GAP,
+		},
+		clip = {vertical = true, childOffset = offset},
 	}
 }
 
@@ -624,15 +644,7 @@ settings_list :: proc(width: f32) {
 	case:            offset = data.scrollPosition.y
 	}
 
-	if clay.UI(list)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			padding = {right = SCROLLBAR_GUTTER},
-			childGap = ROW_GAP,
-		},
-		clip = {vertical = true, childOffset = {0, offset}},
-	}) {
+	if clay.UI(list)(page_list({0, offset})) {
 		list_rows(list, offset)
 	}
 

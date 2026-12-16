@@ -704,29 +704,9 @@ server_page :: proc(width: f32) {
 		scroll_into_view(list, clay.ID("ServerFieldRow", u32(w.server_focus)))
 	}
 
-	if clay.UI(clay.ID("ServerPage"))({
-		layout = {
-			sizing = {clay.SizingFixed(width), clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			padding = {
-				left = CONTENT_PAD,
-				right = CONTENT_PAD,
-				top = SETTINGS_PAD,
-				bottom = SETTINGS_PAD,
-			},
-			childGap = HEADER_GAP,
-		},
-	}) {
+	if clay.UI(clay.ID("ServerPage"))({layout = page_column(width)}) {
 		page_title(row, index)
-		if clay.UI(list)({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingGrow()},
-				layoutDirection = .TopToBottom,
-				padding = {right = SCROLLBAR_GUTTER},
-				childGap = ROW_GAP,
-			},
-			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
-		}) {
+		if clay.UI(list)(page_list(clay.GetScrollOffset())) {
 			page_state(row)
 			for field in page_fields(row.name) do field_row(row, field, list)
 			page_installs(row, list)
