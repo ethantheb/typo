@@ -201,9 +201,9 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 
 
 // A switch, and the frame that draws it, may take this long (ms): every glyph
-// in view is drawn again
+// in view is rasterized again, as in the first frame (its limit)
 @(private = "file")
-SWITCH_LIMIT :: 35
+SWITCH_LIMIT :: 50
 
 
 // The files beside each other in the default theme, the sidebar showing

@@ -1,7 +1,7 @@
 package editor
 
-import "core:strings"
 import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 
@@ -118,6 +118,14 @@ test_picker_esc_keeps_fonts :: proc(t: ^testing.T) {
 }
 
 
+// The app's settings and theme while a test has its own
+@(private = "file")
+picker_saved: struct {
+	settings: Settings,
+	theme:    gfx.Theme,
+}
+
+
 // Settings of their own, in a file in the folder, the folder the project, and
 // the settings window open on its list
 @(private = "file")
@@ -129,13 +137,6 @@ picker_fixture :: proc(root: string) {
 	set_string(&g.project.root, root)
 
 	settings_window_toggle()
-}
-
-
-@(private = "file")
-picker_saved: struct {
-	settings: Settings,
-	theme:    gfx.Theme,
 }
 
 

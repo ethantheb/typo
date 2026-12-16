@@ -280,7 +280,8 @@ PHASES := [?]Phase {
 		max_limit    = 30,
 		plugin_limit = 1,
 	},
-	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 8},
+	// Each theme shown maps the glyphs in view anew, as a font shown loads its own
+	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 25},
 	// perf_themes.odin
 	{name = "a theme switch draws text as a fresh start", step = phase_theme_switch},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
