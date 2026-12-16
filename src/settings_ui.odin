@@ -65,6 +65,8 @@ Settings_Window :: struct {
 	picking:         bool,
 	picker:          Setting,      // the list shown
 	previewed:       bool,         // it applied an option or extra setting, not saved yet
+	before:          Setting_Values,   // owned; the list's settings as shown when it opened
+	before_set:      bit_set[Setting], // what the project set then
 	filter:          Line_Edit,
 	picker_reveal:   bool,         // scroll the current option into view
 	extra_focus:     int,          // keyboard focus: -1 = the list, else a picker_extras index
@@ -289,6 +291,7 @@ settings_window_destroy :: proc() {
 	delete(w.items)
 	line_edit_destroy(&w.edit)
 	line_edit_destroy(&w.filter)
+	setting_values_destroy(&w.before)
 	delete(w.bind_note)
 	delete(w.server_page)
 	settings_plugins_destroy()
@@ -944,6 +947,12 @@ open_picker :: proc(x: Setting) {
 	w.picker = x
 	w.previewed = false
 
+	// What it can change, as it is: leaving tells a change from a round trip
+	w.before_set = g.settings.project.set
+	for y in picker_settings(x) {
+		setting_copy(&w.before, shown_values(y), y)
+	}
+
 	line_edit_clear(&w.filter)
 	w.picker_reveal = true
 	w.extra_focus = -1
@@ -972,8 +981,43 @@ close_picker :: proc() {
 
 	w.picking = false
 	drop_picker_click()
-	if w.previewed do scope_changed()
+	if w.previewed do keep_previewed()
 	w.previewed = false
+}
+
+
+// Saves what the list changed. A setting shown again as it was when the list
+// opened is no change: the project doesn't set it unless it did then, and
+// with nothing changed no file is written
+@(private = "file")
+keep_previewed :: proc() {
+	w := &g.settings_window
+	project := &g.settings.project
+
+	changed := false
+	for y in picker_settings(w.picker) {
+		if !setting_same(shown_values(y), &w.before, y) {
+			changed = true
+		} else if w.scope == .Project && y not_in w.before_set {
+			project.set -= {y}
+		}
+	}
+
+	if changed {
+		scope_changed()
+	} else {
+		scope_previewed()
+	}
+}
+
+
+// The settings a picker changes: its own and those shown below its list
+@(private = "file")
+picker_settings :: proc(x: Setting) -> []Setting {
+	settings := make([dynamic]Setting, context.temp_allocator)
+	append(&settings, x)
+	append(&settings, ..picker_extras(x))
+	return settings[:]
 }
 
 

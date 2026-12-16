@@ -797,6 +797,18 @@ setting_copy :: proc(dst, src: ^Setting_Values, x: Setting) {
 }
 
 
+// Whether two sets of values hold the same value for a setting
+setting_same :: proc(a, b: ^Setting_Values, x: Setting) -> bool {
+	switch v in setting_value(a, x) {
+	case ^bool:   return v^ == setting_value(b, x).(^bool)^
+	case ^int:    return v^ == setting_value(b, x).(^int)^
+	case ^f64:    return v^ == setting_value(b, x).(^f64)^
+	case ^string: return v^ == setting_value(b, x).(^string)^
+	}
+	return false
+}
+
+
 setting_values_destroy :: proc(s: ^Setting_Values) {
 	for x in Setting {
 		v, is_string := setting_value(s, x).(^string)

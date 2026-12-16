@@ -833,9 +833,7 @@ is_modifier :: proc(key: sdl.Keycode) -> bool {
 app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	context = g.ctx
 
-	// An option the settings' list shows is kept, as closing the list keeps it
-	settings_picker_keep()
-	session_save()
+	save_on_leaving()
 
 	// Gone at once, as the threads below may still be finishing their work
 	_ = sdl.HideWindow(g.window)

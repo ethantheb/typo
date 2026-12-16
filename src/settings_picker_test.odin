@@ -106,15 +106,61 @@ test_picker_esc_keeps_fonts :: proc(t: ^testing.T) {
 	testing.expect_value(t, saved.values.markdown_font, markdown)
 	loaded_settings_destroy(&saved)
 
-	// And as typo quits with the list open
+	// And as typo quits with the list open (what app_quit saves first)
 	settings_window_toggle()
 	testing.expect(t, open_list(.Markdown_Font))
 	testing.expect(t, settings_key(sdl.K_DOWN))
 	markdown = strings.clone(g.settings.markdown_font, context.temp_allocator)
-	settings_picker_keep()
+	save_on_leaving()
+	testing.expect(t, !w.picking)
 	saved = settings_read_file(g.settings.path, .User)
 	testing.expect_value(t, saved.values.markdown_font, markdown)
 	loaded_settings_destroy(&saved)
+}
+
+
+// A list left showing what it showed when it opened changes nothing: no file
+// is written, and in Project scope the project doesn't set the theme or the
+// editor font's size stepped there and back. A real change saves only what
+// changed
+@(test)
+test_picker_round_trip_changes_nothing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("picker-round-trip")
+	defer os.remove_all(root)
+	picker_fixture(root)
+	defer picker_fixture_end()
+	s := &g.settings
+	project_path := project_file(root, PROJECT_SETTINGS)
+
+	// User scope: the next theme and back, then Esc
+	theme := strings.clone(s.theme, context.temp_allocator)
+	testing.expect(t, open_list(.Theme))
+	testing.expect(t, settings_keys({sdl.K_DOWN, sdl.K_UP, sdl.K_ESCAPE}))
+	testing.expect_value(t, s.theme, theme)
+	testing.expect(t, !os.exists(s.path))
+
+	// Project scope: the theme and the font size the same way
+	g.settings_window.scope = .Project
+	testing.expect(t, open_list(.Theme))
+	testing.expect(t, settings_keys({sdl.K_DOWN, sdl.K_UP, sdl.K_ESCAPE}))
+	testing.expect(t, .Theme not_in s.project.set)
+
+	testing.expect(t, open_list(.Font_Family))
+	testing.expect(t, settings_keys({sdl.K_TAB, sdl.K_RIGHT, sdl.K_LEFT, sdl.K_ESCAPE}))
+	testing.expect(t, .Font_Size not_in s.project.set)
+	testing.expect(t, !os.exists(project_path))
+
+	// The theme two down and one back up: the project sets it, nothing else
+	testing.expect(t, open_list(.Theme))
+	testing.expect(t, settings_keys({sdl.K_DOWN, sdl.K_DOWN, sdl.K_UP, sdl.K_ESCAPE}))
+	testing.expect(t, s.project.set == {.Theme})
+	testing.expect(t, s.theme != theme)
+
+	project := settings_read_file(project_path, .Project)
+	defer loaded_settings_destroy(&project)
+	testing.expect(t, project.set == {.Theme})
+	testing.expect_value(t, project.values.theme, s.theme)
 }
 
 
@@ -177,4 +223,15 @@ settings_key :: proc(key: sdl.Keycode) -> bool {
 	event.type = .KEY_DOWN
 	event.key.key = key
 	return settings_window_handle_event(&event)
+}
+
+
+// Keys one after another; whether the window took them all
+@(private = "file")
+settings_keys :: proc(keys: []sdl.Keycode) -> bool {
+	took := true
+	for key in keys {
+		if !settings_key(key) do took = false
+	}
+	return took
 }

@@ -112,9 +112,16 @@ project_read :: proc(r: ^Project_Read) {
 // were asked about first). Local shells end; persistent ones go on in
 // herdr-core, and come back when the project opens
 project_leave :: proc() {
+	save_on_leaving()
+	panes_close_all()
+}
+
+
+// Before quitting or leaving the project: an option the settings' list shows
+// is kept, as closing the list keeps it, then the project's state is saved
+save_on_leaving :: proc() {
 	settings_picker_keep()
 	session_save()
-	panes_close_all()
 }
 
 
