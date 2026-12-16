@@ -115,9 +115,7 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 
 	case .Picker:
 		if !still do return false
-		for item, i in w.items {
-			if item == Setting_Item(Setting.Theme) do w.focus = i
-		}
+		settings_focus_item(Setting.Theme)
 		theme_key(sdl.K_RETURN)
 		check(p, "the theme list opens", w.picking && w.picker == .Theme)
 		theme_step(.Switch, frame)
