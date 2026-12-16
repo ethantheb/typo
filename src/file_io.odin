@@ -268,95 +268,54 @@ io_cancel_load :: proc(id: u64) {
 }
 
 
-// Queues a write (taking the job). Without the threads it runs at once: `done`,
-// with its result
-io_post_write :: proc(job: Write_Job) -> (r: Write_Result, done: bool) {
-	if !io_here() {
-		job := job
-		r = write_file(&job)
-		write_job_destroy(&job)
-		return r, true
-	}
-
-	if sync.guard(&io.mutex) {
-		append(&io.writes, job)
-		io.writing += 1
-	}
-	sync.cond_signal(&io.write_cond)
-	return
-}
-
-
-// Queues a search for a save's spaces to trim (taking the job). Without the
-// threads it runs at once: `done`, with its result
-io_post_trim :: proc(job: Trim_Job) -> (r: Trim_Result, done: bool) {
-	if !io_here() {
-		job := job
-		r = trailing_spaces(&job)
-		buffer.snapshot_release(&job.text)
-		return r, true
-	}
-
-	if sync.guard(&io.mutex) {
-		append(&io.writes, job)
-		io.writing += 1
-	}
-	sync.cond_signal(&io.write_cond)
-	return
-}
-
-
-// Queues a patch (taking the job), after the writes asked for before it.
+// Queues a job for the writer (taking it), after those asked for before it.
 // Without the threads it runs at once: `done`, with its result
-io_post_patch :: proc(job: Patch_Job) -> (r: Patch_Result, done: bool) {
+@(private = "file")
+io_post_request :: proc(request: Write_Request) -> (r: IO_Result, done: bool) {
 	if !io_here() {
-		job := job
-		r = patch_file(&job)
-		patch_job_destroy(&job)
-		return r, true
+		request := request
+		return run_request(&request), true
 	}
 
 	if sync.guard(&io.mutex) {
-		append(&io.writes, job)
+		append(&io.writes, request)
 		io.writing += 1
 	}
 	sync.cond_signal(&io.write_cond)
 	return
+}
+
+
+// Queues a write, as io_post_request
+io_post_write :: proc(job: Write_Job) -> (r: Write_Result, done: bool) {
+	result := io_post_request(job) or_return
+	return result.(Write_Result), true
+}
+
+
+// Queues a search for a save's spaces to trim, as io_post_request
+io_post_trim :: proc(job: Trim_Job) -> (r: Trim_Result, done: bool) {
+	result := io_post_request(job) or_return
+	return result.(Trim_Result), true
+}
+
+
+// Queues a patch, as io_post_request
+io_post_patch :: proc(job: Patch_Job) -> (r: Patch_Result, done: bool) {
+	result := io_post_request(job) or_return
+	return result.(Patch_Result), true
 }
 
 
 io_post_delete :: proc(job: Delete_Job) -> (r: Delete_Result, done: bool) {
-	if !io_here() {
-		job := job
-		r = delete_item(&job)
-		delete(job.path)
-		return r, true
-	}
-
-	if sync.guard(&io.mutex) {
-		append(&io.writes, job)
-		io.writing += 1
-	}
-	sync.cond_signal(&io.write_cond)
-	return
+	result := io_post_request(job) or_return
+	return result.(Delete_Result), true
 }
 
 
 io_post_rename :: proc(job: Rename_Job) -> (r: Rename_Result, done: bool) {
-	if !io_here() {
-		job := job
-		r = rename_item(&job)
-		delete(job.from)
-		delete(job.to)
-		return r, true
-	}
-
-	if sync.guard(&io.mutex) {
-		append(&io.writes, job)
-		io.writing += 1
-	}
-	sync.cond_signal(&io.write_cond)
-	return
+	result := io_post_request(job) or_return
+	return result.(Rename_Result), true
 }
 
 
@@ -570,16 +529,7 @@ writer_proc :: proc() {
 		request, ok := next_write()
 		if !ok do return
 
-		r: IO_Result
-		switch &job in request {
-		case Write_Job:  r = write_file(&job)
-		case Trim_Job:   r = trailing_spaces(&job)
-		case Patch_Job:  r = patch_file(&job)
-		case Delete_Job: r = delete_item(&job)
-		case Rename_Job: r = rename_item(&job)
-		}
-		write_request_destroy(&request)
-
+		r := run_request(&request)
 		if sync.guard(&io.mutex) {
 			append(&io.results, r)
 			io.writing -= 1
@@ -587,6 +537,21 @@ writer_proc :: proc() {
 		wake_main_loop(nil)
 		free_all(context.temp_allocator)
 	}
+}
+
+
+// Does a job of the writer's, then frees it
+@(private = "file")
+run_request :: proc(request: ^Write_Request) -> (r: IO_Result) {
+	switch &job in request {
+	case Write_Job:  r = write_file(&job)
+	case Trim_Job:   r = trailing_spaces(&job)
+	case Patch_Job:  r = patch_file(&job)
+	case Delete_Job: r = delete_item(&job)
+	case Rename_Job: r = rename_item(&job)
+	}
+	write_request_destroy(request)
+	return
 }
 
 
