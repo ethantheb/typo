@@ -147,6 +147,7 @@ PHASES := [?]Phase {
 	{name = "text in cells and subpixels", step = phase_text_rendering},
 	{name = "selection shapes", step = phase_selection_shape},
 	{name = "generate test files", step = phase_generate},
+	{name = "the GPU's device reset or lost", step = phase_gpu_device}, // perf_gpu.odin
 	{name = "buffer (64 MB)", step = phase_buffer},
 	{name = "syntax", step = phase_syntax},
 	{name = "markdown", step = phase_markdown},

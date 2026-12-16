@@ -1,0 +1,417 @@
+package editor
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:sync"
+import "core:time"
+
+import sdl "../vendor/sdl3"
+import "gfx"
+import stbi "vendor:stb/image"
+
+// The renderer's device going (render_device.odin), through SDL's own path: a
+// test property makes a present act as though the device had been removed, as
+// when a GPU is switched off or its driver is updated (patches/sdl.patch). SDL
+// releases every device resource and makes a new device, or fails to; typo
+// rebuilds what it made with the renderer, the renderer too if it was lost.
+// With an editor and rendered Markdown showing (fallback fonts, an emoji,
+// icons, box glyphs, an image), each round compares the window once it holds
+// still again with how it was before, pixel for pixel:
+// - the device reset, with the machine's antialiasing, then subpixel text forced
+// - the renderer lost, made again at once
+// - lost, with no Direct3D 11 renderer to be made for a while: tried again a few
+//   times a second meanwhile
+// - lost, with none for longer than its driver is tried: another driver draws,
+//   and typo goes back to Direct3D 11 once that works again
+
+
+// The property (patches/sdl.patch): 1 the device is removed, 2 and can't be
+// made again
+@(private = "file")
+TEST_PROPERTY :: "SDL.renderer.d3d11.test_device_removed"
+
+// The window is still once this many read-backs in a row matched, over at least
+// this long: past the watcher's longest burst, as the files written show up in
+// the tree
+@(private = "file")
+STILL_READS :: 5
+@(private = "file")
+STILL_TIME :: 1500 * time.Millisecond
+
+// How long the window may take to hold still
+@(private = "file")
+STILL_LIMIT :: 15 * time.Second
+
+// How long no Direct3D 11 renderer can be made in the round that waits for one
+@(private = "file")
+BLOCK_SHORT :: 2 * time.Second
+
+// How long Direct3D 11 may take to draw again after the device went, in the
+// round that falls back: it can't before LOST_DRIVER_TIME, and the probe
+// checks every PROBE_EVERY
+@(private = "file")
+BACK_LIMIT :: LOST_DRIVER_TIME + 2 * PROBE_EVERY + 5 * time.Second
+
+@(private = "file")
+GPU_TEXT :: `package gpu
+
+// Box drawing joins across cells and rows
+//   ┌───┬───┐  ▀▀▀  ▄▄▄
+//   │ █ │ ░ │  ▌▐▌  ▒▒▓
+//   └───┴───┘  ███  ▓▓▓
+// Fallback fonts: → ✓ ≠ 漢字 🙂
+
+main :: proc() {
+	answer := 42 // the answer
+	text := "a string"
+}
+`
+
+@(private = "file")
+GPU_MARKDOWN :: `# A heading
+
+Some *emphasis*, **bold**, ` + "`code`" + ` and a [link](https://example.com).
+
+- An item
+- Another, with → ✓
+
+![A picture](gpu.png)
+
+| Name | Value |
+| ---- | ----- |
+| one  | 1     |
+`
+
+@(private = "file")
+Gpu_Round :: enum {
+	Reset,          // SDL makes a new device
+	Reset_Subpixel, // the same, with subpixel text forced
+	Lost,           // SDL can't: typo makes a new renderer, at once
+	Lost_A_While,   // no Direct3D 11 renderer for BLOCK_SHORT
+	Lost_Long,      // none for longer than LOST_DRIVER_TIME: another driver, then back
+}
+
+@(private = "file")
+Gpu_Stage :: enum {
+	Settling, // until the window holds still: how it looks before
+	Gone,     // the step after the device went: rebuilt
+	Rebuilt,  // until the window holds still again, then compared
+	Fallback, // another driver draws: until the window holds still
+	Back,     // until Direct3D 11 draws again
+}
+
+@(private = "file")
+Gpu_Check :: struct {
+	round:    Gpu_Round,
+	stage:    Gpu_Stage,
+	before:   [][4]u8,   // owned: the window before the device went
+	last:     [][4]u8,   // owned: the latest read-back
+	still:    int,       // read-backs in a row that matched the one before
+	changed:  time.Tick, // when a read-back last differed from the one before
+	skip:     bool,      // the next read-back is of the frame the device went in
+	since:    time.Tick, // when the stage began
+	gone:     time.Tick, // when the device went
+	rebuilds: int,       // render_device_stats before the device went
+	tries:    int,
+	setting:  gfx.Antialiasing, // the machine's, put back after the subpixel round
+}
+
+@(private = "file")
+pg: Gpu_Check
+
+
+@(private)
+phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
+	if frame == 0 {
+		if sdl.GetRendererName(gfx.renderer) != "direct3d11" {
+			fmt.println("  (not Direct3D 11: SDL's device loss can't be tested)")
+			return true
+		}
+
+		pg = {}
+		open_gpu_files(p)
+		begin_stage(.Settling)
+		want_window(p)
+		return false
+	}
+
+	switch pg.stage {
+	case .Settling:
+		if !window_still(p) {
+			if time.tick_since(pg.since) < STILL_LIMIT do return false
+
+			check(p, "the window holds still", false)
+			return end_phase(p)
+		}
+		device_goes()
+
+	case .Gone:
+		// Rebuilt before this frame drew anything
+		check_rebuilt(p)
+		_ = window_still(p)
+		begin_stage(pg.round == .Lost_Long ? .Fallback : .Rebuilt)
+
+	case .Rebuilt:
+		still := window_still(p)
+		if !still && time.tick_since(pg.since) < STILL_LIMIT {
+			return false
+		}
+
+		// Drawn as before, pixel for pixel
+		differ := pixels_differ()
+		result(p, "pixels drawn otherwise", f64(differ), "px")
+		check(p, COMPARED[pg.round], still && differ == 0)
+		if differ > 0 do save_gpu_frames()
+
+		return next_round(p)
+
+	case .Fallback:
+		still := window_still(p)
+		if !still && time.tick_since(pg.since) < STILL_LIMIT {
+			return false
+		}
+
+		// Another driver can draw otherwise (a software renderer's text is gray)
+		result(p, "pixels another driver draws otherwise", f64(pixels_differ()), "px")
+		begin_stage(.Back)
+
+	case .Back:
+		back := sdl.GetRendererName(gfx.renderer) == "direct3d11"
+		if !back && time.tick_since(pg.gone) < BACK_LIMIT {
+			return false
+		}
+
+		rebuilt := render_device_stats.rebuilds == pg.rebuilds + 2
+		check(p, "Direct3D 11 draws again once it works", back && rebuilt)
+		sync.atomic_store(&render_device_blocked_until, 0)
+		if !back do return end_phase(p)
+
+		begin_stage(.Rebuilt)
+	}
+	return false
+}
+
+
+// Each round's check that the window is drawn as before
+@(private = "file")
+COMPARED := [Gpu_Round]string {
+	.Reset          = "after a device reset, as before",
+	.Reset_Subpixel = "with subpixel text, as before",
+	.Lost           = "after a new renderer, as before",
+	.Lost_A_While   = "after waiting for one, as before",
+	.Lost_Long      = "back on Direct3D 11, as before",
+}
+
+
+// The device goes in this frame's present, after the read-back of how it was:
+// recovered by SDL in the first rounds, else lost; in the last two no Direct3D
+// 11 renderer can be made for a while
+@(private = "file")
+device_goes :: proc() {
+	pg.before = slice.clone(pg.last)
+	pg.rebuilds = render_device_stats.rebuilds
+	pg.tries = render_device_stats.tries
+	pg.gone = time.tick_now()
+
+	block: time.Duration
+	#partial switch pg.round {
+	case .Lost_A_While: block = BLOCK_SHORT
+	case .Lost_Long:    block = LOST_DRIVER_TIME + time.Second
+	}
+	if block > 0 {
+		until := time.tick_add(pg.gone, block)
+		sync.atomic_store(&render_device_blocked_until, until._nsec)
+	}
+
+	recovers := pg.round == .Reset || pg.round == .Reset_Subpixel
+	props := sdl.GetRendererProperties(gfx.renderer)
+	_ = sdl.SetNumberProperty(props, TEST_PROPERTY, recovers ? 1 : 2)
+
+	begin_stage(.Gone)
+	pg.skip = true
+}
+
+
+// What each round expects of the frame after the device went
+@(private = "file")
+check_rebuilt :: proc(p: ^Perf) {
+	name := string(sdl.GetRendererName(gfx.renderer))
+	rebuilt := render_device_stats.rebuilds == pg.rebuilds + 1
+	drawing := gfx.renderer != nil && gfx.text_system.engine != nil
+	same_driver := rebuilt && drawing && name == "direct3d11"
+
+	switch pg.round {
+	case .Reset:
+		check(p, "a reset device is rebuilt", same_driver)
+
+	case .Reset_Subpixel:
+		check(p, "and with subpixel text", same_driver)
+
+	case .Lost:
+		check(p, "a lost renderer is made again", same_driver)
+
+	case .Lost_A_While:
+		// Tried a few times a second meanwhile, not every frame
+		tries := render_device_stats.tries - pg.tries
+		waited := time.tick_since(pg.gone) >= BLOCK_SHORT
+		result(p, "renderers tried while none could be made", f64(tries), "", 12)
+		check(p, "with none for a while, made once it can be", same_driver && waited && tries > 4)
+
+	case .Lost_Long:
+		fmt.printfln("  (drawn with %s)", name)
+		other := rebuilt && drawing && name != "direct3d11"
+		check(p, "with none for longer, another driver draws", other)
+	}
+}
+
+
+@(private = "file")
+next_round :: proc(p: ^Perf) -> bool {
+	// The machine's antialiasing again after the subpixel round
+	if pg.round == .Reset_Subpixel {
+		gfx.text_set_antialiasing(&gfx.text_system, pg.setting)
+		g.measure_stale = true
+	}
+	if pg.round == .Lost_Long do return end_phase(p)
+
+	pg.round = Gpu_Round(int(pg.round) + 1)
+	delete(pg.before)
+	pg.before = nil
+
+	if pg.round == .Reset_Subpixel {
+		pg.setting = gfx.text_system.antialiasing
+		gfx.text_set_antialiasing(&gfx.text_system, .Subpixel)
+		g.measure_stale = true
+	}
+	begin_stage(.Settling)
+	return false
+}
+
+
+// The pixels of the latest read-back that differ from the window before
+@(private = "file")
+pixels_differ :: proc() -> int {
+	if len(pg.last) != len(pg.before) do return len(pg.before)
+
+	differ := 0
+	for px, i in pg.last {
+		if px != pg.before[i] do differ += 1
+	}
+	return differ
+}
+
+
+// A file with box glyphs and fallback characters, beside rendered Markdown
+// with an image. In a folder of their own, deleted at the end, so later
+// phases' tree has the rows it had
+@(private = "file")
+open_gpu_files :: proc(p: ^Perf) {
+	_ = os.make_directory_all(gpu_path(p, ""))
+	text_path := gpu_path(p, "gpu.odin")
+	md_path := gpu_path(p, "gpu.md")
+	_ = os.write_entire_file(text_path, transmute([]u8)string(GPU_TEXT))
+	_ = os.write_entire_file(md_path, transmute([]u8)string(GPU_MARKDOWN))
+
+	// A picture: a gradient with a diagonal
+	W, H :: 96, 64
+	pixels: [W * H][4]u8
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			on_line := abs(x * H / W - y) < 2
+			shade := [4]u8{u8(x * 2), u8(y * 3), 160, 255}
+			pixels[y * W + x] = on_line ? [4]u8{255, 255, 255, 255} : shade
+		}
+	}
+	png := strings.clone_to_cstring(gpu_path(p, "gpu.png"), context.temp_allocator)
+	_ = stbi.write_png(png, W, H, 4, &pixels[0], W * 4)
+
+	close_files()
+	open_loaded(text_path)
+	panes_open_file_beside(md_path)
+	_ = pane_loaded(md_path)
+}
+
+
+// A path in the phase's folder (temp), or the folder itself
+@(private = "file")
+gpu_path :: proc(p: ^Perf, name: string) -> string {
+	folder := path_in_dir(p, "gpu")
+	if name == "" do return folder
+	return fmt.tprintf("%s%c%s", folder, os.Path_Separator, name)
+}
+
+
+@(private = "file")
+begin_stage :: proc(stage: Gpu_Stage) {
+	pg.stage = stage
+	pg.since = time.tick_now()
+	pg.still = 0
+	delete(pg.last)
+	pg.last = nil
+}
+
+
+// Whether the window has looked the same in the last STILL_READS read-backs
+// (the latest in pg.last) and for STILL_TIME, asking for the next one
+@(private = "file")
+window_still :: proc(p: ^Perf) -> bool {
+	defer want_window(p)
+
+	if pg.skip {
+		pg.skip = false
+		pg.changed = time.tick_now()
+		return false
+	}
+
+	same := len(p.read_back) > 0 && slice.equal(p.read_back, pg.last) && !g.animating
+	if same {
+		pg.still += 1
+	} else {
+		pg.still = 0
+		pg.changed = time.tick_now()
+	}
+	delete(pg.last)
+	pg.last = slice.clone(p.read_back)
+	return pg.still >= STILL_READS && time.tick_since(pg.changed) >= STILL_TIME
+}
+
+
+@(private = "file")
+want_window :: proc(p: ^Perf) {
+	want_frame(p, {0, 0, f32(g.window_w), f32(g.window_h)})
+}
+
+
+@(private = "file")
+end_phase :: proc(p: ^Perf) -> bool {
+	sync.atomic_store(&render_device_blocked_until, 0)
+	close_files()
+	_ = os.remove_all(gpu_path(p, ""))
+	delete(pg.before)
+	delete(pg.last)
+	pg = {}
+	return true
+}
+
+
+// The window before and after, for a look at what differs (in the system's
+// temp folder, as the suite's own is deleted)
+@(private = "file")
+save_gpu_frames :: proc() {
+	tmp, _ := os.temp_directory(context.temp_allocator)
+	w, h := int(f32(g.window_w) * gfx.scale), int(f32(g.window_h) * gfx.scale)
+	if w * h != len(pg.before) || w * h != len(pg.last) {
+		return
+	}
+
+	frames := [2][][4]u8{pg.before, pg.last}
+	for name, i in ([2]string{"before", "after"}) {
+		file := fmt.tprintf("typo-perf-gpu-%v-%s.png", pg.round, name)
+		path := fmt.tprintf("%s%c%s", tmp, os.Path_Separator, file)
+		cpath := strings.clone_to_cstring(path, context.temp_allocator)
+		_ = stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(frames[i]), i32(w * 4))
+		fmt.printfln("  %s: %s", name, path)
+	}
+}
