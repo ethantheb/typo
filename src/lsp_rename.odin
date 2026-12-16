@@ -120,10 +120,7 @@ lsp_rename_frame :: proc() {
 	if sr.editor == nil do return
 
 	covered := editors_covered()
-	pressed_outside := sr.open &&
-	                   g.mouse_pressed &&
-	                   sr.opened != g.frame &&
-	                   !pointer_in(clay.ID("SymbolRename"))
+	pressed_outside := sr.open && clicked_outside(clay.ID("SymbolRename"), sr.opened)
 	if sr.editor != focused_editor() || covered || pressed_outside {
 		lsp_rename_close()
 	}

@@ -33,7 +33,7 @@ CREATE_BREAKAWAY_FROM_JOB :: 0x01000000
 @(private = "file")
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS :: 9
 
-@(private = "file")
+// Startup info with a list of attributes, for EXTENDED_STARTUPINFO_PRESENT
 STARTUPINFOEXW :: struct {
 	StartupInfo:     win.STARTUPINFOW,
 	lpAttributeList: rawptr,
@@ -91,7 +91,6 @@ foreign kernel32 {
 		lpPreviousValue: rawptr,
 		lpReturnSize: ^win.SIZE_T,
 	) -> win.BOOL ---
-	DeleteProcThreadAttributeList :: proc(lpAttributeList: rawptr) ---
 	CreateJobObjectW :: proc(lpJobAttributes: rawptr, lpName: win.LPCWSTR) -> win.HANDLE ---
 	SetInformationJobObject :: proc(
 		hJob: win.HANDLE,
@@ -101,6 +100,11 @@ foreign kernel32 {
 	) -> win.BOOL ---
 	AssignProcessToJobObject :: proc(hJob, hProcess: win.HANDLE) -> win.BOOL ---
 	TerminateJobObject :: proc(hJob: win.HANDLE, uExitCode: win.UINT) -> win.BOOL ---
+}
+
+@(default_calling_convention = "system")
+foreign kernel32 {
+	DeleteProcThreadAttributeList :: proc(lpAttributeList: rawptr) ---
 }
 
 
@@ -148,35 +152,21 @@ process_spawn :: proc(
 
 	// Only the three pipe ends are inherited
 	handles := [3]win.HANDLE{child_in, child_out, child_err}
-	attr_size: win.SIZE_T
-	InitializeProcThreadAttributeList(nil, 1, 0, &attr_size)
-	attrs := make([]u8, attr_size, context.temp_allocator)
-	si: STARTUPINFOEXW
-	si.StartupInfo.cb = size_of(STARTUPINFOEXW)
-	si.StartupInfo.dwFlags = win.STARTF_USESTDHANDLES
-	si.StartupInfo.hStdInput = child_in
-	si.StartupInfo.hStdOutput = child_out
-	si.StartupInfo.hStdError = child_err
-	si.lpAttributeList = raw_data(attrs)
-
-	attrs_ok := bool(InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size))
-	if attrs_ok {
-		updated := UpdateProcThreadAttribute(
-			si.lpAttributeList,
-			0,
-			PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-			&handles[0],
-			size_of(handles),
-			nil,
-			nil,
-		)
-		attrs_ok = bool(updated)
-	}
-	defer if attrs_ok do DeleteProcThreadAttributeList(si.lpAttributeList)
+	si, attrs_ok := startup_info_with(
+		PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		&handles[0],
+		size_of(handles),
+	)
 	if !attrs_ok {
 		close_handles(p.stdin, p.stdout, p.stderr)
 		return false, "could not set up the process attributes"
 	}
+	defer startup_info_free(&si)
+
+	si.StartupInfo.dwFlags = win.STARTF_USESTDHANDLES
+	si.StartupInfo.hStdInput = child_in
+	si.StartupInfo.hStdOutput = child_out
+	si.StartupInfo.hStdError = child_err
 
 	// The process: suspended until it is in its job, or a detached one out of
 	// typo's job when that allows it
@@ -187,7 +177,7 @@ process_spawn :: proc(
 	if !options.detached do flags |= win.CREATE_SUSPENDED
 	env: rawptr
 	if len(options.env) > 0 {
-		env = environment_block(options.env)
+		env = raw_data(environment_block(options.env))
 		flags |= win.CREATE_UNICODE_ENVIRONMENT
 	}
 	tries := []win.DWORD{flags}
@@ -253,8 +243,7 @@ start_error :: proc(code: win.DWORD) -> string {
 
 // The inherited environment with `extra` in it, as CreateProcessW takes it:
 // UTF-16 "NAME=value" entries, each ended by a NUL, then one more NUL (temp)
-@(private = "file")
-environment_block :: proc(extra: []string) -> rawptr {
+environment_block :: proc(extra: []string) -> []u16 {
 	inherited, _ := os.environ(context.temp_allocator)
 	entries := merged_env(inherited, extra)
 
@@ -265,8 +254,52 @@ environment_block :: proc(extra: []string) -> rawptr {
 	}
 	strings.write_byte(&sb, 0)
 
-	block := win.utf8_to_utf16(strings.to_string(sb), context.temp_allocator)
-	return raw_data(block)
+	return win.utf8_to_utf16(strings.to_string(sb), context.temp_allocator)
+}
+
+
+// Startup info whose attribute list (temp) holds one attribute: `value`, of
+// `size` bytes. Once the process has started (or failed to), the caller frees it
+// with startup_info_free
+startup_info_with :: proc(
+	attribute: win.DWORD_PTR,
+	value: rawptr,
+	size: int,
+) -> (
+	si: STARTUPINFOEXW,
+	ok: bool,
+) {
+	list_size: win.SIZE_T
+	InitializeProcThreadAttributeList(nil, 1, 0, &list_size)
+	si.StartupInfo.cb = size_of(STARTUPINFOEXW)
+	si.lpAttributeList = raw_data(make([]u8, list_size, context.temp_allocator))
+	if !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &list_size) {
+		return {}, false
+	}
+
+	updated := UpdateProcThreadAttribute(
+		si.lpAttributeList,
+		0,
+		attribute,
+		value,
+		win.SIZE_T(size),
+		nil,
+		nil,
+	)
+	if !updated {
+		DeleteProcThreadAttributeList(si.lpAttributeList)
+		return {}, false
+	}
+	return si, true
+}
+
+
+// Deletes the attribute list startup_info_with set up; nothing if it failed
+startup_info_free :: proc(si: ^STARTUPINFOEXW) {
+	if si.lpAttributeList == nil do return
+
+	DeleteProcThreadAttributeList(si.lpAttributeList)
+	si.lpAttributeList = nil
 }
 
 

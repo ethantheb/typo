@@ -38,7 +38,7 @@ draw :: proc(e: ^View, b: clay.BoundingBox, scale: f32, caret_on: bool) {
 
 	// The lines in view, with their tops
 	left := b.x + mv.col_x * scale
-	origin := view_origin(e, b.y, scale)
+	origin := textedit.scroll_origin(b.y, e.scroll_y, scale)
 	first, top := hm_find(hm, e.scroll_y)
 
 	lines := make([dynamic]Visible, context.temp_allocator)
@@ -133,14 +133,6 @@ code_colors :: proc(e: ^View, i: int, text: string) -> []syntax.Highlight {
 
 	mv.code_hl[i] = {hl, state}
 	return hl
-}
-
-
-// The pixel row of the document's top: the scroll moves it in whole pixels,
-// so everything in view moves together
-@(private = "file")
-view_origin :: proc(e: ^View, view_y, scale: f32) -> f64 {
-	return math.round(f64(view_y) - e.scroll_y * f64(scale))
 }
 
 

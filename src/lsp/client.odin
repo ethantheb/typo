@@ -434,41 +434,19 @@ client_close :: proc(c: ^Client, uri: string) {
 // document (documentSymbol, offset unused). The answer comes as a Response with
 // the returned id
 request :: proc(c: ^Client, method, uri: string, offset: int) -> int {
-	id := c.next_id
-	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone(method, c.allocator),
-		uri    = strings.clone(uri, c.allocator),
-		offset = offset,
-	})
-	return id
+	return push_request(c, {method = method, uri = uri, offset = offset})
 }
 
 
 // Sends a request with its parameters as JSON; the answer is a Raw_Result
 request_json :: proc(c: ^Client, method, params: string) -> int {
-	id := c.next_id
-	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone(method, c.allocator),
-		params = strings.clone(params, c.allocator),
-	})
-	return id
+	return push_request(c, {method = method, params = params})
 }
 
 
 // Asks for the workspace's symbols matching `query`; the answer is a []Symbol
 request_symbols :: proc(c: ^Client, query: string) -> int {
-	id := c.next_id
-	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone("workspace/symbol", c.allocator),
-		query  = strings.clone(query, c.allocator),
-	})
-	return id
+	return push_request(c, {method = "workspace/symbol", query = query})
 }
 
 
@@ -481,32 +459,20 @@ request_completion :: proc(
 	reason: Completion_Trigger,
 	trigger := "",
 ) -> int {
-	id := c.next_id
-	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone("textDocument/completion", c.allocator),
-		uri    = strings.clone(uri, c.allocator),
+	return push_request(c, {
+		method = "textDocument/completion",
+		uri    = uri,
 		offset = offset,
-		query  = strings.clone(trigger, c.allocator),
+		query  = trigger,
 		reason = reason,
 	})
-	return id
 }
 
 
 // Asks for the rest of a completion item (its documentation, edits), given as
 // Completion.resolve; the answer is a Completion
 request_resolve :: proc(c: ^Client, uri, item: string) -> int {
-	id := c.next_id
-	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone("completionItem/resolve", c.allocator),
-		uri    = strings.clone(uri, c.allocator),
-		params = strings.clone(item, c.allocator),
-	})
-	return id
+	return push_request(c, {method = "completionItem/resolve", uri = uri, params = item})
 }
 
 
@@ -514,16 +480,24 @@ request_resolve :: proc(c: ^Client, uri, item: string) -> int {
 // Workspace_Edit (asked for first with textDocument/prepareRename, whose answer
 // is a Prepare_Rename)
 request_rename :: proc(c: ^Client, uri: string, offset: int, new_name: string) -> int {
-	id := c.next_id
+	method := "textDocument/rename"
+	return push_request(c, {method = method, uri = uri, offset = offset, query = new_name})
+}
+
+
+// Sends a request with the next id, its strings cloned; returns the id
+@(private = "file")
+push_request :: proc(c: ^Client, r: Request_Command) -> int {
+	r := r
+	r.id = c.next_id
 	c.next_id += 1
-	push(c, Request_Command {
-		id     = id,
-		method = strings.clone("textDocument/rename", c.allocator),
-		uri    = strings.clone(uri, c.allocator),
-		offset = offset,
-		query  = strings.clone(new_name, c.allocator),
-	})
-	return id
+
+	r.method = strings.clone(r.method, c.allocator)
+	r.uri = strings.clone(r.uri, c.allocator)
+	r.params = strings.clone(r.params, c.allocator)
+	r.query = strings.clone(r.query, c.allocator)
+	push(c, r)
+	return r.id
 }
 
 

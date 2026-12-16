@@ -6,6 +6,7 @@ package editor
 // for. Without a text engine every character is half the font's size wide
 // (7 at the body's 14, 6.5 in code at 13)
 
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -29,16 +30,6 @@ line_texts :: proc(n: ^plugins.Node, lay: Rich_Layout) -> []string {
 }
 
 
-@(private = "file")
-same_strings :: proc(a, b: []string) -> bool {
-	if len(a) != len(b) do return false
-	for s, i in a {
-		if s != b[i] do return false
-	}
-	return true
-}
-
-
 @(test)
 test_plugin_rich_layout :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -49,7 +40,7 @@ test_plugin_rich_layout :: proc(t: ^testing.T) {
 	// Words fill a line to the room (11 characters), a piece per style
 	lay := rich_layout(&n, 77, 14, .Body, 100)
 	got := line_texts(&n, lay)
-	testing.expectf(t, same_strings(got, {"aaa bbb ccc", "ddd"}), "lines %q", got)
+	testing.expectf(t, slice.equal(got, []string{"aaa bbb ccc", "ddd"}), "lines %q", got)
 	if len(lay.lines) == 2 {
 		testing.expect_value(t, lay.lines[0].count, 3)
 		testing.expect_value(t, lay.lines[0].w, 77)
@@ -66,7 +57,7 @@ test_plugin_rich_layout :: proc(t: ^testing.T) {
 	n.max_lines = 1
 	lay = rich_layout(&n, 77, 14, .Body, 100)
 	got = line_texts(&n, lay)
-	testing.expectf(t, same_strings(got, {"aaa bbb…"}), "cut %q", got)
+	testing.expectf(t, slice.equal(got, []string{"aaa bbb…"}), "cut %q", got)
 	n.max_lines = 0
 
 	// A word wider than a line is broken where the room ends
@@ -75,7 +66,7 @@ test_plugin_rich_layout :: proc(t: ^testing.T) {
 	lay = rich_layout(&long, 50, 14, .Body, 100)
 	got = line_texts(&long, lay)
 	want := []string{"x", "xxxxxxx", "xxxxxxx", "xxxxxx", "y"}
-	testing.expectf(t, same_strings(got, want), "broken %q", got)
+	testing.expectf(t, slice.equal(got, want), "broken %q", got)
 	for line in lay.lines {
 		testing.expectf(t, line.w <= 50, "a line %v wide in 50", line.w)
 	}
@@ -86,7 +77,7 @@ test_plugin_rich_layout :: proc(t: ^testing.T) {
 	code.spans = []plugins.Text_Span{{start = 2, end = 3, style = {.Code}}}
 	lay = rich_layout(&code, 200, 14, .Body, 100)
 	got = line_texts(&code, lay)
-	testing.expectf(t, same_strings(got, {"a b c", "d"}), "code %q", got)
+	testing.expectf(t, slice.equal(got, []string{"a b c", "d"}), "code %q", got)
 	if len(lay.pieces) >= 3 {
 		testing.expect_value(t, lay.pieces[1].w, 6.5 + 6)
 		testing.expect_value(t, lay.lines[0].w, 14 + 12.5 + 14)

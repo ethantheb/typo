@@ -9,8 +9,6 @@ import "core:fmt"
 import "core:strings"
 
 
-GENERATION :: 1
-
 // The hello that switches a connection to frames, sent as one line
 HELLO_LINE ::
 	`{"jsonrpc":"2.0","id":0,"method":"hello",` +

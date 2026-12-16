@@ -258,9 +258,3 @@ decode_reply :: proc(
 	reply.messages = messages
 	return reply, .None
 }
-
-
-reply_destroy :: proc(reply: ^Reply, allocator := context.allocator) {
-	delete(reply.messages, allocator)
-	reply^ = {}
-}

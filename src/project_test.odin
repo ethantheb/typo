@@ -136,8 +136,7 @@ test_project_restore :: proc(t: ^testing.T) {
 	defer os.remove_all(a_root)
 	defer os.remove_all(b_root)
 
-	a := in_dir(a_root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("in a\n"))
+	a := write_in(a_root, "a.txt", "in a\n")
 
 	// The user's setting: a project's landing works out the values in effect
 	saved_restore := g.settings.user.restore_session
@@ -146,13 +145,7 @@ test_project_restore :: proc(t: ^testing.T) {
 	defer {
 		g.settings.user.restore_session = saved_restore
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 	}
 
 	// A, with a file used
@@ -193,18 +186,11 @@ test_session_saved_as_it_goes :: proc(t: ^testing.T) {
 	root := temp_project("as-it-goes")
 	defer os.remove_all(root)
 
-	file := in_dir(root, "a.txt")
-	_ = os.write_entire_file(file, transmute([]u8)string("a\n"))
+	file := write_in(root, "a.txt", "a\n")
 	saved_sidebar := g.sidebar_visible
 	defer {
 		g.sidebar_visible = saved_sidebar
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 	}
 
 	// A project with a file used: its state written
@@ -284,6 +270,21 @@ open_project :: proc(root: string) {
 }
 
 
+// Closes what open_project opened and what a test did in it: the panes, the
+// project, recent files, the tree, state.json, the config thread and the
+// language servers
+@(private)
+close_test_project :: proc() {
+	panes_destroy()
+	project_destroy()
+	recent_destroy(&g.recent)
+	workspace_destroy(&g.workspace)
+	state_destroy()
+	config_destroy()
+	lsp_destroy()
+}
+
+
 // An empty folder for a test, in the temp folder
 @(private)
 temp_project :: proc(name: string) -> string {
@@ -298,6 +299,16 @@ temp_project :: proc(name: string) -> string {
 @(private)
 in_dir :: proc(parts: ..string) -> string {
 	return filepath.join(parts, context.temp_allocator) or_else ""
+}
+
+
+// Writes a file in a folder, making the folder; its path (temp)
+@(private)
+write_in :: proc(dir, name, text: string) -> string {
+	_ = os.make_directory_all(dir)
+	path := in_dir(dir, name)
+	_ = os.write_entire_file(path, transmute([]u8)text)
+	return path
 }
 
 
@@ -336,13 +347,7 @@ test_commit_message_restored :: proc(t: ^testing.T) {
 	defer {
 		g.settings.user.restore_session = saved_restore
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 	}
 
 	// The Git pane with a message written

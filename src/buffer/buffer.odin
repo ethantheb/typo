@@ -268,6 +268,12 @@ read_alloc :: proc(b: ^Buffer, start, end: int, allocator := context.temp_alloca
 }
 
 
+// The whole text, in a new string from `allocator`
+text :: proc(b: ^Buffer, allocator := context.temp_allocator) -> string {
+	return string(read_alloc(b, 0, length(b), allocator))
+}
+
+
 byte_at :: proc(b: ^Buffer, offset: int) -> u8 {
 	buf: [1]u8
 	r := read(b, offset, offset + 1, buf[:])

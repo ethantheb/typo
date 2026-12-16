@@ -5,12 +5,12 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 
 import clay "../vendor/clay-odin"
+import "cli"
 import "gfx"
 import "ipc"
 import "process"
@@ -131,17 +131,17 @@ main :: proc() {
 	g.ctx = context
 
 	// `typo ctl <command>`: a control request to the window this runs in, never
-	// a window of its own (control_cli.odin)
-	if len(os.args) > 1 && os.args[1] == CONTROL_WORD {
-		os.exit(control_main(os.args[2:]))
+	// a window of its own (cli/control.odin)
+	if len(os.args) > 1 && os.args[1] == cli.CONTROL_WORD {
+		os.exit(cli.control_main(os.args[2:]))
 	}
-	startup = parse_args()
+	startup = cli.parse_args()
 
 	// A restart: the window that started this one ends first (control.odin)
 	if startup.after > 0 do _ = process.wait_for_exit(startup.after, AFTER_WAIT_MS)
 
 	// In one of typo's terminals, files open in that window
-	if code, forwarded := forward_to_window(startup); forwarded {
+	if code, forwarded := cli.forward_to_window(startup); forwarded {
 		os.exit(code)
 	}
 
@@ -172,46 +172,13 @@ AGENT_SESSION_ENV := [?]string {
 }
 
 
-Args :: struct {
-	paths:      []string, // a folder or files, then more files; the working directory if none
-	terminal:   bool,     // start with a terminal filling the window (folders only)
-	new_window: bool,     // in a typo terminal, open a new window instead of using that one
-	perf:       bool,     // run the performance suite (perf.odin) and exit
-	after:      int,      // a restart: the typo to wait for, whose session is restored
-}
-
 @(private = "file")
-startup: Args
+startup: cli.Args
 
 // How long a restarted typo waits for the one it replaces to end (quitting
 // waits for writes and threads to finish)
 @(private = "file")
 AFTER_WAIT_MS :: 60_000
-
-
-// typo [--terminal | -t] [--new | -n] [--perf] [--after <pid>] [folder | file] [file...]
-@(private = "file")
-parse_args :: proc() -> (args: Args) {
-	paths := make([dynamic]string)
-	for i := 1; i < len(os.args); i += 1 {
-		arg := os.args[i]
-		switch arg {
-		case "--terminal", "-t": args.terminal = true
-		case "--new", "-n":      args.new_window = true
-		case "--perf":           args.perf = true
-		case "--after":
-			if i + 1 < len(os.args) {
-				i += 1
-				args.after = strconv.parse_int(os.args[i], 10) or_else 0
-			}
-		case:
-			append(&paths, arg)
-		}
-	}
-
-	args.paths = paths[:]
-	return
-}
 
 
 app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.AppResult {
@@ -368,7 +335,7 @@ open_paths :: proc(paths: []string, terminal: bool) {
 	cwd := os.get_working_directory(context.temp_allocator) or_else "."
 	root := len(paths) > 0 ? paths[0] : cwd
 
-	if !os.exists(root) && ends_in_separator(root) {
+	if !os.exists(root) && cli.ends_in_separator(root) {
 		_ = os.make_directory_all(root)
 	}
 
@@ -402,12 +369,6 @@ open_paths :: proc(paths: []string, terminal: bool) {
 	} else {
 		delete(opening)
 	}
-}
-
-
-// Whether a path names a folder by its form ("notes/")
-ends_in_separator :: proc(path: string) -> bool {
-	return strings.has_suffix(path, "/") || strings.has_suffix(path, `\`)
 }
 
 
@@ -585,6 +546,19 @@ wake_main_loop :: proc "contextless" (userdata: rawptr) {
 // A wake event is in SDL's queue, not yet taken (wake_main_loop)
 @(private = "file")
 wake_queued: bool
+
+
+// Wakes the main loop once, `ms` milliseconds from now (on SDL's timer thread)
+wake_after :: proc(ms: u32) {
+	_ = sdl.AddTimer(ms, wake_once, nil)
+}
+
+
+@(private = "file")
+wake_once :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
+	wake_main_loop(nil)
+	return 0 // once
+}
 
 
 app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
@@ -773,7 +747,7 @@ handle_key_event :: proc(event: ^sdl.Event) {
 	}
 
 	// A key (not a modifier alone) closes the hover popup; Esc only does that
-	if g.lsp.hover.open && event.type == .KEY_DOWN && !is_modifier(event.key.key) {
+	if g.lsp.hover.open && event.type == .KEY_DOWN && !is_modifier_key(event.key.key) {
 		lsp_hover_close()
 		if escape do return
 	}
@@ -817,17 +791,6 @@ handle_key_event :: proc(event: ^sdl.Event) {
 		return
 	}
 	if e != nil do editor_handle_key(e, event.key)
-}
-
-
-@(private = "file")
-is_modifier :: proc(key: sdl.Keycode) -> bool {
-	switch key {
-	case sdl.K_LCTRL, sdl.K_RCTRL, sdl.K_LSHIFT, sdl.K_RSHIFT, sdl.K_LALT, sdl.K_RALT,
-	     sdl.K_LGUI, sdl.K_RGUI:
-		return true
-	}
-	return false
 }
 
 

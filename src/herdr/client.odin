@@ -402,14 +402,6 @@ stream_take :: proc(s: ^Stream, c: ^Client, out: ^[dynamic]u8) -> (reset: bool, 
 }
 
 
-// Whether output is waiting
-stream_has_output :: proc(s: ^Stream, c: ^Client) -> bool {
-	uitime.timed(&ui_share)
-	sync.guard(&c.mutex)
-	return len(s.incoming) > 0 || s.reset
-}
-
-
 stream_info :: proc(s: ^Stream, c: ^Client) -> Stream_Info {
 	uitime.timed(&ui_share)
 	sync.guard(&c.mutex)

@@ -8,6 +8,7 @@ package editor
 // finder's items, which take their strings over
 
 import "core:fmt"
+import "core:slice"
 import "core:time"
 
 import clay "../vendor/clay-odin"
@@ -217,8 +218,10 @@ ask_workspace :: proc(query: string) {
 		lf.request = 0
 	}
 
+	// The client may have been removed and freed since
 	c := lf.client
-	if !client_alive(c) || c.state != .Running {
+	alive := c != nil && slice.contains(langs.state.clients[:], c)
+	if !alive || c.state != .Running {
 		finder_set_status("The language server isn't running")
 		return
 	}
@@ -227,17 +230,6 @@ ask_workspace :: proc(query: string) {
 	langs.track_request(nil, c, .Workspace_Symbols, id, 0)
 	waiting_for(c, id)
 	set_string(&lf.query, query)
-}
-
-
-// Whether a client is still in the list (it may have been removed and freed)
-@(private = "file")
-client_alive :: proc(c: ^langs.Client) -> bool {
-	if c == nil do return false
-	for x in langs.state.clients {
-		if x == c do return true
-	}
-	return false
 }
 
 

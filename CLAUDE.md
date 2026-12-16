@@ -166,10 +166,12 @@ imports `buffer` and `uitime`). For language servers, `editor` -> `langs` -> `ls
 servers, documents, problems and requests, no UI) imports `lsp`, `textedit`, `buffer`,
 `toml` and `uitime`, and reaches the app only through `langs.env` (lsp.odin). `git`
 imports `process`, `trash` and vendor/libgit2; `herdr` imports `process` and `uitime`;
-`term` imports `herdr`; `words` imports `buffer` and `textedit`; `plugins` imports
-`process`, `toml`, `uitime`, `syntax`, `diff`, `markdown` and vendor/luajit, reaching
-the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
-`ipc`, `diff`, `trash`, `savefile` and `uitime` stand alone.
+`term` imports `herdr` and `process` (a shell's startup info and environment); `words`
+imports `buffer` and `textedit`; `plugins` imports `process`, `toml`, `uitime`,
+`syntax`, `diff`, `markdown` and vendor/luajit, reaching the app only through
+`plugins.env` (plugin_host.odin); `cli` (the command line, before SDL starts)
+imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile` and `uitime`
+stand alone.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
@@ -534,21 +536,22 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   in their editors (left unsaved), and asks before a writer thread rewrites files that
   aren't open (`lsp.write_file_edit`, only if unchanged). A server's workspace/applyEdit
   goes the same way.
-- **`typo <file>` in typo's terminals** (ipc/, ipc_open.odin): each typo listens on its
-  own endpoint (`ipc.Server`): a named pipe with a DACL for the current user only (the
-  default lets everyone read), else a 0600 Unix socket in a 0700 folder. Only its
-  terminals' shells get it, as `TYPO_IPC` (`ipc_shell_env`); a new typo unsets an
-  inherited one, as it does Claude Code's session markers (`AGENT_SESSION_ENV`, main.odin).
-  There `typo <files>` (`forward_to_window`, before SDL starts) sends absolute paths and
-  prints the reply (`attach_console`); a folder, `--new`/`-n`, `-t` or an endpoint that
-  doesn't answer start a new window. Messages are versioned, length-prefixed frames
-  (ipc/message.odin), validated on both sides; each file opens in a new pane beside the
-  editor in use (`panes_open_file_beside`), the last focused and the window raised.
+- **`typo <file>` in typo's terminals** (ipc/, ipc_open.odin, cli/open.odin): each typo
+  listens on its own endpoint (`ipc.Server`): a named pipe with a DACL for the current
+  user only (the default lets everyone read), else a 0600 Unix socket in a 0700 folder.
+  Only its terminals' shells get it, as `TYPO_IPC` (`ipc_shell_env`); a new typo unsets
+  an inherited one, as it does Claude Code's session markers (`AGENT_SESSION_ENV`,
+  main.odin). There `typo <files>` (`cli.forward_to_window`, before SDL starts) sends
+  absolute paths and prints the reply (`cli.attach_console`); a folder, `--new`/`-n`,
+  `-t` or an endpoint that doesn't answer start a new window. Messages are versioned,
+  length-prefixed frames (ipc/message.odin), validated on both sides; each file opens
+  in a new pane beside the editor in use (`panes_open_file_beside`), the last focused
+  and the window raised.
   Persistent shells outlive their typo, so their `TYPO_IPC` is the project's name
   (`ipc.project_name`): each window lists its endpoint under the project it shows
   (ipc/projects.odin, a file per process in %LOCALAPPDATA%\typo\ipc\<hash> or a private
   runtime folder), tried newest first.
-- **Agent control** (control.odin, control_cli.odin, ipc/control.odin,
+- **Agent control** (control.odin, cli/control.odin, ipc/control.odin,
   docs/agent_control.md): `typo ctl <command>` from a program in one of the window's
   terminals controls that window: `ls`, pane commands (control_panes.odin: `do`,
   `open`, `terminal`, `move`, `focus`, `maximize`, `close`, `rename`, `diff`, `git`),
@@ -843,8 +846,8 @@ src/                 package editor: the app
   command_palette.odin  The command palette (a finder source)
   workspace.odin     Lazy file tree, folder dialog
   recent.odin        Recent files; project_picker.odin recent projects
-  ipc_open.odin      `typo <file>` from typo's terminals, both sides
-  control*.odin      `typo ctl`: the window's side and the command line's
+  ipc_open.odin      `typo <file>` from typo's terminals, the window's side
+  control*.odin      `typo ctl`, the window's side
   lsp*.odin          Language servers in the app: responses, symbols, completion,
                      rename, workspace edits, hover, the status bar item
   word_completion.odin  Each editor's words for completion
@@ -869,7 +872,8 @@ src/syntax/          Highlighter: tree-sitter (Odin, TOML; re-parses on a thread
                      way, what the tree is behind on is lexed, never waited for, from
                      lexer states kept for the text (`Exact_Lex`), so a keystroke's
                      carets lex the text between them once
-src/term/            libghostty-vt bindings, Session and backends, programs under a shell
+src/term/            libghostty-vt bindings, Session and backends, programs under a shell,
+                     shell command lines (a shell's name, one running a command)
 src/herdr/           herdr-core client: framing, protocol, client threads, hc, sandboxes
                      (private sessions for tests; they set HC_SESSION process-wide)
 src/langs/           The app's language servers, no UI
@@ -881,6 +885,8 @@ src/plugins/         Lua plugins, no UI: discovery, a state and thread each, san
                      Markdown, diffs), processes; builtin/ (the Agent pane, ACP)
 src/process/         Child processes without a console window, job objects, PATH lookups
 src/ipc/             A typo's endpoint: messages, server, named pipe/socket, projects
+src/cli/             The command line before SDL starts: typo's arguments, `typo <file>`
+                     and `typo ctl` sent to a window, the console they print to
 src/diff/            Line diffs (Myers), side-by-side rows, changed words
 src/savefile/        Writing a file without losing it (links, permissions, attributes)
 src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the

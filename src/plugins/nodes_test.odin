@@ -5,6 +5,7 @@ package plugins
 // their kind is registered
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:unicode/utf8"
@@ -93,8 +94,8 @@ test_host_nodes :: proc(t: ^testing.T) {
 			append(&texts, diff.text[line.start:line.end])
 		}
 		want_marks := []Line_Mark{.None, .Removed, .Added, .None}
-		testing.expectf(t, slice_equal(marks[:], want_marks), "%v", marks)
-		testing.expectf(t, slice_equal(texts[:], []string{"a", "b", "B", "c"}), "%v", texts)
+		testing.expectf(t, slice.equal(marks[:], want_marks), "%v", marks)
+		testing.expectf(t, slice.equal(texts[:], []string{"a", "b", "B", "c"}), "%v", texts)
 	}
 
 	// The select shows its chosen option's label; a change goes to on_change
@@ -107,16 +108,6 @@ test_host_nodes :: proc(t: ^testing.T) {
 	}
 	post_ui(p, 1, "pick", .Change, "a")
 	testing.expect_value(t, expect_call(t, p, "changed"), `["a"]`)
-}
-
-
-@(private = "file")
-slice_equal :: proc(a, b: []$T) -> bool {
-	if len(a) != len(b) do return false
-	for x, i in a {
-		if x != b[i] do return false
-	}
-	return true
 }
 
 

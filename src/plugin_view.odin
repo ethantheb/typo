@@ -18,7 +18,9 @@ import "buffer"
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "gfx"
+import "ipc"
 import "plugins"
+import "textedit"
 
 
 PLUGIN_MIN_WIDTH :: 240 // a plugin pane's least width
@@ -143,7 +145,8 @@ plugin_view_attach :: proc(v: ^Plugin_View, p: ^plugins.Plugin) {
 	v.opened = time.tick_now()
 
 	saved := json_valid(v.state) ? v.state : "null"
-	info := fmt.tprintf(`{{"view":%d,"kind":%s,"saved":%s}}`, v.id, json_quote(v.kind), saved)
+	kind := ipc.json_string(v.kind)
+	info := fmt.tprintf(`{{"view":%d,"kind":%s,"saved":%s}}`, v.id, kind, saved)
 	plugins.post_event(p, "view_open", info)
 }
 
@@ -265,7 +268,7 @@ plugin_view_title :: proc(v: ^Plugin_View) -> string {
 @(private)
 plugin_tip :: proc(s: string) -> string {
 	if len(s) <= PLUGIN_TIP_MAX do return s
-	return fmt.tprintf("%s…", utf8_prefix(s, PLUGIN_TIP_MAX))
+	return fmt.tprintf("%s…", plugins.utf8_cut(s, PLUGIN_TIP_MAX))
 }
 
 
@@ -273,7 +276,7 @@ plugin_tip :: proc(s: string) -> string {
 @(private)
 plugin_label :: proc(s: string) -> string {
 	if len(s) <= PLUGIN_LABEL_MAX do return s
-	return fmt.tprintf("%s…", utf8_prefix(s, PLUGIN_LABEL_MAX))
+	return fmt.tprintf("%s…", plugins.utf8_cut(s, PLUGIN_LABEL_MAX))
 }
 
 
@@ -1667,7 +1670,7 @@ unit_at :: proc(n: ^plugins.Node, pos: Code_Pos, unit: Select_Unit) -> [2]Code_P
 	text := lines[pos.line].text
 
 	if unit == .Line do return {{pos.line, 0}, {pos.line, len(text)}}
-	start, end := word_around(text, pos.col)
+	start, end := textedit.word_bounds(text, min(pos.col, len(text)))
 	return {{pos.line, start}, {pos.line, end}}
 }
 
@@ -1675,31 +1678,6 @@ unit_at :: proc(n: ^plugins.Node, pos: Code_Pos, unit: Select_Unit) -> [2]Code_P
 @(private = "file")
 pos_before :: proc(a, b: Code_Pos) -> bool {
 	return a.line < b.line || (a.line == b.line && a.col < b.col)
-}
-
-
-// The bytes of the word at `col`, or an empty range there
-@(private = "file")
-word_around :: proc(text: string, col: int) -> (start, end: int) {
-	start = min(col, len(text))
-	end = start
-	for start > 0 && is_word_byte(text[start - 1]) {
-		start -= 1
-	}
-	for end < len(text) && is_word_byte(text[end]) {
-		end += 1
-	}
-	return
-}
-
-
-@(private = "file")
-is_word_byte :: proc(b: u8) -> bool {
-	switch b {
-	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_':
-		return true
-	}
-	return b >= 0x80
 }
 
 

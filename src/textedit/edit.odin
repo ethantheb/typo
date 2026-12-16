@@ -258,15 +258,22 @@ word_span :: proc(v: ^View, offset: int, max_len := 256) -> (lo, hi: int) {
 	to := min(buffer.line_end(&v.buf, line), offset + max_len)
 	text := buffer.read_alloc(&v.buf, from, to)
 
-	a := offset - from
-	b := a
-	for a > 0 && is_word_byte(text[a - 1]) {
-		a -= 1
-	}
-	for b < len(text) && is_word_byte(text[b]) {
-		b += 1
-	}
+	a, b := word_bounds(string(text), offset - from)
 	return from + a, from + b
+}
+
+
+// The word of `text` around `at` (the one it is in, or ends); empty there if
+// there is none
+word_bounds :: proc(text: string, at: int) -> (lo, hi: int) {
+	lo, hi = at, at
+	for lo > 0 && is_word_byte(text[lo - 1]) {
+		lo -= 1
+	}
+	for hi < len(text) && is_word_byte(text[hi]) {
+		hi += 1
+	}
+	return
 }
 
 

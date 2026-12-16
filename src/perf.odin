@@ -11,6 +11,7 @@ import "core:strings"
 import "core:time"
 
 import "buffer"
+import "cli"
 import "fuzzy"
 import "herdr"
 import "langs"
@@ -57,16 +58,8 @@ Perf :: struct {
 	phase_t0:         time.Tick,
 	cpu0:             i64,
 	frames:           [dynamic]Frame_Time, // of the current phase
-	lsp_times:        [dynamic]f64,        // language server work on the UI thread, per frame
-	words_times:      [dynamic]f64,        // word completion work on the UI thread, per frame
-	herdr_times:      [dynamic]f64,        // herdr-core client work on the UI thread, per frame
-	git_times:        [dynamic]f64,        // Git and diff view work on the UI thread, per frame
-	control_times:    [dynamic]f64,        // control requests' work on the UI thread, per frame
-	terminal_times:   [dynamic]f64,        // terminals' work on the UI thread, per frame
-	syntax_times:     [dynamic]f64,        // highlighting's work on the UI thread, per frame
-	marks_times:      [dynamic]f64,        // the text view's word and bracket marks, per frame
-	plugin_times:     [dynamic]f64,        // plugins' work on the UI thread, per frame
 	frame_t0:         time.Tick,           // when the current frame's work began
+	share_times:      [Share_Kind][dynamic]f64, // each feature's UI thread work, per frame
 	marks:            [Frame_Part]time.Tick,
 	first_present_ns: i64,
 
@@ -95,6 +88,19 @@ Frame_Part :: enum {
 }
 
 Frame_Time :: [Frame_Part]f64 // ms
+
+// The features whose share of the UI thread (`uitime.Share`) a phase may limit
+Share_Kind :: enum {
+	Lsp,
+	Words,
+	Herdr,
+	Git,
+	Control,
+	Terminal,
+	Syntax,
+	Marks,
+	Plugin,
+}
 
 Phase :: struct {
 	name:        string,
@@ -404,7 +410,7 @@ perf_begin :: proc() -> (workspace: string) {
 	_ = os.set_env("TYPO_SETTINGS", path_in_dir(p, "settings.toml"))
 
 	rand.reset(PERF_SEED)
-	attach_console()
+	cli.attach_console()
 	fmt.println("typo performance suite")
 	return p.dir
 }
@@ -420,22 +426,14 @@ perf_end :: proc() {
 	delete(p.md_text)
 	delete(p.large_text)
 	delete(p.frames)
-	delete(p.lsp_times)
-	delete(p.words_times)
-	delete(p.herdr_times)
-	delete(p.git_times)
-	delete(p.control_times)
-	delete(p.terminal_times)
-	delete(p.syntax_times)
-	delete(p.marks_times)
-	delete(p.plugin_times)
+	for times in p.share_times do delete(times)
 	for f in p.failures do delete(f)
 	delete(p.failures)
 	delete(p.read_back)
 	free(p)
 	g.perf = nil
 
-	detach_console()
+	cli.detach_console()
 }
 
 
@@ -487,30 +485,14 @@ perf_frame :: proc() -> (done, ok: bool) {
 		}
 		append(&p.frames, t)
 		p.most_clips = max(p.most_clips, g.frame_clips)
-		append(&p.lsp_times, time.duration_milliseconds(langs.ui_share.total))
-		append(&p.words_times, time.duration_milliseconds(words_ui.total))
-		append(&p.herdr_times, time.duration_milliseconds(herdr.ui_share.total))
-		append(&p.git_times, time.duration_milliseconds(git_ui.total))
-		append(&p.control_times, time.duration_milliseconds(control_ui.total))
-		append(&p.terminal_times, time.duration_milliseconds(terminal_ui.total))
-		append(&p.syntax_times, time.duration_milliseconds(syntax.ui_share.total))
-		append(&p.marks_times, time.duration_milliseconds(marks_ui.total))
-		append(&p.plugin_times, time.duration_milliseconds(plugins.ui_share.total))
 	}
 
-	// Each frame's from zero
-	shares := []^uitime.Share {
-		&langs.ui_share,
-		&words_ui,
-		&herdr.ui_share,
-		&git_ui,
-		&control_ui,
-		&terminal_ui,
-		&syntax.ui_share,
-		&marks_ui,
-		&plugins.ui_share,
+	// Each feature's share of the previous frame, each frame's from zero
+	for kind in Share_Kind {
+		share, _ := share_of(kind)
+		took := time.duration_milliseconds(uitime.take(share))
+		if p.frame_t0 != {} do append(&p.share_times[kind], took)
 	}
-	for share in shares do uitime.take(share)
 
 	// This frame's step, moving on to the next phase when one finishes. With
 	// TYPO_PERF_PHASES set, only the phases whose names contain it (or one of
@@ -562,15 +544,7 @@ phase_chosen :: proc(name, only: string) -> bool {
 start_phase :: proc(p: ^Perf) {
 	fmt.printfln("\n%s", PHASES[p.phase].name)
 	clear(&p.frames)
-	clear(&p.lsp_times)
-	clear(&p.words_times)
-	clear(&p.herdr_times)
-	clear(&p.git_times)
-	clear(&p.control_times)
-	clear(&p.terminal_times)
-	clear(&p.syntax_times)
-	clear(&p.marks_times)
-	clear(&p.plugin_times)
+	for &times in p.share_times do clear(&times)
 
 	p.clay_errors = g.clay_errors.count
 	p.most_clips = 0
@@ -604,41 +578,15 @@ finish_phase :: proc(p: ^Perf) {
 	}
 	check(p, "and with clipping elements to spare", p.most_clips < CLIP_LIMIT)
 
-	if phase.lsp_limit > 0 {
-		worst := slice.max(p.lsp_times[:]) if len(p.lsp_times) > 0 else 0
-		result(p, "language servers, UI thread, worst", worst, "ms", phase.lsp_limit)
-	}
-	if phase.words_limit > 0 {
-		worst := slice.max(p.words_times[:]) if len(p.words_times) > 0 else 0
-		result(p, "word completions, UI thread, worst", worst, "ms", phase.words_limit)
-	}
-	if phase.herdr_limit > 0 {
-		worst := slice.max(p.herdr_times[:]) if len(p.herdr_times) > 0 else 0
-		result(p, "herdr-core client, UI thread, worst", worst, "ms", phase.herdr_limit)
-	}
-	if phase.git_limit > 0 {
-		worst := slice.max(p.git_times[:]) if len(p.git_times) > 0 else 0
-		result(p, "Git, UI thread, worst", worst, "ms", phase.git_limit)
-	}
-	if phase.control_limit > 0 {
-		worst := slice.max(p.control_times[:]) if len(p.control_times) > 0 else 0
-		result(p, "control requests, UI thread, worst", worst, "ms", phase.control_limit)
-	}
-	if phase.terminal_limit > 0 {
-		worst := slice.max(p.terminal_times[:]) if len(p.terminal_times) > 0 else 0
-		result(p, "terminals, UI thread, worst", worst, "ms", phase.terminal_limit)
-	}
-	if phase.syntax_limit > 0 {
-		worst := slice.max(p.syntax_times[:]) if len(p.syntax_times) > 0 else 0
-		result(p, "highlighting, UI thread, worst", worst, "ms", phase.syntax_limit)
-	}
-	if phase.marks_limit > 0 {
-		worst := slice.max(p.marks_times[:]) if len(p.marks_times) > 0 else 0
-		result(p, "word and bracket marks, UI thread, worst", worst, "ms", phase.marks_limit)
-	}
-	if phase.plugin_limit > 0 {
-		worst := slice.max(p.plugin_times[:]) if len(p.plugin_times) > 0 else 0
-		result(p, "plugins, UI thread, worst", worst, "ms", phase.plugin_limit)
+	// The worst frame of each share the phase limits
+	limits := share_limits(phase)
+	for kind in Share_Kind {
+		if limits[kind] == 0 do continue
+
+		times := p.share_times[kind][:]
+		worst := slice.max(times) if len(times) > 0 else 0
+		_, name := share_of(kind)
+		result(p, fmt.tprintf("%s, UI thread, worst", name), worst, "ms", limits[kind])
 	}
 
 	limit := phase.frame_limit
@@ -675,6 +623,42 @@ finish_phase :: proc(p: ^Perf) {
 @(private = "file")
 percentile :: proc(sorted: []f64, q: f64) -> f64 {
 	return sorted[min(int(f64(len(sorted)) * q), len(sorted) - 1)]
+}
+
+
+// A feature's share (thread-local: the calling thread's) and what its results
+// are called
+@(private = "file")
+share_of :: proc(kind: Share_Kind) -> (share: ^uitime.Share, name: string) {
+	switch kind {
+	case .Lsp:      return &langs.ui_share, "language servers"
+	case .Words:    return &words_ui, "word completions"
+	case .Herdr:    return &herdr.ui_share, "herdr-core client"
+	case .Git:      return &git_ui, "Git"
+	case .Control:  return &control_ui, "control requests"
+	case .Terminal: return &terminal_ui, "terminals"
+	case .Syntax:   return &syntax.ui_share, "highlighting"
+	case .Marks:    return &marks_ui, "word and bracket marks"
+	case .Plugin:   return &plugins.ui_share, "plugins"
+	}
+	return nil, ""
+}
+
+
+// A phase's limits on the shares, 0 where it sets none
+@(private = "file")
+share_limits :: proc(phase: Phase) -> [Share_Kind]f64 {
+	return {
+		.Lsp      = phase.lsp_limit,
+		.Words    = phase.words_limit,
+		.Herdr    = phase.herdr_limit,
+		.Git      = phase.git_limit,
+		.Control  = phase.control_limit,
+		.Terminal = phase.terminal_limit,
+		.Syntax   = phase.syntax_limit,
+		.Marks    = phase.marks_limit,
+		.Plugin   = phase.plugin_limit,
+	}
 }
 
 
@@ -1547,9 +1531,7 @@ settle_markdown :: proc(e: ^Editor) {
 @(private = "file")
 phase_idle :: proc(p: ^Perf, frame: int) -> bool {
 	// Nothing else wakes an idle app, so a timer ends the phase
-	if frame == 0 {
-		_ = sdl.AddTimer(u32(PERF_IDLE_NS / time.Millisecond) + 20, idle_over, nil)
-	}
+	if frame == 0 do wake_after(u32(PERF_IDLE_NS / time.Millisecond) + 20)
 	elapsed := time.tick_since(p.phase_t0)
 	if elapsed < PERF_IDLE_NS do return false
 
@@ -1568,13 +1550,6 @@ phase_idle :: proc(p: ^Perf, frame: int) -> bool {
 	gpu := gpu_counter_read(&p.gpu)
 	if gpu >= 0 do result(p, "GPU utilization", gpu, "%", 2)
 	return true
-}
-
-
-@(private = "file")
-idle_over :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0 // one-shot
 }
 
 
@@ -3054,7 +3029,7 @@ MENU_SHOW_TIME :: 700 * time.Millisecond
 
 
 // Where the open context menu has the item that runs `cmd`, or -1
-@(private = "file")
+@(private)
 menu_item_index :: proc(cmd: Menu_Command) -> int {
 	for item, i in g.menu.items[:g.menu.count] {
 		if !item.separator && item.cmd == cmd {
@@ -3135,10 +3110,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		                lo == 0 && hi == len("rename_me")
 		check(p, "Rename edits the name in the tree", editing_name)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "renamed"
-		handle_key_event(&event)
+		type_text("renamed")
 		press(sdl.K_RETURN)
 		step, since = 3, time.tick_now()
 
@@ -3192,10 +3164,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		new_row := g.rename.active && g.rename.create == .File && g.rename.shown
 		check(p, "New file adds a row to name it in", new_row)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "created.txt"
-		handle_key_event(&event)
+		type_text("created.txt")
 		press(sdl.K_RETURN)
 		step = 8
 
@@ -4097,10 +4066,7 @@ phase_find :: proc(p: ^Perf, frame: int) -> bool {
 		textedit.set_single_selection(e, {0, 0, -1})
 		check(p, "Find opens the bar", run_command(.Find) && f.open && f.typing)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = strings.clone_to_cstring(query, context.temp_allocator)
-		handle_key_event(&event)
+		type_text(query)
 		return false
 	}
 
@@ -4189,10 +4155,7 @@ phase_find_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		opened := run_command(.Find) && f.open && f.pane.content == Pane_Content(t)
 		check(p, "Find opens the bar on the terminal", opened)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "lazy dog"
-		handle_key_event(&event)
+		type_text("lazy dog")
 		since = time.tick_now()
 		return false
 	}
@@ -4270,11 +4233,9 @@ phase_click_caret :: proc(p: ^Perf, frame: int) -> bool {
 
 
 // A key press, as if typed
-@(private = "file")
+@(private)
 press :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	handle_key_event(&event)
 }
 
@@ -4282,11 +4243,7 @@ press :: proc(key: sdl.Keycode) {
 // A shortcut pressed, with the scancode chords match on
 @(private)
 press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
+	event := scancode_event(scancode, mod)
 	handle_key_event(&event)
 }
 
@@ -6050,7 +6007,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		functions := strings.count(buffer_text(e), " :: proc")
+		functions := strings.count(buffer.text(&e.buf), " :: proc")
 		outline := listed && len(f.items) == 2 * functions
 		outline = outline && f.items[0].label == "item_0" && f.items[1].depth == 1
 		check(p, "Go to symbol in file lists the outline", outline)
@@ -6115,7 +6072,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		uses := count_words(buffer_text(e), "total")
+		uses := count_words(buffer.text(&e.buf), "total")
 		check(p, "Find references lists every one", listed && len(f.items) == uses)
 		first := listed ? f.items[0].label : ""
 		check(p, "each with its line", strings.has_prefix(first, "item_0 :: proc"))
@@ -6343,7 +6300,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch step {
 	case 0: // Rename on "total", then Esc
-		uses = count_words(buffer_text(e), "total")
+		uses = count_words(buffer.text(&e.buf), "total")
 		at := text_offset(e, "total") + 2
 		textedit.set_single_selection(e, {at, at, -1})
 		run_command(.Rename)
@@ -6386,7 +6343,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		text := buffer_text(e)
+		text := buffer.text(&e.buf)
 		renamed := count_words(text, "total") == 0 && count_words(text, "sum_all") == uses
 		check(p, "every use in the open file is renamed", renamed)
 		data, _ := os.read_entire_file(uses_path, context.temp_allocator)
@@ -6396,7 +6353,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the caret stays in the name", in_name)
 
 		run_command(.Undo)
-		check(p, "one undo takes it back", count_words(buffer_text(e), "total") == uses)
+		check(p, "one undo takes it back", count_words(buffer.text(&e.buf), "total") == uses)
 
 		// A line for the server's edit to change
 		textedit.insert(e, "\n// FIXME\n")
@@ -6408,7 +6365,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		step, step_at = 6, time.tick_now()
 
 	case 6:
-		made := strings.contains(buffer_text(e), "// FIXED")
+		made := strings.contains(buffer.text(&e.buf), "// FIXED")
 		if !made && waited_ms < 3000 {
 			return false
 		}
@@ -6470,17 +6427,10 @@ selected_label :: proc() -> string {
 }
 
 
-// An editor's whole text (temp)
-@(private = "file")
-buffer_text :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
 // Where `s` first is in an editor's text, or 0
 @(private = "file")
 text_offset :: proc(e: ^Editor, s: string) -> int {
-	return max(strings.index(buffer_text(e), s), 0)
+	return max(strings.index(buffer.text(&e.buf), s), 0)
 }
 
 
@@ -7075,11 +7025,9 @@ click_element :: proc(id: clay.ElementId) {
 
 
 // Text typed, as one event
-@(private = "file")
+@(private)
 type_text :: proc(text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	handle_key_event(&event)
 }
 

@@ -101,7 +101,7 @@ text_area_destroy :: proc(ta: ^Text_Area) {
 
 // The text (temp)
 text_area_string :: proc(ta: ^Text_Area) -> string {
-	return string(buffer.read_alloc(&ta.buf, 0, buffer.length(&ta.buf)))
+	return buffer.text(&ta.buf)
 }
 
 

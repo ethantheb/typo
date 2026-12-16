@@ -7,6 +7,7 @@ import "core:strings"
 import clay "../vendor/clay-odin"
 import "fuzzy"
 import "gfx"
+import "ipc"
 import "plugins"
 
 // The command palette (Ctrl+Shift+P): the commands that do something where it
@@ -100,7 +101,7 @@ plugin_command_run :: proc(pc: Plugin_Command) {
 	state_plugin_command_run(plugin_command_key(pc))
 
 	spec := pc.plugin.manifest.commands[pc.spec]
-	info := fmt.tprintf(`{{"id":%s}}`, json_quote(spec.id))
+	info := fmt.tprintf(`{{"id":%s}}`, ipc.json_string(spec.id))
 	plugins.post_event(pc.plugin, "command", info)
 }
 
@@ -187,35 +188,8 @@ command_palette_run :: proc(cmd: Command) {
 command_row :: proc(index, row: int, query: string, selected: bool) -> bool {
 	f := &g.finder
 	cmd := f.commands[row]
-	name := COMMANDS[cmd].name
-
-	id := clay.ID("FinderRow", u32(index))
-	if clay.UI(id)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(FINDER_ROW_HEIGHT)},
-			padding = {left = 10, right = 10},
-			childGap = 10,
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = finder_row_color(selected),
-		cornerRadius = clay.CornerRadiusAll(3),
-	}) {
-		// The name's pieces side by side, without the row's gap between them
-		name_id := clay.ID("PaletteName", u32(index))
-		if clay.UI(name_id)({layout = {childAlignment = {y = .Center}}}) {
-			matched := fuzzy.positions(query, name, context.temp_allocator)
-			highlighted_text(name, 0, len(name), matched, gfx.theme.text_bright)
-		}
-		push_right()
-
-		if row < f.recent {
-			label("recent", gfx.theme.text_faint, FONT_SIZE_SMALL)
-		}
-		if key := first_chord_label(cmd); key != "" {
-			label(key, gfx.theme.text_dim, FONT_SIZE_SMALL)
-		}
-	}
-	return clicked(id, clay.ID("FinderResults"))
+	note := row < f.recent ? "recent" : ""
+	return palette_row(index, COMMANDS[cmd].name, query, selected, note, first_chord_label(cmd))
 }
 
 
@@ -224,25 +198,25 @@ command_row :: proc(index, row: int, query: string, selected: bool) -> bool {
 plugin_command_row :: proc(index, row: int, query: string, selected: bool) -> bool {
 	pc := g.finder.plugin_commands[row]
 	name := plugin_command_name(pc.plugin, pc.spec)
+	return palette_row(index, name, query, selected, pc.plugin.name, "")
+}
 
+
+// A palette row: the name, then at its right `note` and `key` if they are set
+@(private = "file")
+palette_row :: proc(index: int, name, query: string, selected: bool, note, key: string) -> bool {
 	id := clay.ID("FinderRow", u32(index))
-	if clay.UI(id)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(FINDER_ROW_HEIGHT)},
-			padding = {left = 10, right = 10},
-			childGap = 10,
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = finder_row_color(selected),
-		cornerRadius = clay.CornerRadiusAll(3),
-	}) {
+	if clay.UI(id)(finder_row_box(selected, gap = 10)) {
+		// The name's pieces side by side, without the row's gap between them
 		name_id := clay.ID("PaletteName", u32(index))
 		if clay.UI(name_id)({layout = {childAlignment = {y = .Center}}}) {
 			matched := fuzzy.positions(query, name, context.temp_allocator)
 			highlighted_text(name, 0, len(name), matched, gfx.theme.text_bright)
 		}
 		push_right()
-		label(pc.plugin.name, gfx.theme.text_faint, FONT_SIZE_SMALL)
+
+		if note != "" do label(note, gfx.theme.text_faint, FONT_SIZE_SMALL)
+		if key != "" do label(key, gfx.theme.text_dim, FONT_SIZE_SMALL)
 	}
 	return clicked(id, clay.ID("FinderResults"))
 }

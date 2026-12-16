@@ -68,8 +68,7 @@ test_plugin_panes_restored :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-restore")
 	defer os.remove_all(root)
-	file := in_dir(root, "a.txt")
-	_ = os.write_entire_file(file, transmute([]u8)string("a\n"))
+	file := write_in(root, "a.txt", "a\n")
 
 	saved_restore := g.settings.user.restore_session
 	g.settings.user.restore_session = true
@@ -81,13 +80,7 @@ test_plugin_panes_restored :: proc(t: ^testing.T) {
 		g.settings.user.restore_session = saved_restore
 		plugin_settings_destroy(&g.settings.plugins)
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		for p in plugin_host.list do plugins.destroy(p)
 		delete(plugin_host.list)
 		delete(plugin_host.outs)
@@ -247,11 +240,11 @@ test_plugins_found_between_runs :: proc(t: ^testing.T) {
 }
 
 
-// Writes a file in a folder, making the folder
+// Closes the project a test opened and the plugin calls' state
 @(private = "file")
-write_in :: proc(dir, name, text: string) {
-	_ = os.make_directory_all(dir)
-	_ = os.write_entire_file(in_dir(dir, name), transmute([]u8)text)
+close_plugin_project :: proc() {
+	close_test_project()
+	api_destroy()
 }
 
 
@@ -352,21 +345,10 @@ test_plugin_files :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-files")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	b := in_dir(root, "b.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo\n"))
-	_ = os.write_entire_file(b, transmute([]u8)string("disk\n"))
+	a := write_in(root, "a.txt", "one\ntwo\n")
+	b := write_in(root, "b.txt", "disk\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	p := fake_plugin("files", {fs = .Project})
@@ -400,12 +382,12 @@ test_plugin_files :: proc(t: ^testing.T) {
 	testing.expect_value(t, edits_problem, "")
 	ok, result = api_run(p, "files.apply", fmt.tprintf(`{{"edits":%d}}`, edits))
 	testing.expectf(t, ok, "%s", result)
-	testing.expect_value(t, editor_text(e), "zero\nONE\ntwo\n")
+	testing.expect_value(t, buffer.text(&e.buf), "zero\nONE\ntwo\n")
 	wait_for_saves()
 	on_disk, _ := os.read_entire_file(a, context.temp_allocator)
 	testing.expect_value(t, string(on_disk), "zero\nONE\ntwo\n")
 	textedit.undo(e)
-	testing.expect_value(t, editor_text(e), "zero\none\ntwo\n")
+	testing.expect_value(t, buffer.text(&e.buf), "zero\none\ntwo\n")
 	editor_save(e)
 	wait_for_saves()
 
@@ -454,22 +436,12 @@ test_plugin_file_identity_and_limits :: proc(t: ^testing.T) {
 	real := in_dir(root, "real")
 	link := in_dir(root, "link")
 	_ = os.make_directory(real)
-	c := in_dir(real, "c.txt")
-	_ = os.write_entire_file(c, transmute([]u8)string("c\n"))
+	c := write_in(real, "c.txt", "c\n")
 	code, output := git.run({"cmd", "/c", "mklink", "/J", link, real}, root, nil)
 	defer delete(output)
 	if !testing.expectf(t, code == 0, "mklink: %s", output) do return
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	p := fake_plugin("files", {fs = .Project})
@@ -539,19 +511,9 @@ test_plugin_files_reopened :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-files-reopened")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo\n"))
+	a := write_in(root, "a.txt", "one\ntwo\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	p := fake_plugin("files", {fs = .Project})
@@ -573,7 +535,7 @@ test_plugin_files_reopened :: proc(t: ^testing.T) {
 
 	ok, result := api_run(p, "files.apply", fmt.tprintf(`{{"edits":%d}}`, edits))
 	testing.expectf(t, !ok && strings.contains(result, "changed"), "%s", result)
-	testing.expect_value(t, editor_text(again), "a different file\n")
+	testing.expect_value(t, buffer.text(&again.buf), "a different file\n")
 }
 
 
@@ -585,19 +547,9 @@ test_plugin_commands_reach :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-commands")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo\n"))
+	a := write_in(root, "a.txt", "one\ntwo\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 
@@ -624,14 +576,14 @@ test_plugin_commands_reach :: proc(t: ^testing.T) {
 		ok, result = prepared_call(bare, "commands.run", fmt.tprintf(`{{"command":%q}}`, c[0]))
 		testing.expectf(t, !ok && strings.contains(result, c[1]), "%s: %s", c[0], result)
 	}
-	testing.expect_value(t, editor_text(e), "one\ntwo\n")
+	testing.expect_value(t, buffer.text(&e.buf), "one\ntwo\n")
 
 	// With fs = "project", the project's file changes
 	writer := fake_plugin("writer", {fs = .Project})
 	defer plugins.destroy(writer)
 	ok, result = prepared_call(writer, "commands.run", `{"command":"delete_line"}`)
 	testing.expectf(t, ok, "%s", result)
-	testing.expect(t, editor_text(e) != "one\ntwo\n", "the file didn't change")
+	testing.expect(t, buffer.text(&e.buf) != "one\ntwo\n", "the file didn't change")
 
 	// Not a file whose path leads out of the project
 	saved_real := e.real
@@ -649,19 +601,9 @@ test_plugin_editor_current :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-current")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("alpha beta gamma\n"))
+	a := write_in(root, "a.txt", "alpha beta gamma\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	reader := fake_plugin("reader", {fs = .Project})
@@ -710,16 +652,7 @@ test_plugin_views_capped :: proc(t: ^testing.T) {
 	// Its panes close (telling it) before it goes
 	p := fake_plugin("many")
 	defer plugins.destroy(p)
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 
 	for i in 0 ..< PLUGIN_VIEWS_MAX {
@@ -780,19 +713,9 @@ test_plugin_staged_edits_capped :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-staged")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\n"))
+	a := write_in(root, "a.txt", "one\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	p := fake_plugin("big", {fs = .Project})
@@ -824,8 +747,7 @@ test_plugin_files_apply_exact :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-exact")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\n"))
+	a := write_in(root, "a.txt", "one\n")
 
 	saved_trim := g.settings.user.trim_whitespace
 	saved_newline := g.settings.user.final_newline
@@ -833,14 +755,7 @@ test_plugin_files_apply_exact :: proc(t: ^testing.T) {
 		g.settings.user.trim_whitespace = saved_trim
 		g.settings.user.final_newline = saved_newline
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
+		close_plugin_project()
 	}
 	open_project(root)
 	api_follow_project()
@@ -882,16 +797,7 @@ test_plugin_close_pane_gate :: proc(t: ^testing.T) {
 	defer plugins.destroy(mine)
 	defer plugins.destroy(theirs)
 	defer plugins.destroy(driver)
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 
 	own := plugin_pane_open(mine, "k", .Right)
@@ -924,19 +830,9 @@ test_plugin_renamed_file_reach :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-renamed")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("alpha\n"))
+	a := write_in(root, "a.txt", "alpha\n")
 
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 	reader := fake_plugin("reader", {fs = .Project})
@@ -993,13 +889,6 @@ open_token :: proc(
 }
 
 
-@(private = "file")
-editor_text :: proc(e: ^Editor) -> string {
-	data := buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf), context.temp_allocator)
-	return string(data)
-}
-
-
 // terminal.run needs the process capability and a folder that is there;
 // panes.open goes to a line and column
 @(test)
@@ -1007,18 +896,8 @@ test_plugin_terminal_and_open_at :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	root := temp_project("plugin-open-at")
 	defer os.remove_all(root)
-	a := in_dir(root, "a.txt")
-	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo three\n"))
-	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
-		api_destroy()
-	}
+	a := write_in(root, "a.txt", "one\ntwo three\n")
+	defer close_plugin_project()
 	open_project(root)
 	api_follow_project()
 

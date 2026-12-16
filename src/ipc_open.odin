@@ -3,9 +3,9 @@ package editor
 // `typo <file>` in typo's own terminals opens the file in that window. The
 // running typo listens on its endpoint (ipc.Server, on its own thread) and
 // names it in its shells' environment (ipc.ENV_NAME); a typo started there
-// sends the files it was given, prints what the window answers and exits.
-// A folder, --new, or an endpoint that doesn't answer (that typo has exited)
-// start a new window as usual.
+// sends the files it was given, prints what the window answers and exits
+// (cli/open.odin). A folder, --new, or an endpoint that doesn't answer (that
+// typo has exited) start a new window as usual.
 //
 // Persistent shells (terminal_persist.odin) outlive their typo, so they get
 // the project's name instead (ipc/projects.odin): each window lists its
@@ -215,65 +215,4 @@ ipc_busy :: proc() -> bool {
 delete_paths :: proc(paths: []string) {
 	for p in paths do delete(p)
 	delete(paths)
-}
-
-
-// --- The command line's side -------------------------------------------------------
-
-// `typo <files>` run in a typo terminal: sends the files to that window,
-// prints its answer and returns the exit code. Not forwarded (a new window
-// starts) when there is no endpoint or it doesn't answer, with --new,
-// --terminal or --perf, or when a path is a folder
-forward_to_window :: proc(args: Args) -> (exit_code: int, forwarded: bool) {
-	if args.new_window || args.terminal || args.perf || len(args.paths) == 0 {
-		return 0, false
-	}
-	endpoint := os.get_env(ipc.ENV_NAME, context.temp_allocator)
-	if endpoint == "" do return 0, false
-
-	// Paths are relative to where typo was started
-	paths := make([]string, len(args.paths), context.temp_allocator)
-	for arg, i in args.paths {
-		path, err := os.get_absolute_path(arg, context.temp_allocator)
-		if err != nil do return 0, false
-		if os.is_dir(path) || ends_in_separator(arg) {
-			return 0, false
-		}
-		paths[i] = path
-	}
-	if len(paths) > ipc.MAX_PATHS {
-		print_error(fmt.tprintf("at most %d files at once", ipc.MAX_PATHS))
-		return 1, true
-	}
-
-	// A project's name: the windows showing it, newest first
-	endpoints := []string{endpoint}
-	project := strings.has_prefix(endpoint, ipc.PROJECT_PREFIX)
-	if project do endpoints = ipc.project_endpoints(endpoint)
-
-	for e in endpoints {
-		reply, err := ipc.send(e, {command = .Open, paths = paths})
-		switch err {
-		case .Not_Running:
-			if project do ipc.project_forget(endpoint, e)
-			continue
-		case .Failed:
-			print_error("the typo window did not answer")
-			return 1, true
-		case .None:
-		}
-
-		for m in reply.messages do print_error(m)
-		return reply.ok ? 0 : 1, true
-	}
-	return 0, false
-}
-
-
-// Prints to the terminal typo was started from (a release build has no
-// console of its own)
-@(private = "file")
-print_error :: proc(message: string) {
-	attach_console()
-	fmt.eprintfln("typo: %s", message)
 }

@@ -50,13 +50,7 @@ press :: proc(t: ^testing.T, chord: string) {
 	pressed, parsed := parse_chord(chord)
 	testing.expectf(t, parsed, "%s doesn't parse", chord)
 
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = pressed.key
-	event.key.scancode = sdl.GetScancodeFromKey(pressed.key, nil)
-	if pressed.ctrl do event.key.mod |= sdl.KMOD_LCTRL
-	if pressed.shift do event.key.mod |= sdl.KMOD_LSHIFT
-	if pressed.alt do event.key.mod |= sdl.KMOD_LALT
+	event := chord_event(pressed)
 
 	_, bound := command_for_key(event.key)
 	testing.expectf(t, bound, "%s isn't bound", chord)
@@ -435,27 +429,27 @@ test_line_commands_on_long_lines :: proc(t: ^testing.T) {
 	defer destroy_text_editor(e)
 	editor_run_command(e, .Join_Lines)
 	joined := strings.concatenate({long, " y"}, context.temp_allocator)
-	testing.expect(t, editor_contents(e) == joined)
+	testing.expect(t, buffer.text(&e.buf) == joined)
 
 	// Sorted after a shorter line
 	e2 := pair_editor("a.txt", strings.concatenate({"|b", long, "\na"}, context.temp_allocator))
 	defer destroy_text_editor(e2)
 	editor_run_command(e2, .Sort_Lines)
 	want := strings.concatenate({"a\nb", long}, context.temp_allocator)
-	testing.expect(t, editor_contents(e2) == want)
+	testing.expect(t, buffer.text(&e2.buf) == want)
 
 	// Its trailing spaces trimmed
 	e3 := pair_editor("a.txt", strings.concatenate({"|", long, "  \ny"}, context.temp_allocator))
 	defer destroy_text_editor(e3)
 	editor_run_command(e3, .Trim_Trailing_Whitespace)
 	trimmed := strings.concatenate({long, "\ny"}, context.temp_allocator)
-	testing.expect(t, editor_contents(e3) == trimmed)
+	testing.expect(t, buffer.text(&e3.buf) == trimmed)
 
 	// The last line deleted after it: the long line stays whole
 	e4 := pair_editor("a.txt", strings.concatenate({long, "\ny|"}, context.temp_allocator))
 	defer destroy_text_editor(e4)
 	editor_run_command(e4, .Delete_Line)
-	testing.expect(t, editor_contents(e4) == long, "the line before was cut")
+	testing.expect(t, buffer.text(&e4.buf) == long, "the line before was cut")
 }
 
 
@@ -477,12 +471,6 @@ test_closers_follow_line_commands :: proc(t: ^testing.T) {
 }
 
 
-@(private = "file")
-editor_contents :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
 // Converting indentation goes by levels of the file's own width, and the
 // indentation settings reach open editors whose files don't show their own
 @(test)
@@ -499,7 +487,7 @@ test_indentation_by_levels_and_settings :: proc(t: ^testing.T) {
 	// Tabs become the indentation size's spaces each
 	e.indent = {}
 	editor_run_command(e, .Indent_With_Spaces)
-	testing.expect_value(t, editor_contents(e), "    a\n        b\n         c")
+	testing.expect_value(t, buffer.text(&e.buf), "    a\n        b\n         c")
 
 	// A settings change reaches an open editor
 	saved := g.settings.values

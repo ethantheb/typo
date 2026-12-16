@@ -106,7 +106,7 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		// Rename the first file, typing a new name
 		tree_scroll_top()
 		rename_start_file(first, .Tree)
-		tree_type("renamed")
+		type_text("renamed")
 
 		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
 		ts.frames = len(p.frames)
@@ -189,7 +189,7 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		renaming_first := r.active && r.shown && r.place == .Tree && r.path == first
 		kept := renaming_first && line_edit_string(&r.edit) == "renamed.txt"
 		check(p, "a rename survives its row scrolling out of view", kept)
-		tree_press(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		check(p, "Esc ends it", !g.rename.active && os.exists(first))
 
 		// Take the thumb
@@ -305,7 +305,7 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		row, _ := element_rect(clay.ID("NewEntryRow"))
 		naming := r.active && r.shown && creating_in(folder)
 		check(p, "a new entry's row out of view stays", naming && row.y >= area.y + area.h)
-		tree_press(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		check(p, "Esc drops it", !g.rename.active)
 
 		// A new folder in the folder collapsed
@@ -318,12 +318,12 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		row, below := new_entry_below(last)
 		check(p, "its row is after the folder's files, in view", below && in_list(row, area))
 
-		tree_press(sdl.K_RETURN)
+		press(sdl.K_RETURN)
 		refused := g.rename.active && g.rename.error != ""
 		check(p, "Enter on no name keeps the field", refused)
 
-		tree_type("new_folder")
-		tree_press(sdl.K_RETURN)
+		type_text("new_folder")
+		press(sdl.K_RETURN)
 		tree_next(.Named, frame)
 
 	case .Named:
@@ -341,7 +341,7 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		row, below := new_entry_below(bottom)
 		check(p, "a new file in the project goes after the whole tree", below)
 		check(p, "in view", in_list(row, area))
-		tree_press(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 
 		tree_end(folder)
 		check(p, "the folder is deleted at the end", !os.exists(folder))
@@ -520,23 +520,4 @@ folder_expanded :: proc(folder: string) -> bool {
 tree_next :: proc(step: Tree_Step, frame: int) {
 	ts.step = step
 	ts.mark = frame
-}
-
-
-// Text typed, as one event
-@(private = "file")
-tree_type :: proc(text: cstring) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = text
-	handle_key_event(&event)
-}
-
-
-@(private = "file")
-tree_press :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

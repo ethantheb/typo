@@ -95,14 +95,14 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 3: // the unedited open file reloads, the caret on its text
 		want := numbered_lines("inserted\n")
-		reloaded := editor_text(e) == want
+		reloaded := buffer.text(&e.buf) == want
 		if waiting(reloaded, since) do return false
 
 		check(p, "an unedited open file reloads", reloaded)
 		check(p, "the caret stays on its text", e.sels[e.primary].head == caret + len("inserted\n"))
 		check(p, "and the file isn't unsaved", !editor_is_modified(e))
 		textedit.undo(e)
-		undone := editor_text(e) == numbered_lines("")
+		undone := buffer.text(&e.buf) == numbered_lines("")
 		textedit.redo(e)
 		check(p, "the reload is one undo step", undone && !editor_is_modified(e))
 
@@ -117,28 +117,28 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		if waiting(asked, since) do return false
 
 		check(p, "a change under unsaved edits asks", asked)
-		key_press(sdl.K_ESCAPE) // keep my version
+		press(sdl.K_ESCAPE) // keep my version
 		next_step(&step, &since)
 
 	case 5: // kept: saving doesn't ask again
-		kept := !d.open && strings.contains(editor_text(e), "x") && editor_is_modified(e)
+		kept := !d.open && strings.contains(buffer.text(&e.buf), "x") && editor_is_modified(e)
 		check(p, "\"Keep my version\" keeps the edits", kept)
 
 		run_command(.Save)
 		wait_for_saves()
 		data, _ := os.read_entire_file(open, context.temp_allocator)
-		check(p, "then saving doesn't ask", !d.open && string(data) == editor_text(e))
+		check(p, "then saving doesn't ask", !d.open && string(data) == buffer.text(&e.buf))
 
 		// Another version just before saving, before the watcher could see it
 		_ = os.write_entire_file(open, transmute([]u8)numbered_lines("racing\n"))
 		run_command(.Save)
 		_, overwriting := d.purpose.(Overwriting)
 		check(p, "saving over a newer version on disk asks", d.open && overwriting)
-		key_press(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		next_step(&step, &since)
 
 	case 6: // that version reloads, as the file has no unsaved edits
-		reloaded := editor_text(e) == numbered_lines("racing\n")
+		reloaded := buffer.text(&e.buf) == numbered_lines("racing\n")
 		if waiting(reloaded, since) do return false
 
 		check(p, "and then reloads", reloaded && !editor_is_modified(e))
@@ -248,12 +248,6 @@ numbered_lines :: proc(first: string) -> string {
 }
 
 
-@(private = "file")
-editor_text :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf), context.temp_allocator))
-}
-
-
 // Whether the tree has a row for `path` in view
 @(private = "file")
 tree_shows :: proc(path: string) -> bool {
@@ -261,13 +255,4 @@ tree_shows :: proc(path: string) -> bool {
 		if g.workspace.nodes[i].path == path do return true
 	}
 	return false
-}
-
-
-@(private = "file")
-key_press :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

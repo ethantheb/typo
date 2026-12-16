@@ -218,7 +218,7 @@ session_save_frame :: proc() {
 
 	left := SESSION_CHECK - since
 	saving.wake = time.tick_add(now, left)
-	_ = sdl.AddTimer(u32(time.duration_milliseconds(left)) + 1, wake_for_check, nil)
+	wake_after(u32(time.duration_milliseconds(left)) + 1)
 }
 
 
@@ -226,13 +226,6 @@ session_saving_destroy :: proc() {
 	delete(saving.path)
 	delete(saving.text)
 	saving = {}
-}
-
-
-@(private = "file")
-wake_for_check :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0 // once
 }
 
 

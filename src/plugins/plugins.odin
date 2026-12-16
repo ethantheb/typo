@@ -536,7 +536,6 @@ log_line :: proc(p: ^Plugin, error: bool, format: string, args: ..any) {
 
 
 // `s` cut to at most `n` bytes, not inside a UTF-8 sequence
-@(private)
 utf8_cut :: proc(s: string, n: int) -> string {
 	if len(s) <= n do return s
 

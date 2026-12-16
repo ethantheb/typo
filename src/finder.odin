@@ -1005,15 +1005,7 @@ status_line :: proc() {
 @(private = "file")
 finder_row :: proc(index: int, path, query: string, selected: bool, mark: string) -> bool {
 	id := clay.ID("FinderRow", u32(index))
-	if clay.UI(id)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(FINDER_ROW_HEIGHT)},
-			padding = {left = 10, right = 10},
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = finder_row_color(selected),
-		cornerRadius = clay.CornerRadiusAll(3),
-	}) {
+	if clay.UI(id)(finder_row_box(selected, gap = 0)) {
 		icon(file_icon(path), row_icon_color(selected), 16)
 		spacer_x(8)
 
@@ -1042,16 +1034,7 @@ finder_row :: proc(index: int, path, query: string, selected: bool, mark: string
 item_row :: proc(index: int, item: Finder_Item, query: string, selected: bool) -> bool {
 	f := &g.finder
 	id := clay.ID("FinderRow", u32(index))
-	if clay.UI(id)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(FINDER_ROW_HEIGHT)},
-			padding = {left = 10, right = 10},
-			childGap = 8,
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = finder_row_color(selected),
-		cornerRadius = clay.CornerRadiusAll(3),
-	}) {
+	if clay.UI(id)(finder_row_box(selected, gap = 8)) {
 		if item.kind > 0 {
 			name, color := symbol_kind(item.kind)
 			if clay.UI()({layout = {sizing = {width = clay.SizingFixed(KIND_WIDTH)}}}) {
@@ -1091,12 +1074,28 @@ item_row :: proc(index: int, item: Finder_Item, query: string, selected: bool) -
 }
 
 
-// A row's background. Called in the row's declaration, where clay.Hovered()
-// is the row's
+// A row's box, `gap` between what it holds, its background showing whether it
+// is selected. Called in the row's declaration, where clay.Hovered() is the
+// row's
 @(private)
-finder_row_color :: proc(selected: bool) -> clay.Color {
-	if selected do return gfx.theme.selected
-	return clay.Hovered() ? gfx.theme.hover : {}
+finder_row_box :: proc(selected: bool, gap: u16) -> clay.ElementDeclaration {
+	background: clay.Color
+	if selected {
+		background = gfx.theme.selected
+	} else if clay.Hovered() {
+		background = gfx.theme.hover
+	}
+
+	return {
+		layout = {
+			sizing = {clay.SizingGrow(), clay.SizingFixed(FINDER_ROW_HEIGHT)},
+			padding = {left = 10, right = 10},
+			childGap = gap,
+			childAlignment = {y = .Center},
+		},
+		backgroundColor = background,
+		cornerRadius = clay.CornerRadiusAll(3),
+	}
 }
 
 

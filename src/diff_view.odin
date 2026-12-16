@@ -1022,7 +1022,7 @@ gutter_offset :: proc(dv: ^Diff_View, first: int) -> f32 {
 	lh := f64(diff_line_height(dv))
 	scale := max(gfx.scale, 0.01)
 	top := dv.areas[.Right].y * scale
-	drawn := (f64(top) - scroll_origin(top, dv.scroll_y, scale)) / f64(scale)
+	drawn := (f64(top) - textedit.scroll_origin(top, dv.scroll_y, scale)) / f64(scale)
 	return f32(drawn - f64(first) * lh)
 }
 
@@ -1137,7 +1137,7 @@ draw_diff_side :: proc(d: Diff_Draw, b: clay.BoundingBox, scale: f32) {
 
 	// The rows in view, and this side's line in each
 	first := int(dv.scroll_y) / line_height
-	origin := scroll_origin(b.y, dv.scroll_y, scale)
+	origin := textedit.scroll_origin(b.y, dv.scroll_y, scale)
 	y0 := f32(origin + f64(first) * f64(lh)) // rows at round(y0 + i * lh)
 	last := min(first + int(b.height / lh) + 2, dv.rows.count)
 	if first >= last do return
@@ -1170,8 +1170,8 @@ draw_diff_side :: proc(d: Diff_Draw, b: clay.BoundingBox, scale: f32) {
 		line_text, _ := span_line(side, text, text_start, line)
 		word := d.side == .Left ? gfx.theme.diff_removed_word : gfx.theme.diff_added_word
 		for w in words_on_line(words, line) {
-			x1 := diff_col_x(line_text, w.lo, text_x, adv)
-			x2 := diff_col_x(line_text, min(w.hi, len(line_text)), text_x, adv)
+			x1 := col_x(line_text, w.lo, text_x, adv)
+			x2 := col_x(line_text, min(w.hi, len(line_text)), text_x, adv)
 			gfx.fill_rect(x1, y, max(x2 - x1, math.round(scale)), y2 - y, word)
 		}
 	}
@@ -1274,12 +1274,6 @@ words_on_line :: proc(words: []Word_Span, line: int) -> []Word_Span {
 		end += 1
 	}
 	return words[lo:end]
-}
-
-
-@(private = "file")
-diff_col_x :: proc(text: string, i: int, text_x, adv: f32) -> f32 {
-	return math.round(text_x + f32(textedit.visual_col(text, i)) * adv)
 }
 
 

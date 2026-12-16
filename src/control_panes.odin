@@ -322,7 +322,7 @@ git_apply :: proc(job: ^Control_Job) -> string {
 	if job.args.git == "open" do return ""
 
 	// A byte order mark isn't part of a message, whichever client sent it
-	text_area_set(&p.content.(^Git_View).message, trim_bom(job.args.text))
+	text_area_set(&p.content.(^Git_View).message, ipc.trim_bom(job.args.text))
 	return ""
 }
 

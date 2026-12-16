@@ -164,10 +164,8 @@ test_capabilities :: proc(t: ^testing.T) {
 	testing.expect_value(t, caps.sync, Sync_Kind.Incremental)
 	testing.expect(t, caps.open_close)
 	testing.expect(t, caps.save_text)
-	testing.expect(t, caps.hover)
-	testing.expect(t, !caps.definition)
-	testing.expect(t, caps.rename && caps.prepare_rename)
-	testing.expect(t, caps.completion)
+	features := bit_set[Feature]{.Hover, .Rename, .Prepare_Rename, .Completion}
+	testing.expect_value(t, caps.features, features)
 	testing.expect_value(t, len(caps.completion_triggers), 2)
 
 	// A bare sync kind

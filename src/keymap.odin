@@ -298,6 +298,14 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Find_Regex,
 	.Rename_Symbol,
 	.Save,
+	.Toggle_Markdown_View,
+	.Go_To_Definition,
+	.Find_References,
+	.Go_To_File_Symbol,
+	.Go_To_Line,
+	.Show_Hover,
+	.Next_Problem,
+	.Previous_Problem,
 	.Undo,
 	.Redo,
 	.Select_All,
@@ -306,53 +314,11 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Paste,
 	.Add_Cursor_Above,
 	.Add_Cursor_Below,
-	.Add_Next_Occurrence,
-	.Select_All_Occurrences,
-	.Skip_Occurrence,
-	.Remove_Last_Cursor,
-	.Add_Cursors_To_Line_Ends,
-	.Column_Select_Up,
-	.Column_Select_Down,
-	.Column_Select_Left,
-	.Column_Select_Right,
-	.Expand_Selection,
-	.Shrink_Selection,
-	.Go_To_Bracket,
-	.Subword_Left,
-	.Subword_Right,
-	.Select_Subword_Left,
-	.Select_Subword_Right,
 	.Move_Line_Up,
 	.Move_Line_Down,
-	.Copy_Line_Up,
-	.Copy_Line_Down,
-	.Delete_Line,
-	.Join_Lines,
-	.Insert_Line_Below,
-	.Insert_Line_Above,
-	.Indent_Lines,
-	.Outdent_Lines,
-	.Sort_Lines,
-	.Toggle_Line_Comment,
-	.Toggle_Block_Comment,
-	.Upper_Case,
-	.Lower_Case,
-	.Title_Case,
-	.Transpose,
-	.Trim_Trailing_Whitespace,
-	.Indent_With_Spaces,
-	.Indent_With_Tabs,
-	.Toggle_Markdown_View,
-	.Go_To_Definition,
-	.Find_References,
-	.Go_To_File_Symbol,
-	.Go_To_Line,
 	.Trigger_Completion,
 	.Show_Signature_Help,
-	.Show_Hover,
-	.Next_Problem,
-	.Previous_Problem,
-} | MARKDOWN_COMMANDS
+} | TEXT_COMMANDS | MARKDOWN_COMMANDS
 
 
 // The command settings.toml calls `key`
@@ -638,6 +604,47 @@ is_modifier_key :: proc(k: sdl.Keycode) -> bool {
 		return true
 	}
 	return false
+}
+
+
+// --- Key events made up (typo ctl, the perf suite, tests) ---------------------------
+
+// A key pressed with `mod` held, without its scancode
+key_event :: proc(key: sdl.Keycode, mod: sdl.Keymod = {}) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.key = key
+	event.key.mod = mod
+	return
+}
+
+
+// A key pressed by its scancode (what chords match on), with `mod` held
+scancode_event :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.scancode = scancode
+	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
+	event.key.mod = mod
+	return
+}
+
+
+// A chord's key pressed with its modifiers (the left ones) held
+chord_event :: proc(c: Chord) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.key = c.key
+	event.key.scancode = sdl.GetScancodeFromKey(c.key, nil)
+	if c.ctrl do event.key.mod |= sdl.KMOD_LCTRL
+	if c.shift do event.key.mod |= sdl.KMOD_LSHIFT
+	if c.alt do event.key.mod |= sdl.KMOD_LALT
+	return
+}
+
+
+// Text typed, as one event (its text in the temp allocator)
+text_event :: proc(text: string) -> (event: sdl.Event) {
+	event.type = .TEXT_INPUT
+	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	return
 }
 
 

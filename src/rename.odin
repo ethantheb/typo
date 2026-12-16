@@ -193,10 +193,7 @@ rename_frame :: proc() {
 	if !r.active do return
 
 	on_popup := g.dialog.open || (g.menu.open && pointer_in(clay.ID("ContextMenu")))
-	pressed_outside := g.mouse_pressed &&
-	                   r.opened != g.frame &&
-	                   !pointer_in(clay.ID("RenameField")) &&
-	                   !on_popup
+	pressed_outside := clicked_outside(clay.ID("RenameField"), r.opened) && !on_popup
 
 	if !r.shown && g.frame > r.opened + 1 {
 		rename_end()
