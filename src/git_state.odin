@@ -215,7 +215,7 @@ git_set_note :: proc(text: string, error: bool) {
 	g.git.note.error = error
 	g.git.note.at = sdl.GetTicksNS()
 	if text != "" && !error {
-		_ = sdl.AddTimer(GIT_NOTE_SHOW / 1_000_000 + 50, note_expired, nil)
+		wake_after(GIT_NOTE_SHOW / 1_000_000 + 50)
 	}
 }
 
@@ -229,13 +229,6 @@ git_note_shown :: proc() -> string {
 		return ""
 	}
 	return n.text
-}
-
-
-@(private = "file")
-note_expired :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0
 }
 
 

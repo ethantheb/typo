@@ -334,32 +334,19 @@ add_visible :: proc(ws: ^Workspace, index: int) {
 }
 
 
-// --- Folder picker -----------------------------------------------------------------
+// --- The system's dialogs ----------------------------------------------------------
 
-// SDL may invoke the dialog callback on another thread, so the result is handed
-// over through a mutex and applied on the main thread
-
-@(private = "file")
-picked: struct {
-	mutex:      sync.Mutex,
-	path:       string,
-	new_window: bool, // what the dialog was shown for: the folder opens in another window
+// A path chosen in one of the system's dialogs. SDL may call the dialog's
+// callback on another thread, so the path is handed over through a mutex and
+// taken on the main thread
+Dialog_Pick :: struct {
+	mutex: sync.Mutex,
+	path:  string,
 }
 
 
-// Shows the system's folder dialog; the folder chosen opens in this window,
-// or with `new_window` in another (take_picked_folder)
-show_open_folder_dialog :: proc(new_window := false) {
-	if sync.guard(&picked.mutex) {
-		picked.new_window = new_window
-	}
-	location := strings.clone_to_cstring(g.workspace.root, context.temp_allocator)
-	sdl.ShowOpenFolderDialog(folder_dialog_callback, nil, g.window, location, false)
-}
-
-
-@(private = "file")
-folder_dialog_callback :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: i32) {
+// The dialogs' callback: hands the path chosen to the ^Dialog_Pick in `userdata`
+dialog_picked :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: i32) {
 	context = g.ctx
 
 	// An error, or cancelled
@@ -367,19 +354,44 @@ folder_dialog_callback :: proc "c" (userdata: rawptr, filelist: [^]cstring, filt
 		return
 	}
 
-	sync.lock(&picked.mutex)
-	delete(picked.path)
-	picked.path = strings.clone_from_cstring(filelist[0])
-	sync.unlock(&picked.mutex)
+	pick := (^Dialog_Pick)(userdata)
+	sync.lock(&pick.mutex)
+	delete(pick.path)
+	pick.path = strings.clone_from_cstring(filelist[0])
+	sync.unlock(&pick.mutex)
 
 	wake_main_loop(nil)
+}
+
+
+// The path chosen since the last call, if any; owned
+dialog_take :: proc(pick: ^Dialog_Pick) -> (path: string, ok: bool) {
+	sync.guard(&pick.mutex)
+	path, pick.path = pick.path, ""
+	return path, path != ""
+}
+
+
+@(private = "file")
+picked_folder: Dialog_Pick
+
+// What the folder dialog was shown for: the folder opens in another window
+@(private = "file")
+picked_for_new_window: bool
+
+
+// Shows the system's folder dialog; the folder chosen opens in this window,
+// or with `new_window` in another (take_picked_folder)
+show_open_folder_dialog :: proc(new_window := false) {
+	picked_for_new_window = new_window
+	location := strings.clone_to_cstring(g.workspace.root, context.temp_allocator)
+	sdl.ShowOpenFolderDialog(dialog_picked, &picked_folder, g.window, location, false)
 }
 
 
 // Returns a folder chosen in the dialog since the last call, if any, and
 // whether it is for another window. Caller owns the string
 take_picked_folder :: proc() -> (path: string, new_window, ok: bool) {
-	sync.guard(&picked.mutex)
-	path, picked.path = picked.path, ""
-	return path, picked.new_window, path != ""
+	path, ok = dialog_take(&picked_folder)
+	return path, picked_for_new_window, ok
 }
