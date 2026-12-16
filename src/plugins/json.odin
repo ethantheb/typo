@@ -304,8 +304,8 @@ write_quoted :: proc(sb: ^strings.Builder, s: string) {
 // --- Decoding ----------------------------------------------------------------------
 
 // About how many values JSON text holds (arrays, objects and what commas
-// part), and whether it nests them deeper than `most`
-@(private = "file")
+// part), and whether it nests them deeper than `most`, strings skipped; a
+// scan, not a parse
 json_scan :: proc(text: string, most: int) -> (values: int, too_deep: bool) {
 	depth := 0
 	in_string := false

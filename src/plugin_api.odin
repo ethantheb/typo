@@ -24,6 +24,7 @@ import "core:strings"
 import "core:sync"
 
 import "buffer"
+import "ipc"
 import "lsp"
 import "plugins"
 import "textedit"
@@ -197,22 +198,6 @@ VIEW_COMMANDS :: bit_set[Command]{
 	.Select_All,
 	.Add_Cursor_Above,
 	.Add_Cursor_Below,
-	.Add_Next_Occurrence,
-	.Select_All_Occurrences,
-	.Skip_Occurrence,
-	.Remove_Last_Cursor,
-	.Add_Cursors_To_Line_Ends,
-	.Column_Select_Up,
-	.Column_Select_Down,
-	.Column_Select_Left,
-	.Column_Select_Right,
-	.Expand_Selection,
-	.Shrink_Selection,
-	.Go_To_Bracket,
-	.Subword_Left,
-	.Subword_Right,
-	.Select_Subword_Left,
-	.Select_Subword_Right,
 	.Toggle_Markdown_View,
 	.Go_To_Definition,
 	.Trigger_Completion,
@@ -226,7 +211,7 @@ VIEW_COMMANDS :: bit_set[Command]{
 	.Zoom_Out,
 	.Reset_Zoom,
 	.Open_Git,
-}
+} | SELECTION_COMMANDS
 
 // Commands that may start a shell: with the process capability
 @(private = "file")
@@ -281,13 +266,13 @@ api_run :: proc(p: ^plugins.Plugin, name, args: string) -> (ok: bool, result: st
 
 		if !api_granted(p, call.cap) {
 			why := fmt.tprintf("%s needs the %s capability", name, API_CAP_NAMES[call.cap])
-			return false, json_quote(why)
+			return false, ipc.json_string(why)
 		}
 		out, problem := call.run(p, args)
-		if problem != "" do return false, json_quote(problem)
+		if problem != "" do return false, ipc.json_string(problem)
 		return true, out
 	}
-	return false, json_quote(fmt.tprintf("typo has no call %q", name))
+	return false, ipc.json_string(fmt.tprintf("typo has no call %q", name))
 }
 
 
@@ -297,7 +282,7 @@ api_prepare :: proc(p: ^plugins.Plugin, name, args: string) -> (out: string, pro
 	for call in API {
 		if call.name == name do return call.prepare(p, args)
 	}
-	return "", fmt.tprintf("typo has no call %q", utf8_prefix(name, NAME_ARG_MAX))
+	return "", fmt.tprintf("typo has no call %q", plugins.utf8_cut(name, NAME_ARG_MAX))
 }
 
 
@@ -401,41 +386,11 @@ api_notice_ready :: proc() -> bool {
 // JSON5), never parsing text nested past JSON_DEPTH_MAX
 @(private)
 json_valid :: proc(text: string) -> bool {
-	if json_too_deep(text, JSON_DEPTH_MAX) do return false
+	_, too_deep := plugins.json_scan(text, JSON_DEPTH_MAX)
+	if too_deep do return false
 
 	p := json.make_parser(text, .JSON, false, mem.nil_allocator())
 	return json.validate_value(&p) && p.curr_token.kind == .EOF
-}
-
-
-// Whether arrays and objects in `text` nest deeper than `most`, strings
-// skipped; a scan, not a parse
-@(private = "file")
-json_too_deep :: proc(text: string, most: int) -> bool {
-	depth := 0
-	in_string := false
-	escaped := false
-	for c in transmute([]u8)text {
-		if in_string {
-			switch {
-			case escaped:   escaped = false
-			case c == '\\': escaped = true
-			case c == '"':  in_string = false
-			}
-			continue
-		}
-
-		switch c {
-		case '"':
-			in_string = true
-		case '[', '{':
-			depth += 1
-			if depth > most do return true
-		case ']', '}':
-			depth -= 1
-		}
-	}
-	return false
 }
 
 
@@ -443,14 +398,6 @@ json_too_deep :: proc(text: string, most: int) -> bool {
 plugin_api_root :: proc() -> string {
 	sync.guard(&api_shared.mutex)
 	return strings.clone(api_shared.root, context.temp_allocator)
-}
-
-
-// A string as JSON, quotes included (temp)
-@(private)
-json_quote :: proc(s: string) -> string {
-	out, _ := json.marshal(s, allocator = context.temp_allocator)
-	return string(out)
 }
 
 
@@ -467,19 +414,6 @@ api_result :: proc(value: $T) -> string {
 	out, err := json.marshal(value, allocator = context.temp_allocator)
 	if err != nil do return "null"
 	return string(out)
-}
-
-
-// `s`, at most `n` bytes of it, not ending inside a UTF-8 sequence
-@(private)
-utf8_prefix :: proc(s: string, n: int) -> string {
-	if len(s) <= n do return s
-
-	end := n
-	for end > 0 && s[end] & 0xC0 == 0x80 {
-		end -= 1
-	}
-	return s[:end]
 }
 
 
@@ -505,8 +439,8 @@ prepare_notify :: proc(p: ^plugins.Plugin, args: string) -> (out: string, proble
 	a: Notify_Args
 	if !api_args(args, &a) do return "", "notify takes {title, text}"
 
-	a.title = utf8_prefix(a.title, NOTIFY_TITLE_MAX)
-	a.text = utf8_prefix(a.text, NOTIFY_TEXT_MAX)
+	a.title = plugins.utf8_cut(a.title, NOTIFY_TITLE_MAX)
+	a.text = plugins.utf8_cut(a.text, NOTIFY_TEXT_MAX)
 	return api_result(a), ""
 }
 
@@ -516,8 +450,8 @@ api_notify :: proc(p: ^plugins.Plugin, args: string) -> (result, problem: string
 	a: Notify_Args
 	if !api_args(args, &a) do return "", "notify takes {title, text}"
 
-	title := utf8_prefix(a.title, NOTIFY_TITLE_MAX)
-	text := utf8_prefix(a.text, NOTIFY_TEXT_MAX)
+	title := plugins.utf8_cut(a.title, NOTIFY_TITLE_MAX)
+	text := plugins.utf8_cut(a.text, NOTIFY_TEXT_MAX)
 	if !user_asked() && len(api_notices) == 0 {
 		show_notice(title, text)
 		return "null", ""
@@ -577,7 +511,7 @@ api_editor_current :: proc(p: ^plugins.Plugin, args: string) -> (result, problem
 		lo := textedit.sel_lo(s)
 		hi := min(textedit.sel_hi(s), lo + SELECTION_MAX + 4)
 		text := string(buffer.read_alloc(&e.buf, lo, hi))
-		out.selection = utf8_prefix(text, SELECTION_MAX)
+		out.selection = plugins.utf8_cut(text, SELECTION_MAX)
 	}
 	return api_result(out), ""
 }
@@ -960,7 +894,7 @@ prepare_control_reply :: proc(p: ^plugins.Plugin, args: string) -> (out: string,
 		a = {id = a.id, message = too_long}
 	}
 	if !a.ok do a.json = ""
-	a.message = utf8_prefix(a.message, MESSAGE_MAX)
+	a.message = plugins.utf8_cut(a.message, MESSAGE_MAX)
 	return api_result(a), ""
 }
 

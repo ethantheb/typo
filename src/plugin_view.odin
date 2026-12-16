@@ -18,6 +18,7 @@ import "buffer"
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "gfx"
+import "ipc"
 import "plugins"
 
 
@@ -143,7 +144,8 @@ plugin_view_attach :: proc(v: ^Plugin_View, p: ^plugins.Plugin) {
 	v.opened = time.tick_now()
 
 	saved := json_valid(v.state) ? v.state : "null"
-	info := fmt.tprintf(`{{"view":%d,"kind":%s,"saved":%s}}`, v.id, json_quote(v.kind), saved)
+	kind := ipc.json_string(v.kind)
+	info := fmt.tprintf(`{{"view":%d,"kind":%s,"saved":%s}}`, v.id, kind, saved)
 	plugins.post_event(p, "view_open", info)
 }
 
@@ -265,7 +267,7 @@ plugin_view_title :: proc(v: ^Plugin_View) -> string {
 @(private)
 plugin_tip :: proc(s: string) -> string {
 	if len(s) <= PLUGIN_TIP_MAX do return s
-	return fmt.tprintf("%s…", utf8_prefix(s, PLUGIN_TIP_MAX))
+	return fmt.tprintf("%s…", plugins.utf8_cut(s, PLUGIN_TIP_MAX))
 }
 
 
@@ -273,7 +275,7 @@ plugin_tip :: proc(s: string) -> string {
 @(private)
 plugin_label :: proc(s: string) -> string {
 	if len(s) <= PLUGIN_LABEL_MAX do return s
-	return fmt.tprintf("%s…", utf8_prefix(s, PLUGIN_LABEL_MAX))
+	return fmt.tprintf("%s…", plugins.utf8_cut(s, PLUGIN_LABEL_MAX))
 }
 
 

@@ -223,11 +223,6 @@ io_destroy :: proc() {
 }
 
 
-io_running :: proc() -> bool {
-	return io_here()
-}
-
-
 // Whether the threads run for the calling thread. Only the thread that started
 // them (the UI thread, or a test's own) posts to them and takes their results;
 // any other runs its jobs at once, as without the threads

@@ -360,9 +360,9 @@ MARKDOWN_COMMAND := #partial [Command]mdview.Command {
 }
 
 
-// The editing commands of the editing core (textedit): selections, lines,
-// comments and case
-TEXT_COMMANDS :: bit_set[Command]{
+// The commands of the editing core (textedit) that only select and move
+// carets, changing no text
+SELECTION_COMMANDS :: bit_set[Command]{
 	.Add_Next_Occurrence,
 	.Select_All_Occurrences,
 	.Skip_Occurrence,
@@ -379,6 +379,12 @@ TEXT_COMMANDS :: bit_set[Command]{
 	.Subword_Right,
 	.Select_Subword_Left,
 	.Select_Subword_Right,
+}
+
+
+// The editing commands of the editing core (textedit): selections, lines,
+// comments and case
+TEXT_COMMANDS :: SELECTION_COMMANDS | bit_set[Command]{
 	.Copy_Line_Up,
 	.Copy_Line_Down,
 	.Delete_Line,

@@ -7,6 +7,7 @@ import "core:strings"
 import clay "../vendor/clay-odin"
 import "fuzzy"
 import "gfx"
+import "ipc"
 import "plugins"
 
 // The command palette (Ctrl+Shift+P): the commands that do something where it
@@ -100,7 +101,7 @@ plugin_command_run :: proc(pc: Plugin_Command) {
 	state_plugin_command_run(plugin_command_key(pc))
 
 	spec := pc.plugin.manifest.commands[pc.spec]
-	info := fmt.tprintf(`{{"id":%s}}`, json_quote(spec.id))
+	info := fmt.tprintf(`{{"id":%s}}`, ipc.json_string(spec.id))
 	plugins.post_event(pc.plugin, "command", info)
 }
 

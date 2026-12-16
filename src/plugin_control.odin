@@ -124,7 +124,7 @@ plugin_control_reply :: proc(p: ^plugins.Plugin, id: u64, ok: bool, value: strin
 		unordered_remove(&requests.list, i)
 		switch {
 		case !ok:
-			job_reply(r.job, .Error, ipc.error_json(utf8_prefix(value, MESSAGE_MAX)))
+			job_reply(r.job, .Error, ipc.error_json(plugins.utf8_cut(value, MESSAGE_MAX)))
 		case len(value) > REPLY_MAX:
 			too_long := fmt.tprintf("the answer is too long (%d KB at most)", REPLY_MAX / 1024)
 			job_reply(r.job, .Error, ipc.error_json(too_long))
