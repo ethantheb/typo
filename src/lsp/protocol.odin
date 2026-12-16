@@ -20,16 +20,7 @@ Capabilities :: struct {
 	open_close:          bool,
 	save:                bool,
 	save_text:           bool, // didSave carries the text
-	hover:               bool,
-	definition:          bool,
-	references:          bool,
-	document_symbol:     bool,
-	workspace_symbol:    bool,
-	rename:              bool,
-	prepare_rename:      bool,
-	completion:          bool,
-	completion_resolve:  bool,
-	signature_help:      bool,
+	features:            bit_set[Feature],
 	completion_triggers: []string, // owned
 	signature_triggers:  []string, // owned
 }
@@ -49,21 +40,26 @@ Feature :: enum {
 }
 
 
+// The capability that says a server has a feature: true, or an object of
+// options. The rest are options of another's
+@(private = "file")
+FEATURE_PROVIDERS := [Feature]string {
+	.Hover              = "hoverProvider",
+	.Definition         = "definitionProvider",
+	.References         = "referencesProvider",
+	.File_Symbols       = "documentSymbolProvider",
+	.Workspace_Symbols  = "workspaceSymbolProvider",
+	.Completion         = "completionProvider",
+	.Completion_Resolve = "",
+	.Signature_Help     = "signatureHelpProvider",
+	.Prepare_Rename     = "",
+	.Rename             = "renameProvider",
+}
+
+
 // Whether a server said it can do `feature`
 has_feature :: proc(caps: Capabilities, feature: Feature) -> bool {
-	switch feature {
-	case .Hover:              return caps.hover
-	case .Definition:         return caps.definition
-	case .References:         return caps.references
-	case .File_Symbols:       return caps.document_symbol
-	case .Workspace_Symbols:  return caps.workspace_symbol
-	case .Completion:         return caps.completion
-	case .Completion_Resolve: return caps.completion_resolve
-	case .Signature_Help:     return caps.signature_help
-	case .Prepare_Rename:     return caps.prepare_rename
-	case .Rename:             return caps.rename
-	}
-	return false
+	return feature in caps.features
 }
 
 
@@ -155,16 +151,18 @@ parse_capabilities :: proc(v: json.Value, allocator := context.allocator) -> (ca
 		caps.save_text = get_bool(sync, "save", "includeText")
 	}
 
-	caps.hover = has(v, "hoverProvider")
-	caps.definition = has(v, "definitionProvider")
-	caps.references = has(v, "referencesProvider")
-	caps.document_symbol = has(v, "documentSymbolProvider")
-	caps.workspace_symbol = has(v, "workspaceSymbolProvider")
-	caps.rename = has(v, "renameProvider")
-	caps.prepare_rename = get_bool(v, "renameProvider", "prepareProvider")
-	caps.completion = has(v, "completionProvider")
-	caps.completion_resolve = get_bool(v, "completionProvider", "resolveProvider")
-	caps.signature_help = has(v, "signatureHelpProvider")
+	// Features
+	for provider, feature in FEATURE_PROVIDERS {
+		if provider != "" && has(v, provider) {
+			caps.features += {feature}
+		}
+	}
+	if get_bool(v, "renameProvider", "prepareProvider") {
+		caps.features += {.Prepare_Rename}
+	}
+	if get_bool(v, "completionProvider", "resolveProvider") {
+		caps.features += {.Completion_Resolve}
+	}
 
 	completion_triggers := get_array(v, "completionProvider", "triggerCharacters")
 	caps.completion_triggers = clone_strings(completion_triggers, allocator)

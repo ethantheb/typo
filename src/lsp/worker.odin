@@ -919,7 +919,7 @@ read_completion :: proc(
 	}
 
 	// The item as the server sent it, to ask for the rest when it is chosen
-	if w.caps.completion_resolve && info.raw != nil {
+	if .Completion_Resolve in w.caps.features && info.raw != nil {
 		item.resolve = strings.clone(to_json(info.raw))
 	}
 	return item
