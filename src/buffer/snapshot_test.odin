@@ -8,14 +8,6 @@ import "core:thread"
 
 
 @(private = "file")
-make_buffer :: proc(s: string) -> Buffer {
-	b: Buffer
-	buffer_init(&b, transmute([]u8)strings.clone(s))
-	return b
-}
-
-
-@(private = "file")
 snapshot_text :: proc(s: ^Snapshot) -> string {
 	return string(snapshot_read_alloc(s, 0, s.length))
 }
@@ -242,11 +234,4 @@ read_snapshots :: proc(r: ^Reader) {
 		delete(check.expected)
 		snapshot_release(&check.snapshot)
 	}
-}
-
-
-@(private = "file")
-remove_range_ref :: proc(ref: ^[dynamic]u8, offset, count: int) {
-	copy(ref[offset:], ref[offset + count:])
-	resize(ref, len(ref) - count)
 }

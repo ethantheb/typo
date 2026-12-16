@@ -1527,9 +1527,7 @@ settle_markdown :: proc(e: ^Editor) {
 @(private = "file")
 phase_idle :: proc(p: ^Perf, frame: int) -> bool {
 	// Nothing else wakes an idle app, so a timer ends the phase
-	if frame == 0 {
-		_ = sdl.AddTimer(u32(PERF_IDLE_NS / time.Millisecond) + 20, idle_over, nil)
-	}
+	if frame == 0 do wake_after(u32(PERF_IDLE_NS / time.Millisecond) + 20)
 	elapsed := time.tick_since(p.phase_t0)
 	if elapsed < PERF_IDLE_NS do return false
 
@@ -1548,13 +1546,6 @@ phase_idle :: proc(p: ^Perf, frame: int) -> bool {
 	gpu := gpu_counter_read(&p.gpu)
 	if gpu >= 0 do result(p, "GPU utilization", gpu, "%", 2)
 	return true
-}
-
-
-@(private = "file")
-idle_over :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0 // one-shot
 }
 
 
@@ -2510,7 +2501,7 @@ MENU_SHOW_TIME :: 700 * time.Millisecond
 
 
 // Where the open context menu has the item that runs `cmd`, or -1
-@(private = "file")
+@(private)
 menu_item_index :: proc(cmd: Menu_Command) -> int {
 	for item, i in g.menu.items[:g.menu.count] {
 		if !item.separator && item.cmd == cmd {
@@ -6324,7 +6315,7 @@ count_terminals :: proc() -> int {
 
 
 // Moves the settings window's keyboard focus to a row shown last frame
-@(private = "file")
+@(private)
 focus_item :: proc(item: Setting_Item) {
 	w := &g.settings_window
 	for x, i in w.items {

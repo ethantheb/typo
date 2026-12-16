@@ -8,7 +8,7 @@ import "core:testing"
 // same way. Run with: odin test src/buffer
 
 
-@(private = "file")
+@(private)
 make_buffer :: proc(s: string) -> Buffer {
 	b: Buffer
 	buffer_init(&b, transmute([]u8)strings.clone(s))
@@ -297,7 +297,8 @@ nth_line_start :: proc(s: string, n: int) -> int {
 }
 
 
-@(private = "file")
+// Removes `count` bytes at `offset` of the reference text
+@(private)
 remove_range_ref :: proc(ref: ^[dynamic]u8, offset, count: int) {
 	copy(ref[offset:], ref[offset + count:])
 	resize(ref, len(ref) - count)

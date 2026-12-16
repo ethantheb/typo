@@ -12,8 +12,6 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:time"
 
-import sdl "../vendor/sdl3"
-
 import "ipc"
 import "plugins"
 
@@ -107,8 +105,7 @@ plugin_control_begin :: proc(job: ^Control_Job) {
 	})
 
 	// A frame when its time is up, even if the loop is idle by then
-	ms := u32(time.duration_milliseconds(timeout)) + 20
-	_ = sdl.AddTimer(ms, wake_for_timeout, nil)
+	wake_after(u32(time.duration_milliseconds(timeout)) + 20)
 }
 
 
@@ -190,11 +187,4 @@ plugin_running :: proc(p: ^plugins.Plugin) -> bool {
 		return !plugins.stopping(p) && !failed
 	}
 	return false
-}
-
-
-@(private = "file")
-wake_for_timeout :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
-	wake_main_loop(nil)
-	return 0 // once
 }

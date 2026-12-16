@@ -547,6 +547,19 @@ wake_main_loop :: proc "contextless" (userdata: rawptr) {
 wake_queued: bool
 
 
+// Wakes the main loop once, `ms` milliseconds from now (on SDL's timer thread)
+wake_after :: proc(ms: u32) {
+	_ = sdl.AddTimer(ms, wake_once, nil)
+}
+
+
+@(private = "file")
+wake_once :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
+	wake_main_loop(nil)
+	return 0 // once
+}
+
+
 app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 	context = g.ctx
 

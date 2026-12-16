@@ -71,7 +71,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		menus_next(p, frame)
 
 	case 2: // Open in Explorer
-		reveal := menu_index(.Reveal)
+		reveal := menu_item_index(.Reveal)
 		labeled := reveal >= 0 && g.menu.items[reveal].label == REVEAL_LABEL
 		check(p, "a file's menu has " + REVEAL_LABEL, g.menu.open && labeled)
 		click_menu_item(reveal)
@@ -90,9 +90,9 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 4: // the root's menu: New file, Open in Explorer
 		m := &g.menu
-		root_menu := m.open && m.path == g.workspace.root && menu_index(.New_File) == 0
+		root_menu := m.open && m.path == g.workspace.root && menu_item_index(.New_File) == 0
 		check(p, "right-click under the files offers " + REVEAL_LABEL, root_menu)
-		click_menu_item(menu_index(.Reveal))
+		click_menu_item(menu_item_index(.Reveal))
 		menus_next(p, frame)
 
 	case 5: // the project shown; a keybinding changed, a server added, the settings
@@ -112,7 +112,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		focus_row(sidebar)
+		focus_item(sidebar)
 		w.reveal = true
 		menus_next(p, frame)
 
@@ -124,7 +124,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		menus_next(p, frame)
 
 	case 8: // the row's menu resets it
-		reset := menu_index(.Reset_Binding)
+		reset := menu_item_index(.Reset_Binding)
 		titled := g.menu.open && g.menu.title == COMMANDS[sidebar].name
 		on := reset >= 0 && !g.menu.items[reset].disabled
 		check(p, "right-click on a changed keybinding offers Reset", titled && on)
@@ -140,7 +140,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		menus_next(p, frame)
 
 	case 10: // Reset is off; then a server's page from where the list is scrolled
-		reset := menu_index(.Reset_Binding)
+		reset := menu_item_index(.Reset_Binding)
 		off := g.menu.open && reset >= 0 && g.menu.items[reset].disabled
 		check(p, "a keybinding at its defaults has Reset off", off)
 		menu_close()
@@ -206,7 +206,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		menus_next(p, frame)
 
 	case 17: // Remove server
-		remove := menu_index(.Remove_Server)
+		remove := menu_item_index(.Remove_Server)
 		offered := g.menu.open && g.menu.server == CUSTOM_SERVER && remove >= 0
 		check(p, "right-click on an added server offers Remove", offered)
 		click_menu_item(remove)
@@ -264,18 +264,6 @@ menus_next :: proc(p: ^Perf, frame: int) {
 }
 
 
-// Where the open menu has the item that runs `cmd`, or -1
-@(private = "file")
-menu_index :: proc(cmd: Menu_Command) -> int {
-	for item, i in g.menu.items[:g.menu.count] {
-		if !item.separator && item.cmd == cmd {
-			return i
-		}
-	}
-	return -1
-}
-
-
 @(private = "file")
 click_menu_item :: proc(index: int) {
 	r, found := element_rect(clay.ID("MenuItem", u32(max(index, 0))))
@@ -291,14 +279,4 @@ click_menu_item :: proc(index: int) {
 right_click_at :: proc(r: gfx.Rect) {
 	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
 	g.right_pressed = true
-}
-
-
-// Moves the settings window's keyboard focus to a row shown last frame
-@(private = "file")
-focus_row :: proc(item: Setting_Item) {
-	w := &g.settings_window
-	for x, i in w.items {
-		if x == item do w.focus = i
-	}
 }
