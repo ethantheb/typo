@@ -83,7 +83,7 @@ lsp_popup_frame :: proc() {
 		p.locating = ""
 	}
 
-	if p.open && g.mouse_pressed && p.opened != g.frame && !pointer_in(clay.ID("LspPopup")) {
+	if p.open && clicked_outside(clay.ID("LspPopup"), p.opened) {
 		p.open = false
 		g.mouse_pressed = false
 	}

@@ -187,11 +187,8 @@ lsp_typed :: proc(e: ^Editor, text: string) {
 
 	// Signature help on its trigger characters
 	sc := langs.client_with(&e.lsp, .Signature_Help)
-	if sc != nil && has_string(sc.caps.signature_triggers, last) {
-		sig := &g.lsp.signature
-		if sig.editor != e do lsp_signature_close()
-		sig.editor = e
-		sig.due = true
+	if sc != nil && slice.contains(sc.caps.signature_triggers, last) {
+		lsp_show_signature(e)
 	}
 
 	c := langs.client_with(&e.lsp, .Completion)
@@ -201,7 +198,7 @@ lsp_typed :: proc(e: ^Editor, text: string) {
 
 	triggers := c != nil ? c.caps.completion_triggers : nil
 	switch {
-	case has_string(triggers, last):
+	case slice.contains(triggers, last):
 		lsp_completion_close()
 		completion_due(e, .Character, last, 0)
 	case textedit.is_word_byte(last[0]):
@@ -256,15 +253,6 @@ completion_due :: proc(
 	cs.due_reason = reason
 	cs.due_invoked = false
 	set_string(&cs.due_trigger, trigger)
-}
-
-
-@(private = "file")
-has_string :: proc(list: []string, s: string) -> bool {
-	for x in list {
-		if x == s do return true
-	}
-	return false
 }
 
 
