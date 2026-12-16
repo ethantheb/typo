@@ -809,7 +809,8 @@ src/syntax/          Highlighter: tree-sitter (Odin, TOML; re-parses on a thread
                      way, what the tree is behind on is lexed, never waited for, from
                      lexer states kept for the text (`Exact_Lex`), so a keystroke's
                      carets lex the text between them once
-src/term/            libghostty-vt bindings, Session and backends, programs under a shell
+src/term/            libghostty-vt bindings, Session and backends, programs under a shell,
+                     shell command lines (a shell's name, one running a command)
 src/herdr/           herdr-core client: framing, protocol, client threads, hc, sandboxes
                      (private sessions for tests; they set HC_SESSION process-wide)
 src/langs/           The app's language servers, no UI

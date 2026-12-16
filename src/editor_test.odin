@@ -186,17 +186,6 @@ sideways :: proc(e: ^Editor) -> f32 {
 
 
 @(test)
-test_shell_display_name :: proc(t: ^testing.T) {
-	git_bash := `"C:\Program Files\Git\bin\bash.exe" --login`
-
-	testing.expect_value(t, shell_display_name("pwsh -NoLogo"), "PowerShell")
-	testing.expect_value(t, shell_display_name(git_bash), "bash")
-	testing.expect_value(t, shell_display_name("/bin/zsh"), "zsh")
-	testing.expect_value(t, shell_display_name(""), "Terminal")
-}
-
-
-@(test)
 test_relative_to_root :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	g.workspace.root = `C:\work`
