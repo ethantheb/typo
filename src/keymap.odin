@@ -298,27 +298,15 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Find_Regex,
 	.Rename_Symbol,
 	.Save,
-	.Undo,
-	.Redo,
-	.Select_All,
-	.Copy,
-	.Cut,
-	.Paste,
-	.Add_Cursor_Above,
-	.Add_Cursor_Below,
-	.Move_Line_Up,
-	.Move_Line_Down,
 	.Toggle_Markdown_View,
 	.Go_To_Definition,
 	.Find_References,
 	.Go_To_File_Symbol,
 	.Go_To_Line,
-	.Trigger_Completion,
-	.Show_Signature_Help,
 	.Show_Hover,
 	.Next_Problem,
 	.Previous_Problem,
-} | TEXT_COMMANDS | MARKDOWN_COMMANDS
+} | PANE_EDIT_COMMANDS | TEXT_COMMANDS
 
 
 // The command settings.toml calls `key`

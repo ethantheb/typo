@@ -76,13 +76,7 @@ FIELD_COMMANDS :: bit_set[Command]{.Undo, .Redo, .Select_All, .Copy, .Cut, .Past
 
 // Commands that act on the caret or text of the pane behind a field, which
 // never reach it while a field has the keys
-PANE_EDIT_COMMANDS :: bit_set[Command]{
-	.Undo,
-	.Redo,
-	.Select_All,
-	.Copy,
-	.Cut,
-	.Paste,
+PANE_EDIT_COMMANDS :: FIELD_COMMANDS | bit_set[Command]{
 	.Add_Cursor_Above,
 	.Add_Cursor_Below,
 	.Move_Line_Up,
