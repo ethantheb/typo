@@ -311,26 +311,15 @@ lsp_popup_ui :: proc() {
 	g.in_popup = true
 	defer g.in_popup = false
 
-	if clay.UI(clay.ID("LspPopup"))({
+	if clay.UI(clay.ID("LspPopup"))(raised_panel(
 		layout = {
 			sizing = {width = clay.SizingFixed(POPUP_WIDTH)},
 			layoutDirection = .TopToBottom,
 			padding = {8, 8, 8, 8},
 			childGap = 4,
 		},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-		floating = {
-			attachTo = .ElementWithId,
-			parentId = clay.ID("LspStatus").id,
-			attachment = {element = .RightBottom, parent = .RightTop},
-			offset = {0, -6},
-			zIndex = 120,
-		},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+		floating = status_popup_floating(clay.ID("LspStatus")),
+	)) {
 		if clay.UI()({layout = {padding = {left = 4, bottom = 4}}}) {
 			label("LANGUAGE SERVERS", gfx.theme.text_dim, FONT_SIZE_SMALL, .Bold)
 		}

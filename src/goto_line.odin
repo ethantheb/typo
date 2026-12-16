@@ -280,20 +280,15 @@ goto_line_ui :: proc(p: ^Pane) {
 	g.in_goto_bar = true
 	defer g.in_goto_bar = false
 
-	if clay.UI(clay.ID("GotoBar"))({
+	if clay.UI(clay.ID("GotoBar"))(raised_panel(
 		layout = {padding = clay.PaddingAll(4)},
-		backgroundColor = gfx.theme.panel,
-		overlayColor = clear_overlay(gfx.theme.panel),
-		cornerRadius = clay.CornerRadiusAll(8),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		floating = {
 			attachTo = .Parent,
 			attachment = {element = .CenterTop, parent = .CenterTop},
 			offset = {0, PANE_HEADER_HEIGHT + 6},
 			zIndex = 6, // over the find bar
 		},
-		transition = transition({.OverlayColor}, .Fade, 0.12),
-	}) {
+	)) {
 		look := Field_Look {
 			width   = GOTO_FIELD_WIDTH,
 			height  = 26,

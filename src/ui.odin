@@ -540,6 +540,25 @@ end_modal :: proc() {
 }
 
 
+// A panel raised over what it floats on (a menu, a popup, a pane's bar): the
+// panel's color, rounded, with a border outside, fading in as it appears. Use
+// as: if clay.UI(id)(raised_panel(layout = {...}, floating = {...})) { contents }
+raised_panel :: proc(
+	layout: clay.LayoutConfig,
+	floating: clay.FloatingElementConfig,
+) -> clay.ElementDeclaration {
+	return {
+		layout = layout,
+		backgroundColor = gfx.theme.panel,
+		overlayColor = clear_overlay(gfx.theme.panel),
+		cornerRadius = clay.CornerRadiusAll(8),
+		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		floating = floating,
+		transition = transition({.OverlayColor}, .Fade, 0.12),
+	}
+}
+
+
 // A click landed outside the popup. Ignored on the frame it opened, when the
 // panel has no layout yet and the opening click may still be "pressed"
 clicked_outside :: proc(panel: clay.ElementId, opened_frame: u64) -> bool {
