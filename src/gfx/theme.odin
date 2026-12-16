@@ -655,7 +655,7 @@ THEMES := [?]Theme_Spec {
 			.String           = 0xecc48d, .Escape    = 0xf78c6c, .Number      = 0xf78c6c,
 			.Constant         = 0xff5874, .Type      = 0xffcb8b, .Function    = 0x82aaff,
 			.Variable_Builtin = 0x7fdbca, .Parameter = 0xd7dbe0, .Property    = 0xbaebe2,
-			.Namespace        = 0xc5e478, .Operator  = 0x7fdbca, .Punctuation = 0xd6deeb,
+			.Namespace        = 0xc5e478, .Operator  = 0xc792ea, .Punctuation = 0xd6deeb,
 			.Attribute        = 0xc5e478, .Label     = 0x7fdbca,
 		},
 		ansi = {
@@ -674,7 +674,7 @@ THEMES := [?]Theme_Spec {
 			.String           = 0xb65655, .Escape    = 0xaa0982, .Number      = 0xaa0982,
 			.Constant         = 0xbb5353, .Type      = 0x111111, .Function    = 0x4370d0,
 			.Variable_Builtin = 0x1c8084, .Parameter = 0x403f53, .Property    = 0x1c8084,
-			.Namespace        = 0x4370d0, .Operator  = 0x1c8084, .Punctuation = 0x403f53,
+			.Namespace        = 0x4370d0, .Operator  = 0x994cc3, .Punctuation = 0x403f53,
 			.Attribute        = 0x4370d0, .Label     = 0x1c8084,
 		},
 		ansi = {
