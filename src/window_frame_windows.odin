@@ -24,6 +24,17 @@ ABM_GETAUTOHIDEBAREX :: 0x0000000b
 @(private = "file")
 AUTOHIDE_GAP :: 2
 
+foreign import comctl32 "system:Comctl32.lib"
+
+@(private = "file", default_calling_convention = "system")
+foreign comctl32 {
+	RemoveWindowSubclass :: proc(
+		hwnd: win.HWND,
+		pfnSubclass: win.SUBCLASSPROC,
+		uIdSubclass: win.UINT_PTR,
+	) -> win.BOOL ---
+}
+
 
 // Subclasses the window and asks DWM for rounded corners. Returns false if the
 // frame can't be drawn by typo
@@ -183,6 +194,11 @@ frame_subclass :: proc "system" (
 		if is_key_menu && lparam == win.LPARAM(win.VK_SPACE) {
 			return win.DefWindowProcW(hwnd, msg, wparam, lparam)
 		}
+
+	// The window goes (SDL makes it anew for an OpenGL renderer): its subclass
+	// goes first, as comctl32 asks
+	case win.WM_NCDESTROY:
+		RemoveWindowSubclass(hwnd, frame_subclass, SUBCLASS_ID)
 	}
 
 	return win.DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -250,6 +266,47 @@ frame_hit_test :: proc(hwnd: win.HWND, lparam: win.LPARAM) -> (win.LRESULT, bool
 	case .Bottom_Right: return win.HTBOTTOMRIGHT, true
 	}
 	return win.HTCLIENT, true
+}
+
+
+// What the system's hit test answers at a point of the window, in the layout's
+// units: a WM_NCHITTEST sent to typo's own window, for the perf suite's check
+// that the frame is set up on it. False for answers typo doesn't give
+frame_platform_hit :: proc(p: [2]f32) -> (Frame_Hit, bool) {
+	hwnd := frame_hwnd(g.window)
+	w, h: i32
+	_ = sdl.GetWindowSize(g.window, &w, &h)
+	if hwnd == nil || w <= 0 {
+		return .Client, false
+	}
+
+	// The point in the client area's pixels, then on the screen
+	client: win.RECT
+	win.GetClientRect(hwnd, &client)
+	pixels_per_coord := f32(client.right) / f32(w)
+	s := g.coord_scale > 0 ? g.coord_scale : 1
+	at := p * s * pixels_per_coord
+	point := win.POINT{i32(at.x), i32(at.y)}
+	win.ClientToScreen(hwnd, &point)
+
+	x := uint(u32(point.x) & 0xFFFF)
+	y := uint(u32(point.y) & 0xFFFF)
+	answer := win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, win.LPARAM(x | y << 16))
+
+	switch answer {
+	case win.HTCLIENT:      return .Client, true
+	case win.HTCAPTION:     return .Caption, true
+	case win.HTMAXBUTTON:   return .Maximize, true
+	case win.HTLEFT:        return .Left, true
+	case win.HTRIGHT:       return .Right, true
+	case win.HTTOP:         return .Top, true
+	case win.HTBOTTOM:      return .Bottom, true
+	case win.HTTOPLEFT:     return .Top_Left, true
+	case win.HTTOPRIGHT:    return .Top_Right, true
+	case win.HTBOTTOMLEFT:  return .Bottom_Left, true
+	case win.HTBOTTOMRIGHT: return .Bottom_Right, true
+	}
+	return .Client, false
 }
 
 

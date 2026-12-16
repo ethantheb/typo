@@ -48,6 +48,7 @@ Frame_Hit :: enum u8 {
 
 Window_Frame :: struct {
 	on:       bool,                     // the window has no native caption
+	handle:   rawptr,                   // the native window it is set up on
 	strip:    gfx.Rect,                 // as last laid out
 	buttons:  [Caption_Button]gfx.Rect, // as last laid out
 	controls: [1]gfx.Rect,              // other controls in the strip, as last laid out
@@ -125,11 +126,45 @@ window_frame_flags :: proc() -> sdl.WindowFlags {
 window_frame_init :: proc() {
 	if !CUSTOM_FRAME do return
 
+	window_frame.handle = window_handle()
 	window_frame.on = frame_platform_init(g.window)
 	if !window_frame.on {
 		_ = sdl.SetWindowBordered(g.window, true)
 	}
 }
+
+
+// After a renderer is made, or tried: SDL's OpenGL renderers make the native
+// window anew on Windows (SDL_RecreateWindow), even one that fails. The new
+// window is set up as the first was, given the border and gap again, and a
+// background typo's goes behind the others
+window_frame_follow :: proc() {
+	f := &window_frame
+	handle := window_handle()
+	if !f.on || handle == f.handle {
+		return
+	}
+
+	// What belonged to the old window
+	f.handle = handle
+	f.max_hover = false
+	f.max_down = false
+	f.size_move = false
+	f.drawing = false
+	f.border = UNSET_COLOR
+	f.gap = UNSET_COLOR
+
+	f.on = frame_platform_init(g.window)
+	if !f.on {
+		_ = sdl.SetWindowBordered(g.window, true)
+	}
+	if g.background do send_window_to_back(handle)
+}
+
+
+// A color no theme has: given to the system again next frame
+@(private = "file")
+UNSET_COLOR :: clay.Color{-1, -1, -1, -1}
 
 
 // The height the caption strip takes at the window's top

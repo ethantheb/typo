@@ -28,7 +28,7 @@ index 857dfce..bcbed94 100644
   * A variable controlling whether to enable Vulkan Validation Layers.
   *
 diff --git a/include/SDL3/SDL_render.h b/include/SDL3/SDL_render.h
-index 87257d1..8af58a8 100644
+index 87257d1..eef8378 100644
 --- a/include/SDL3/SDL_render.h
 +++ b/include/SDL3/SDL_render.h
 @@ -507,6 +507,15 @@ extern SDL_DECLSPEC const char * SDLCALL SDL_GetRendererName(SDL_Renderer *rende
@@ -47,16 +47,14 @@ index 87257d1..8af58a8 100644
   *
   * With the direct3d12 renderer:
   *
-@@ -564,7 +573,8 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetRendererProperties(SDL_Rende
+@@ -564,6 +573,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetRendererProperties(SDL_Rende
  #define SDL_PROP_RENDERER_D3D9_DEVICE_POINTER                       "SDL.renderer.d3d9.device"
  #define SDL_PROP_RENDERER_D3D11_DEVICE_POINTER                      "SDL.renderer.d3d11.device"
  #define SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER                   "SDL.renderer.d3d11.swap_chain"
--#define SDL_PROP_RENDERER_D3D12_DEVICE_POINTER                      "SDL.renderer.d3d12.device"
 +#define SDL_PROP_RENDERER_D3D11_TEST_DEVICE_REMOVED_NUMBER          "SDL.renderer.d3d11.test_device_removed"
-+#define SDL_PROP_RENDERER_D3D12_DEVICE_POINTER                     "SDL.renderer.d3d12.device"
+ #define SDL_PROP_RENDERER_D3D12_DEVICE_POINTER                      "SDL.renderer.d3d12.device"
  #define SDL_PROP_RENDERER_D3D12_SWAPCHAIN_POINTER                   "SDL.renderer.d3d12.swap_chain"
  #define SDL_PROP_RENDERER_D3D12_COMMAND_QUEUE_POINTER               "SDL.renderer.d3d12.command_queue"
- #define SDL_PROP_RENDERER_VULKAN_INSTANCE_POINTER                   "SDL.renderer.vulkan.instance"
 diff --git a/src/render/direct3d11/SDL_render_d3d11.c b/src/render/direct3d11/SDL_render_d3d11.c
 index 14d4f1e..e788a26 100644
 --- a/src/render/direct3d11/SDL_render_d3d11.c
