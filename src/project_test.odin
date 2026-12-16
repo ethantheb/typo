@@ -312,6 +312,14 @@ write_in :: proc(dir, name, text: string) -> string {
 }
 
 
+// The text of a file in a folder (temp), "" if it can't be read
+@(private)
+read_in :: proc(dir, name: string) -> string {
+	data, _ := os.read_entire_file(in_dir(dir, name), context.temp_allocator)
+	return string(data)
+}
+
+
 // The pinned files as the project's settings file lists them
 @(private = "file")
 written_pins :: proc(root: string) -> []string {
