@@ -1000,7 +1000,8 @@ status_line :: proc() {
 }
 
 
-// A file: its name, its folder, and "open" or "recent" (`mark`) at the right
+// A file: its icon, its name, its folder, and "open" or "recent" (`mark`) at
+// the right
 @(private = "file")
 finder_row :: proc(index: int, path, query: string, selected: bool, mark: string) -> bool {
 	id := clay.ID("FinderRow", u32(index))
@@ -1013,6 +1014,9 @@ finder_row :: proc(index: int, path, query: string, selected: bool, mark: string
 		backgroundColor = finder_row_color(selected),
 		cornerRadius = clay.CornerRadiusAll(3),
 	}) {
+		icon(file_icon(path), row_icon_color(selected), 16)
+		spacer_x(8)
+
 		// File name first, then its directory, with matched characters highlighted
 		slash := strings.last_index_any(path, "/\\")
 		matched := fuzzy.positions(query, path, context.temp_allocator)

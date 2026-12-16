@@ -3,6 +3,8 @@ package editor
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
+import "core:strings"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -10,9 +12,12 @@ import "gfx"
 
 // Perf phase: a folder of TREE_FILES files open in the sidebar's tree. Only
 // the rows in view are laid out, so scrolling it costs a frame what a short
-// tree does; scrolled to its end, the last file's row is there and reacts to
-// the pointer. On the frame the window grows taller, the rows fill the list.
-// A rename started at the top stays while scrolled out of view.
+// tree does (a result: its frames' CPU while a notch a frame scrolls it);
+// scrolled to its end, the last file's row is there and reacts to the
+// pointer. On the frame the window grows taller, the rows fill the list.
+// A rename started at the top stays while scrolled out of view. Its scroll
+// bar's thumb drags it; a touchpad scrolls it exactly as far as it went;
+// focusing a file far down scrolls its row into view.
 // A new entry's row goes after its folder's contents (a collapsed folder
 // opens, the project's after the whole tree), scrolled into view, and stays
 // while scrolled out of it. The folder is closed and deleted at the end
@@ -27,7 +32,12 @@ Tree_Step :: enum {
 	Shrunk,    // the window made shorter, then the list scrolled
 	Grown,     // the window its height again
 	Scroll,    // scrolled down a notch a frame, renaming the first file
-	End,       // put at the end
+	End,       // put at the end; its scroll bar's thumb pressed
+	Thumb,     // the thumb held, moved up
+	Dragged,   // let go; a notch with smooth scrolling off
+	Notch,     // a touchpad's input over several frames
+	Touchpad,  // once it rests; the last file focused, from the top
+	Revealed,  // its row in view
 	Create,    // naming a new file in the folder, from the tree's top
 	Away,      // scrolled back to the top
 	Collapsed, // naming a new folder in the folder collapsed
@@ -43,7 +53,21 @@ ts: struct {
 	mouse:    [2]f32,
 	height:   i32,  // the window's, before it was made shorter
 	scrolled: bool, // the list was scrolled while the window was shorter
+	frames:   int,  // p.frames when the notches began
+	at:       f32,  // the list's scroll before a step moved it
+	notch:    f32,  // how far a notch scrolls it
+	before:   string, // owned; the file focused before the last file took its place
 }
+
+// The p95 CPU (ms) of a frame while the tree scrolls a notch a frame
+@(private = "file")
+TREE_SCROLL_LIMIT :: 6
+
+// A touchpad's input: fractions of a notch, a frame each
+@(private = "file")
+TREE_TOUCHPAD_STROKE :: 0.25
+@(private = "file")
+TREE_TOUCHPAD_FRAMES :: 12
 
 // Rows the list is scrolled down while the window is shorter, so the rows
 // shown once it grows were never laid out before
@@ -81,11 +105,14 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		tree_type("renamed")
 
 		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
+		ts.frames = len(p.frames)
 		tree_next(.Scroll, frame)
 		return false
 	}
 
-	if frame < ts.mark + 2 || (g.animating && ts.step != .Scroll) {
+	// Steps that move the list look while it eases
+	moving := ts.step == .Scroll || ts.step == .Notch
+	if frame < ts.mark + 2 || (g.animating && !moving) {
 		return false
 	}
 
@@ -128,6 +155,8 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		g.wheel = {0, -1}
 		if frame - ts.mark < 120 do return false
 
+		result(p, "tree scrolling, frames p95 CPU", scroll_p95(p), "ms", TREE_SCROLL_LIMIT)
+
 		// Then to the end
 		scroll := clay.GetScrollContainerData(list)
 		if scroll.found {
@@ -139,6 +168,12 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 	case .End: // the last file's row is laid out in the list, and reacts
 		row, laid_out := element_rect(tree_row_id(last))
 		check(p, "scrolled to the end, the last file's row shows", laid_out && in_list(row, area))
+
+		// Its scroll bar's thumb, at the end
+		thumb, has_thumb := element_rect(clay.ID("ListThumb", list.id))
+		at_end := has_thumb && thumb.y + thumb.h > area.y + area.h - 8
+		check(p, "it has a scroll bar, its thumb at the end", at_end)
+		check(p, "beside its rows, which leave it room", tree_rows_clear(thumb))
 
 		g.mouse_pos = {row.x + row.w / 2, row.y + row.h / 2}
 		index, on_row := tree_row_under_pointer()
@@ -152,6 +187,76 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a rename survives its row scrolling out of view", kept)
 		tree_press(sdl.K_ESCAPE)
 		check(p, "Esc ends it", !g.rename.active && os.exists(first))
+
+		// Take the thumb
+		ts.at = tree_scroll()
+		g.mouse_pos = {thumb.x + thumb.w / 2, thumb.y + thumb.h / 2}
+		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
+		tree_next(.Thumb, frame)
+
+	case .Thumb: // held: moved up, the list follows
+		g.mouse_pressed = false
+		g.mouse_pos.y -= area.h / 4
+		tree_next(.Dragged, frame)
+
+	case .Dragged:
+		check(p, "dragging the thumb up scrolls the tree up", tree_scroll() < ts.at - 100)
+		g.mouse_down = false
+
+		// A notch, at once
+		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
+		g.settings.smooth_scroll = false
+		ts.at = tree_scroll()
+		g.wheel = {0, 1}
+		tree_next(.Notch, frame)
+
+	case .Notch: // then a touchpad's fractions of a notch, over frames
+		if frame == ts.mark + 2 {
+			ts.notch = ts.at - tree_scroll()
+			g.settings.smooth_scroll = g.settings.user.smooth_scroll
+			ts.at = tree_scroll()
+		}
+		if frame - ts.mark - 2 < TREE_TOUCHPAD_FRAMES {
+			g.wheel = {0, TREE_TOUCHPAD_STROKE}
+			g.wheel_precise = true
+			return false
+		}
+		g.wheel_precise = false
+		tree_next(.Touchpad, frame)
+
+	case .Touchpad: // rested exactly as far as the input went
+		if smooth_scrolling() do return false
+
+		went := ts.at - tree_scroll()
+		speed := f32(g.settings.touchpad_speed)
+		want := ts.notch * TREE_TOUCHPAD_STROKE * TREE_TOUCHPAD_FRAMES * speed
+		check(p, "a notch scrolls the tree", ts.notch > 0)
+		check(p, "a touchpad scrolls it exactly as far as it went", abs(went - want) < 1)
+
+		// The last file, focused with the tree at its top, in place of the file
+		// in use
+		tree_scroll_top()
+		if q := g.panes.last_editor; q != nil {
+			if e, is_file := q.content.(^Editor); is_file {
+				ts.before = strings.clone(e.path)
+			}
+		}
+		open_loaded(last)
+		tree_next(.Revealed, frame)
+
+	case .Revealed:
+		row, laid_out := element_rect(tree_row_id(last))
+		in_view := laid_out && in_list(row, area)
+		check(p, "focusing a file far down scrolls its row into view", in_view)
+
+		// The file before back in its place
+		if ts.before != "" {
+			open_loaded(ts.before)
+		} else if pane := pane_with_file(last); pane != nil {
+			pane_close(pane, ask = false)
+		}
+		delete(ts.before)
+		ts.before = ""
 
 		// A new file in the folder, from the tree's top
 		tree_scroll_top()
@@ -309,6 +414,43 @@ set_window_height :: proc(height: i32) {
 tree_scroll_top :: proc() {
 	scroll := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
 	if scroll.found do scroll.scrollPosition^ = {}
+}
+
+
+// How far down the tree is scrolled, as last laid out
+@(private = "file")
+tree_scroll :: proc() -> f32 {
+	scroll := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
+	return scroll.found ? -scroll.scrollPosition.y : 0
+}
+
+
+// The p95 CPU of the frames since the notches began (the first left out: it
+// may lay out rows not seen before)
+@(private = "file")
+scroll_p95 :: proc(p: ^Perf) -> f64 {
+	frames := p.frames[min(ts.frames + 1, len(p.frames)):]
+	if len(frames) == 0 do return 0
+
+	cpu := make([]f64, len(frames), context.temp_allocator)
+	for f, i in frames {
+		cpu[i] = f[.Update] + f[.Render]
+	}
+	slice.sort(cpu)
+	return cpu[min(int(f64(len(cpu)) * 0.95), len(cpu) - 1)]
+}
+
+
+// Whether the tree's rows in view end left of its scroll bar's thumb
+@(private = "file")
+tree_rows_clear :: proc(thumb: gfx.Rect) -> bool {
+	for index in g.workspace.visible {
+		row, laid_out := element_rect(tree_row_id(g.workspace.nodes[index].path))
+		if laid_out && row.x + row.w > thumb.x {
+			return false
+		}
+	}
+	return true
 }
 
 

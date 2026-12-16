@@ -2781,20 +2781,22 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 // it is dropped, a press where a row was doesn't reach it, and nothing of it
 // shows between the panes (read back from the window). Sliding back: rows the
 // panes still cover don't react.
-// A press on the field gives it the keys, typed keys list the files matching
-// in place of the tree, a press on one opens it, and Escape brings the tree
-// back. Each step waits for the panes to settle
+// A press on the field opens its panel, growing out of the field into the
+// sidebar's column, level with the panes, over the tree (whose rows under it
+// don't react); typed keys list the files matching, a press on one opens it
+// and the panel shrinks back into the field, and Escape empties and closes
+// it. Each step waits for the panes to settle
 @(private = "file")
 phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) row_at: [2]f32  // a folder's row, while shown
 	@(static) before: string  // the file open before, reopened at the end
 	@(static) mouse: [2]f32
-	@(static) early: gfx.Rect // the search's popup as it opens
+	@(static) early: gfx.Rect // the search's panel as it opens
 	sep := os.Path_Separator
 	folder := path_in_dir(p, "sidebar_dir")
-	// In a folder whose name makes its row in the search's popup wider than it
-	deep := "deep_folder_with_a_name_long_enough_to_make_its_row_wider_than_the_popup"
+	// In a folder whose name makes its row in the search's panel wider than it
+	deep := "deep_folder_with_a_name_long_enough_to_make_its_row_wider_than_the_panel"
 	target := path_in_dir(p, fmt.tprintf("sidebar_dir%c%s%csidebar_target.txt", sep, deep, sep))
 	below := path_in_dir(p, "sidebar_below.txt")
 
@@ -2816,13 +2818,14 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		p.mark_frame = frame
 		return false
 	}
-	// Step 4 looks while the panes slide back, step 6 while the popup opens
+	// Step 4 looks while the panes slide back, step 6 while the panel opens
 	sliding := step == 4 || step == 6
 	if (g.animating && !sliding) || frame < p.mark_frame + 2 {
 		return false
 	}
 
 	s := &g.sidebar_search
+	panel_id := clay.ID("SidebarSearchPanel")
 	sidebar, laid_out := element_rect(clay.ID("Sidebar"))
 	area, _ := element_rect(clay.ID("WorkArea"))
 	left := panes_left()
@@ -2894,24 +2897,28 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_pos, g.mouse_pressed, g.mouse_down, g.mouse_clicks = at, true, true, 1
 		next_step(p, &step, frame)
 
-	case 6: // the popup opens, growing
+	case 6: // the panel opens, growing
 		g.mouse_down = false
-		check(p, "a press on the field opens its popup", s.open)
+		check(p, "a press on the field opens its panel", s.open)
 
-		early, _ = element_rect(clay.ID("SidebarSearchPopup"))
+		early, _ = element_rect(panel_id)
 		next_step(p, &step, frame)
 
-	case 7: // grown out of the field, which stays in place; open files first
+	case 7: // grown out of the field into the sidebar's column; open files first
 		if sidebar_search_busy() do return false
 
-		popup, _ := element_rect(clay.ID("SidebarSearchPopup"))
-		grew := early.h > 0 && early.h < popup.h && early.w < popup.w
-		check(p, "the popup grows as it opens", grew)
-		check(p, "and reaches over the panes", popup.x + popup.w > area.x)
+		panel, _ := element_rect(panel_id)
+		grew := early.h > 0 && early.h < panel.h && early.w < panel.w
+		check(p, "the panel grows as it opens", grew)
 
-		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+		column := sidebar.x + PANE_GAP == panel.x && panel.w == sidebar_width()
+		check(p, "into the sidebar's column, a gap from the panes", column)
+		check(p, "and doesn't reach over them", panel.x + panel.w + PANE_GAP == area.x)
+		level := panel.y == area.y && panel.y + panel.h == area.y + area.h
+		check(p, "level with the panes, top and bottom", level)
+
 		field, _ := element_rect(clay.ID("SidebarSearch"))
-		check(p, "its field is where the sidebar's was", field.x == slot.x && field.y == slot.y)
+		check(p, "its field is at its top", field.x == panel.x + 1 && field.y == panel.y + 1)
 
 		results := s.search.results
 		open_first := false
@@ -2924,7 +2931,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		type_text("sidebar_target")
 		next_step(p, &step, frame)
 
-	case 8: // the files match in the popup, the tree stays; press the one found
+	case 8: // the files match in the panel, the tree stays; press the one found
 		if sidebar_search_busy() do return false
 
 		_, listed := element_rect(clay.ID("SidebarResults"))
@@ -2932,16 +2939,24 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		found := listed && len(results) > 0 && same_path(g.finder.files[results[0].index], target)
 		check(p, "typing lists the matching files", found)
 
-		_, tree := element_rect(clay.ID("SidebarFiles"))
-		check(p, "and the tree stays in the sidebar", tree)
+		tree, laid_out := element_rect(clay.ID("SidebarFiles"))
+		check(p, "and the tree stays laid out under the panel", laid_out)
 
-		// A row wider than the popup cuts its text, and leaves the field alone
-		popup, _ := element_rect(clay.ID("SidebarSearchPopup"))
+		// Its rows under the panel don't react
+		g.mouse_pos = {tree.x + tree.w / 2, tree.y + TREE_ROW_HEIGHT / 2}
+		_, on_row := tree_row_under_pointer()
+		check(p, "the tree's rows under it don't react", !on_row && search_panel_covers_pointer())
+
+		// A row wider than the panel cuts its text, and leaves the field alone
+		panel, _ := element_rect(panel_id)
 		field, _ := element_rect(clay.ID("SidebarSearch"))
 		clear, _ := element_rect(clay.ID("SidebarSearchClear"))
-		right := popup.x + popup.w
+		list := clay.GetScrollContainerData(clay.ID("SidebarResults"))
+		right := panel.x + panel.w
 		inside := field.x + field.w <= right && clear.x + clear.w <= right
-		check(p, "a long path keeps the field and its clear button in the popup", inside)
+		check(p, "a long path keeps the field and its clear button in the panel", inside)
+		fits := list.found && list.contentDimensions.width <= list.scrollContainerDimensions.width
+		check(p, "and its row is cut to the panel's width", fits)
 
 		at, _ := element_center(search_row_id(target))
 		g.mouse_pos, g.mouse_pressed, g.mouse_down, g.mouse_clicks = at, true, true, 1
@@ -2951,11 +2966,20 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_down = false
 		next_step(p, &step, frame)
 
-	case 10: // opened and focused; the popup closed; then Enter on a query
+	case 10: // opened and focused; the panel shrank back into the field; then
+		// Enter on a query
+		if s.shown do return false
+
 		e := focused_editor()
 		opened := e != nil && same_path(e.path, target)
 		check(p, "a press on a result opens it", opened)
-		check(p, "and closes the popup", !s.open && len(s.field.text) == 0)
+		check(p, "and closes the panel", !s.open && len(s.field.text) == 0)
+
+		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+		field, _ := element_rect(clay.ID("SidebarSearch"))
+		_, panel_laid_out := element_rect(panel_id)
+		back := !panel_laid_out && field.x == slot.x && field.y == slot.y
+		check(p, "which shrinks back into the field, in the sidebar again", back)
 
 		if pane := pane_with_file(target); pane != nil {
 			pane_close(pane, ask = false)
@@ -2970,11 +2994,11 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
-	case 12: // opened, and the popup closed; then Escape on a query
+	case 12: // opened, and the panel closed; then Escape on a query
 		e := focused_editor()
 		opened := e != nil && same_path(e.path, target)
 		check(p, "Enter opens the first match", opened)
-		check(p, "and closes the popup", !s.open && len(s.field.text) == 0)
+		check(p, "and closes the panel", !s.open && len(s.field.text) == 0)
 
 		// The tree selects the focused file's row, and none while a terminal is focused
 		file_selected := opened && same_path(tree_selected_file(), target)
@@ -2990,13 +3014,28 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(p, &step, frame)
 
 	case 13:
-		_, popup := element_rect(clay.ID("SidebarSearchPopup"))
-		closed := !popup && !s.open && len(s.field.text) == 0
-		check(p, "Escape empties the field and closes the popup", closed)
+		if s.shown do return false
 
-		// Find file opens the popup
+		_, panel := element_rect(panel_id)
+		closed := !panel && !s.open && len(s.field.text) == 0
+		check(p, "Escape empties the field and closes the panel", closed)
+
+		// Find file opens the panel; a press outside closes it, keeping the query
 		run_command(.Find_File)
-		check(p, "Find file opens the popup", s.open && !g.finder.open)
+		check(p, "Find file opens the panel", s.open && !g.finder.open)
+		type_text("kept")
+		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
+		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
+		next_step(p, &step, frame)
+
+	case 14:
+		g.mouse_down = false
+		if s.shown do return false
+
+		kept := !s.open && line_edit_string(&s.field) == "kept"
+		check(p, "a press outside closes it, keeping the query", kept)
+		_, clear_shown := element_rect(clay.ID("SidebarSearchClear"))
+		check(p, "which the sidebar's field shows, with its clear button", clear_shown)
 		sidebar_search_close()
 
 		// With the sidebar hidden, Find file opens the finder

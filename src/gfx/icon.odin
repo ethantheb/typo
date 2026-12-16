@@ -54,6 +54,25 @@ Icon :: enum u8 {
 	App_Window,
 	Columns,
 	Rows,
+	// Files by kind (file_icons.odin in the app picks them)
+	File,
+	File_Braces,
+	File_Cog,
+	File_Lock,
+	File_Key,
+	File_Image,
+	File_Archive,
+	File_Terminal,
+	File_Spreadsheet,
+	File_Music,
+	File_Video,
+	File_Type,
+	File_Digit,
+	File_Diff,
+	File_Box,
+	File_Badge,
+	File_Clock,
+	Book_Open,
 }
 
 // Codepoints in assets/fonts/lucide.ttf (see lucide-static's font/codepoints.json)
@@ -109,6 +128,24 @@ ICON_GLYPHS := [Icon]string {
 	.App_Window      = "\ue426", // app-window
 	.Columns         = "\ue098", // columns-2
 	.Rows            = "\ue439", // rows-2
+	.File             = "\ue0c0", // file
+	.File_Braces      = "\ue36b", // file-braces
+	.File_Cog         = "\ue316", // file-cog-2
+	.File_Lock        = "\ue31e", // file-lock-2
+	.File_Key         = "\ue31d", // file-key-2
+	.File_Image       = "\ue31c", // file-image
+	.File_Archive     = "\ue30d", // file-archive
+	.File_Terminal    = "\ue328", // file-terminal
+	.File_Spreadsheet = "\ue326", // file-spreadsheet
+	.File_Music       = "\ue55e", // file-music
+	.File_Video       = "\ue32b", // file-video-2
+	.File_Type        = "\ue329", // file-type
+	.File_Digit       = "\ue0c4", // file-digit
+	.File_Diff        = "\ue317", // file-diff
+	.File_Box         = "\ue310", // file-box
+	.File_Badge       = "\ue30f", // file-badge-2
+	.File_Clock       = "\ue315", // file-clock
+	.Book_Open        = "\ue05f", // book-open
 }
 
 // The color lives here rather than in backgroundColor, which Clay would draw

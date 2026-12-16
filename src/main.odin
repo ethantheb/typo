@@ -61,8 +61,9 @@ App :: struct {
 	sidebar_visible: bool,
 	sidebar_size:    Sidebar_Size, // its width, and dragging its edge
 	sidebar_search:  Sidebar_Search,
+	sidebar_lists:   Sidebar_Lists, // its lists' scroll bars
 	in_sidebar:      bool, // building the sidebar (see ui_interactive)
-	in_search_popup: bool, // building the sidebar search's popup (see ui_interactive)
+	in_search_panel: bool, // building the sidebar search's panel (see ui_interactive)
 	project_picker:  Project_Picker,
 	in_project_picker: bool, // building the recent projects popup (see ui_interactive)
 	row_clips:       int,    // row_clip's taken this frame

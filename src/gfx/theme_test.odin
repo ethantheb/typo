@@ -53,6 +53,14 @@ test_theme_contrast :: proc(t: ^testing.T) {
 		// body text
 		expect_text(t, spec.key, "accent_text", th.accent_text, nil, SECONDARY_FLOOR, s.text[:])
 
+		// File and folder icons in lists (the sidebar, the finder, the search's
+		// panel): dim, or the accent's text on the selected row, 3:1 on all they
+		// are drawn over, as WCAG asks of icons
+		for b in ([]Named{s.base[0], s.base[1], s.lists[0], s.lists[1]}) {
+			expect_ratio(t, spec.key, "file icon", th.text_dim, b.name, b.color, 3)
+		}
+		expect_ratio(t, spec.key, "selected file icon", th.accent_text, "selected", th.selected, 3)
+
 		// Button labels, at rest and under the pointer; focus edges and icons
 		k := spec.key
 		expect_ratio(t, k, "on_accent", th.on_accent, "accent", th.accent, 4.5)

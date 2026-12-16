@@ -14,12 +14,11 @@ import "textedit"
 //  - The bracket beside the caret and its match get a soft box behind them;
 //    an empty pair ("{}") gets none. Each is read back with the marks on and
 //    off: the box is the difference, which a glyph's edge can't pass for.
-//  - The sidebar search's popup grows out of its field quickly, over several
-//    frames.
-//  - Its focused field's ring, a dialog's focused button's border and the
-//    finder's field ring are the same at their top and bottom, left and
-//    right: their boxes sit on whole pixels, so no side is cut short or
-//    smeared.
+//  - The sidebar search's panel grows out of its field as a pane moves, over
+//    several frames.
+//  - Its border, a dialog's focused button's border and the finder's field
+//    ring are the same at their top and bottom, left and right: their boxes
+//    sit on whole pixels, so no side is cut short or smeared.
 // Each state stays up for a moment (POLISH_SHOW) so the window can be looked at
 
 
@@ -31,8 +30,8 @@ Polish_Step :: enum {
 	Paired,      // both marked; the caret into "{}", read back
 	Empty_Off,   // read back again with the marks off
 	Empty,       // no mark; the sidebar's search opened
-	Growing,     // the popup grows until it rests; its field read back
-	Ring,        // the field's ring; a dialog up
+	Growing,     // the panel grows until it rests; it is read back
+	Ring,        // its border; a dialog up
 	Dialog,      // once it rests, its focused button read back
 	Button,      // the button's border; the finder opened
 	Finder,      // once it rests, its field read back
@@ -49,9 +48,10 @@ POLISH_TEXT :: "a := {x}\nb := {}\n"
 @(private = "file")
 POLISH_SHOW :: 400 * time.Millisecond
 
-// The popup's opening (ms), at most: its grow (POPUP_SECONDS) and a few frames
+// The panel's opening (ms), at most: its grow (TRANSITION_SECONDS) and a few
+// frames
 @(private = "file")
-POPUP_OPEN_LIMIT :: 110
+PANEL_OPEN_LIMIT :: 1000 * TRANSITION_SECONDS + 60
 
 // Pixels around an element read back with it
 @(private = "file")
@@ -66,8 +66,8 @@ po: struct {
 	sidebar: bool,      // the sidebar showed before, as it does again at the end
 	marked:  [][4]u8,   // owned; the brackets' area read back with the marks on
 	box:     gfx.Rect,  // the element read back (logical pixels)
-	opened:  time.Tick, // the popup opened
-	last:    gfx.Rect,  // the popup's rect last frame
+	opened:  time.Tick, // the panel opened
+	last:    gfx.Rect,  // the panel's rect last frame
 	still:   int,       // frames it has kept that rect
 	frames:  int,       // frames it changed in
 	rested:  f64,       // ms from opening to the frame it reached its rect
@@ -122,7 +122,7 @@ phase_polish :: proc(p: ^Perf, frame: int) -> bool {
 		polish_next(.Empty)
 
 	case .Empty:
-		// Then the popup, with the files listed at once
+		// Then the panel, with the files listed at once
 		if g.finder.indexing do return false
 		check(p, "an empty pair isn't marked", marked_pixels(p) == 0)
 		g.settings.highlight_brackets = true
@@ -132,16 +132,16 @@ phase_polish :: proc(p: ^Perf, frame: int) -> bool {
 		polish_next(.Growing)
 
 	case .Growing:
-		if !popup_rests() do return false
+		if !panel_rests() do return false
 
-		check(p, "the search's popup grows over several frames", po.frames >= 3)
-		result(p, "sidebar search popup opening", po.rested, "ms", POPUP_OPEN_LIMIT)
-		want_around(p, clay.ID("SidebarSearch"))
+		check(p, "the search's panel grows over several frames", po.frames >= 3)
+		result(p, "sidebar search panel opening", po.rested, "ms", PANEL_OPEN_LIMIT)
+		want_around(p, clay.ID("SidebarSearchPanel"))
 		polish_next(.Ring)
 
 	case .Ring:
 		if !polish_shown() do return false
-		check(p, "the focused field's ring is the same on every side", symmetric(p))
+		check(p, "the search panel's border is the same on every side", symmetric(p))
 
 		sidebar_search_close()
 		ask_reset_settings()
@@ -236,11 +236,11 @@ marked_pixels :: proc(p: ^Perf) -> int {
 }
 
 
-// Whether the popup has come to rest: its rect unchanged for a few frames and
+// Whether the panel has come to rest: its rect unchanged for a few frames and
 // nothing animating. Notes the frames it changed in and when it got there
 @(private = "file")
-popup_rests :: proc() -> bool {
-	r, _ := element_rect(clay.ID("SidebarSearchPopup"))
+panel_rests :: proc() -> bool {
+	r, _ := element_rect(clay.ID("SidebarSearchPanel"))
 	if r != po.last {
 		po.last = r
 		po.still = 0

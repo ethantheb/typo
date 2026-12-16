@@ -56,9 +56,9 @@ marked :: proc(marks: map[string]bool, path: string) -> bool {
 }
 
 
-// With the popup open, typing filters the index, Up/Down move through the rows
+// With the panel open, typing filters the index, Up/Down move through the rows
 // within their bounds, Backspace and Enter work, Escape empties the field and
-// closes the popup, and a shortcut closes it and runs
+// closes the panel, and a shortcut closes it and runs
 @(test)
 test_sidebar_search_keys :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
@@ -129,7 +129,7 @@ test_sidebar_search_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.selected, rows - 1)
 
 	// Enter opens the selected file, next frame, empties the field and closes
-	// the popup
+	// the panel
 	chosen := f.files[s.search.results[rows - 1].index]
 	testing.expect(t, send_key(sdl.K_RETURN))
 	opened, is_open := g.pending.(Open_File)
@@ -143,7 +143,7 @@ test_sidebar_search_keys :: proc(t: ^testing.T) {
 	testing.expect(t, !s.open)
 	testing.expect(t, !send_key(sdl.K_DOWN)) // the field doesn't have the keys
 
-	// Escape empties the field and closes the popup
+	// Escape empties the field and closes the panel
 	sidebar_search_open()
 	testing.expect(t, send_text("s"))
 	testing.expect(t, send_key(sdl.K_ESCAPE))

@@ -75,7 +75,7 @@ ui_interactive :: proc() -> bool {
 	case lsp_completion_covers_pointer():             return g.in_popup
 	case lsp_rename_covers_pointer():                 return g.in_popup
 	case tooltip_covers_pointer():                    return false
-	case search_popup_covers_pointer():               return g.in_search_popup
+	case search_panel_covers_pointer():               return g.in_search_panel
 	case project_picker_covers_pointer():             return g.in_project_picker
 	case g.sidebar_size.dragging:                     return false
 	case g.in_sidebar && !pointer_on_sidebar():       return false
@@ -434,8 +434,8 @@ custom_element :: proc(id: clay.ElementId, data: Custom_Data, size: f32 = 0) {
 
 // --- Modal popups ------------------------------------------------------------------
 
-// The floating layer of popups over the panes: modal, modal_at, the sidebar
-// search's (see Stacking in CLAUDE.md)
+// The floating layer of popups over the panes: modal, modal_at (see Stacking
+// in CLAUDE.md)
 POPUP_LAYER :: 100
 
 

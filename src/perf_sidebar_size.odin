@@ -15,8 +15,9 @@ import clay "../vendor/clay-odin"
 // The search field keeps its width at the window's side, filling a narrow
 // sidebar. Letting go keeps the width in state.json and a double press puts the default
 // back. On the right the panes start at the window's left, the folder's name
-// sits left of the caption buttons, the search popup grows left over the
-// panes, dragging left widens it, and hiding it lets the panes cover it
+// sits left of the caption buttons, the search panel fills its column there,
+// dragging left widens it with the panel open (a press on the edge doesn't
+// close it), and hiding it closes the panel and lets the panes cover it
 
 
 @(private = "file")
@@ -30,7 +31,7 @@ Size_Step :: enum {
 	Let_Go,      // kept; state.json written
 	Double,      // a double press on the edge
 	Right,       // put on the right
-	Right_Popup, // the search popup opened there
+	Right_Panel, // the search panel opened there
 	Right_Drag,  // the edge pressed on the right, dragged left
 	Right_Wider, // wider; let go, then hidden
 	Right_Hidden,
@@ -184,20 +185,17 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		sidebar_search_open()
-		next(.Right_Popup, frame)
+		next(.Right_Panel, frame)
 
-	case .Right_Popup:
+	case .Right_Panel:
 		if sidebar_search_busy() do return false
 
-		popup, _ := element_rect(clay.ID("SidebarSearchPopup"))
-		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
-		field, _ := element_rect(clay.ID("SidebarSearch"))
-		check(p, "its search popup grows left, over the panes", popup.x < slot.x)
-		check(p, "from the field's place", popup.x + popup.w == slot.x + slot.w + 4)
-		field_right := field.x + field.w == slot.x + slot.w
-		check(p, "its field's right end and top stay put", field_right && field.y == slot.y)
-		sidebar_search_close()
+		panel, _ := element_rect(clay.ID("SidebarSearchPanel"))
+		column := panel.x == sidebar.x && panel.x + panel.w + PANE_GAP == w
+		check(p, "its search panel fills its column", column)
+		check(p, "a gap right of the panes", panes_edge(.Right) + PANE_GAP == panel.x)
 
+		// The edge, the panel left open
 		ss.edge_at = {work.x + work.w + PANE_GAP / 2, work.y + work.h / 2}
 		press_at(ss.edge_at, 1)
 		next(.Right_Drag, frame)
@@ -205,6 +203,7 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 	case .Right_Drag:
 		g.mouse_pressed = false
 		check(p, "on the right its edge is pressed beside the panes", s.dragging)
+		check(p, "which leaves the search panel open", g.sidebar_search.open)
 		g.mouse_pos.x -= 60
 		next(.Right_Wider, frame)
 
@@ -212,6 +211,10 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		wider := sidebar.w == PANE_GAP + SIDEBAR_WIDTH + 60
 		check(p, "dragging left widens it", wider && sidebar.x + sidebar.w == w)
 		check(p, "and the panes follow", panes_edge(.Right) + PANE_GAP == sidebar.x)
+
+		panel, _ := element_rect(clay.ID("SidebarSearchPanel"))
+		followed := panel.x == sidebar.x && panel.w == sidebar_width()
+		check(p, "and the search panel, in the same frame", followed)
 
 		g.mouse_down = false
 		g.sidebar_visible = false
@@ -221,6 +224,8 @@ phase_sidebar_size :: proc(p: ^Perf, frame: int) -> bool {
 		covered := panes_edge(.Right) == w - PANE_GAP && sidebar.x + sidebar.w == w
 		check(p, "hidden, the panes cover it from the left", covered)
 		check(p, "and its edge is gone", !sidebar_edge_at(ss.edge_at))
+		check(p, "hiding it closes the search panel", !g.sidebar_search.open)
+		sidebar_search_close()
 
 		g.sidebar_visible = true
 		next(.Done, frame)

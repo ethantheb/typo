@@ -42,7 +42,7 @@ build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
 			panes_ui()
 		}
 		status_bar()
-		sidebar_search_popup()
+		sidebar_search_panel()
 		project_picker_ui()
 		finder_ui()
 		settings_window_ui()
@@ -224,7 +224,7 @@ update_mouse_cursor :: proc() {
 	case g.over_text_field:
 		want = .TEXT
 	case lsp_rename_covers_pointer(),
-	     search_popup_covers_pointer(),
+	     search_panel_covers_pointer(),
 	     project_picker_covers_pointer(),
 	     g.finder.open,
 	     g.find.open && pointer_in(clay.ID("FindBar")),

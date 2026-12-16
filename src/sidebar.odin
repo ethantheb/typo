@@ -14,12 +14,15 @@ import "gfx"
 // flat on the window's color and always laid out. The panes sit beside it
 // (work_rect). Hiding it moves their near edge over it while it fades into the
 // window, and showing it moves them back as it fades in, so it seems to have
-// been under them all along.
+// been under them all along. The tree, RECENT and the shelf each scroll on
+// their own: RECENT and the shelf as tall as their rows up to a share of the
+// column, the tree the rest.
 //
-// The search field opens a popup as a browser's address bar does: a panel grows
-// out of the field, over the panes, with the field at its top and the files
-// that match under it (open and recent ones first, and with no query only
-// those, as the finder lists them)
+// The search field opens a panel in the sidebar's column, drawn as a pane is
+// and level with the panes beside it: the field grows into it, the files that
+// match listed under it (open and recent ones first, and with no query only
+// those, as the finder lists them), over the tree, which stays laid out
+// beneath. Closing, it shrinks back into the field
 
 
 FONT_SIZE_SIDEBAR :: 13
@@ -30,6 +33,10 @@ TREE_ROW_HEIGHT :: 22
 TREE_INDENT :: 12 // a level deeper in the tree
 @(private = "file")
 TREE_CHEVRON :: 16 // a folder's chevron, and the space a file leaves for it
+@(private = "file")
+TREE_ICON :: 16 // a file's or folder's icon
+@(private = "file")
+TREE_ICON_GAP :: 2 // more after the icon, before the name
 
 // The folder's name, a button whose highlight reaches NAME_PAD past its text
 @(private = "file")
@@ -46,47 +53,77 @@ FIELD_INSET :: 6
 @(private = "file")
 FIELD_MAX_WIDTH :: 180
 
-// The popup: around the field by POPUP_PAD, its rows under it
+// The search's panel: floating with the panes' area, under the panes (see
+// Stacking in CLAUDE.md). Its rows are two lines: the file's name, its folder
 @(private = "file")
-POPUP_WIDTH :: 460
+PANEL_LAYER :: 1
 @(private = "file")
-POPUP_PAD :: 4
+RESULT_ROW_HEIGHT :: 38
 @(private = "file")
-POPUP_ROW_HEIGHT :: 24
+RESULT_NAME_LINE :: 18
 @(private = "file")
-POPUP_ROWS :: 12 // listed before the rows scroll
+RESULT_FOLDER_LINE :: 15
 @(private = "file")
-POPUP_SECONDS :: 0.08 // growing out of the field, about as quick as a menu opens
+RESULT_PAGE_ROWS :: 10 // what Page Up/Down move by while the panel has no room
+@(private = "file")
+RESULTS_TOP :: 4 // space above the list's first row
 
-// The search field above the tree, and its popup
+// A list row's inset from each side of its list (list_row)
+@(private = "file")
+ROW_INSET :: 6
+
+// The search field above the tree, and its panel
 Sidebar_Search :: struct {
 	field:    Line_Edit,
-	open:     bool,       // the popup shows, and the field has the keys
+	open:     bool,       // the panel shows, and the field has the keys
+	shown:    bool,       // the panel is laid out: open, or shrinking back into the field
 	search:   Search,     // the files matching the field, while open
 	selected: int,        // a row of search.results
 	reveal:   bool,       // scroll the selected row into view when next laid out
-	clicked:  Maybe(int), // a file (in g.finder.files) clicked in the popup, opened next frame
+	clicked:  Maybe(int), // a file (in g.finder.files) clicked in the panel, opened next frame
+	drag:     Maybe(f32), // the results' scroll bar (see list_scrollbar)
 }
+
+// The scroll bars of the sidebar's own lists, and the focused file the tree
+// scrolls to
+Sidebar_Lists :: struct {
+	tree, recent, shelf: Maybe(f32), // see list_scrollbar
+	revealed:            string,     // owned: the focused file, its row scrolled into view
+	revealing:           int,        // frames left to keep it in view, as the column settles
+}
+
+// Frames the focused file's row is kept in view after it is focused: RECENT
+// gaining its row, or the panes' first frame, can shorten the tree after
+@(private = "file")
+REVEAL_FRAMES :: 3
 
 
 // --- Per frame ---------------------------------------------------------------------
 
-// Before the panes' frames: a file clicked in the popup opens; a press outside
-// the popup, or hiding the sidebar, closes it; hiding it drops a rename in it;
-// the search takes its next step
+// Before the panes' frames: a file clicked in the panel opens; a press outside
+// the panel, or hiding the sidebar, closes it, and once back in the field's
+// place it goes; hiding it drops a rename in it; the search takes its next step
 sidebar_frame :: proc() {
 	s := &g.sidebar_search
 
-	// Clicked in the last frame's popup, whose rows that frame's drawing used
+	// Clicked in the last frame's panel, whose rows that frame's drawing used
 	if file, was_clicked := s.clicked.?; was_clicked {
 		s.clicked = nil
 		open_file(file)
 	}
 
+	// A press on the sidebar's edge isn't outside: it drags the panel's width too
 	pressed := g.mouse_pressed || g.right_pressed
-	on_popup := pointer_in(clay.ID("SidebarSearchPopup"))
-	if s.open && ((pressed && !on_popup) || !g.sidebar_visible) {
+	on_panel := pointer_in(clay.ID("SidebarSearchPanel"))
+	outside := pressed && !on_panel && !sidebar_edge_at(g.mouse_pos)
+	if s.open && (outside || !g.sidebar_visible) {
 		s.open = false
+	}
+
+	if s.open {
+		s.shown = true
+	} else if s.shown && panel_in_field() {
+		s.shown = false
 	}
 
 	// Its fields fade with it, so they can't keep the keys
@@ -104,7 +141,17 @@ sidebar_frame :: proc() {
 }
 
 
-// Find file: the sidebar's search popup while the sidebar shows, its query
+// Whether the panel, closing, is back in the search field's place as last laid
+// out (or wasn't laid out at all)
+@(private = "file")
+panel_in_field :: proc() -> bool {
+	slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+	_, laid_out := element_rect(clay.ID("SidebarSearchPanel"))
+	return !laid_out || element_at(clay.ID("SidebarSearchPanel"), slot)
+}
+
+
+// Find file: the sidebar's search panel while the sidebar shows, its query
 // selected so typing replaces it; else the finder
 find_file :: proc() {
 	if !g.sidebar_visible {
@@ -118,7 +165,7 @@ find_file :: proc() {
 }
 
 
-// Opens the search's popup, giving the field the keys, with the open and
+// Opens the search's panel, giving the field the keys, with the open and
 // recent files ranked first
 sidebar_search_open :: proc() {
 	s := &g.sidebar_search
@@ -141,15 +188,16 @@ sidebar_search_busy :: proc() -> bool {
 }
 
 
-// Whether the search's popup is over the pointer, as last laid out
-search_popup_covers_pointer :: proc() -> bool {
-	return search_popup_shown() && pointer_in(clay.ID("SidebarSearchPopup"))
+// Whether the search's panel is over the pointer, as last laid out
+search_panel_covers_pointer :: proc() -> bool {
+	return search_panel_shown() && pointer_in(clay.ID("SidebarSearchPanel"))
 }
 
 
 @(private = "file")
-search_popup_shown :: proc() -> bool {
-	return g.sidebar_search.open && g.sidebar_visible
+search_panel_shown :: proc() -> bool {
+	s := &g.sidebar_search
+	return s.open || s.shown
 }
 
 
@@ -165,17 +213,21 @@ sidebar_search_destroy :: proc() {
 	s := &g.sidebar_search
 	line_edit_destroy(&s.field)
 	search_destroy(&s.search)
+
+	l := &g.sidebar_lists
+	delete(l.revealed)
+	l.revealed = ""
 }
 
 
 // Whether the pointer is on the sidebar while it shows, beside the panes' area
 // as last laid out (it eases with the panes: work_area), and not on the
-// search's popup over it
+// search's panel over it
 pointer_on_sidebar :: proc() -> bool {
 	return g.sidebar_visible &&
 	       pointer_in(clay.ID("Sidebar")) &&
 	       !pointer_in(clay.ID("WorkArea")) &&
-	       !search_popup_covers_pointer()
+	       !search_panel_covers_pointer()
 }
 
 
@@ -226,7 +278,7 @@ tree_row_id :: proc(path: string) -> clay.ElementId {
 }
 
 
-// A row of the search's popup, by path as a tree row's
+// A row of the search's panel, by path as a tree row's
 search_row_id :: proc(path: string) -> clay.ElementId {
 	return clay.ID("SearchRow", hash.fnv32a(transmute([]u8)path))
 }
@@ -266,9 +318,33 @@ unsaved_marks :: proc(
 }
 
 
+// A file or folder icon's color on a sidebar row: the names' at rest, the
+// accent on the selected row (3:1 on what is behind it, gfx/theme_test.odin)
+row_icon_color :: proc(selected: bool) -> clay.Color {
+	return selected ? gfx.theme.accent_text : gfx.theme.text_dim
+}
+
+
+// The right padding a sidebar list leaves for its scroll bar while it scrolls
+// (as last laid out), past its rows' own inset
+sidebar_list_gutter :: proc(list: clay.ElementId) -> u16 {
+	if !list_scrolls(list) do return 0
+	return SCROLLBAR_GUTTER - ROW_INSET
+}
+
+
+// Whether a list holds more than it shows, as last laid out
+@(private = "file")
+list_scrolls :: proc(list: clay.ElementId) -> bool {
+	data := clay.GetScrollContainerData(list)
+	if !data.found do return false
+	return data.contentDimensions.height > data.scrollContainerDimensions.height + 0.5
+}
+
+
 // --- Keys --------------------------------------------------------------------------
 
-// Keys while the search's popup is open: the field's own, Up/Down and Page
+// Keys while the search's panel is open: the field's own, Up/Down and Page
 // Up/Down through the files, Enter to open one, Esc to close it. Other
 // shortcuts close it and run
 sidebar_search_handle_event :: proc(event: ^sdl.Event) -> bool {
@@ -290,9 +366,9 @@ sidebar_search_handle_event :: proc(event: ^sdl.Event) -> bool {
 	case sdl.K_DOWN:
 		select_result(min(s.selected + 1, last))
 	case sdl.K_PAGEUP:
-		select_result(s.selected - POPUP_ROWS)
+		select_result(s.selected - page_rows())
 	case sdl.K_PAGEDOWN:
-		select_result(min(s.selected + POPUP_ROWS, last))
+		select_result(min(s.selected + page_rows(), last))
 	case sdl.K_RETURN, sdl.K_KP_ENTER:
 		if s.selected < len(s.search.results) {
 			open_file(s.search.results[s.selected].index)
@@ -308,7 +384,7 @@ sidebar_search_handle_event :: proc(event: ^sdl.Event) -> bool {
 }
 
 
-// Selects a row of the popup, to be scrolled into view
+// Selects a row of the panel, to be scrolled into view
 @(private = "file")
 select_result :: proc(row: int) {
 	s := &g.sidebar_search
@@ -317,8 +393,25 @@ select_result :: proc(row: int) {
 }
 
 
+// The rows the panel's list shows at once
+@(private = "file")
+page_rows :: proc() -> int {
+	rows := int((results_height() - RESULTS_TOP) / RESULT_ROW_HEIGHT)
+	return rows > 0 ? rows : RESULT_PAGE_ROWS
+}
+
+
+// How tall the open panel's list is: the panel under its field and the line
+// below it, above its bottom padding
+@(private = "file")
+results_height :: proc() -> f32 {
+	h := search_panel_rect().h - PANE_HEADER_HEIGHT - 1 - PANE_RADIUS / 2
+	return max(h, 0)
+}
+
+
 // Opens a file of the index as a press on a tree row does (in place of the
-// editor in use), and closes the popup
+// editor in use), and closes the panel
 @(private = "file")
 open_file :: proc(file: int) {
 	if file < 0 || file >= len(g.finder.files) || g.pending != nil {
@@ -330,7 +423,7 @@ open_file :: proc(file: int) {
 }
 
 
-// Empties the search field and closes its popup, giving back the keys (Escape,
+// Empties the search field and closes its panel, giving back the keys (Escape,
 // or a file opened)
 sidebar_search_close :: proc() {
 	s := &g.sidebar_search
@@ -427,11 +520,10 @@ folder_name_button :: proc(room: f32) {
 
 
 // The search field's place, no wider than a query needs, at the side away from
-// the panes. The field is in it while the popup is closed, and at the popup's
-// top, over it, while open. A press on it opens the popup
+// the panes. The field is in it while the panel is closed; the panel grows out
+// of it and shrinks back into it. A press on it opens the panel
 @(private = "file")
 search_field :: proc() {
-	s := &g.sidebar_search
 	if clicked(clay.ID("SidebarSearch")) do sidebar_search_open()
 
 	if clay.UI()({
@@ -446,16 +538,16 @@ search_field :: proc() {
 			layout = {sizing = {width, clay.SizingFixed(FIELD_HEIGHT)}},
 		}
 		if clay.UI(clay.ID("SidebarSearchSlot"))(slot) {
-			if !s.open do search_box(in_popup = false)
+			if !search_panel_shown() do sidebar_search_box()
 		}
 	}
 }
 
 
-// The field, with a button that empties it over its right end. In the sidebar
-// its tooltip has the key that opens it (Find file's)
+// The field in the sidebar, with a button that empties it over its right end.
+// Its tooltip has the key that opens it (Find file's)
 @(private = "file")
-search_box :: proc(in_popup: bool) {
+sidebar_search_box :: proc() {
 	s := &g.sidebar_search
 	id := clay.ID("SidebarSearch")
 
@@ -468,40 +560,34 @@ search_box :: proc(in_popup: bool) {
 	}
 
 	if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
-		text_field(id, &s.field, "Search files", s.open, look)
-		if len(s.field.text) > 0 do clear_button(in_popup)
+		text_field(id, &s.field, "Search files", false, look)
+
+		// Floating over the field's end, fading with the sidebar on its own
+		if len(s.field.text) > 0 {
+			if clay.UI(clay.ID("SidebarSearchClearBox"))({
+				floating = {
+					attachTo = .Parent,
+					attachment = {element = .RightCenter, parent = .RightCenter},
+					offset = {-3, 0},
+				},
+				overlayColor = sidebar_fade(),
+				transition = sidebar_fade_transition(),
+			}) {
+				clear_button()
+			}
+		}
 	}
 
-	if !in_popup do tooltip(id, "Search files", first_chord_label(.Find_File))
+	tooltip(id, "Search files", first_chord_label(.Find_File))
 }
 
 
-// Floating over the field: in the sidebar it fades with it on its own, and in
-// the popup it is drawn over the popup and clipped to the field
+// Empties the field, keeping the panel as it is
 @(private = "file")
-clear_button :: proc(in_popup: bool) {
-	s := &g.sidebar_search
-	box := clay.ElementDeclaration {
-		floating = {
-			attachTo = .Parent,
-			attachment = {element = .RightCenter, parent = .RightCenter},
-			offset = {-3, 0},
-		},
-	}
-	if in_popup {
-		box.floating.zIndex = POPUP_LAYER + 1
-		box.floating.clipTo = .AttachedParent
-	} else {
-		box.overlayColor = sidebar_fade()
-		box.transition = sidebar_fade_transition()
-	}
-
-	if clay.UI(clay.ID("SidebarSearchClearBox"))(box) {
-		id := clay.ID("SidebarSearchClear")
-		if icon_button(id, .Close, 20, 12, "Clear", "Escape") {
-			line_edit_clear(&s.field)
-			sidebar_search_restart()
-		}
+clear_button :: proc() {
+	if icon_button(clay.ID("SidebarSearchClear"), .Close, 20, 12, "Clear", "Escape") {
+		line_edit_clear(&g.sidebar_search.field)
+		sidebar_search_restart()
 	}
 }
 
@@ -514,12 +600,12 @@ tree_selected_file :: proc() -> string {
 }
 
 
-// The file tree, with dots on files with unsaved changes and the folders they
-// are in
+// The file tree, with icons, and dots on files with unsaved changes and the
+// folders they are in. It scrolls on its own, with a scroll bar while it holds
+// more than it shows
 @(private = "file")
 tree :: proc() {
 	files_id := clay.ID("SidebarFiles")
-	wheel_scroll_list(files_id)
 	selected_file := tree_selected_file()
 
 	// Open files with unsaved changes, and their folders
@@ -533,24 +619,27 @@ tree :: proc() {
 	marks := unsaved_marks(g.workspace.root, modified[:])
 
 	// A new entry's row, after what its folder shows, scrolled into view once
-	// it starts
+	// it starts; else the focused file's, once focused
 	new_at, new_depth, creating := new_entry_place()
+	scroll := clay.GetScrollContainerData(files_id)
 	if creating && g.rename.reveal {
 		g.rename.reveal = false
-		list_reveal_row(clay.GetScrollContainerData(files_id), new_at, TREE_ROW_HEIGHT)
+		list_reveal_row(scroll, new_at, TREE_ROW_HEIGHT)
 	}
+	reveal_focused(scroll, selected_file, moves = !creating)
 
 	// Only the rows in view (and one more) are laid out, with spacers for the
 	// rest. Rows count a new entry's, all TREE_ROW_HEIGHT. A row being renamed
 	// or a new entry is laid out wherever it is, as its field ends once it
 	// isn't declared
 	first, last := tree_rows_in_view(files_id, creating)
+	gutter := sidebar_list_gutter(files_id)
 
 	if clay.UI(files_id)({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
-			padding = {bottom = 4},
+			padding = {right = gutter, bottom = 4},
 		},
 		clip = {horizontal = true, vertical = true, childOffset = clay.GetScrollOffset()},
 	}) {
@@ -573,7 +662,7 @@ tree :: proc() {
 				changed := len(marks) > 0 && path_key_ascii(node.path, buf[:]) in marks
 
 				// Files open on release, or drag into a pane (see drag_mouse)
-				pressed := tree_row(index, node, selected, changed, files_id)
+				pressed := tree_row(index, node, selected, changed, files_id, gutter)
 				if pressed && node.is_dir && !renaming(.Tree, node.path) {
 					defer_action(Toggle_Node(index))
 				}
@@ -590,6 +679,38 @@ tree :: proc() {
 		}
 		tree_spacer(&gap)
 	}
+
+	list_scrollbar(files_id, &g.sidebar_lists.tree, 0, sidebar_fade())
+}
+
+
+// Scrolls the focused file's row into view when another file is focused (it
+// was opened, or its pane focused), as VS Code and Zed reveal the active file,
+// for a few frames while the column settles. While a new entry is named
+// (`moves` false) its row has the tree: a change is only noted
+@(private = "file")
+reveal_focused :: proc(scroll: clay.ScrollContainerData, file: string, moves: bool) {
+	l := &g.sidebar_lists
+	if file != l.revealed {
+		delete(l.revealed)
+		l.revealed = strings.clone(file)
+		l.revealing = REVEAL_FRAMES
+	}
+	if !moves {
+		l.revealing = 0
+	}
+	if l.revealing <= 0 || file == "" {
+		return
+	}
+	l.revealing -= 1
+
+	for index, i in g.workspace.visible {
+		if g.workspace.nodes[index].path == file {
+			list_reveal_row(scroll, i, TREE_ROW_HEIGHT)
+			return
+		}
+	}
+	l.revealing = 0 // not in the tree
 }
 
 
@@ -658,8 +779,8 @@ tree_spacer :: proc(gap: ^int) {
 }
 
 
-// One explorer row: indent, chevron for directories, name, and a dot for an
-// open file with unsaved changes or a folder holding one. Returns true when
+// One explorer row: indent, chevron for folders, the icon, name, and a dot for
+// an open file with unsaved changes or a folder holding one. Returns true when
 // pressed
 @(private = "file")
 tree_row :: proc(
@@ -667,21 +788,26 @@ tree_row :: proc(
 	node: Node,
 	selected, modified: bool,
 	list: clay.ElementId,
+	gutter: u16,
 ) -> bool {
 	id := tree_row_id(node.path)
 	indent := 2 + node.depth * TREE_INDENT
 
 	if list_row(id, selected, TREE_ROW_HEIGHT, u16(indent)) {
+		color := row_icon_color(selected)
 		if node.is_dir {
 			icon(node.expanded ? .Chevron_Down : .Chevron_Right, gfx.theme.text_dim)
+			icon(folder_icon(node.expanded), color, TREE_ICON)
 		} else {
 			spacer_x(TREE_CHEVRON)
+			icon(file_icon(node.path), color, TREE_ICON)
 		}
+		spacer_x(TREE_ICON_GAP)
 
 		if renaming(.Tree, node.path) {
 			rename_field(FONT_SIZE_SIDEBAR)
 		} else {
-			name := tree_name(node.name, f32(indent), modified)
+			name := tree_name(node.name, f32(indent + int(gutter)), modified)
 			label(name, selected ? gfx.theme.text : gfx.theme.text_dim, FONT_SIZE_SIDEBAR)
 			if modified do label(" •", gfx.theme.text_dim, FONT_SIZE_SIDEBAR)
 		}
@@ -692,11 +818,13 @@ tree_row :: proc(
 
 
 // A tree row's name, cut with "…" where the sidebar's width ends it (and its
-// dot after it)
+// dot after it). `taken` is the row's indent and the list's gutter
 @(private = "file")
-tree_name :: proc(name: string, indent: f32, modified: bool) -> string {
-	// The row's inset (list_row) and padding, the chevron and the gap after it
-	room := sidebar_width() - 12 - indent - 4 - TREE_CHEVRON - 2
+tree_name :: proc(name: string, taken: f32, modified: bool) -> string {
+	// The row's insets and padding, then the chevron, the icon and the gaps
+	// between them (list_row's)
+	before := TREE_CHEVRON + 2 + TREE_ICON + 2 + TREE_ICON_GAP + 2
+	room := sidebar_width() - 2 * ROW_INSET - taken - 4 - f32(before)
 
 	ts := &gfx.text_system
 	if modified {
@@ -709,95 +837,96 @@ tree_name :: proc(name: string, indent: f32, modified: bool) -> string {
 }
 
 
-// The row a new file or folder is named in, after its folder's contents
+// The row a new file or folder is named in, after its folder's contents, its
+// icon following the name typed
 @(private = "file")
 new_entry_row :: proc(depth: int) {
 	indent := u16(2 + depth * TREE_INDENT)
 	if list_row(clay.ID("NewEntryRow"), false, TREE_ROW_HEIGHT, indent) {
+		color := row_icon_color(false)
 		if g.rename.create == .Folder {
 			icon(.Chevron_Right, gfx.theme.text_dim)
+			icon(folder_icon(false), color, TREE_ICON)
 		} else {
 			spacer_x(TREE_CHEVRON)
+			icon(file_icon(line_edit_string(&g.rename.edit)), color, TREE_ICON)
 		}
+		spacer_x(TREE_ICON_GAP)
 		rename_field(FONT_SIZE_SIDEBAR)
 	}
 }
 
 
-// --- The search's popup ------------------------------------------------------------
+// --- The search's panel ------------------------------------------------------------
 
+// The search's panel: the sidebar's column from the panes' top to their bottom,
+// as far from the window's edge and from the panes as they are from each
+// other, drawn as a pane is. The field grows into it from its place in the
+// sidebar, at its top, and the files that match are listed under it. Closing,
+// it shrinks back into the field's place, then the field there takes over.
+// Declared after the sidebar, over the tree and its scroll bar
+sidebar_search_panel :: proc() {
+	s := &g.sidebar_search
+	if !search_panel_shown() do return
 
-// The search's popup: a panel grown out of the search field's place in the
-// sidebar, over the panes, with the field at its top (its end away from the
-// panes where it was) and the files that match under it. Declared after the
-// sidebar, as popups are
-sidebar_search_popup :: proc() {
-	if !search_popup_shown() do return
+	g.in_search_panel = true
+	defer g.in_search_panel = false
 
-	g.in_search_popup = true
-	defer g.in_search_popup = false
+	// Open, where it rests; closing, the field's place
+	slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
+	target := s.open ? search_panel_rect() : slot
 
-	// As wide as the window leaves room for toward the panes, at least the
-	// field's place
-	slot_id := clay.ID("SidebarSearchSlot")
-	slot, _ := element_rect(slot_id)
-	right := sidebar_on_right()
-	room := f32(g.window_w) - PANE_GAP - slot.x + POPUP_PAD
-	if right do room = slot.x + slot.w + POPUP_PAD - PANE_GAP
-	width := max(min(POPUP_WIDTH, room), slot.w + 2 * POPUP_PAD)
-
-	// Its field's corner rests on the field's, the rest over the panes
-	floating := clay.FloatingElementConfig {
-		attachTo = .ElementWithId,
-		parentId = slot_id.id,
-		offset   = {-POPUP_PAD, -POPUP_PAD},
-		zIndex   = POPUP_LAYER,
-	}
-	if right {
-		floating.attachment = {element = .RightTop, parent = .RightTop}
-		floating.offset.x = POPUP_PAD
-	}
-
-	// It grows out of the field, and eases as its rows come and go
-	grow := transition(clay.TransitionPropertyBoundingBox, duration = POPUP_SECONDS)
+	// It grows out of the field, follows the sidebar's edge while dragged and
+	// fades with the sidebar
+	props := clay.TransitionPropertyBoundingBox + {.OverlayColor}
+	grow := transition(props)
+	grow.handler = panel_ease
 	grow.enter.setInitialState = enter_from_field
-	popup_start = {slot.w + 2 * POPUP_PAD, FIELD_HEIGHT + 2 * POPUP_PAD}
-	popup_from_right = right
+	panel_start = slot
 
-	if clay.UI(clay.ID("SidebarSearchPopup"))({
+	// Its top is a pane's header, the field's own size while closing, so the
+	// text lands where the sidebar's field has it
+	inner_w := max(target.w - 2, 0)
+	field_h: f32 = s.open ? PANE_HEADER_HEIGHT - 1 : FIELD_HEIGHT - 2
+
+	if clay.UI(clay.ID("SidebarSearchPanel"))({
 		layout = {
-			sizing = {width = clay.SizingFixed(width)},
-			padding = clay.PaddingAll(POPUP_PAD),
+			sizing = {clay.SizingFixed(target.w), clay.SizingFixed(target.h)},
+			layoutDirection = .TopToBottom,
+			padding = {left = 1, right = 1, top = 1, bottom = PANE_RADIUS / 2},
 		},
-		backgroundColor = gfx.theme.panel,
+		backgroundColor = gfx.theme.bg,
+		overlayColor = sidebar_fade(),
 		cornerRadius = clay.CornerRadiusAll(PANE_RADIUS),
 		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
 		clip = {horizontal = true, vertical = true},
-		floating = floating,
+		floating = {
+			attachTo = .Root, // in the window's coordinates, as the panes are
+			offset = {target.x, target.y},
+			zIndex = PANEL_LAYER,
+		},
 		transition = grow,
 	}) {
-		// Sized to the panel: Clay grows a clipping element's children to their
-		// content, so a long path would widen the field past the panel's edge
-		if clay.UI()({
-			layout = {
-				sizing = {width = clay.SizingFixed(width - 2 * POPUP_PAD)},
-				layoutDirection = .TopToBottom,
-				childGap = POPUP_PAD,
-			},
-		}) {
-			search_box(in_popup = true)
-			popup_results()
-		}
+		panel_field(inner_w, field_h)
+		if s.open do panel_results(inner_w, results_height())
 	}
 }
 
 
-// Where the popup grows from: the field's place, around which it rests
-// (popup_start), growing away from the field's corner it shares
+// Where the search's panel rests: the sidebar's content column, level with
+// the panes
+@(private)
+search_panel_rect :: proc() -> gfx.Rect {
+	work := work_rect()
+	x: f32 = PANE_GAP
+	if sidebar_on_right() do x = f32(g.window_w) - PANE_GAP - sidebar_width()
+	return {x, work.y, sidebar_width(), work.h}
+}
+
+
+// Where the panel grows from: the field's place, as last laid out
 @(private = "file")
-popup_start: [2]f32
-@(private = "file")
-popup_from_right: bool
+panel_start: gfx.Rect
 
 
 @(private = "file")
@@ -806,23 +935,71 @@ enter_from_field :: proc "c" (
 	properties: clay.TransitionPropertyFlags,
 ) -> clay.TransitionData {
 	start := target
-	start.boundingBox.width = popup_start.x
-	start.boundingBox.height = popup_start.y
-	if popup_from_right {
-		start.boundingBox.x = target.boundingBox.x + target.boundingBox.width - popup_start.x
-	}
+	start.boundingBox = {panel_start.x, panel_start.y, panel_start.w, panel_start.h}
 	return start
 }
 
 
-// The files that match, open and recent ones marked, or why none is listed
+// Eases as the panes do, following the sidebar's edge at once while it is
+// dragged
 @(private = "file")
-popup_results :: proc() {
+panel_ease :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
+	if g.sidebar_size.dragging {
+		args.current^ = args.target
+		return true
+	}
+
+	done := clay.EaseOut(args)
+	if !done do g.animating = true
+	return done
+}
+
+
+// The panel's top: the field, borderless on the panel, with a button that
+// empties it, over a line. The field has the keys while the panel is open
+@(private = "file")
+panel_field :: proc(width, height: f32) {
+	s := &g.sidebar_search
+	id := clay.ID("SidebarSearch")
+
+	// The panel's border and corners are the field's
+	look := Field_Look {
+		height  = height,
+		size    = FONT_SIZE_SMALL,
+		padding = 7,
+		radius  = PANE_RADIUS - 1,
+		edge    = gfx.theme.bg,
+	}
+
+	if clay.UI()({
+		layout = {
+			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
+			padding = {right = 2},
+			childAlignment = {y = .Center},
+		},
+	}) {
+		text_field(id, &s.field, "Search files", s.open, look)
+		if len(s.field.text) > 0 do clear_button()
+	}
+
+	// The line under it, in the accent while the field has the keys
+	line := s.open ? gfx.theme.accent : gfx.theme.border
+	if clay.UI()({
+		layout = {sizing = {clay.SizingFixed(width), clay.SizingFixed(1)}},
+		backgroundColor = line,
+	}) {}
+}
+
+
+// The files that match, open and recent ones marked, or why none is listed.
+// The list fills the panel's rest, scrolling with a scroll bar
+@(private = "file")
+panel_results :: proc(width, height: f32) {
 	s := &g.sidebar_search
 	if len(s.search.results) == 0 {
 		if clay.UI()({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(POPUP_ROW_HEIGHT)},
+				sizing = {clay.SizingFixed(width), clay.SizingFixed(RESULT_ROW_HEIGHT)},
 				padding = {left = 8},
 				childAlignment = {y = .Center},
 			},
@@ -833,28 +1010,29 @@ popup_results :: proc() {
 	}
 
 	list := clay.ID("SidebarResults")
-	wheel_scroll_list(list)
+	scroll := clay.GetScrollContainerData(list)
 	if s.reveal {
-		scroll := clay.GetScrollContainerData(list)
-		list_reveal_row(scroll, s.selected, POPUP_ROW_HEIGHT)
+		list_reveal_row(scroll, s.selected, RESULT_ROW_HEIGHT)
 		s.reveal = false
 	}
 
 	// Only the rows in view (and one more) are laid out, between spacers
 	count := len(s.search.results)
 	first := 0
-	if scroll := clay.GetScrollContainerData(list); scroll.found {
-		first = clamp(int(-scroll.scrollPosition.y / POPUP_ROW_HEIGHT), 0, count)
+	if scroll.found {
+		first = clamp(int(-scroll.scrollPosition.y / RESULT_ROW_HEIGHT), 0, count)
 	}
-	last := min(first + POPUP_ROWS + 1, count)
+	last := min(first + int(height / RESULT_ROW_HEIGHT) + 2, count)
 
-	rows := min(count, POPUP_ROWS)
+	gutter := sidebar_list_gutter(list)
+	room := width - f32(gutter)
 	if clay.UI(list)({
 		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(f32(rows) * POPUP_ROW_HEIGHT)},
+			sizing = {clay.SizingFixed(width), clay.SizingFixed(height)},
 			layoutDirection = .TopToBottom,
+			padding = {top = RESULTS_TOP, right = gutter},
 		},
-		clip = {vertical = true, childOffset = clay.GetScrollOffset()},
+		clip = {horizontal = true, vertical = true, childOffset = clay.GetScrollOffset()},
 	}) {
 		query := line_edit_string(&s.field)
 		rows_gap(first)
@@ -866,23 +1044,23 @@ popup_results :: proc() {
 				mark = rank.open ? "open" : "recent"
 			}
 
-			path := g.finder.files[m.index]
-			shown := finder_display_path(m.index)
-			if popup_row(path, shown, query, mark, i == s.selected, list) {
+			if result_row(m.index, query, mark, i == s.selected, list, room) {
 				s.clicked = m.index
 			}
 		}
 		rows_gap(count - last)
 	}
+
+	list_scrollbar(list, &s.drag, PANEL_LAYER, sidebar_fade())
 }
 
 
-// Room for rows of the popup not laid out
+// Room for rows of the panel not laid out
 @(private = "file")
 rows_gap :: proc(rows: int) {
 	if rows <= 0 do return
 
-	height := f32(rows) * POPUP_ROW_HEIGHT
+	height := f32(rows) * RESULT_ROW_HEIGHT
 	if clay.UI()({layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(height)}}}) {}
 }
 
@@ -902,55 +1080,140 @@ results_message :: proc() -> string {
 }
 
 
-// A file: its name, then its folder, with the matched characters highlighted,
-// and "open" or "recent" (`mark`) at the right. Its text lines up with the
-// field's. Returns true when clicked
+// A file of the index: its icon, its name and, under it, its folder (none for
+// the project's own files, whose name is centered), with the matched
+// characters highlighted, each cut with "…" at the row's end, and "open" or
+// "recent" (`mark`) right of the name. `width` is the list's, less its
+// gutter. Returns true when clicked
 @(private = "file")
-popup_row :: proc(
-	path, shown, query, mark: string,
+result_row :: proc(
+	file: int,
+	query, mark: string,
 	selected: bool,
 	list: clay.ElementId,
+	width: f32,
 ) -> bool {
+	LEFT :: 1 // past the row's inset, so the icon starts under the field's text
+
+	path := g.finder.files[file]
+	shown := finder_display_path(file)
 	id := search_row_id(path)
-	background: clay.Color
-	if selected {
-		background = gfx.theme.selected
-	} else if pointer_in(id) && ui_interactive() {
-		background = gfx.theme.hover
-	}
 
-	if clay.UI(id)({
-		layout = {
-			sizing = {clay.SizingGrow(), clay.SizingFixed(POPUP_ROW_HEIGHT)},
-			padding = {left = 8, right = 8},
-			childAlignment = {y = .Center},
-		},
-		backgroundColor = background,
-		cornerRadius = clay.CornerRadiusAll(5),
-	}) {
-		// Cut off before the mark
+	if list_row(id, selected, RESULT_ROW_HEIGHT, LEFT, 0) {
+		icon(file_icon(path), row_icon_color(selected), TREE_ICON)
+		spacer_x(8)
+
+		// What the lines have: the row less its insets, padding and the icon
+		room := width - 2 * ROW_INSET - LEFT - 4 - TREE_ICON - 8
+		slash := strings.last_index_any(shown, "/\\")
+		matched := fuzzy.positions(query, shown, context.temp_allocator)
+
 		if clay.UI()({
-			layout = {sizing = {width = clay.SizingGrow()}, childAlignment = {y = .Center}},
-			clip = row_clip(),
+			layout = {sizing = {width = clay.SizingGrow()}, layoutDirection = .TopToBottom},
 		}) {
-			slash := strings.last_index_any(shown, "/\\")
-			matched := fuzzy.positions(query, shown, context.temp_allocator)
-
-			name := selected ? gfx.theme.text_bright : gfx.theme.text
-			end := len(shown)
-			highlighted_text(shown, slash + 1, end, matched, name, .Body, FONT_SIZE_SIDEBAR)
-
-			if slash > 0 {
-				folder := gfx.theme.text_dim
-				spacer_x(8)
-				highlighted_text(shown, 0, slash, matched, folder, .Body, FONT_SIZE_SMALL)
+			// The name, and whether it is open or recent
+			name_room := room
+			if mark != "" {
+				name_room -= gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_SMALL, mark) + 8
 			}
-		}
+			if clay.UI()({
+				layout = {
+					sizing = {clay.SizingGrow(), clay.SizingFixed(RESULT_NAME_LINE)},
+					childAlignment = {y = .Center},
+				},
+			}) {
+				name := selected ? gfx.theme.text_bright : gfx.theme.text
+				end := len(shown)
+				highlighted_fit(shown, slash + 1, end, matched, name, FONT_SIZE_SIDEBAR, name_room)
+				if mark != "" {
+					push_right()
+					label(mark, gfx.theme.text_faint, FONT_SIZE_SMALL)
+				}
+			}
 
-		if mark != "" {
-			spacer_x(8)
-			label(mark, gfx.theme.text_faint, FONT_SIZE_SMALL)
+			// Its folder in the project
+			if slash > 0 {
+				if clay.UI()({
+					layout = {
+						sizing = {clay.SizingGrow(), clay.SizingFixed(RESULT_FOLDER_LINE)},
+						childAlignment = {y = .Center},
+					},
+				}) {
+					folder := selected ? gfx.theme.text : gfx.theme.text_dim
+					highlighted_fit(shown, 0, slash, matched, folder, FONT_SIZE_SMALL, room)
+				}
+			}
 		}
 	}
 	return clicked(id, list)
+}
+
+
+// s[lo:hi] as highlighted_text draws it (matched characters bold, in the
+// accent), cut with "…" where it would pass `room`
+@(private = "file")
+highlighted_fit :: proc(
+	s: string,
+	lo, hi: int,
+	matched: []bool,
+	color: clay.Color,
+	size: u16,
+	room: f32,
+) {
+	// Most fit
+	if highlighted_width(s, lo, hi, matched, size) <= room {
+		highlighted_text(s, lo, hi, matched, color, .Body, size)
+		return
+	}
+
+	// Else the runs that fit before "…", the last one cut
+	ts := &gfx.text_system
+	left := room - gfx.text_width(ts, .Body, size, "…")
+	i := lo
+	for i < hi && left > 0 {
+		j, hl := run_end(hi, i, matched)
+		font := hl ? gfx.Font_Id.Bold : .Body
+		run := s[i:j]
+
+		w := gfx.text_width(ts, font, size, run)
+		if w > left {
+			n := gfx.text_fit(ts, font, size, run, left)
+			run = strings.trim_right_space(run[:n])
+			if run != "" {
+				label(run, hl ? gfx.theme.accent_text : color, size, font)
+			}
+			break
+		}
+
+		label(run, hl ? gfx.theme.accent_text : color, size, font)
+		left -= w
+		i = j
+	}
+	label("…", color, size)
+}
+
+
+// How wide highlighted_text draws s[lo:hi]
+@(private = "file")
+highlighted_width :: proc(s: string, lo, hi: int, matched: []bool, size: u16) -> f32 {
+	ts := &gfx.text_system
+	w: f32
+	for i := lo; i < hi; {
+		j, hl := run_end(hi, i, matched)
+		w += gfx.text_width(ts, hl ? .Bold : .Body, size, s[i:j])
+		i = j
+	}
+	return w
+}
+
+
+// The end of the run of matched (or unmatched) characters from `i`, and which
+@(private = "file")
+run_end :: proc(hi, i: int, matched: []bool) -> (end: int, hl: bool) {
+	hl = i < len(matched) && matched[i]
+	end = i + 1
+	for end < hi && (end < len(matched) && matched[end]) == hl {
+		end += 1
+	}
+	return
 }

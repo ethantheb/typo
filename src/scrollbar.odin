@@ -58,8 +58,15 @@ scrollbar_mouse :: proc(
 // leave SCROLLBAR_GUTTER of padding there for it. Declare it after the
 // container; `drag` is kept per container; `layer` is the floating zIndex of
 // what holds the list (a pane's, a popup's), and its thumb floats one above,
-// so it never shows over what covers the list. Works from last frame's layout
-list_scrollbar :: proc(list: clay.ElementId, drag: ^Maybe(f32), layer: i16) {
+// so it never shows over what covers the list. A list in something that fades
+// (the sidebar) gives its overlay as `fade`, as floating elements don't take
+// their parents'. Works from last frame's layout
+list_scrollbar :: proc(
+	list: clay.ElementId,
+	drag: ^Maybe(f32),
+	layer: i16,
+	fade: Maybe(clay.Color) = nil,
+) {
 	wheel_scroll_list(list)
 
 	data := clay.GetScrollContainerData(list)
@@ -89,7 +96,7 @@ list_scrollbar :: proc(list: clay.ElementId, drag: ^Maybe(f32), layer: i16) {
 	// The thumb
 	hovered := interactive && gfx.rect_contains(track, g.mouse_pos)
 	r, color := gfx.scrollbar_thumb_look(thumb, .Vertical, drag^ != nil || hovered)
-	if clay.UI()({
+	thumb_box := clay.ElementDeclaration {
 		layout = {sizing = {clay.SizingFixed(r.w), clay.SizingFixed(r.h)}},
 		backgroundColor = color,
 		cornerRadius = clay.CornerRadiusAll(r.w / 2),
@@ -101,7 +108,12 @@ list_scrollbar :: proc(list: clay.ElementId, drag: ^Maybe(f32), layer: i16) {
 			pointerCaptureMode = .Passthrough,
 			clipTo = .AttachedParent, // cut off with the list, as in a narrow pane
 		},
-	}) {}
+	}
+	if overlay, fades := fade.?; fades {
+		thumb_box.overlayColor = overlay
+		thumb_box.transition = transition({.OverlayColor})
+	}
+	if clay.UI(clay.ID("ListThumb", list.id))(thumb_box) {}
 }
 
 

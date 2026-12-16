@@ -88,11 +88,11 @@ recent_section :: proc(max_height: f32) {
 
 		// The rows
 		list := clay.ID("RecentList")
-		wheel_scroll_list(list)
 		if clay.UI(list)({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFit({max = max_height})},
 				layoutDirection = .TopToBottom,
+				padding = {right = sidebar_list_gutter(list)},
 			},
 			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
 		}) {
@@ -101,6 +101,7 @@ recent_section :: proc(max_height: f32) {
 				recent_row(row, selected != "" && same_path(row.path, selected))
 			}
 		}
+		list_scrollbar(list, &g.sidebar_lists.recent, 0, sidebar_fade())
 	}
 }
 
@@ -114,9 +115,9 @@ recent_row :: proc(row: Recent_Row, selected: bool) {
 
 	if list_row(id, selected, SHELF_ROW_HEIGHT, 8, 7) {
 		if row.pinned {
-			icon(.Pin, selected ? gfx.theme.accent_text : gfx.theme.text_dim, 14)
+			icon(.Pin, row_icon_color(selected), 14)
 		} else {
-			icon(file_icon(row.path), selected ? gfx.theme.accent_text : gfx.theme.text_faint, 14)
+			icon(file_icon(row.path), row_icon_color(selected), 14)
 		}
 
 		// Clipped, so a long name cuts off instead of widening the sidebar

@@ -326,15 +326,6 @@ pane_icon_ui :: proc(p: ^Pane, color: clay.Color, place: Rename_Place) {
 }
 
 
-file_icon :: proc(path: string) -> gfx.Icon {
-	ext := filepath.ext(path)
-	if is_markdown_path(path) || strings.equal_fold(ext, ".txt") || ext == "" {
-		return .File_Text
-	}
-	return .File_Code
-}
-
-
 pane_modified :: proc(p: ^Pane) -> bool {
 	e, ok := p.content.(^Editor)
 	return ok && editor_is_modified(e)
@@ -1922,11 +1913,11 @@ shelf :: proc(max_height: f32) {
 
 		// The terminals
 		list := clay.ID("ShelfList")
-		wheel_scroll_list(list)
 		if clay.UI(list)({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFit({max = max_height})},
 				layoutDirection = .TopToBottom,
+				padding = {right = sidebar_list_gutter(list)},
 			},
 			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
 		}) {
@@ -1948,6 +1939,7 @@ shelf :: proc(max_height: f32) {
 				}
 			}
 		}
+		list_scrollbar(list, &g.sidebar_lists.shelf, 0, sidebar_fade())
 	}
 }
 
