@@ -25,12 +25,21 @@ import stbi "vendor:stb/image"
 //   times a second meanwhile
 // - lost, with none for longer than its driver is tried: another driver draws,
 //   and typo goes back to Direct3D 11 once that works again
+// - the same with no Direct3D renderer at all: OpenGL draws, for which SDL makes
+//   the native window anew, and typo's frame is set up on the new one (the
+//   system's hit test, asked of typo's own window)
 
 
 // The property (patches/sdl.patch): 1 the device is removed, 2 and can't be
 // made again
 @(private = "file")
 TEST_PROPERTY :: "SDL.renderer.d3d11.test_device_removed"
+
+// The drivers that fail in each round that blocks some (render_device_blocked)
+@(private = "file")
+BLOCK_D3D11 := [?]string{"direct3d11"}
+@(private = "file")
+BLOCK_DIRECT3D := [?]string{"direct3d11", "direct3d12", "direct3d"} // "direct3d": 9
 
 // The window is still once this many read-backs in a row matched, over at least
 // this long: past the watcher's longest burst, as the files written show up in
@@ -91,6 +100,7 @@ Gpu_Round :: enum {
 	Lost,           // SDL can't: typo makes a new renderer, at once
 	Lost_A_While,   // no Direct3D 11 renderer for BLOCK_SHORT
 	Lost_Long,      // none for longer than LOST_DRIVER_TIME: another driver, then back
+	Lost_OpenGL,    // no Direct3D renderer at all: OpenGL, on a new native window
 }
 
 @(private = "file")
@@ -115,6 +125,7 @@ Gpu_Check :: struct {
 	gone:     time.Tick, // when the device went
 	rebuilds: int,       // render_device_stats before the device went
 	tries:    int,
+	handle:   rawptr,    // the native window before
 	setting:  gfx.Antialiasing, // the machine's, put back after the subpixel round
 }
 
@@ -151,7 +162,8 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 		// Rebuilt before this frame drew anything
 		check_rebuilt(p)
 		_ = window_still(p)
-		begin_stage(pg.round == .Lost_Long ? .Fallback : .Rebuilt)
+		falls_back := pg.round == .Lost_Long || pg.round == .Lost_OpenGL
+		begin_stage(falls_back ? .Fallback : .Rebuilt)
 
 	case .Rebuilt:
 		still := window_still(p)
@@ -183,9 +195,12 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		rebuilt := render_device_stats.rebuilds == pg.rebuilds + 2
-		check(p, "Direct3D 11 draws again once it works", back && rebuilt)
-		sync.atomic_store(&render_device_blocked_until, 0)
+		// Rebuilt again (the other driver may have reset meanwhile)
+		rebuilt := render_device_stats.rebuilds >= pg.rebuilds + 2
+		name := "Direct3D 11 draws again once it works"
+		if pg.round == .Lost_OpenGL do name = "and from it too"
+		check(p, name, back && rebuilt)
+		sync.atomic_store(&render_device_blocked.until, 0)
 		if !back do return end_phase(p)
 
 		begin_stage(.Rebuilt)
@@ -202,27 +217,34 @@ COMPARED := [Gpu_Round]string {
 	.Lost           = "after a new renderer, as before",
 	.Lost_A_While   = "after waiting for one, as before",
 	.Lost_Long      = "back on Direct3D 11, as before",
+	.Lost_OpenGL    = "back from it, as before",
 }
 
 
 // The device goes in this frame's present, after the read-back of how it was:
-// recovered by SDL in the first rounds, else lost; in the last two no Direct3D
-// 11 renderer can be made for a while
+// recovered by SDL in the first rounds, else lost; in the last three some
+// drivers' renderers can't be made for a while
 @(private = "file")
 device_goes :: proc() {
 	pg.before = slice.clone(pg.last)
 	pg.rebuilds = render_device_stats.rebuilds
 	pg.tries = render_device_stats.tries
 	pg.gone = time.tick_now()
+	pg.handle = window_handle()
 
 	block: time.Duration
+	blocked := BLOCK_D3D11[:]
 	#partial switch pg.round {
 	case .Lost_A_While: block = BLOCK_SHORT
 	case .Lost_Long:    block = LOST_DRIVER_TIME + time.Second
+	case .Lost_OpenGL:
+		block = LOST_DRIVER_TIME + time.Second
+		blocked = BLOCK_DIRECT3D[:]
 	}
 	if block > 0 {
 		until := time.tick_add(pg.gone, block)
-		sync.atomic_store(&render_device_blocked_until, until._nsec)
+		render_device_blocked.drivers = blocked
+		sync.atomic_store(&render_device_blocked.until, until._nsec)
 	}
 
 	recovers := pg.round == .Reset || pg.round == .Reset_Subpixel
@@ -263,6 +285,20 @@ check_rebuilt :: proc(p: ^Perf) {
 		fmt.printfln("  (drawn with %s)", name)
 		other := rebuilt && drawing && name != "direct3d11"
 		check(p, "with none for longer, another driver draws", other)
+
+	case .Lost_OpenGL:
+		// SDL's OpenGL renderers make the native window anew (also on failing),
+		// and the system's hit test there must be typo's frame's
+		fmt.printfln("  (drawn with %s)", name)
+		direct3d := slice.contains(BLOCK_DIRECT3D[:], name)
+		check(p, "with no Direct3D at all, another driver draws", rebuilt && drawing && !direct3d)
+		check(p, "on a new native window", window_handle() != pg.handle)
+
+		w, h := f32(g.window_w), f32(g.window_h)
+		strip, strip_ok := frame_platform_hit({w / 2, TITLE_BAR_HEIGHT / 2})
+		edge, edge_ok := frame_platform_hit({1, h / 2})
+		answers := strip_ok && strip == .Caption && edge_ok && edge == .Left
+		check(p, "which has typo's frame: the strip drags, the edge resizes", answers)
 	}
 }
 
@@ -274,7 +310,7 @@ next_round :: proc(p: ^Perf) -> bool {
 		gfx.text_set_antialiasing(&gfx.text_system, pg.setting)
 		g.measure_stale = true
 	}
-	if pg.round == .Lost_Long do return end_phase(p)
+	if pg.round == max(Gpu_Round) do return end_phase(p)
 
 	pg.round = Gpu_Round(int(pg.round) + 1)
 	delete(pg.before)
@@ -386,7 +422,7 @@ want_window :: proc(p: ^Perf) {
 
 @(private = "file")
 end_phase :: proc(p: ^Perf) -> bool {
-	sync.atomic_store(&render_device_blocked_until, 0)
+	sync.atomic_store(&render_device_blocked.until, 0)
 	close_files()
 	_ = os.remove_all(gpu_path(p, ""))
 	delete(pg.before)

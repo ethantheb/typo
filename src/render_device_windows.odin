@@ -17,19 +17,20 @@ renderer_driver_probed :: proc(driver: string) -> bool {
 
 
 // Whether a renderer with `driver` could be made now, without a window: a
-// Direct3D 11 device on the default adapter, as SDL's renderer makes it. Any
-// thread
+// Direct3D 11 device on the default adapter as SDL's renderer asks for one (its
+// flags, feature level 11 at least). Any thread
 renderer_driver_works :: proc(driver: string) -> bool {
 	if driver != "direct3d11" do return false
 
+	levels := [2]d3d11.FEATURE_LEVEL{._11_1, ._11_0}
 	device: ^d3d11.IDevice
 	result := d3d11.CreateDevice(
 		nil,
 		.HARDWARE,
 		nil,
-		{.BGRA_SUPPORT},
-		nil,
-		0,
+		{.BGRA_SUPPORT, .SINGLETHREADED},
+		&levels[0],
+		len(levels),
 		d3d11.SDK_VERSION,
 		&device,
 		nil,

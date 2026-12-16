@@ -224,6 +224,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	settings_init(&g.settings)
 	state_init()
 	if !create_renderer(g.settings.renderer) do return .FAILURE
+	window_frame_follow()
 	log_renderer()
 	render_device_init()
 	update_window_metrics()
@@ -913,7 +914,6 @@ ICON_PNGS := [?][]u8 {
 
 
 // The window's native handle on Windows, else nil
-@(private = "file")
 window_handle :: proc() -> rawptr {
 	props := sdl.GetWindowProperties(g.window)
 	return sdl.GetPointerProperty(props, sdl.PROP_WINDOW_WIN32_HWND_POINTER, nil)

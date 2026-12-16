@@ -318,9 +318,12 @@ stand alone.
   gap it leaves is non-client area, painted in the window's color: `paint_gap`). The
   system takes a press that drags, so typo never sees it: while something is open that
   a press outside closes (`closes_on_press_outside`: menus, popups, the finder, a
-  rename; not a dialog) the background is typo's and only the strip drags. Caption
-  buttons act next frame (`window_frame_frame`). Elsewhere, or if the platform side
-  can't set up, the system's frame stays.
+  rename; not a dialog) the background is typo's and only the strip drags. SDL's
+  OpenGL renderers make the native window anew (even when they fail): after every
+  renderer made or tried, `window_frame_follow` sets the frame up on a new one (the
+  subclass removes itself on `WM_NCDESTROY`). Caption buttons act next frame
+  (`window_frame_frame`). Elsewhere, or if the platform side can't set up, the
+  system's frame stays.
 - **Sidebar** (sidebar.odin): the window's background at its left edge (or right: the
   `sidebar_side` setting), flat on the window's color and always laid out; the panes
   are the only raised elements. Top to bottom: the folder's name (in the caption strip
@@ -852,11 +855,12 @@ stand alone.
   and the next frame starts by rebuilding everything made with the renderer
   (`render_device_frame`: `gfx.renderer_release`/`renderer_restore`, the text engine
   with its text objects and atlases and the box glyph atlases; `mdview.images_release`),
-  on a new renderer if it was lost: its own driver, tried a few times a second for
-  `LOST_DRIVER_TIME` (no frames meanwhile), then SDL's others. While another driver
-  than the one typo started with draws, a thread checks every `PROBE_EVERY` whether
-  that one works again (`renderer_driver_works`, Direct3D 11 only) and typo goes back
-  to it. Fonts follow the settings while no renderer is attached (`Text_System.ready`)
+  on a new renderer if it was lost: its own driver, tried at most every `RETRY_EVERY`
+  (`retry_step`) for `LOST_DRIVER_TIME` (no frames meanwhile), then SDL's others.
+  While another driver than the one typo started with draws, a thread checks every
+  `PROBE_EVERY` whether that one works again (`renderer_driver_works`, Direct3D 11
+  only) and typo goes back to it, `BACK_TRIES` times at most, each failure doubling
+  the wait. Fonts follow the settings while no renderer is attached (`Text_System.ready`)
   and reopen on a new one. Anything new made with the renderer joins that path. The
   log names the renderer and its GPU (`log_renderer`).
 - Strings used by a frame's render commands must outlive its drawing: per-frame strings

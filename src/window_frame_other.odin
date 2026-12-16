@@ -14,3 +14,8 @@ frame_platform_border :: proc(color: clay.Color) {}
 
 
 frame_platform_gap :: proc() {}
+
+
+frame_platform_hit :: proc(p: [2]f32) -> (Frame_Hit, bool) {
+	return .Client, false
+}
