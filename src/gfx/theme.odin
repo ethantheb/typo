@@ -573,7 +573,7 @@ THEMES := [?]Theme_Spec {
 		current_line = 0x343f44, caret = 0xd3c6aa,
 		syntax = {
 			.None             = 0xd3c6aa, .Comment   = 0x859289, .Keyword     = 0xe98082,
-			.String           = 0xa7c080, .Escape    = 0xa7c080, .Number      = 0xd699b6,
+			.String           = 0x83c092, .Escape    = 0xa7c080, .Number      = 0xd699b6,
 			.Constant         = 0xd699b6, .Type      = 0xdbbc7f, .Function    = 0xa7c080,
 			.Variable_Builtin = 0xd699b6, .Parameter = 0xd3c6aa, .Property    = 0x7fbbb3,
 			.Namespace        = 0xdbbc7f, .Operator  = 0xe69875, .Punctuation = 0xd3c6aa,
@@ -592,7 +592,7 @@ THEMES := [?]Theme_Spec {
 		current_line = 0xf4f0d9, caret = 0x5c6a72, accent_text = 0x637015,
 		syntax = {
 			.None             = 0x49565e, .Comment   = 0x869284, .Keyword     = 0xd43135,
-			.String           = 0x69780f, .Escape    = 0x69780f, .Number      = 0xb74496,
+			.String           = 0x0e815c, .Escape    = 0x69780f, .Number      = 0xb74496,
 			.Constant         = 0xb74496, .Type      = 0x936a0c, .Function    = 0x69780f,
 			.Variable_Builtin = 0xb74496, .Parameter = 0x5c6a72, .Property    = 0x1478a8,
 			.Namespace        = 0x936a0c, .Operator  = 0xb55501, .Punctuation = 0x5c6a72,
@@ -654,8 +654,8 @@ THEMES := [?]Theme_Spec {
 			.None             = 0xd6deeb, .Comment   = 0x637777, .Keyword     = 0xc792ea,
 			.String           = 0xecc48d, .Escape    = 0xf78c6c, .Number      = 0xf78c6c,
 			.Constant         = 0xff5874, .Type      = 0xffcb8b, .Function    = 0x82aaff,
-			.Variable_Builtin = 0x7fdbca, .Parameter = 0x7fdbca, .Property    = 0xbaebe2,
-			.Namespace        = 0xc5e478, .Operator  = 0xc792ea, .Punctuation = 0xd6deeb,
+			.Variable_Builtin = 0x7fdbca, .Parameter = 0xd7dbe0, .Property    = 0xbaebe2,
+			.Namespace        = 0xc5e478, .Operator  = 0x7fdbca, .Punctuation = 0xd6deeb,
 			.Attribute        = 0xc5e478, .Label     = 0x7fdbca,
 		},
 		ansi = {
@@ -673,8 +673,8 @@ THEMES := [?]Theme_Spec {
 			.None             = 0x403f53, .Comment   = 0x8b92a3, .Keyword     = 0x994cc3,
 			.String           = 0xb65655, .Escape    = 0xaa0982, .Number      = 0xaa0982,
 			.Constant         = 0xbb5353, .Type      = 0x111111, .Function    = 0x4370d0,
-			.Variable_Builtin = 0x1c8084, .Parameter = 0x1c8084, .Property    = 0x1c8084,
-			.Namespace        = 0x4370d0, .Operator  = 0x994cc3, .Punctuation = 0x403f53,
+			.Variable_Builtin = 0x1c8084, .Parameter = 0x403f53, .Property    = 0x1c8084,
+			.Namespace        = 0x4370d0, .Operator  = 0x1c8084, .Punctuation = 0x403f53,
 			.Attribute        = 0x4370d0, .Label     = 0x1c8084,
 		},
 		ansi = {
