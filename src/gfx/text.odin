@@ -187,15 +187,10 @@ text_init :: proc(ts: ^Text_System) -> bool {
 		sdl.Log("TTF_Init failed: %s", sdl.GetError())
 		return false
 	}
-	ts.engine = ttf.CreateRendererTextEngine(renderer)
-	if ts.engine == nil {
-		sdl.Log("TTF_CreateRendererTextEngine failed: %s", sdl.GetError())
-		return false
-	}
+	if !text_attach_renderer(ts) do return false
 
 	ts.coverage_for = -1
 	ts.cleartype, ts.subpixel_order = system_subpixel()
-	ts.lcd_blend = renderer_has_lcd_blend()
 	ts.sources = {
 		.Body           = bundled_sans(500),
 		.SemiBold       = bundled_sans(600),
@@ -290,6 +285,39 @@ text_clear_caches :: proc(ts: ^Text_System) {
 	clear(&ts.metrics)
 	clear(&ts.widths)
 	ts.generation += 1
+}
+
+
+// --- The renderer ------------------------------------------------------------------
+// The text engine draws through gfx.renderer, its glyphs in atlas textures. The
+// fonts don't depend on the renderer and stay open
+
+// Makes the text engine on gfx.renderer. Fonts are rasterized again if they
+// were for blend modes this renderer lacks, or that it has (subpixel text)
+text_attach_renderer :: proc(ts: ^Text_System) -> bool {
+	ts.engine = ttf.CreateRendererTextEngine(renderer)
+	if ts.engine == nil {
+		sdl.Log("TTF_CreateRendererTextEngine failed: %s", sdl.GetError())
+		return false
+	}
+
+	lcd_blend := renderer_has_lcd_blend()
+	if lcd_blend != ts.lcd_blend {
+		ts.lcd_blend = lcd_blend
+		text_clear_caches(ts)
+	}
+	return true
+}
+
+
+// Drops the text engine and every text object drawn through it: before the
+// renderer goes, or once its device was reset, which emptied the atlases
+text_detach_renderer :: proc(ts: ^Text_System) {
+	for _, entry in ts.texts do ttf.DestroyText(entry.text)
+	clear(&ts.texts)
+
+	ttf.DestroyRendererTextEngine(ts.engine)
+	ts.engine = nil
 }
 
 

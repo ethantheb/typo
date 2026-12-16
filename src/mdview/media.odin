@@ -176,15 +176,32 @@ images_poll :: proc() -> bool {
 	}
 
 	// Drop the unused ones
-	for path in stale {
-		img := images[path]
-		key, _ := delete_key(&images, path)
-		if img.texture != nil do sdl.DestroyTexture(img.texture)
-		free(img)
-		delete(key)
-	}
+	for path in stale do drop_image(path)
 
 	return changed
+}
+
+
+// Drops every image's texture: after the renderer's device was reset (their
+// contents are gone) or before the renderer is replaced. Each is decoded again
+// when next drawn, laid out at its size meanwhile; one still decoding is
+// uploaded to the renderer of then
+images_release :: proc() {
+	stale := make([dynamic]string, context.temp_allocator)
+	for path, img in images {
+		if img.job == nil do append(&stale, path)
+	}
+	for path in stale do drop_image(path)
+}
+
+
+@(private = "file")
+drop_image :: proc(path: string) {
+	img := images[path]
+	key, _ := delete_key(&images, path)
+	if img.texture != nil do sdl.DestroyTexture(img.texture)
+	free(img)
+	delete(key)
 }
 
 

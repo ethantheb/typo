@@ -256,6 +256,8 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	settings_init(&g.settings)
 	state_init()
 	if !create_renderer(g.settings.renderer) do return .FAILURE
+	log_renderer()
+	render_device_init()
 	update_window_metrics()
 	window_set_size(WINDOW_SIZE, center = true)
 	if !gfx.text_init(&gfx.text_system) do return .FAILURE
@@ -327,8 +329,8 @@ prefetch_default_shell :: proc() {
 }
 
 
-// The named SDL backend, or SDL's default when it can't be created
-@(private = "file")
+// The named SDL backend, or SDL's default when it can't be created. At startup,
+// and when the renderer's device was lost (render_device.odin)
 create_renderer :: proc(name: string) -> bool {
 	// Direct3D 11 presents through a blit-model swap chain (patches/sdl.patch): a
 	// flip-model present isn't synchronized with the window's size, so on an
@@ -427,6 +429,12 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	if elapsed := now - g.fps_t0; elapsed >= FPS_WINDOW {
 		g.fps = f32(f64(g.fps_frames) / (f64(elapsed) / 1e9))
 		g.fps_frames, g.fps_t0 = 0, now
+	}
+
+	// After the renderer's device was reset or lost, everything made with the
+	// renderer is made again before anything draws
+	if !render_device_frame() {
+		return g.quit ? .SUCCESS : .CONTINUE
 	}
 
 	if g.perf != nil {

@@ -1,8 +1,8 @@
 diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
-index 857dfce..bcbed94 100644
+index 857dfce..3fa9bc8 100644
 --- a/include/SDL3/SDL_hints.h
 +++ b/include/SDL3/SDL_hints.h
-@@ -3187,6 +3187,24 @@ extern "C" {
+@@ -3187,6 +3187,44 @@ extern "C" {
   */
  #define SDL_HINT_RENDER_DIRECT3D11_WARP "SDL_RENDER_DIRECT3D11_WARP"
  
@@ -24,11 +24,31 @@ index 857dfce..bcbed94 100644
 + */
 +#define SDL_HINT_RENDER_DIRECT3D11_BLIT_MODEL "SDL_RENDER_DIRECT3D11_BLIT_MODEL"
 +
++/**
++ * A variable for testing how an application copes with the Direct3D 11
++ * renderer losing its device, as when a driver is updated or crashes or a GPU
++ * is switched off.
++ *
++ * The next present acts as though the device had been removed: instead of
++ * presenting, the renderer releases every device resource and creates them
++ * again on a new device, as it does when the device is really removed, and
++ * sends SDL_EVENT_RENDER_DEVICE_RESET (every texture's contents are gone), or
++ * SDL_EVENT_RENDER_DEVICE_LOST when the new device isn't made. The hint is
++ * reset once used.
++ *
++ * The variable can be set to the following values:
++ *
++ * - "0": Present normally. (default)
++ * - "1": The device is removed, and the renderer recovers.
++ * - "2": The device is removed, and the renderer can't recover.
++ */
++#define SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED "SDL_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED"
++
  /**
   * A variable controlling whether to enable Vulkan Validation Layers.
   *
 diff --git a/src/render/direct3d11/SDL_render_d3d11.c b/src/render/direct3d11/SDL_render_d3d11.c
-index 14d4f1e..c1de1f4 100644
+index 14d4f1e..ab257bb 100644
 --- a/src/render/direct3d11/SDL_render_d3d11.c
 +++ b/src/render/direct3d11/SDL_render_d3d11.c
 @@ -516,6 +516,15 @@ static ID3D11BlendState *D3D11_CreateBlendState(SDL_Renderer *renderer, SDL_Blen
@@ -65,3 +85,82 @@ index 14d4f1e..c1de1f4 100644
          swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
          swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
      } else {
+@@ -1087,13 +1096,18 @@ done:
+     return result;
+ }
+ 
+-static bool D3D11_HandleDeviceLost(SDL_Renderer *renderer)
++// Recreates the device after it was removed; `fail` tests the case where that fails
++static bool D3D11_HandleDeviceLost(SDL_Renderer *renderer, bool fail)
+ {
+     bool recovered = false;
+ 
+     D3D11_ReleaseAll(renderer);
+ 
+-    if (SUCCEEDED(D3D11_CreateDeviceResources(renderer)) &&
++    if (fail) {
++        SDL_SetError("Device removed for a test (SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED)");
++    }
++    if (!fail &&
++        SUCCEEDED(D3D11_CreateDeviceResources(renderer)) &&
+         SUCCEEDED(D3D11_CreateWindowSizeDependentResources(renderer))) {
+         recovered = true;
+     } else {
+@@ -2845,11 +2859,29 @@ done:
+     return output;
+ }
+ 
++/* Whether this present tests losing the device
++ * (SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED): 0 not, 1 the device is
++ * removed, 2 and can't be recreated
++ */
++static int D3D11_TestDeviceRemoved(void)
++{
++    const char *hint = SDL_GetHint(SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED);
++    int test;
++
++    if (!hint || !*hint || SDL_strcmp(hint, "0") == 0) {
++        return 0;
++    }
++    test = SDL_strcmp(hint, "2") == 0 ? 2 : 1;
++    SDL_ResetHint(SDL_HINT_RENDER_DIRECT3D11_TEST_DEVICE_REMOVED);
++    return test;
++}
++
+ static bool D3D11_RenderPresent(SDL_Renderer *renderer)
+ {
+     D3D11_RenderData *data = (D3D11_RenderData *)renderer->internal;
+     HRESULT result;
+     DXGI_PRESENT_PARAMETERS parameters;
++    int test_removed;
+ 
+     if (!data->d3dDevice) {
+         return SDL_SetError("Device lost and couldn't be recovered");
+@@ -2860,17 +2892,22 @@ static bool D3D11_RenderPresent(SDL_Renderer *renderer)
+     /* The application may optionally specify "dirty" or "scroll"
+      * rects to improve efficiency in certain scenarios.
+      */
+-    result = IDXGISwapChain1_Present1(data->swapChain, data->syncInterval, data->presentFlags, &parameters);
++    test_removed = D3D11_TestDeviceRemoved();
++    if (test_removed) {
++        result = DXGI_ERROR_DEVICE_REMOVED;
++    } else {
++        result = IDXGISwapChain1_Present1(data->swapChain, data->syncInterval, data->presentFlags, &parameters);
++    }
+ 
+     // When the present flips, it unbinds the current view, so bind it again on the next draw call
+     data->currentRenderTargetView = NULL;
+ 
+     if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+-        /* If the device was removed either by a disconnect or a driver upgrade, we
+-         * must recreate all device resources.
++        /* If the device was removed either by a disconnect or a driver upgrade, or
++         * reset after a badly formed command, we must recreate all device resources.
+          */
+-        if (result == DXGI_ERROR_DEVICE_REMOVED) {
+-            if (D3D11_HandleDeviceLost(renderer)) {
++        if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
++            if (D3D11_HandleDeviceLost(renderer, test_removed == 2)) {
+                 SDL_SetError("Present failed, device lost");
+             } else {
+                 // Recovering from device lost failed, error is already set
