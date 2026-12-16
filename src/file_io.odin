@@ -649,20 +649,7 @@ trailing_spaces :: proc(job: ^Trim_Job) -> (r: Trim_Result) {
 	ranges := make([dynamic][2]int)
 	i := 0
 	for i <= len(text) {
-		// The line's end, before its line break
-		end := i
-		for end < len(text) && text[end] != '\n' {
-			end += 1
-		}
-		next := end + 1
-		if end > i && text[end - 1] == '\r' {
-			end -= 1
-		}
-
-		lo := end
-		for lo > i && (text[lo - 1] == ' ' || text[lo - 1] == '\t') {
-			lo -= 1
-		}
+		lo, end, next := textedit.line_trailing(text, i)
 		if lo < end do append(&ranges, [2]int{lo, end})
 		i = next
 	}
