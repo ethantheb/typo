@@ -296,8 +296,9 @@ text_clear_caches :: proc(ts: ^Text_System) {
 // --- Fonts -------------------------------------------------------------------------
 
 // Sets what glyph coverage is mapped for (see set_coverage): text of the given
-// color, with contrast enhanced by `contrast` (0 = none). Re-rasterizes
-// everything when that changes
+// color, with contrast enhanced by `contrast` (0 = none). When that changes,
+// the open fonts take the new mapping as they are, as fonts opened from now
+// on do: their glyphs are drawn again, nothing is measured again
 text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 	if ts.engine == nil do return
 
@@ -306,7 +307,17 @@ text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 	if ts.coverage_for == {b, contrast} do return
 
 	ts.coverage_for = {b, contrast}
-	text_clear_caches(ts)
+
+	// The renderer's atlas keeps a fallback's glyphs under the font it backs
+	// up, dropped only with that font's own glyphs: they go even where its own
+	// mapping stays (a bold face, when only the contrast changed)
+	for font, list in ts.fallbacks {
+		_ = ttf.SetFontCoverageTable(font, nil)
+		for fallback in list do set_coverage(ts, fallback)
+	}
+
+	// Each font drops its glyphs, and its text objects their layouts
+	for _, font in ts.fonts do set_coverage(ts, font)
 }
 
 

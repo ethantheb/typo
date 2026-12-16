@@ -281,6 +281,8 @@ PHASES := [?]Phase {
 		plugin_limit = 1,
 	},
 	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 8},
+	// perf_themes.odin
+	{name = "a theme switch draws text as a fresh start", step = phase_theme_switch},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
 	{name = "scrolling with letter spacing", step = phase_letter_spacing, frame_limit = 8},
 	// perf_lexer.odin
@@ -2148,8 +2150,9 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "clicking a theme applies it", g.settings.theme != theme_before)
+		clicked_theme := strings.clone(g.settings.theme, context.temp_allocator)
 		press(sdl.K_ESCAPE)
-		check(p, "and Esc puts the theme back", g.settings.theme == theme_before)
+		check(p, "and Esc keeps it", g.settings.theme == clicked_theme)
 		next_step(p, &step, frame)
 
 	case 5: // the panel moving back, then there: make the window shorter
@@ -2195,6 +2198,9 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		fits, more := list_scrolls(clay.ID("ServerList"))
 		check(p, "a server's page fits and scrolls", fits && more)
 
+		// The theme as it was, for the phases after
+		set_string(&g.settings.user.theme, theme_before)
+		settings_changed()
 		delete(theme_before)
 		theme_before = ""
 		press(sdl.K_ESCAPE)
@@ -3671,17 +3677,19 @@ open_settings_at :: proc(x: Setting, frame: int) -> bool {
 
 // Opens the theme list, switches to the light themes and moves down through
 // them, switches back and moves up through the dark ones (each theme applied as
-// it is selected), then cancels back to the settings and closes them
+// it is selected, its text drawn for it), then one down: Esc keeps that one,
+// saved. The default theme is put back for the phases after
 @(private = "file")
 phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 	w := &g.settings_window
 
 	// How many of each, and the ends of the walk
 	darks, lights: int
-	first_dark, last_light: string
+	first_dark, second_dark, last_light: string
 	for spec in gfx.THEMES {
 		if spec.dark {
 			if darks == 0 do first_dark = spec.key
+			if darks == 1 do second_dark = spec.key
 			darks += 1
 		} else {
 			last_light = spec.key
@@ -3689,7 +3697,11 @@ phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 		}
 	}
 
+	// Esc's choice, written on the config thread
 	step := frame - 2
+	chosen := fmt.tprintf("%q", second_dark)
+	saved := step > lights + darks && file_has(g.settings.path, chosen)
+
 	switch {
 	case frame <= 1:
 		if open_settings_at(.Theme, frame) do press(sdl.K_RETURN)
@@ -3709,14 +3721,20 @@ phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 
 	case step == lights + darks:
 		check(p, "steps through the dark themes", g.settings.theme == first_dark)
+		press(sdl.K_DOWN)
 		press(sdl.K_ESCAPE)
 
 	case g.animating:
 
+	case !saved && step < lights + darks + WRITE_WAIT_FRAMES:
+
 	case:
-		restored := g.settings.theme == gfx.DEFAULT_THEME &&
-		            gfx.theme == gfx.theme_by_name(gfx.DEFAULT_THEME)
-		check(p, "Esc restores the theme", restored)
+		kept := g.settings.theme == second_dark && gfx.theme == gfx.theme_by_name(second_dark)
+		check(p, "Esc keeps the theme shown", kept && !w.picking)
+		check(p, "and saves it", saved)
+
+		set_string(&g.settings.user.theme, gfx.DEFAULT_THEME)
+		settings_changed()
 		settings_window_toggle()
 		return !w.open
 	}
@@ -3725,10 +3743,12 @@ phase_theme_picker :: proc(p: ^Perf, frame: int) -> bool {
 
 
 // Opens the font list, waits for the installed fonts, moves through up to 12
-// of them (each loaded as it is selected), then cancels
+// of them (each loaded as it is selected), then Esc keeps the last one. The
+// bundled font is put back for the phases after
 @(private = "file")
 phase_font_picker :: proc(p: ^Perf, frame: int) -> bool {
 	STEPS :: 12
+	@(static) shown: string // owned; the font shown when Esc was pressed
 
 	switch {
 	case frame <= 1:
@@ -3750,12 +3770,19 @@ phase_font_picker :: proc(p: ^Perf, frame: int) -> bool {
 		press(sdl.K_DOWN)
 
 	case frame == p.mark_frame + min(STEPS, len(g.fonts.families)):
+		set_string(&shown, g.settings.font_family)
 		press(sdl.K_ESCAPE)
 
 	case g.animating:
 
 	case:
-		check(p, "Esc restores the font", g.settings.font_family == gfx.BUNDLED_FAMILY)
+		kept := g.settings.font_family == shown && !g.settings_window.picking
+		check(p, "Esc keeps the font shown", kept)
+		delete(shown)
+		shown = ""
+
+		set_string(&g.settings.user.font_family, gfx.BUNDLED_FAMILY)
+		settings_changed()
 		settings_window_toggle()
 		return true
 	}

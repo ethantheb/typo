@@ -1446,14 +1446,10 @@ settings_file_read :: proc(file: Watched_File, l: ^Loaded_Settings) {
 
 
 apply_settings :: proc() {
+	// The theme, with glyphs drawn for its text (each theme the theme list
+	// previews too, so it shows as it will be)
 	gfx.theme = gfx.theme_by_name(g.settings.theme)
-
-	// Not for each theme the theme list previews: that re-rasterizes all text
-	w := &g.settings_window
-	previewing_theme := w.picking && w.picker == .Theme
-	if !previewing_theme {
-		gfx.text_set_contrast(&gfx.text_system, gfx.theme.text, f32(g.settings.text_contrast))
-	}
+	gfx.text_set_contrast(&gfx.text_system, gfx.theme.text, f32(g.settings.text_contrast))
 
 	// A new antialiasing reopens every font: Clay measures again next frame
 	before := gfx.text_system.generation

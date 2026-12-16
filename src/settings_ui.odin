@@ -25,9 +25,9 @@ import "langs"
 //
 // A setting chosen from a list (theme, font) opens the list in the same panel,
 // which moves to the right edge so the editor shows (a Clay transition) while
-// the list fades in. Each option is applied as the selection moves onto it;
-// Enter keeps it and closes the window, Esc puts the old value back and returns
-// to the settings
+// the list fades in. Each option is applied as the selection moves onto it,
+// and the one shown is kept however the list closes: Enter closes the window,
+// Esc returns to the settings
 
 
 SETTINGS_WIDTH    :: 640
@@ -64,9 +64,7 @@ Settings_Window :: struct {
 	// The option list of a picker setting, and the settings shown below it
 	picking:         bool,
 	picker:          Setting,      // the list shown
-	original:        string,       // its value when the list opened, restored on cancel
-	original_extras: [Setting]f64, // likewise for picker_extras
-	original_set:    bit_set[Setting], // the settings the project set then
+	previewed:       bool,         // it applied an option or extra setting, not saved yet
 	filter:          Line_Edit,
 	picker_reveal:   bool,         // scroll the current option into view
 	extra_focus:     int,          // keyboard focus: -1 = the list, else a picker_extras index
@@ -85,14 +83,14 @@ Settings_Window :: struct {
 // (settings_window_frame): applying an option replaces a settings string and
 // may reopen fonts, which this frame's layout and drawing still use
 Picker_Click :: union {
-	Picker_Option_Click, // an option: apply it, or keep it if it was applied
+	Picker_Option_Click, // an option: apply it, or close the window if it was applied
 	Picker_Themes,       // the dark or light themes
-	Picker_Back,         // back to the settings, the value restored
+	Picker_Back,         // back to the settings, the value kept
 }
 
 Picker_Option_Click :: struct {
 	value: string, // owned
-	keep:  bool,   // a second click on the applied option: keep it and close
+	keep:  bool,   // a second click on the applied option: close the window
 }
 
 Picker_Themes :: struct {
@@ -262,7 +260,7 @@ setting_display :: proc(s: ^Setting_Values, x: Setting) -> string {
 
 settings_window_toggle :: proc() {
 	w := &g.settings_window
-	if w.picking do close_picker(commit = false)
+	if w.picking do close_picker()
 	if w.server_page != "" do close_server_page()
 
 	w.open = !w.open
@@ -291,7 +289,6 @@ settings_window_destroy :: proc() {
 	delete(w.items)
 	line_edit_destroy(&w.edit)
 	line_edit_destroy(&w.filter)
-	delete(w.original)
 	delete(w.bind_note)
 	delete(w.server_page)
 	settings_plugins_destroy()
@@ -943,12 +940,9 @@ open_picker :: proc(x: Setting) {
 	finish_text_edit(commit = true)
 	w.recording = nil
 
-	// Remember the values to restore on cancel
 	w.picking = true
 	w.picker = x
-	set_string(&w.original, current_value(x))
-	for e in picker_extras(x) do w.original_extras[e] = number_value(e)
-	w.original_set = g.settings.project.set
+	w.previewed = false
 
 	line_edit_clear(&w.filter)
 	w.picker_reveal = true
@@ -968,30 +962,24 @@ is_font_setting :: proc(x: Setting) -> bool {
 }
 
 
-// Leaves the list, keeping what is now applied or restoring the old values
+// Leaves the list, keeping what it applied: saved to the scope's file, however
+// the list closes (Enter, Esc, its back button, the window closing). The
+// change was seen as it was made, so leaving never undoes it
 @(private = "file")
-close_picker :: proc(commit: bool) {
+close_picker :: proc() {
 	w := &g.settings_window
 	if !w.picking do return
 
 	w.picking = false
 	drop_picker_click()
-	if commit {
-		scope_changed()
-		return
-	}
+	if w.previewed do scope_changed()
+	w.previewed = false
+}
 
-	// The values as they were, and in Project scope which of them it set
-	set_string(setting_value(shown_values(w.picker), w.picker).(^string), w.original)
-	for e in picker_extras(w.picker) do set_number_value(e, w.original_extras[e])
-	if w.scope == .Project {
-		changed := bit_set[Setting]{w.picker}
-		for e in picker_extras(w.picker) do changed += {e}
 
-		project := &g.settings.project
-		project.set = (project.set - changed) + (w.original_set & changed)
-	}
-	scope_previewed()
+// Before quitting or leaving the project: an option the picker shows is kept
+settings_picker_keep :: proc() {
+	close_picker()
 }
 
 
@@ -1008,7 +996,7 @@ settings_window_frame :: proc() {
 	switch c in click {
 	case Picker_Option_Click:
 		if c.keep {
-			close_picker(commit = true)
+			close_picker()
 			settings_window_toggle()
 		} else {
 			preview_option(c.value)
@@ -1019,7 +1007,7 @@ settings_window_frame :: proc() {
 		show_dark_themes(c.dark)
 
 	case Picker_Back:
-		close_picker(commit = false)
+		close_picker()
 	}
 }
 
@@ -1059,31 +1047,11 @@ picker_extras :: proc(x: Setting) -> []Setting {
 }
 
 
-// A number setting's value as shown, as f64 whether it is an int or not
-@(private = "file")
-number_value :: proc(x: Setting) -> f64 {
-	#partial switch v in setting_value(shown_values(x), x) {
-	case ^int: return f64(v^)
-	case ^f64: return v^
-	}
-	return 0
-}
-
-
-// Puts back a number setting's value as shown (a picker cancelled)
-@(private = "file")
-set_number_value :: proc(x: Setting, n: f64) {
-	#partial switch v in setting_value(shown_values(x), x) {
-	case ^int: v^ = int(n)
-	case ^f64: v^ = n
-	}
-}
-
-
-// Steps one of the picker's extra settings, applied without saving
+// Steps one of the picker's extra settings, applied and saved when the list closes
 @(private = "file")
 step_extra :: proc(x: Setting, dir: int) {
 	setting_step(edit_values(x), x, dir)
+	g.settings_window.previewed = true
 	scope_previewed()
 }
 
@@ -1139,10 +1107,10 @@ picker_handle_event :: proc(event: ^sdl.Event) -> bool {
 
 	switch key.key {
 	case sdl.K_ESCAPE:
-		close_picker(commit = false)
+		close_picker()
 
 	case sdl.K_RETURN, sdl.K_KP_ENTER:
-		close_picker(commit = true)
+		close_picker()
 		settings_window_toggle()
 
 	case sdl.K_TAB:
@@ -1175,7 +1143,7 @@ picker_handle_event :: proc(event: ^sdl.Event) -> bool {
 
 	case:
 		// Find goes to the filter field. The "open settings" shortcut closes the
-		// window, cancelling the list
+		// window, the option shown kept
 		if cmd, ok := command_for_key(key); ok {
 			#partial switch cmd {
 			case .Find:
@@ -1255,11 +1223,12 @@ option_index :: proc(options: []Picker_Option, value: string) -> int {
 }
 
 
-// Applies an option without saving it
+// Applies an option, saved when the list closes
 @(private = "file")
 preview_option :: proc(value: string) {
 	x := g.settings_window.picker
 	set_string(setting_value(edit_values(x), x).(^string), value)
+	g.settings_window.previewed = true
 	scope_previewed()
 }
 
@@ -2360,10 +2329,10 @@ picker_page :: proc(width, height: f32) {
 		// The keys
 		hint: string
 		switch {
-		case w.extra_focus >= 0: hint = "←→ adjust  ↑↓ row  Enter apply"
-		case len(extras) > 0:    hint = "↑↓ font  Tab size  Enter apply  Esc back"
-		case x == .Theme:        hint = "↑↓ preview  ←→ dark/light  Enter apply"
-		case:                    hint = "↑↓ preview  Enter apply  Esc back"
+		case w.extra_focus >= 0: hint = "←→ adjust  ↑↓ row  Enter done"
+		case len(extras) > 0:    hint = "↑↓ font  Tab size  Enter done  Esc back"
+		case x == .Theme:        hint = "↑↓ choose  ←→ dark/light  Enter done"
+		case:                    hint = "↑↓ choose  Enter done  Esc back"
 		}
 		if clay.UI()({
 			layout = {sizing = {width = clay.SizingGrow()}},
@@ -2404,8 +2373,8 @@ extra_row :: proc(x: Setting, index: int) {
 }
 
 
-// One option. A click applies it; a second click on the applied one keeps it
-// and closes the window, like Enter
+// One option. A click applies it; a second click on the applied one closes the
+// window, like Enter
 @(private = "file")
 option_row :: proc(
 	x: Setting,

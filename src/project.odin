@@ -107,10 +107,12 @@ project_read :: proc(r: ^Project_Read) {
 }
 
 
-// Leaving the project for another folder: its state is saved, then its panes
-// close (files with unsaved changes were asked about first). Local shells end;
-// persistent ones go on in herdr-core, and come back when the project opens
+// Leaving the project for another folder: its state is saved (with an option
+// the settings' list shows), then its panes close (files with unsaved changes
+// were asked about first). Local shells end; persistent ones go on in
+// herdr-core, and come back when the project opens
 project_leave :: proc() {
+	settings_picker_keep()
 	session_save()
 	panes_close_all()
 }
