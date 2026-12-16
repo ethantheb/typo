@@ -96,7 +96,7 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   - Stamps hash patches with LF line endings (`.gitattributes` keeps them LF), and the
     clones in `build/deps` have `core.autocrlf=false`, so a patch's stamp is the same
     in every checkout.
-- libgit2 (`LIBGIT2_VERSION`; bindings for what typo uses and its license in
+- libgit2 (`LIBGIT2_VERSION`, patched; bindings for what typo uses and its license in
   vendor/libgit2) is built with nothing that reaches the network (the git command line
   pushes, pulls and fetches) and its bundled zlib, regex and http parser, as a build
   type of its own (`Optimized`): MSVC's Release flags include /GL, which makes every
@@ -130,6 +130,12 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     get grayscale text (`renderer_has_lcd_blend`).
   - `patches/ghostty.patch`: when scrollback isn't pulled on resize (set on Windows),
     reflow also trims trailing spaces, as ConPTY does (see Terminal).
+  - `patches/libgit2.patch`: index entries' times match files' in whole seconds, the
+    racy check too, as git compares them (Git for Windows isn't built with USE_NSEC).
+    A drive or sync that keeps less than the index's 100 ns (Google Drive keeps
+    milliseconds), or an index written on another machine, otherwise had libgit2 hash
+    those files again at every status, for good, as git never rewrites entries it
+    finds unchanged (`test_status_times_in_whole_seconds`).
 - libghostty-vt is a pinned release (`GHOSTTY_VERSION`, Zig `ZIG_VERSION`) built from
   source with the patch. `GHOSTTY_PATCH = False` uses the release as it is (on Windows
   x64 its prebuilt library, linked with `-linker:lld` as MSVC's link.exe rejects its

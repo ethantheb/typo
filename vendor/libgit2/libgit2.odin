@@ -1,7 +1,8 @@
 package libgit2
 
-// Bindings to libgit2 (the release pinned in build.py, built without SHA-256,
-// so object ids are 20 bytes) for what typo uses: opening a repository, its
+// Bindings to libgit2 (the release pinned in build.py with patches/libgit2.patch,
+// built without SHA-256, so object ids are 20 bytes) for what typo uses: opening
+// a repository, its
 // status, HEAD and the upstream, the index (reading blobs, staging and
 // unstaging), and checking files out of the index. Check the struct layouts
 // against include/git2 when LIBGIT2_VERSION changes
@@ -187,6 +188,15 @@ Status_Entry :: struct {
 	index_to_workdir: ^Diff_Delta,
 }
 
+// What a status cost: files looked at, and hashed (git_diff_perfdata)
+DIFF_PERFDATA_VERSION :: 1
+
+Diff_Perfdata :: struct {
+	version:          c.uint,
+	stat_calls:       c.size_t,
+	oid_calculations: c.size_t,
+}
+
 Index_Time :: struct {
 	seconds:     i32,
 	nanoseconds: u32,
@@ -303,15 +313,16 @@ foreign lib {
 		local, upstream: ^Oid,
 	) -> c.int ---
 
-	status_options_init    :: proc(opts: ^Status_Options, version: c.uint) -> c.int ---
-	status_list_new        :: proc(
+	status_options_init      :: proc(opts: ^Status_Options, version: c.uint) -> c.int ---
+	status_list_new          :: proc(
 		out: ^^Status_List,
 		repo: ^Repository,
 		opts: ^Status_Options,
 	) -> c.int ---
-	status_list_entrycount :: proc(list: ^Status_List) -> c.size_t ---
-	status_byindex         :: proc(list: ^Status_List, idx: c.size_t) -> ^Status_Entry ---
-	status_list_free       :: proc(list: ^Status_List) ---
+	status_list_entrycount   :: proc(list: ^Status_List) -> c.size_t ---
+	status_byindex           :: proc(list: ^Status_List, idx: c.size_t) -> ^Status_Entry ---
+	status_list_free         :: proc(list: ^Status_List) ---
+	status_list_get_perfdata :: proc(out: ^Diff_Perfdata, status: ^Status_List) -> c.int ---
 
 	index_read            :: proc(index: ^Index, force: c.int) -> c.int ---
 	index_write           :: proc(index: ^Index) -> c.int ---

@@ -32,6 +32,7 @@ test_libgit2_struct_sizes :: proc(t: ^testing.T) {
 	testing.expect_value(t, size_of(lg.Checkout_Options), 144)
 	testing.expect_value(t, size_of(lg.Time), 16)
 	testing.expect_value(t, size_of(lg.Signature), 32)
+	testing.expect_value(t, size_of(lg.Diff_Perfdata), 24)
 }
 
 
@@ -275,6 +276,97 @@ test_status_lists_each_area :: proc(t: ^testing.T) {
 	for i in 1 ..< len(s.entries) {
 		testing.expect(t, s.entries[i - 1].area <= s.entries[i].area)
 	}
+}
+
+
+// A file whose times match its index entry's to the second is unchanged
+// without being hashed, as git compares them (patches/libgit2.patch): an index
+// written on another drive has sub-second parts a synced copy lost. A file
+// changed within the second the index was written is still hashed (racy)
+@(test)
+test_status_times_in_whole_seconds :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "seconds")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// a.txt staged with a time long past; its entry's time then another
+	// sub-second part of the same second
+	path := fmt.tprintf("%s/a.txt", dir)
+	past := time.unix(1_700_000_000, 250_000_000)
+	_ = os.change_times(path, past, past)
+	r := open_test_repo(t, dir)
+	testing.expect_value(t, stage(&r, {"a.txt"}), "")
+	set_entry_time(t, &r, "a.txt", {1_700_000_000, 750_000_000})
+	repo_close(&r)
+
+	r = open_test_repo(t, dir)
+	listed, hashed := status_cost(t, &r)
+	testing.expect_value(t, listed, 0)
+	testing.expect_value(t, hashed, 0)
+	repo_close(&r)
+
+	// Changed without changing its size, its time, its entry's and the index's
+	// all in one second
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	second := i64(1_700_000_100)
+	_ = os.change_times(path, time.unix(second, 100_000_000), time.unix(second, 100_000_000))
+	r = open_test_repo(t, dir)
+	set_entry_time(t, &r, "a.txt", {i32(second), 900_000_000})
+	repo_close(&r)
+	index_path := fmt.tprintf("%s/.git/index", dir)
+	_ = os.change_times(index_path, time.unix(second, 950_000_000), time.unix(second, 950_000_000))
+
+	r = open_test_repo(t, dir)
+	defer repo_close(&r)
+	listed, hashed = status_cost(t, &r)
+	testing.expect_value(t, hashed, 1)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "a.txt", .Modified), "a racy change is found")
+}
+
+
+// Sets a staged file's entry's modification time, writing the index
+@(private = "file")
+set_entry_time :: proc(t: ^testing.T, r: ^Repo, rel: string, mtime: lg.Index_Time) {
+	index: ^lg.Index
+	if lg.repository_index(&index, r.handle) != lg.OK {
+		testing.fail_now(t, "the index can't be read")
+	}
+	defer lg.index_free(index)
+
+	crel := strings.clone_to_cstring(rel, context.temp_allocator)
+	found := lg.index_get_bypath(index, crel, 0)
+	if found == nil {
+		testing.fail_now(t, "the file isn't staged")
+	}
+
+	entry := found^
+	entry.path = crel
+	entry.mtime = mtime
+	testing.expect_value(t, lg.index_add(index, &entry), lg.OK)
+	testing.expect_value(t, lg.index_write(index), lg.OK)
+}
+
+
+// How many entries a status lists, and how many files it hashed for them
+@(private = "file")
+status_cost :: proc(t: ^testing.T, r: ^Repo) -> (listed, hashed: int) {
+	opts: lg.Status_Options
+	lg.status_options_init(&opts, lg.STATUS_OPTIONS_VERSION)
+	opts.flags = lg.STATUS_OPT_INCLUDE_UNTRACKED
+
+	list: ^lg.Status_List
+	if lg.status_list_new(&list, r.handle, &opts) != lg.OK {
+		testing.fail_now(t, "the status can't be read")
+	}
+	defer lg.status_list_free(list)
+
+	perf := lg.Diff_Perfdata{version = lg.DIFF_PERFDATA_VERSION}
+	testing.expect_value(t, lg.status_list_get_perfdata(&perf, list), lg.OK)
+	return int(lg.status_list_entrycount(list)), int(perf.oid_calculations)
 }
 
 

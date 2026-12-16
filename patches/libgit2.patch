@@ -1,0 +1,60 @@
+diff --git a/src/libgit2/index.h b/src/libgit2/index.h
+index de8a9cf..aa1c42a 100644
+--- a/src/libgit2/index.h
++++ b/src/libgit2/index.h
+@@ -79,23 +79,25 @@ extern int git_index_entry_icmp(const void *a, const void *b);
+ extern int git_index_entry_srch(const void *a, const void *b);
+ extern int git_index_entry_isrch(const void *a, const void *b);
+ 
+-/* Index time handling functions */
++/*
++ * Index time handling functions.
++ *
++ * An entry's times match a file's in whole seconds, as git compares them
++ * unless built with USE_NSEC (Git for Windows isn't): sub-second parts don't
++ * survive every file system, copy or sync a work tree passes through (Google
++ * Drive's keeps milliseconds), and an index written elsewhere would otherwise
++ * have those entries hashed again at every status, as git never rewrites
++ * entries it finds unchanged. Racy entries are judged in whole seconds too, so
++ * a file changed within the second its entry was recorded is still hashed.
++ */
+ GIT_INLINE(bool) git_index_time_eq(const git_index_time *one, const git_index_time *two)
+ {
+-	if (one->seconds != two->seconds)
+-		return false;
+-
+-#ifdef GIT_USE_NSEC
+-	if (one->nanoseconds != two->nanoseconds)
+-		return false;
+-#endif
+-
+-	return true;
++	return one->seconds == two->seconds;
+ }
+ 
+ /*
+  * Test if the given index time is newer than the given existing index entry.
+- * If the timestamps are exactly equivalent, then the given index time is
++ * If the timestamps are in the same second, then the given index time is
+  * considered "racily newer" than the existing index entry.
+  */
+ GIT_INLINE(bool) git_index_entry_newer_than_index(
+@@ -105,17 +107,8 @@ GIT_INLINE(bool) git_index_entry_newer_than_index(
+ 	if (!index || index->stamp.mtime.tv_sec == 0)
+ 		return false;
+ 
+-	/* If the timestamp is the same or newer than the index, it's racy */
+-#if defined(GIT_USE_NSEC)
+-	if ((int32_t)index->stamp.mtime.tv_sec < entry->mtime.seconds)
+-		return true;
+-	else if ((int32_t)index->stamp.mtime.tv_sec > entry->mtime.seconds)
+-		return false;
+-	else
+-		return (uint32_t)index->stamp.mtime.tv_nsec <= entry->mtime.nanoseconds;
+-#else
++	/* If the timestamp is the same second or newer than the index, it's racy */
+ 	return ((int32_t)index->stamp.mtime.tv_sec) <= entry->mtime.seconds;
+-#endif
+ }
+ 
+ /* Search index for `path`, returning GIT_ENOTFOUND if it does not exist
