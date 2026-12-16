@@ -519,7 +519,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	// The lines and columns in view
 	line_count := buffer.line_count(&e.buf)
 	first := int(e.scroll_y) / line_height
-	origin := scroll_origin(b.y, e.scroll_y, scale)
+	origin := textedit.scroll_origin(b.y, e.scroll_y, scale)
 	y0 := f32(origin + f64(first) * f64(lh)) // rows at round(y0 + i * lh)
 	last := min(first + int(b.h / lh) + 2, line_count)
 
@@ -981,7 +981,9 @@ draw_wave :: proc(x1, x2, bottom, scale: f32, severity: textedit.Severity) {
 }
 
 
-@(private = "file")
+// Where column `i` of a line's text starts, on a grid of `adv` wide cells from
+// `text_x`
+@(private)
 col_x :: proc(text: string, i: int, text_x, adv: f32) -> f32 {
 	return math.round(text_x + f32(textedit.visual_col(text, i)) * adv)
 }

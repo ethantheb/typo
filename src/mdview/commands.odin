@@ -332,27 +332,7 @@ run_length :: proc(text: string, c: u8, i, step: int) -> (n: int) {
 // alone outside one
 @(private = "file")
 word_around :: proc(e: ^View, at: int) -> (lo, hi: int) {
-	// A window of a long line around the caret
-	text, start := textedit.line_text_at(e, at)
-	a, b := at - start, at - start
-
-	for a > 0 && is_word_byte(text[a - 1]) {
-		a -= 1
-	}
-	for b < len(text) && is_word_byte(text[b]) {
-		b += 1
-	}
-	return start + a, start + b
-}
-
-
-@(private = "file")
-is_word_byte :: proc(c: u8) -> bool {
-	switch c {
-	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_':
-		return true
-	}
-	return c >= 0x80
+	return textedit.word_span(e, at, textedit.MAX_LINE_SCAN / 2)
 }
 
 
@@ -551,8 +531,7 @@ block_edit :: proc(e: ^View, s: Selection, block: Block, nl: string) -> textedit
 // The edit putting the lines of a selection in a code block
 @(private = "file")
 fence_lines :: proc(e: ^View, s: Selection, nl: string) -> textedit.Text_Edit {
-	lo_line := buffer.offset_to_line(&e.buf, textedit.sel_lo(s))
-	hi_line := last_selected_line(e, s)
+	lo_line, hi_line := textedit.selected_lines(e, s)
 	count := buffer.line_count(&e.buf)
 
 	lo := buffer.line_start(&e.buf, lo_line)
@@ -620,19 +599,6 @@ block_last_line :: proc(e: ^View, line: int) -> int {
 line_blank :: proc(e: ^View, line: int) -> bool {
 	text, _ := textedit.line_text(e, line)
 	return strings.trim_space(text) == ""
-}
-
-
-// The last line a selection covers: a selection ending at a line's start
-// doesn't take that line
-@(private = "file")
-last_selected_line :: proc(e: ^View, s: Selection) -> int {
-	lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
-	line := buffer.offset_to_line(&e.buf, hi)
-	if hi > lo && hi == buffer.line_start(&e.buf, line) && line > 0 {
-		line -= 1
-	}
-	return line
 }
 
 
@@ -777,8 +743,7 @@ marker_moved :: proc(x: int, edits: []Line_Edit, stay: bool) -> int {
 selected_lines :: proc(e: ^View, headings: bool) -> []int {
 	lines := make([dynamic]int, context.temp_allocator)
 	for s in e.sels {
-		first := buffer.offset_to_line(&e.buf, textedit.sel_lo(s))
-		last := last_selected_line(e, s)
+		first, last := textedit.selected_lines(e, s)
 		for l in first ..= last {
 			line := l
 			if headings && is_underline(e, line) {

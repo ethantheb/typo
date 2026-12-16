@@ -1,5 +1,7 @@
 package textedit
 
+import "core:math"
+
 import "../buffer"
 import "../gfx"
 import "../syntax"
@@ -143,6 +145,14 @@ first_mark_at :: proc(v: ^View, offset: int) -> int {
 // Jumps straight to a vertical position (no easing)
 scroll_to :: proc(v: ^View, y: f64) {
 	v.scroll_y, v.target_y = y, y
+}
+
+
+// The pixel row a scrolled view draws its content's top at: the view's top
+// (view_y, pixels) less the scroll, in whole pixels, so everything in view
+// moves together and by whole pixels
+scroll_origin :: proc(view_y: f32, scroll: f64, scale: f32) -> f64 {
+	return math.round(f64(view_y) - scroll * f64(scale))
 }
 
 

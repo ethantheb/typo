@@ -416,14 +416,6 @@ scroll_ease :: proc(scroll, target: f64, view_y: f32) -> f64 {
 }
 
 
-// The pixel row a scrolled view draws its content's top at: the view's top
-// (view_y, pixels) less the scroll, in whole pixels, so everything in view
-// moves together and by whole pixels
-scroll_origin :: proc(view_y: f32, scroll: f64, scale: f32) -> f64 {
-	return math.round(f64(view_y) - scroll * f64(scale))
-}
-
-
 editor_scrolling :: proc(e: ^Editor) -> bool {
 	moving := e.scroll_y != e.target_y || e.scroll_x != e.target_x || e.glide != {}
 	return e.status == .Text && moving
