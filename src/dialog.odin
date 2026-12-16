@@ -54,6 +54,7 @@ Ending_Programs :: struct {} // the unsaved-changes flow's step for running prog
 Git_Discarding :: struct {
 	tracked:   []string, // owned; files whose changes go back to the staged version
 	untracked: []string, // owned; files deleted
+	notice:    bool,     // asked from outside the Git pane: a failure shows in a dialog
 }
 Git_Remote_Failed :: struct {
 	line: string, // owned; the git command that failed, to run in a terminal

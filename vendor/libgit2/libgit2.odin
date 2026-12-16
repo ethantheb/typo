@@ -1,10 +1,10 @@
 package libgit2
 
-// Bindings to libgit2 (the release pinned in build.py, built without SHA-256,
-// so object ids are 20 bytes) for what typo uses: opening a repository, its
-// status, HEAD and the upstream, the index (reading blobs, staging and
-// unstaging), and checking files out of the index. Check the struct layouts
-// against include/git2 when LIBGIT2_VERSION changes
+// Bindings to libgit2 (the release pinned in build.py with patches/libgit2.patch,
+// built without SHA-256, so object ids are 20 bytes) for what typo uses: opening
+// a repository, its status, HEAD and the upstream, the index (reading blobs,
+// staging and unstaging), and checking files out of the index. Check the struct
+// layouts against include/git2 when LIBGIT2_VERSION changes
 
 import "core:c"
 
@@ -119,13 +119,14 @@ Status_Show :: enum c.int {
 	Workdir_Only      = 2,
 }
 
-// git_status_opt_t
+// git_status_opt_t; UPDATE_INDEX_IN_MEMORY is patches/libgit2.patch's
 STATUS_OPT_INCLUDE_UNTRACKED       :: 1 << 0
 STATUS_OPT_EXCLUDE_SUBMODULES      :: 1 << 3
 STATUS_OPT_RECURSE_UNTRACKED_DIRS  :: 1 << 4
 STATUS_OPT_DISABLE_PATHSPEC_MATCH  :: 1 << 5
 STATUS_OPT_RENAMES_HEAD_TO_INDEX   :: 1 << 7
 STATUS_OPT_SORT_CASE_INSENSITIVELY :: 1 << 10
+STATUS_OPT_UPDATE_INDEX_IN_MEMORY  :: 1 << 16
 
 STATUS_OPTIONS_VERSION :: 1
 
@@ -185,6 +186,15 @@ Status_Entry :: struct {
 	status:           Status_Flags,
 	head_to_index:    ^Diff_Delta,
 	index_to_workdir: ^Diff_Delta,
+}
+
+// What a status cost: files looked at, and hashed (git_diff_perfdata)
+DIFF_PERFDATA_VERSION :: 1
+
+Diff_Perfdata :: struct {
+	version:          c.uint,
+	stat_calls:       c.size_t,
+	oid_calculations: c.size_t,
 }
 
 Index_Time :: struct {
@@ -303,15 +313,16 @@ foreign lib {
 		local, upstream: ^Oid,
 	) -> c.int ---
 
-	status_options_init    :: proc(opts: ^Status_Options, version: c.uint) -> c.int ---
-	status_list_new        :: proc(
+	status_options_init      :: proc(opts: ^Status_Options, version: c.uint) -> c.int ---
+	status_list_new          :: proc(
 		out: ^^Status_List,
 		repo: ^Repository,
 		opts: ^Status_Options,
 	) -> c.int ---
-	status_list_entrycount :: proc(list: ^Status_List) -> c.size_t ---
-	status_byindex         :: proc(list: ^Status_List, idx: c.size_t) -> ^Status_Entry ---
-	status_list_free       :: proc(list: ^Status_List) ---
+	status_list_entrycount   :: proc(list: ^Status_List) -> c.size_t ---
+	status_byindex           :: proc(list: ^Status_List, idx: c.size_t) -> ^Status_Entry ---
+	status_list_free         :: proc(list: ^Status_List) ---
+	status_list_get_perfdata :: proc(out: ^Diff_Perfdata, status: ^Status_List) -> c.int ---
 
 	index_read            :: proc(index: ^Index, force: c.int) -> c.int ---
 	index_write           :: proc(index: ^Index) -> c.int ---

@@ -47,19 +47,25 @@ Worker :: struct {
 }
 
 // What the UI thread asks for. Paths are relative to the work tree; every
-// string is owned and taken by worker_post
+// string is owned and taken by worker_post. A change asked with `notice` (from
+// outside the Git pane, whose note says how requests went) has its failure
+// shown in a dialog too (Op_Failed.title)
 Stage :: struct {
-	paths: []string,
+	paths:  []string,
+	notice: bool,
 }
 Unstage :: struct {
-	paths: []string,
+	paths:  []string,
+	notice: bool,
 }
 Discard :: struct {
-	paths: []string, // checked out from the index
+	paths:  []string, // checked out from the index
+	notice: bool,
 }
 Delete_Untracked :: struct {
 	paths:    []string,
 	to_trash: bool, // else deleted for good
+	notice:   bool,
 }
 // Replaces [lo, hi) of a file's staged text, which must still be `base`
 Splice_Index :: struct {
@@ -99,6 +105,7 @@ Status_Ready :: struct {
 }
 Op_Failed :: struct {
 	message: string, // owned
+	title:   string, // a literal; a dialog's title for it, "" if the Git pane's note is enough
 }
 Remote_Done :: struct {
 	op:        Remote_Op,
@@ -348,7 +355,10 @@ worker_proc :: proc(w: ^Worker) {
 			case do_read(w, &work, r):
 			case:
 				problem := do_request(&work.repo, r)
-				if problem != "" do hand_over(w, &work, Op_Failed{strings.clone(problem)})
+				if problem != "" {
+					failed := Op_Failed{strings.clone(problem), failure_title(r)}
+					hand_over(w, &work, failed)
+				}
 				refresh = true
 			}
 			request_destroy(&r)
@@ -425,6 +435,19 @@ open_folder :: proc(w: ^Worker, work: ^Work, folder: string) {
 }
 
 
+// A dialog's title for a failed change asked with `notice`, else ""
+@(private = "file")
+failure_title :: proc(req: Request) -> string {
+	#partial switch x in req {
+	case Stage:            if x.notice do return "Staging failed"
+	case Unstage:          if x.notice do return "Unstaging failed"
+	case Discard:          if x.notice do return "Discarding failed"
+	case Delete_Untracked: if x.notice do return "Deleting failed"
+	}
+	return ""
+}
+
+
 @(private = "file")
 do_request :: proc(r: ^Repo, req: Request) -> string {
 	#partial switch x in req {
@@ -446,7 +469,7 @@ do_read :: proc(w: ^Worker, work: ^Work, req: Request) -> bool {
 		log, problem := read_log(&work.repo, x.limit)
 		if problem != "" {
 			log_destroy(&log)
-			hand_over(w, work, Op_Failed{strings.clone(problem)})
+			hand_over(w, work, Op_Failed{message = strings.clone(problem)})
 		} else {
 			hand_over(w, work, Log_Ready{log})
 		}
@@ -458,7 +481,7 @@ do_read :: proc(w: ^Worker, work: ^Work, req: Request) -> bool {
 		if problem != "" {
 			commit_detail_destroy(&detail)
 			detail = {id = x.id, failed = true}
-			hand_over(w, work, Op_Failed{strings.clone(problem)})
+			hand_over(w, work, Op_Failed{message = strings.clone(problem)})
 		}
 		hand_over(w, work, Commit_Ready{detail})
 		return true
@@ -476,7 +499,7 @@ refresh_status :: proc(w: ^Worker, work: ^Work) {
 
 	s, problem := read_status(&work.repo, work.generation)
 	if problem != "" {
-		hand_over(w, work, Op_Failed{strings.clone(problem)})
+		hand_over(w, work, Op_Failed{message = strings.clone(problem)})
 	} else {
 		// The branch names the poll looks for, then the status
 		forget_branch(work)

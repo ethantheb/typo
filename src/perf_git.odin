@@ -853,6 +853,209 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
+// The sidebar's Git items on a folder of untracked files and on one of them:
+// the folder's Stage all, then the file's items as staged and its Open changes,
+// the folder's Unstage all, the project's Stage all (under the files), and the
+// folder's Discard all changes asking first (cancelled). The folder leaves the
+// index and the work tree at the end, however the phase ends, so the
+// repository is as it was
+phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) step: int
+	@(static) sidebar_was: bool
+	gp := &git_perf
+	folder := repo_file(MENU_FOLDER)
+	one := fmt.tprintf("%s%cone.txt", folder, os.Path_Separator) // as the tree has it
+	two := fmt.tprintf("%s%ctwo.txt", folder, os.Path_Separator)
+	one_rel := MENU_FOLDER + "/one.txt"
+	two_rel := MENU_FOLDER + "/two.txt"
+
+	if frame == 0 {
+		step = 0
+		sidebar_was = g.sidebar_visible
+		g.sidebar_visible = true
+
+		_ = os.make_directory_all(folder)
+		_ = os.write_entire_file(one, "one\n")
+		_ = os.write_entire_file(two, "two\n")
+		workspace_refresh(&g.workspace)
+		git_workspace_changed()
+		gp.since = time.tick_now()
+		return false
+	}
+
+	switch step {
+	case 0: // listed as untracked, the folder in the tree: it opens
+		shown := both_in(.Untracked, one_rel, two_rel) && tree_has(folder) && !g.animating
+		if git_waiting(shown) do return false
+
+		check(p, "the folder's untracked files are listed", shown)
+		if !shown do return git_menus_end(sidebar_was)
+		workspace_expand(&g.workspace, {folder})
+		p.mark_frame = frame
+		step = 1
+
+	case 1: // the folder's menu
+		if frame < p.mark_frame + 2 || g.animating {
+			return false
+		}
+		check(p, "the folder's row is laid out", right_click_row(folder))
+		step = 2
+
+	case 2: // Stage all and Discard all changes, nothing to unstage; Stage all
+		stage := menu_item_index(.Git_Stage)
+		applies := stage >= 0 && menu_item_index(.Git_Discard) >= 0
+		applies &= menu_item_index(.Git_Unstage) < 0 && menu_item_index(.Git_Open_Changes) < 0
+		check(p, "a folder's menu has its Git items", g.menu.open && applies)
+		if stage < 0 do return git_menus_end(sidebar_was)
+
+		check(p, "Stage all names what it does", g.menu.items[stage].label == "Stage all")
+		click_element(clay.ID("MenuItem", u32(stage)))
+		gp.since = time.tick_now()
+		step = 3
+
+	case 3: // staged; the file's menu
+		staged := both_in(.Staged, one_rel, two_rel)
+		if git_waiting(staged) do return false
+
+		check(p, "Stage all stages the folder's files", staged)
+		check(p, "the file's row is laid out", right_click_row(one))
+		step = 4
+
+	case 4: // Open changes and Unstage, no Stage or Discard; Open changes
+		open := menu_item_index(.Git_Open_Changes)
+		applies := open >= 0 && menu_item_index(.Git_Unstage) >= 0
+		applies &= menu_item_index(.Git_Stage) < 0 && menu_item_index(.Git_Discard) < 0
+		check(p, "a staged file's menu has Open changes and Unstage", g.menu.open && applies)
+		if open < 0 do return git_menus_end(sidebar_was)
+
+		click_element(clay.ID("MenuItem", u32(open)))
+		gp.since = time.tick_now()
+		step = 5
+
+	case 5: // its staged diff; the folder's menu again
+		_, dv := perf_diff_view()
+		ready := dv != nil && dv.status == .Ready && dv.rel == one_rel && dv.area == .Staged
+		settled := ready && !g.animating
+		if git_waiting(settled) do return false
+
+		check(p, "Open changes opens the file's diff", ready)
+		check(p, "the folder's row is laid out again", right_click_row(folder))
+		step = 6
+
+	case 6: // Unstage all
+		unstage := menu_item_index(.Git_Unstage)
+		check(p, "a staged folder's menu has Unstage all", unstage >= 0)
+		if unstage < 0 do return git_menus_end(sidebar_was)
+
+		click_element(clay.ID("MenuItem", u32(unstage)))
+		gp.since = time.tick_now()
+		step = 7
+
+	case 7: // untracked again; the folder's menu
+		untracked := both_in(.Untracked, one_rel, two_rel)
+		if git_waiting(untracked) do return false
+
+		check(p, "Unstage all unstages the folder's files", untracked)
+		files, _ := element_rect(clay.ID("SidebarFiles"))
+		g.mouse_pos = {files.x + 40, files.y + files.h - 10}
+		g.right_pressed = true
+		step = 11
+
+	case 11: // the project's menu (under the files): Stage all; the folder's menu
+		root := g.menu.open && g.menu.path == g.workspace.root
+		check(p, "the project's menu has Stage all", root && menu_item_index(.Git_Stage) >= 0)
+		menu_close()
+		right_click_row(folder)
+		step = 8
+
+	case 8: // Discard all changes
+		discard := menu_item_index(.Git_Discard)
+		check(p, "the folder's menu has Discard all changes", discard >= 0)
+		if discard < 0 do return git_menus_end(sidebar_was)
+
+		click_element(clay.ID("MenuItem", u32(discard)))
+		p.mark_frame = frame
+		step = 9
+
+	case 9: // it asks first; Cancel keeps the files
+		if frame < p.mark_frame + 2 do return false
+
+		purpose, asking := g.dialog.purpose.(Git_Discarding)
+		asks := g.dialog.open && asking && len(purpose.untracked) == 2
+		check(p, "Discard all changes asks first", asks)
+		check(p, "the dialog counts the files", g.dialog.title == "Discard 2 files?")
+		g.dialog.choice = g.dialog.cancel
+		p.mark_frame = frame
+		step = 10
+
+	case 10: // nothing discarded
+		if frame < p.mark_frame + 2 do return false
+
+		kept := !g.dialog.open && os.exists(one) && os.exists(two)
+		check(p, "Cancel discards nothing", kept)
+		return git_menus_end(sidebar_was)
+	}
+	return false
+}
+
+
+// A folder of the repository phase_git_menus makes and removes
+@(private = "file")
+MENU_FOLDER :: "menu-folder"
+
+
+// Whether the status lists both files in an area
+@(private = "file")
+both_in :: proc(area: git.Area, a, b: string) -> bool {
+	_, found_a := git.find_entry(&g.git.status, area, a)
+	_, found_b := git.find_entry(&g.git.status, area, b)
+	return found_a && found_b
+}
+
+
+@(private = "file")
+tree_has :: proc(path: string) -> bool {
+	for n in g.workspace.nodes {
+		if n.path == path do return true
+	}
+	return false
+}
+
+
+// A right-click on a row of the tree, as the mouse would; false if it isn't
+// laid out
+@(private = "file")
+right_click_row :: proc(path: string) -> bool {
+	r, found := element_rect(tree_row_id(path))
+	if !found do return false
+
+	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
+	g.right_pressed = true
+	return true
+}
+
+
+// Closes the diff phase_git_menus opened, takes its folder out of the index
+// and the work tree, and puts the sidebar back as it was
+@(private = "file")
+git_menus_end :: proc(sidebar_was: bool) -> bool {
+	menu_close()
+	dialog_close()
+	if diff_pane, _ := perf_diff_view(); diff_pane != nil {
+		pane_close(diff_pane, ask = false)
+	}
+
+	// Out of the index first (a check that failed may have left it staged),
+	// so the phases after it find the repository as it was
+	perf_git(git_perf.repo, "reset", "-q", "--", MENU_FOLDER)
+	_ = os.remove_all(repo_file(MENU_FOLDER))
+	workspace_refresh(&g.workspace)
+	git_workspace_changed()
+	g.sidebar_visible = sidebar_was
+	return true
+}
+
+
 // The history: the branch's commits listed, collapsed until its header is
 // pressed, the newest's long message in a tip
 // (wrapped, cut at the window, scrolled with the pointer on it), the newest

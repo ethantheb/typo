@@ -251,6 +251,7 @@ PHASES := [?]Phase {
 	{name = "dragging the Git list's scroll bar", step = phase_git_list_drag, git_limit = 1},
 	{name = "narrow Git and diff panes", step = phase_git_narrow, git_limit = 1},
 	{name = "Git change marks in an editor", step = phase_git_marks, git_limit = 1},
+	{name = "Git items in the sidebar's menus", step = phase_git_menus, git_limit = 1},
 	{name = "Git history and a diff's divider", step = phase_git_history, git_limit = 1},
 	{
 		name         = "a plugin's pane rendering every frame, another stuck", // perf_plugins.odin

@@ -26,9 +26,11 @@ to build/obj/logs/<name>.log; a failure shows the end of its log.
      request) and SDL3_ttf with patches/sdl_ttf.patch (glyphs at quarter-pixel
      positions, and a glyph coverage table for gamma and contrast). Rebuilt
      only when SDL_VERSION, SDL_TTF_VERSION or a patch changes; these must
-     match the bindings in vendor/sdl3. libgit2 is built the same way. CMake
-     runs in Visual Studio's environment on Windows (vcvars64.bat, found with
-     vswhere), with Ninja when there is one.
+     match the bindings in vendor/sdl3. libgit2 is built the same way, with
+     patches/libgit2.patch (index times compared as JGit does, and a status
+     that refreshes the index in memory), when LIBGIT2_VERSION or its patch
+     changes. CMake runs in Visual Studio's environment on Windows
+     (vcvars64.bat, found with vswhere), with Ninja when there is one.
   4. On Windows, fetch Microsoft's ConPTY package (conpty.dll + OpenConsole.exe,
      the pseudo console host Windows Terminal ships). It is newer and faster
      than the one built into Windows. The executable embeds both files and
@@ -189,12 +191,16 @@ else:
 
 # libgit2, built with CMake as a static library with nothing that reaches the
 # network (the git CLI pushes, pulls and fetches): no HTTPS, no SSH, with the
-# bundled zlib, regex and http parser. vendor/libgit2 links LIBGIT2_LIB
+# bundled zlib, regex and http parser. vendor/libgit2 links LIBGIT2_LIB.
+# LIBGIT2_PATCH compares index entries' times with files' at the coarser of their
+# resolutions (as JGit does) and adds a status option that refreshes the index in
+# memory only: times a drive or a sync changed made it hash files at every status
 LIBGIT2_VERSION = "1.9.7"
 LIBGIT2_REPO    = "https://github.com/libgit2/libgit2.git"
 LIBGIT2_SRC     = OUT / "deps" / "libgit2"
 LIBGIT2_OUT     = OBJ / "libgit2"  # install prefix
 LIBGIT2_LIB     = LIBGIT2_OUT / "lib" / ("git2.lib" if IS_WINDOWS else "libgit2.a")
+LIBGIT2_PATCH   = ROOT / "patches" / "libgit2.patch"
 
 # LuaJIT, for plugins (docs/plugins.md): a pinned commit of its v2.1 branch (rolling
 # releases), built as a static library with its own scripts (msvcbuild.bat with MSVC
@@ -667,12 +673,14 @@ def build_sdl():
 
 def build_libgit2():
     stamp = LIBGIT2_OUT / "version.txt"
-    if up_to_date(stamp, LIBGIT2_VERSION, LIBGIT2_LIB):
+    version = f"{LIBGIT2_VERSION} {patch_hash(LIBGIT2_PATCH)}"
+    if up_to_date(stamp, version, LIBGIT2_LIB):
         return
 
     say("Building libgit2...")
     shutil.rmtree(LIBGIT2_OUT, ignore_errors=True)
     git_checkout(LIBGIT2_SRC, LIBGIT2_REPO, f"refs/tags/v{LIBGIT2_VERSION}")
+    apply_patch(LIBGIT2_SRC, LIBGIT2_PATCH)
 
     # A build type of our own: libgit2's Release flags on MSVC include /GL,
     # whose objects make every link of typo redo link-time code generation
@@ -697,7 +705,7 @@ def build_libgit2():
         "-DSTATIC_CRT=ON",
     ], prefix=LIBGIT2_OUT, config="Optimized")
 
-    stamp.write_text(LIBGIT2_VERSION)
+    stamp.write_text(version)
 
 
 def build_luajit():

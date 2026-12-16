@@ -169,7 +169,11 @@ git_frame :: proc() {
 			git_marks_follow_status()
 
 		case git.Op_Failed:
+			// Asked from outside the Git pane: its note alone could go unseen
 			git_set_note(x.message, true)
+			if x.title != "" && !g.dialog.open {
+				show_notice(x.title, x.message)
+			}
 
 		case git.Remote_Done:
 			remote_done(&x)
@@ -302,16 +306,18 @@ git_commit_loaded :: proc() -> bool {
 
 // --- Changing the repository -------------------------------------------------------
 
-// Stages files (paths relative to the work tree)
-git_stage :: proc(paths: []string) {
+// Stages files (paths relative to the work tree). With `notice` (asked from
+// outside the Git pane) a failure shows in a dialog too
+git_stage :: proc(paths: []string, notice := false) {
 	uitime.timed(&git_ui)
 	if len(paths) == 0 do return
-	git.worker_post(&g.git.worker, git.Stage{paths = clone_strings(paths)})
+	request := git.Stage{paths = clone_strings(paths), notice = notice}
+	git.worker_post(&g.git.worker, request)
 }
 
 
 // Unstages files; a rename's old path comes along
-git_unstage :: proc(entries: []git.Entry) {
+git_unstage :: proc(entries: []git.Entry, notice := false) {
 	uitime.timed(&git_ui)
 	paths := make([dynamic]string, context.temp_allocator)
 	for e in entries {
@@ -319,29 +325,47 @@ git_unstage :: proc(entries: []git.Entry) {
 		if e.old_path != "" do append(&paths, e.old_path)
 	}
 	if len(paths) == 0 do return
-	git.worker_post(&g.git.worker, git.Unstage{paths = clone_strings(paths[:])})
+	request := git.Unstage{paths = clone_strings(paths[:]), notice = notice}
+	git.worker_post(&g.git.worker, request)
 }
 
 
 // Asks before discarding the changes of files: those of tracked files go back
-// to the staged version, untracked files are deleted
-git_discard_ask :: proc(entries: []git.Entry) {
+// to the staged version, untracked files are deleted. A repository of its own
+// in the work tree is left, as git clean leaves it
+git_discard_ask :: proc(entries: []git.Entry, notice := false) {
 	tracked := make([dynamic]string, context.temp_allocator)
 	untracked := make([dynamic]string, context.temp_allocator)
+	nested := ""
 	for e in entries {
-		if e.area == .Untracked {
+		switch {
+		case e.area == .Untracked && git_is_nested_repo(e):
+			nested = e.path
+		case e.area == .Untracked:
 			append(&untracked, e.path)
-		} else if e.area == .Changes {
+		case e.area == .Changes:
 			append(&tracked, e.path)
 		}
 	}
+
+	// Only repositories of their own: nothing to ask
 	total := len(tracked) + len(untracked)
-	if total == 0 do return
+	if total == 0 {
+		if nested != "" {
+			message := fmt.tprintf(
+				"%s is a repository of its own, which typo doesn't delete.",
+				git_file_name(nested),
+			)
+			show_notice("Nothing to discard", message)
+		}
+		return
+	}
 
 	// What is lost, in words
 	title := fmt.tprintf("Discard %d files?", total)
 	if total == 1 {
-		title = fmt.tprintf("Discard %s?", git_file_name(entries[0].path))
+		only := len(tracked) == 1 ? tracked[0] : untracked[0]
+		title = fmt.tprintf("Discard %s?", git_file_name(only))
 	}
 	message: string
 	switch {
@@ -362,6 +386,7 @@ git_discard_ask :: proc(entries: []git.Entry) {
 	purpose := Git_Discarding{
 		tracked   = clone_strings(tracked[:]),
 		untracked = clone_strings(untracked[:]),
+		notice    = notice,
 	}
 	buttons := []Dialog_Button{{"Discard", .Danger}, {"Cancel", .Normal}}
 	dialog_show(title, message, .Trash, buttons, 1, 1, purpose)
@@ -374,11 +399,25 @@ git_discard_answer :: proc(d: Git_Discarding, confirmed: bool) {
 	if !confirmed do return
 
 	w := &g.git.worker
-	if len(d.tracked) > 0 do git.worker_post(w, git.Discard{paths = clone_strings(d.tracked)})
-	if len(d.untracked) > 0 {
-		request := git.Delete_Untracked{paths = clone_strings(d.untracked), to_trash = true}
+	if len(d.tracked) > 0 {
+		request := git.Discard{paths = clone_strings(d.tracked), notice = d.notice}
 		git.worker_post(w, request)
 	}
+	if len(d.untracked) > 0 {
+		request := git.Delete_Untracked{
+			paths    = clone_strings(d.untracked),
+			to_trash = true,
+			notice   = d.notice,
+		}
+		git.worker_post(w, request)
+	}
+}
+
+
+// Whether an entry is a repository of its own inside the work tree (libgit2
+// lists an untracked one as its folder, with a '/' at the end)
+git_is_nested_repo :: proc(e: git.Entry) -> bool {
+	return strings.has_suffix(e.path, "/")
 }
 
 
@@ -592,17 +631,20 @@ git_full_path :: proc(rel: string) -> string {
 }
 
 
-// The name of a path relative to the work tree
+// The name of a path relative to the work tree (a repository inside it, whose
+// path ends in '/', is named by its folder)
 git_file_name :: proc(rel: string) -> string {
-	slash := strings.last_index_byte(rel, '/')
-	return rel[slash + 1:]
+	path := strings.trim_suffix(rel, "/")
+	slash := strings.last_index_byte(path, '/')
+	return path[slash + 1:]
 }
 
 
 // The folder of a path relative to the work tree, "" at its top
 git_file_folder :: proc(rel: string) -> string {
-	slash := strings.last_index_byte(rel, '/')
-	return slash < 0 ? "" : rel[:slash]
+	path := strings.trim_suffix(rel, "/")
+	slash := strings.last_index_byte(path, '/')
+	return slash < 0 ? "" : path[:slash]
 }
 
 

@@ -11,8 +11,9 @@ import "plugins"
 import "textedit"
 
 // The right-click menu: on a file or folder in the tree or the space under it,
-// on a file under RECENT, on a pane's title, on a terminal on the shelf, on an
-// editor's text, on an editor's change mark (a left press: git_marks.odin), on
+// on a file under RECENT (files and folders with Git items: git_menu.odin), on
+// a pane's title, on a terminal on the shelf, on an editor's text, on an
+// editor's change mark (a left press: git_marks.odin), on
 // the shelf's + and the status bar's terminal button (what new terminals are),
 // on a keybinding's or a language server's row in the settings window, a
 // plugin's select (its options, plugin_view.odin) or a rendered table's row or
@@ -47,6 +48,13 @@ Menu_Command :: enum {
 	Revert_Change,
 	Plugin_Choice,  // an option of a plugin's select: the plugin hears the change
 	Table_Edit,     // the item's `table_op` on `table`, in the pane's editor
+
+	// A file's or folder's changes in the sidebar (git_menu.odin)
+	Git_Open_Changes,
+	Git_Mark_Resolved,
+	Git_Stage,
+	Git_Unstage,
+	Git_Discard,
 }
 
 Menu_Item :: struct {
@@ -389,20 +397,25 @@ context_menu_frame :: proc() {
 		}
 	}
 
-	// A file under RECENT: pinning it or not, or showing it in the file manager
+	// A file under RECENT: pinning it or not, showing it in the file manager,
+	// and its Git items
 	if path, ok := recent_file_under_pointer(); ok {
 		item := project_pinned(path) ? UNPIN_ITEM : PIN_ITEM
-		menu_open({item, REVEAL_ITEM}, path, nil, .Tree)
+		items := with_git_items({item, REVEAL_ITEM}, path, .Recent_File)
+		menu_open(items, path, nil, .Tree)
 		return
 	}
 
-	// A file or folder in the tree, or the space under it
+	// A file or folder in the tree, or the space under it (the project's folder)
 	if index, ok := tree_row_under_pointer(); ok {
 		node := g.workspace.nodes[index]
 		items := node.is_dir ? FOLDER_ITEMS[:] : file_items(node.path)
+		place: Git_Menu_Place = node.is_dir ? .Folder : .Tree_File
+		items = with_git_items(items, node.path, place)
 		menu_open(items, node.path, nil, .Tree)
 	} else if pointer_on_sidebar() && pointer_in(clay.ID("SidebarFiles")) {
-		menu_open(ROOT_ITEMS[:], g.workspace.root, nil, .Tree)
+		root := g.workspace.root
+		menu_open(with_git_items(ROOT_ITEMS[:], root, .Folder), root, nil, .Tree)
 	}
 }
 
@@ -415,6 +428,35 @@ file_items :: proc(path: string) -> []Menu_Item {
 	copy(items, FILE_ITEMS[:])
 	if project_pinned(path) do items[0] = UNPIN_ITEM
 	return items
+}
+
+
+// A file's or folder's items with its Git items after their first group, set
+// apart (temp)
+@(private = "file")
+with_git_items :: proc(
+	items: []Menu_Item,
+	path: string,
+	place: Git_Menu_Place,
+) -> []Menu_Item {
+	git_items := git_menu_items(path, place)
+	if len(git_items) == 0 do return items
+
+	// The first group ends at its separator, or with the items
+	at := len(items)
+	for item, i in items {
+		if item.separator {
+			at = i
+			break
+		}
+	}
+
+	out := make([dynamic]Menu_Item, 0, len(items) + len(git_items) + 1, context.temp_allocator)
+	append(&out, ..items[:at])
+	append(&out, Menu_Item{separator = true})
+	append(&out, ..git_items)
+	append(&out, ..items[at:])
+	return out[:]
 }
 
 
@@ -551,6 +593,8 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Close_Pane:      pane_close(m.pane)
 	case .Open_Change_Diff, .Stage_Change, .Revert_Change:
 		run_change_command(cmd)
+	case .Git_Open_Changes, .Git_Mark_Resolved, .Git_Stage, .Git_Unstage, .Git_Discard:
+		git_menu_run(cmd, m.path)
 	case .Plugin_Choice:
 		run_plugin_choice()
 	case .Table_Edit:

@@ -96,7 +96,7 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   - Stamps hash patches with LF line endings (`.gitattributes` keeps them LF), and the
     clones in `build/deps` have `core.autocrlf=false`, so a patch's stamp is the same
     in every checkout.
-- libgit2 (`LIBGIT2_VERSION`; bindings for what typo uses and its license in
+- libgit2 (`LIBGIT2_VERSION`, patched; bindings for what typo uses and its license in
   vendor/libgit2) is built with nothing that reaches the network (the git command line
   pushes, pulls and fetches) and its bundled zlib, regex and http parser, as a build
   type of its own (`Optimized`): MSVC's Release flags include /GL, which makes every
@@ -130,6 +130,27 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     get grayscale text (`renderer_has_lcd_blend`).
   - `patches/ghostty.patch`: when scrollback isn't pulled on resize (set on Windows),
     reflow also trims trailing spaces, as ConPTY does (see Terminal).
+  - `patches/libgit2.patch`: an index entry's time matches a file's at the coarser of
+    their resolutions (judged from the nanoseconds' trailing zeros), as JGit compares
+    them, so a drive keeping milliseconds (Google Drive) doesn't make entries written
+    with 100 ns stat-dirty. An entry is racy at the unit its times were compared at
+    (a status, a checkout), and in whole seconds when the index is written (which
+    smudges it if changed), as the file's time isn't known there. And
+    `GIT_STATUS_OPT_UPDATE_INDEX_IN_MEMORY`: a status refreshes the stat data (only)
+    of entries of files it hashed and found unchanged, in the index in memory, never
+    writing it (a program in the background shouldn't take the index's lock, as
+    git's --no-optional-locks advises), so only the first status after the index is
+    read hashes them; typo's next index write keeps it. Only for files whose time is
+    in a second before the index's: a racy entry is hashed anyway, and one written
+    unsmudged would hide a change in its second from git, which compares whole
+    seconds. On a synced work tree whose times drifted (Google Drive also changes
+    creation times and moves modification times by milliseconds) libgit2 otherwise
+    hashed those files at every status, as nothing rewrote the index. With
+    `index.skipHash` (feature.manyFiles) libgit2 reads the index again at every
+    status, so the refresh doesn't last there (`test_status_times_at_coarser_*`,
+    `..._racy_at_the_unit_compared`, `test_index_write_smudges_*`,
+    `test_status_leaves_racy_entries`, `test_refresh_keeps_the_entry`,
+    `test_status_refreshes_the_index_in_memory`).
 - libghostty-vt is a pinned release (`GHOSTTY_VERSION`, Zig `ZIG_VERSION`) built from
   source with the patch. `GHOSTTY_PATCH = False` uses the release as it is (on Windows
   x64 its prebuilt library, linked with `-linker:lld` as MSVC's link.exe rejects its
@@ -677,7 +698,8 @@ stand alone.
 - **Git** (git/, git_state.odin): libgit2 does reads and the index in-process
   (git/repo.odin: status by `git.Area`, branch, upstream and ahead/behind, file versions
   as checked out, staging, unstaging, discarding, untracked files to the trash,
-  `splice_index` for a hunk; git/history.odin: the log, a commit's files and a file's
+  `splice_index` for a hunk, its entry without stat as git apply --cached leaves it;
+  git/history.odin: the log, a commit's files and a file's
   versions in a commit and its parent, read as `Read_Log`/`Read_Commit` requests that
   change nothing; the log marks the commits the upstream doesn't have, from a revwalk
   with the upstream hidden, `Commit_Info.unpushed`, and where the upstream's commit is,
@@ -692,7 +714,19 @@ stand alone.
   the repository's files (`git.POLL`), so a commit in a terminal shows up; refreshes
   are never closer together than the last one took. A failed push, pull or fetch shows
   git's words in a dialog that can rerun it in a terminal. `git_ui` is the UI thread's
-  share (`git_limit`).
+  share (`git_limit`). Staging or unstaging stages what it can and names the rest; a
+  change of the index that fails reads the index again, so the status never shows
+  what isn't on disk. The sidebar's right-click menus have Git items for what the
+  status lists (git_menu.odin, `git_menu_items`, `Git_Menu_Place`): a file's Open
+  changes (its diff: a conflict, else changes, an untracked file, else staged), Mark
+  resolved, Stage, Unstage and Discard changes (an untracked file in the tree has
+  Delete instead, one under RECENT Discard changes); a folder's, and the project's
+  under the files, Stage all, Unstage all and Discard all changes, on the files under
+  it (a rename where it came from too). A repository inside the work tree (libgit2
+  lists it as its folder with a '/') is left out, and discarding leaves it as git
+  clean does. Only items that apply show; they post what the Git pane's buttons post
+  with `notice`, so a failure shows in a dialog (`Op_Failed.title`), discarding
+  asking first.
 - **Git pane** (git_pane.odin, `Git_View`, one at most): the upstream and an operation
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
@@ -852,8 +886,8 @@ src/                 package editor: the app
                      rename, workspace edits, hover, the status bar item
   word_completion.odin  Each editor's words for completion
   zoom.odin          Zoom per pane
-  git_*.odin         Git in the app, the Git pane, change marks; diff_*.odin the diff
-                     pane, its loader
+  git_*.odin         Git in the app, the Git pane, change marks, the sidebar menus'
+                     Git items; diff_*.odin the diff pane, its loader
   plugin_*.odin      Plugins in the app: the host frame, the API table, plugin panes
   perf*.odin         Perf suite (phases in PHASES)
   *_test.odin        App tests, named after what they cover
