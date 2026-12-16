@@ -6,6 +6,8 @@ package process
 // (package herdr) run this way. Nothing here waits on the UI thread's behalf:
 // the callers run it on their own threads
 
+import "core:strings"
+
 
 Stream :: enum {
 	Stdout,
@@ -62,21 +64,8 @@ env_name :: proc(entry: string) -> string {
 }
 
 
+// Windows compares variable names ignoring case, Unicode's included
 @(private = "file")
 same_name :: proc(a, b: string) -> bool {
-	when ODIN_OS == .Windows {
-		if len(a) != len(b) do return false
-		for i in 0 ..< len(a) {
-			if ascii_lower(a[i]) != ascii_lower(b[i]) do return false
-		}
-		return true
-	} else {
-		return a == b
-	}
-}
-
-
-@(private = "file")
-ascii_lower :: proc(c: u8) -> u8 {
-	return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c
+	return ODIN_OS == .Windows ? strings.equal_fold(a, b) : a == b
 }

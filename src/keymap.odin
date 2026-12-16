@@ -306,7 +306,19 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Show_Hover,
 	.Next_Problem,
 	.Previous_Problem,
-} | PANE_EDIT_COMMANDS | TEXT_COMMANDS
+	.Undo,
+	.Redo,
+	.Select_All,
+	.Copy,
+	.Cut,
+	.Paste,
+	.Add_Cursor_Above,
+	.Add_Cursor_Below,
+	.Move_Line_Up,
+	.Move_Line_Down,
+	.Trigger_Completion,
+	.Show_Signature_Help,
+} | TEXT_COMMANDS | MARKDOWN_COMMANDS
 
 
 // The command settings.toml calls `key`

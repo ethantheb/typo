@@ -303,7 +303,7 @@ pty_spawn :: proc(
 		rawptr(p.hpc),
 		size_of(HPCON),
 	)
-	defer if ok do process.DeleteProcThreadAttributeList(si.lpAttributeList)
+	defer process.startup_info_free(&si)
 
 	// Without this a console-subsystem parent (debug builds) can leak its own
 	// std handles to the child, bypassing the pseudo console

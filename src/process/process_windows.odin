@@ -161,7 +161,7 @@ process_spawn :: proc(
 		close_handles(p.stdin, p.stdout, p.stderr)
 		return false, "could not set up the process attributes"
 	}
-	defer DeleteProcThreadAttributeList(si.lpAttributeList)
+	defer startup_info_free(&si)
 
 	si.StartupInfo.dwFlags = win.STARTF_USESTDHANDLES
 	si.StartupInfo.hStdInput = child_in
@@ -259,8 +259,8 @@ environment_block :: proc(extra: []string) -> []u16 {
 
 
 // Startup info whose attribute list (temp) holds one attribute: `value`, of
-// `size` bytes. Once the process has started, the caller deletes the list with
-// DeleteProcThreadAttributeList
+// `size` bytes. Once the process has started (or failed to), the caller frees it
+// with startup_info_free
 startup_info_with :: proc(
 	attribute: win.DWORD_PTR,
 	value: rawptr,
@@ -291,6 +291,15 @@ startup_info_with :: proc(
 		return {}, false
 	}
 	return si, true
+}
+
+
+// Deletes the attribute list startup_info_with set up; nothing if it failed
+startup_info_free :: proc(si: ^STARTUPINFOEXW) {
+	if si.lpAttributeList == nil do return
+
+	DeleteProcThreadAttributeList(si.lpAttributeList)
+	si.lpAttributeList = nil
 }
 
 

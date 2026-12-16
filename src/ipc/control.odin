@@ -260,3 +260,10 @@ Control_Error :: enum {
 // A timeout that never ends
 @(private)
 WAIT_FOREVER :: max(u32)
+
+
+// Text without a UTF-8 byte order mark before it (Windows PowerShell's UTF-8
+// sends one), whichever side of a request it comes from
+trim_bom :: proc(text: string) -> string {
+	return strings.trim_prefix(text, "\xEF\xBB\xBF")
+}

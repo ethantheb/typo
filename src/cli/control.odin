@@ -491,15 +491,10 @@ read_stdin :: proc() -> string {
 // Piped text without a byte order mark before it (Windows PowerShell's UTF-8
 // sends one) or line breaks after it
 piped_text :: proc(data: string) -> string {
-	text := trim_bom(data)
+	text := ipc.trim_bom(data)
 	return strings.trim_right(text, "\r\n")
 }
 
-
-// Text without a UTF-8 byte order mark before it
-trim_bom :: proc(text: string) -> string {
-	return strings.trim_prefix(text, "\xEF\xBB\xBF")
-}
 
 
 // A path made absolute from where typo ctl runs (temp)
