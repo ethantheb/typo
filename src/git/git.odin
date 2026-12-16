@@ -174,6 +174,16 @@ relative_path :: proc(workdir, path: string) -> (rel: string, ok: bool) {
 }
 
 
+// Whether a path relative to the work tree is `rel`, or in the folder `rel`
+path_under :: proc(path, rel: string) -> bool {
+	if len(path) == len(rel) do return same_text(path, rel)
+	if len(path) < len(rel) || path[len(rel)] != '/' {
+		return false
+	}
+	return same_text(path[:len(rel)], rel)
+}
+
+
 // The status's entries of one area
 entries_in :: proc(s: ^Status, area: Area) -> []Entry {
 	start := 0

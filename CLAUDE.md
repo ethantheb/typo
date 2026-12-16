@@ -634,7 +634,12 @@ the app only through `plugins.env` (plugin_host.odin). `process`, `fuzzy`,
   the repository's files (`git.POLL`), so a commit in a terminal shows up; refreshes
   are never closer together than the last one took. A failed push, pull or fetch shows
   git's words in a dialog that can rerun it in a terminal. `git_ui` is the UI thread's
-  share (`git_limit`).
+  share (`git_limit`). The sidebar's right-click menus have Git items for what the
+  status lists (git_menu.odin, `git_menu_items`): a file's Open changes (its diff,
+  conflicts first, then changes, then staged), Mark resolved, Stage, Unstage and
+  Discard changes (none for a lone untracked file: Delete does it); a folder's Stage
+  all, Unstage all and Discard all changes, on the files under it. Only those that
+  apply show; they post what the Git pane's buttons post, discarding asking first.
 - **Git pane** (git_pane.odin, `Git_View`, one at most): the upstream and an operation
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
@@ -792,8 +797,8 @@ src/                 package editor: the app
                      rename, workspace edits, hover, the status bar item
   word_completion.odin  Each editor's words for completion
   zoom.odin          Zoom per pane
-  git_*.odin         Git in the app, the Git pane, change marks; diff_*.odin the diff
-                     pane, its loader
+  git_*.odin         Git in the app, the Git pane, change marks, the sidebar menus'
+                     Git items; diff_*.odin the diff pane, its loader
   plugin_*.odin      Plugins in the app: the host frame, the API table, plugin panes
   perf*.odin         Perf suite (phases in PHASES)
   *_test.odin        App tests, named after what they cover
