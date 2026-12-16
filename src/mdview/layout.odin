@@ -842,6 +842,22 @@ Piece :: struct {
 }
 
 
+// The word starting at piece `i`: where its pieces end, glued ones taken along,
+// and its width without the spaces after it
+@(private)
+word_at :: proc(pieces: []Piece, i: int) -> (j: int, width: f32) {
+	j = i + 1
+	for j < len(pieces) && pieces[j].glue {
+		j += 1
+	}
+
+	for k in i ..< j {
+		width += k == j - 1 ? pieces[k].w_word : pieces[k].w_full
+	}
+	return
+}
+
+
 // Splits the shown items (of one table cell, if cell >= 0) into pieces: words,
 // split where the style changes; "glue" joins the parts of one word. A line
 // break in a cell is an empty piece after its item
@@ -1213,15 +1229,7 @@ layout_prose :: proc(L: ^Line_Layout, text: string, items: []Item, p: ^Params) {
 	// The words: pieces i ..< j, glued together
 	i := 0
 	for i < len(pieces) {
-		j := i + 1
-		for j < len(pieces) && pieces[j].glue {
-			j += 1
-		}
-
-		word: f32
-		for k in i ..< j {
-			word += k == j - 1 ? pieces[k].w_word : pieces[k].w_full
-		}
+		j, word := word_at(pieces, i)
 		if w.x + word > right && w.x > w.x0 + 0.5 {
 			new_row(&w, pieces[i].lo)
 		}
