@@ -10,6 +10,7 @@ import "core:time"
 
 import "buffer"
 import "diff"
+import "listing"
 import "savefile"
 
 // Watching for changes other programs make to the workspace folder and to open
@@ -81,7 +82,7 @@ Watch_Pending :: struct {
 
 Folder_Listing :: struct {
 	dir:     string,      // owned
-	entries: []Dir_Entry, // owned, names too; in tree order
+	entries: []listing.Dir_Entry, // owned, names too; in tree order
 }
 
 // A burst of changes in the workspace (handed over for any, so the Git status
@@ -400,9 +401,9 @@ watch_result_destroy :: proc(r: Watch_Result) {
 
 // Lists a folder for the tree (read_tree_folder), owning what it lists
 folder_listing_read :: proc(dir: string) -> (l: Folder_Listing, ok: bool) {
-	entries := read_tree_folder(dir) or_return
+	entries := listing.read_tree_folder(dir) or_return
 
-	owned := make([]Dir_Entry, len(entries))
+	owned := make([]listing.Dir_Entry, len(entries))
 	for e, i in entries {
 		owned[i] = e
 		owned[i].name = strings.clone(e.name)

@@ -1,10 +1,10 @@
 #+build windows
-package editor
+package listing
 
 import "core:strings"
 import win32 "core:sys/windows"
 
-// FindFirstFileW-based directory listing (see fs_walk.odin)
+// FindFirstFileW-based directory listing (see listing.odin)
 
 
 @(private)

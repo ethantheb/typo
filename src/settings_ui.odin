@@ -1129,7 +1129,7 @@ open_picker :: proc(x: Setting) {
 	if i, ok := gfx.theme_index(current_value(.Theme)); ok {
 		w.dark_themes = gfx.THEMES[i].dark
 	}
-	if is_font_setting(x) do gfx.fonts_scan(&g.fonts, walk_files, again = true)
+	if is_font_setting(x) do gfx.fonts_scan(&g.fonts, again = true)
 }
 
 

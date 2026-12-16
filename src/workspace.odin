@@ -6,6 +6,7 @@ import "core:strings"
 import "core:sync"
 
 import sdl "../vendor/sdl3"
+import "listing"
 
 // A lazily loaded directory tree. Directory contents are read the first time a
 // directory is expanded, so opening a large folder (or a drive root) is cheap
@@ -176,7 +177,7 @@ load_children :: proc(ws: ^Workspace, index: int) {
 	ws.nodes[index].loaded = true
 	ws.loaded_version += 1
 
-	entries, ok := read_tree_folder(ws.nodes[index].path)
+	entries, ok := listing.read_tree_folder(ws.nodes[index].path)
 	if !ok do return
 
 	for entry in entries {
@@ -190,7 +191,7 @@ load_children :: proc(ws: ^Workspace, index: int) {
 // Adds a node for an entry of the folder at `parent`, not yet among its
 // children. Returns its index
 @(private = "file")
-add_node :: proc(ws: ^Workspace, parent: int, entry: Dir_Entry) -> int {
+add_node :: proc(ws: ^Workspace, parent: int, entry: listing.Dir_Entry) -> int {
 	dir_path := ws.nodes[parent].path
 	depth := ws.nodes[parent].depth + (parent == 0 ? 0 : 1)
 
@@ -255,7 +256,7 @@ workspace_apply_listings :: proc(ws: ^Workspace, listings: []Folder_Listing) {
 // Gives a folder's node the listed entries as children, keeping the nodes of
 // those it had. Returns true if some are gone (left unreachable)
 @(private = "file")
-update_children :: proc(ws: ^Workspace, index: int, entries: []Dir_Entry) -> bool {
+update_children :: proc(ws: ^Workspace, index: int, entries: []listing.Dir_Entry) -> bool {
 	old := ws.nodes[index].children
 	by_name := make(map[string]int, allocator = context.temp_allocator)
 	for child in old {
