@@ -67,12 +67,6 @@ expect_after :: proc(t: ^testing.T, e: ^Editor, want: string, loc := #caller_loc
 }
 
 
-@(private = "file")
-press :: proc(e: ^Editor, key: sdl.Keycode, mod: sdl.Keymod = {}) {
-	editor_handle_key(e, {key = key, mod = mod})
-}
-
-
 // Switching to the text view makes it edit like any other file
 @(test)
 test_md_text_view_plain_keys :: proc(t: ^testing.T) {
@@ -82,16 +76,16 @@ test_md_text_view_plain_keys :: proc(t: ^testing.T) {
 	mdview.set_mode(&e.md_view, .Text)
 	testing.expect(t, e.kind == &TEXT_KIND)
 
-	press(e, sdl.K_RETURN)
+	tv_key(e, sdl.K_RETURN)
 	expect_after(t, e, "- a\n  - \n  |")
-	press(e, sdl.K_TAB)
+	tv_key(e, sdl.K_TAB)
 	expect_after(t, e, "- a\n  - \n  \t|")
-	press(e, sdl.K_BACKSPACE)
+	tv_key(e, sdl.K_BACKSPACE)
 	expect_after(t, e, "- a\n  - \n  |")
-	press(e, sdl.K_TAB)
-	press(e, sdl.K_TAB, sdl.KMOD_SHIFT) // back to the tab stop before
+	tv_key(e, sdl.K_TAB)
+	tv_key(e, sdl.K_TAB, sdl.KMOD_SHIFT) // back to the tab stop before
 	expect_after(t, e, "- a\n  - \n|")
-	press(e, sdl.K_BACKSPACE)
+	tv_key(e, sdl.K_BACKSPACE)
 	expect_after(t, e, "- a\n  - |")
 
 	mdview.set_mode(&e.md_view, .Rendered)
@@ -158,11 +152,11 @@ test_md_app_typing :: proc(t: ^testing.T) {
 	e := md_editor_at("- a|")
 	defer destroy_md_editor(e)
 
-	press(e, sdl.K_RETURN)
+	tv_key(e, sdl.K_RETURN)
 	editor_text_input(e, "b")
 	expect_after(t, e, "- a\n- b|")
 
-	press(e, sdl.K_TAB)
+	tv_key(e, sdl.K_TAB)
 	expect_after(t, e, "- a\n  - b|")
 }
 

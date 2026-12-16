@@ -118,7 +118,7 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 		for item, i in w.items {
 			if item == Setting_Item(Setting.Theme) do w.focus = i
 		}
-		theme_key(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		check(p, "the theme list opens", w.picking && w.picker == .Theme)
 		theme_step(.Switch, frame)
 
@@ -129,8 +129,8 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 		before := gfx.text_system.coverage_for
 		t := time.tick_now()
 		switch s.round {
-		case .To_Light: theme_key(sdl.K_RIGHT)
-		case .To_Dark:  theme_key(sdl.K_LEFT)
+		case .To_Light: perf_press(sdl.K_RIGHT)
+		case .To_Dark:  perf_press(sdl.K_LEFT)
 		case .Contrast:
 			g.settings.user.text_contrast = s.contrast + 1
 			settings_changed()
@@ -182,7 +182,7 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 
 		// Esc keeps the theme shown
 		if w.picking {
-			theme_key(sdl.K_ESCAPE)
+			perf_press(sdl.K_ESCAPE)
 			settings_window_toggle()
 		}
 		theme_step(.Closed, frame)
@@ -307,14 +307,4 @@ pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 theme_step :: proc(step: Theme_Step, frame: int) {
 	switch_state.step = step
 	switch_state.mark = frame
-}
-
-
-// A key pressed, as the settings window gets it
-@(private = "file")
-theme_key :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

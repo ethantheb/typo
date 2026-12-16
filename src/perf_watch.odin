@@ -117,7 +117,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		if waiting(asked, since) do return false
 
 		check(p, "a change under unsaved edits asks", asked)
-		press(sdl.K_ESCAPE) // keep my version
+		perf_press(sdl.K_ESCAPE) // keep my version
 		next_step(&step, &since)
 
 	case 5: // kept: saving doesn't ask again
@@ -134,7 +134,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		run_command(.Save)
 		_, overwriting := d.purpose.(Overwriting)
 		check(p, "saving over a newer version on disk asks", d.open && overwriting)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		next_step(&step, &since)
 
 	case 6: // that version reloads, as the file has no unsaved edits

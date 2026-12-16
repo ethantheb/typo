@@ -166,12 +166,12 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   wake-ups and display scale changes are ignored), runs scripted phases and exits
   non-zero if a check fails or a result exceeds its limit. Phases drive the UI by
   setting `g.mouse_pos`, `g.mouse_pressed`, `g.right_pressed`, other mouse buttons
-  through `mouse_button_event` and keys through `handle_key_event`. Chords match on
-  the scancode: run a shortcut with `run_command`, or `press_chord` when the key path
-  is what is tested. `want_frame` reads back what a frame showed (into
-  `Perf.read_back` for the next step). Every phase checks Clay reported no error and
-  no frame drew `CLIP_LIMIT` clipping elements. A feature with a per-frame or
-  per-keystroke cost gets a result; a UI behavior gets a check.
+  through `mouse_button_event` and keys through `handle_key_event` (`perf_press`,
+  `perf_type`). Chords match on the scancode: run a shortcut with `run_command`, or
+  `perf_press_chord` when the key path is what is tested. `want_frame` reads back
+  what a frame showed (into `Perf.read_back` for the next step). Every phase checks
+  Clay reported no error and no frame drew `CLIP_LIMIT` clipping elements. A feature
+  with a per-frame or per-keystroke cost gets a result; a UI behavior gets a check.
   `TYPO_PERF_PHASES=<text>` runs only the phases whose names contain it, or one
   of its parts between `|` (a phase may depend on those before it).
 - `TYPO_SETTINGS` points typo at another settings.toml (the perf suite uses a temp one);

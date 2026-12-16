@@ -1675,7 +1675,7 @@ phase_word_completion :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "each letter filters them", listed && cs.shown[0].word != word)
 		chosen := listed ? strings.clone(cs.shown[cs.selected].word) : ""
 		defer delete(chosen)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 
 		line, _ := caret_line(e)
 		check(p, "Enter inserts the chosen word", listed && line == fmt.tprintf("\t%s", chosen))
@@ -2002,35 +2002,35 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 
 	case frame <= 4:
 		search := "font"
-		type_text(search[frame - 1:frame])
+		perf_type(search[frame - 1:frame])
 
 	case frame == 5:
 		found := w.counts[.Appearance] > 0 && w.counts[.Markdown] > 0
 		check(p, "a search finds settings in several categories", found)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc clears the search first", w.open && len(w.search.text) == 0)
 		w.category = .General
 
 	case frame <= 16:
 		// Every category, one a frame
-		press_chord(.PAGEDOWN, sdl.KMOD_LCTRL)
+		perf_press_chord(.PAGEDOWN, sdl.KMOD_LCTRL)
 
 	case frame == 17:
 		switching := slowest_frame(p, 6, 17)
 		name := "showing another category, slowest frame CPU"
 		result(p, name, switching, "ms", SETTINGS_FRAME_MAX)
 		check(p, "Ctrl+PgDn goes through the categories", w.category == .Advanced)
-		press_chord(.PAGEUP, sdl.KMOD_LCTRL)
+		perf_press_chord(.PAGEUP, sdl.KMOD_LCTRL)
 		check(p, "Ctrl+PgUp goes back", w.category == .Keybindings)
 
 	case frame == 18:
-		press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 		check(p, "Down from the search field focuses the first row", w.zone == .Rows)
-		press(sdl.K_END)
+		perf_press(sdl.K_END)
 
 	case frame < 30:
 		laid_most = max(laid_most, laid_rows(Command))
-		press(sdl.K_PAGEUP)
+		perf_press(sdl.K_PAGEUP)
 
 	case frame == 30:
 		keys := slowest_frame(p, 18, 30)
@@ -2200,7 +2200,7 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		line_edit_set(&g.settings_window.search, "e", 1, 1)
 		search_changed()
 		focus_item(Setting.Theme)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 3: // the picker shown, below the caption strip: click the first theme
@@ -2225,7 +2225,7 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 
 		check(p, "clicking a theme applies it", g.settings.theme != theme_before)
 		clicked_theme := strings.clone(g.settings.theme, context.temp_allocator)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "and Esc keeps it", g.settings.theme == clicked_theme)
 		next_step(p, &step, frame)
 
@@ -2266,7 +2266,7 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		if waited < 3 do return false
 
 		focus_item(Server_Item(server_row_index("clangd")))
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 8: // its fields scroll, the footer stays in the panel
@@ -2282,7 +2282,7 @@ phase_settings_scrolls :: proc(p: ^Perf, frame: int) -> bool {
 		settings_changed()
 		delete(theme_before)
 		theme_before = ""
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		settings_window_toggle()
 		resize_for_check(p.window_size)
 		return true
@@ -2419,17 +2419,17 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "and doesn't ring it", !w.nav_ring)
 
 		focus_search()
-		press(sdl.K_TAB)
+		perf_press(sdl.K_TAB)
 		check(p, "Tab from the search field goes to the categories", w.zone == .Categories)
-		press(sdl.K_DOWN)
-		press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 		check(p, "Down shows the next category", w.category == .Terminal)
-		press(sdl.K_UP)
+		perf_press(sdl.K_UP)
 		check(p, "Up the one before", w.category == .Markdown)
-		press(sdl.K_RIGHT)
+		perf_press(sdl.K_RIGHT)
 		focused := w.zone == .Rows && w.focus == 0
 		check(p, "Right goes to its first row", focused)
-		press_chord(.PAGEUP, sdl.KMOD_LCTRL)
+		perf_press_chord(.PAGEUP, sdl.KMOD_LCTRL)
 		check(p, "Ctrl+PgUp from a row shows the category before", w.category == .Scrolling)
 		click_element(item_row_id(w.items[1]))
 		next_step(p, &step, frame)
@@ -2439,7 +2439,7 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 
 		clicked_row := w.zone == .Rows && w.focus == 1
 		check(p, "a click on a row gives it the keys without the ring", clicked_row && !w.row_ring)
-		type_text("editor font")
+		perf_type("editor font")
 		next_step(p, &step, frame)
 
 	case 5: // a group's name finds its settings; then a setting in a group
@@ -2511,7 +2511,7 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 
 		first, _ := matched_categories()
 		check(p, "and to their top the first", w.category == first)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc clears the search", w.open && len(w.search.text) == 0)
 		click_element(scope_switch_side(.Project))
 		next_step(p, &step, frame)
@@ -2528,8 +2528,8 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		_, says := element_rect(clay.ID("SettingsShowUser"))
 		check(p, "in Project scope the keybindings point to the user's", says)
 		focus_search()
-		press(sdl.K_DOWN)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_DOWN)
+		perf_press(sdl.K_RETURN)
 		check(p, "Down and Enter show the user's settings", w.scope == .User)
 		resize_for_check({560, p.window_size.y})
 		next_step(p, &step, frame)
@@ -2570,7 +2570,7 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 		fits, more := list_scrolls(clay.ID("SettingsNavList"))
 		check(p, "in a short window the categories fit and scroll", fits && more)
 		focus_categories(ring = true)
-		press(sdl.K_END)
+		perf_press(sdl.K_END)
 		next_step(p, &step, frame)
 
 	case 16: // in view; closed
@@ -2640,20 +2640,20 @@ search_category_keys :: proc(p: ^Perf) {
 	}
 
 	focus_search()
-	press(sdl.K_TAB)
+	perf_press(sdl.K_TAB)
 	chosen := w.zone == .Categories && w.category == first
 	check(p, "Tab to the categories while searching chooses the first with matches", chosen)
 
 	matching := true
 	for _ in Section {
-		press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 		matching &&= w.counts[w.category] > 0 && len(w.search.text) > 0
 	}
 	stopped := matching && w.category == last
 	check(p, "Down goes through the categories with matches, stopping at the last", stopped)
 
-	press(sdl.K_UP)
-	press(sdl.K_RIGHT)
+	perf_press(sdl.K_UP)
+	perf_press(sdl.K_RIGHT)
 	i := w.focus
 	starts := i > 0 && item_section(w.items[i - 1]) != w.category
 	on_first := w.zone == .Rows && i < len(w.items) && item_section(w.items[i]) == w.category
@@ -2740,9 +2740,9 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 	switch step {
 	case 1: // Enter on the row, then Ctrl+Shift+B
 		focus_item(Command.Toggle_Sidebar)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		check(p, "Enter on a keybinding records one more", w.recording == .Toggle_Sidebar)
-		press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
+		perf_press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		next_step(p, &step, frame)
 
 	case 2: // a second chip; then Ctrl+G
@@ -2754,8 +2754,8 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the add button's + is centered", add_button_square(.Toggle_Sidebar))
 		check(p, "a chip's chord is centered", chip_centered(n + 1))
 
-		press(sdl.K_RETURN)
-		press_chord(.G, sdl.KMOD_LCTRL)
+		perf_press(sdl.K_RETURN)
+		perf_press_chord(.G, sdl.KMOD_LCTRL)
 		next_step(p, &step, frame)
 
 	case 3: // taken from Go to line, which the row says
@@ -2768,9 +2768,9 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		settings_window_toggle()
 		focused := g.panes.focused
 		g.panes.focused = nil
-		press_chord(.B, sdl.KMOD_LCTRL)
+		perf_press_chord(.B, sdl.KMOD_LCTRL)
 		first := g.sidebar_visible != sidebar
-		press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
+		perf_press_chord(.B, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		second := g.sidebar_visible == sidebar
 		g.panes.focused = focused
 		check(p, "each binding runs the command", first && second)
@@ -2780,9 +2780,9 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 4: // → → and Delete remove the second
 		focus_item(Command.Toggle_Sidebar)
-		press(sdl.K_RIGHT)
-		press(sdl.K_RIGHT)
-		press(sdl.K_DELETE)
+		perf_press(sdl.K_RIGHT)
+		perf_press(sdl.K_RIGHT)
+		perf_press(sdl.K_DELETE)
 		removed := bindings_label(b[.Toggle_Sidebar], " ") == "Ctrl+B Ctrl+G"
 		check(p, "Delete on a focused chip removes its binding", removed)
 		_, still := command_for_chord({key = sdl.K_B, ctrl = true, shift = true})
@@ -2813,9 +2813,9 @@ phase_settings_bindings :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a press on the terminal toggle sets it, and Reset shows", on && reset)
 
 		focus_item(Command.Toggle_Sidebar)
-		press(sdl.K_RETURN)
-		press_chord(.K, sdl.KMOD_LSHIFT)
-		type_text("K")
+		perf_press(sdl.K_RETURN)
+		perf_press_chord(.K, sdl.KMOD_LSHIFT)
+		perf_type("K")
 		recorded := bindings_label(b[.Toggle_Sidebar], " ") == "Ctrl+B Shift+K"
 		kept := w.zone == .Rows && len(w.search.text) == 0
 		name := "a key that types is recorded, and its text doesn't reach the search"
@@ -3111,8 +3111,8 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		                lo == 0 && hi == len("rename_me")
 		check(p, "Rename edits the name in the tree", editing_name)
 
-		type_text("renamed")
-		press(sdl.K_RETURN)
+		perf_type("renamed")
+		perf_press(sdl.K_RETURN)
 		step, since = 3, time.tick_now()
 
 	case 3: // renamed (on the writer thread); now leave unsaved changes in it and close it
@@ -3133,8 +3133,8 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 	case 4: // Tab to "Don't save", Enter
 		if menu_still_showing(since) do return false
 
-		press(sdl.K_TAB)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_TAB)
+		perf_press(sdl.K_RETURN)
 		step = 5
 
 	case 5: // right-click under the files
@@ -3165,8 +3165,8 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		new_row := g.rename.active && g.rename.create == .File && g.rename.shown
 		check(p, "New file adds a row to name it in", new_row)
 
-		type_text("created.txt")
-		press(sdl.K_RETURN)
+		perf_type("created.txt")
+		perf_press(sdl.K_RETURN)
 		step = 8
 
 	case 8: // rename it so that it sorts after renamed.txt, and click that row
@@ -3237,7 +3237,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		// The rename, through the dialog and Esc
 		still_renaming := g.rename.active && os.exists(renamed) && !os.exists(never)
 		check(p, "a click on the dialog doesn't end the rename", still_renaming)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc ends the rename", !g.rename.active && os.exists(renamed))
 		refused := ODIN_OS != .Windows ||
 		           (rename_path(renamed, "a:b") != "" &&
@@ -3434,7 +3434,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "with no query it lists the open files first", open_first)
 
 		// A page down, past the rows in view
-		press(sdl.K_PAGEDOWN)
+		perf_press(sdl.K_PAGEDOWN)
 		next_step(p, &step, frame)
 
 	case 8: // the row selected scrolled into view, whole; then a query
@@ -3451,7 +3451,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		whole := row.y >= list.y && row.y + row.h <= list.y + list.h
 		check(p, "Page Down scrolls its row into view, whole", scrolled && whole)
 
-		type_text("sidebar_target")
+		perf_type("sidebar_target")
 		next_step(p, &step, frame)
 
 	case 9: // the files match in the panel, the tree stays; press the one found
@@ -3521,13 +3521,13 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 			pane_close(pane, ask = false)
 		}
 		sidebar_search_open()
-		type_text("sidebar_target")
+		perf_type("sidebar_target")
 		next_step(p, &step, frame)
 
 	case 12: // Enter opens the first match
 		if sidebar_search_busy() do return false
 
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 13: // opened, and the panel closed; then a query
@@ -3545,11 +3545,11 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "and nothing while a terminal is focused", none_selected)
 
 		sidebar_search_open()
-		type_text("sidebar")
+		perf_type("sidebar")
 		next_step(p, &step, frame)
 
 	case 14: // open: Escape
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		next_step(p, &step, frame)
 
 	case 15: // closing, the panel covers the field: a press on its place
@@ -3564,7 +3564,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_down = false
 		check(p, "a press on the field while the panel closes opens it again", s.open)
 
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		next_step(p, &step, frame)
 
 	case 17:
@@ -3577,7 +3577,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		// Find file opens the panel; a press outside closes it, keeping the query
 		run_command(.Find_File)
 		check(p, "Find file opens the panel", s.open && !g.finder.open)
-		type_text("kept")
+		perf_type("kept")
 		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
 		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
 		next_step(p, &step, frame)
@@ -3861,7 +3861,7 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "nor settings that are the user's only", !users)
 
 		focus_item(Setting.Recent_Files)
-		for _ in 0 ..< default_count do press(sdl.K_LEFT)
+		for _ in 0 ..< default_count do perf_press(sdl.K_LEFT)
 		next_step(p, &step, frame)
 
 	case 8: // the project's value, the user's kept; only the pinned file listed
@@ -3928,12 +3928,12 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 16: // Delete there: the user's value again
 		focus_item(Setting.Recent_Files)
-		press(sdl.K_DELETE)
+		perf_press(sdl.K_DELETE)
 		follows := .Recent_Files not_in s.project.set && s.recent_files == default_count
 		check(p, "Delete has it follow the user's setting again", follows)
 
 		// 0 again, the window closed, and the pinned row's menu
-		for _ in 0 ..< default_count do press(sdl.K_LEFT)
+		for _ in 0 ..< default_count do perf_press(sdl.K_LEFT)
 		settings_window_toggle()
 		at, _ := element_center(recent_row_id(one))
 		g.mouse_pos, g.right_pressed = at, true
@@ -4067,7 +4067,7 @@ phase_find :: proc(p: ^Perf, frame: int) -> bool {
 		textedit.set_single_selection(e, {0, 0, -1})
 		check(p, "Find opens the bar", run_command(.Find) && f.open && f.typing)
 
-		type_text(query)
+		perf_type(query)
 		return false
 	}
 
@@ -4094,7 +4094,7 @@ phase_find :: proc(p: ^Perf, frame: int) -> bool {
 
 		if len(f.matches) > 1 {
 			first := f.current
-			press(sdl.K_RETURN)
+			perf_press(sdl.K_RETURN)
 			went_on := f.current == (first + 1) % len(f.matches)
 			run_command(.Find_Previous)
 			check(p, "Enter and Find previous move between matches", went_on && f.current == first)
@@ -4111,7 +4111,7 @@ phase_find :: proc(p: ^Perf, frame: int) -> bool {
 			check(p, "match case finds fewer", len(f.matches) == counts[1])
 		}
 		run_command(.Find_Match_Case)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Escape closes the bar", !f.open && e.marks == nil)
 		return true
 	}
@@ -4156,7 +4156,7 @@ phase_find_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		opened := run_command(.Find) && f.open && f.pane.content == Pane_Content(t)
 		check(p, "Find opens the bar on the terminal", opened)
 
-		type_text("lazy dog")
+		perf_type("lazy dog")
 		since = time.tick_now()
 		return false
 	}
@@ -4177,22 +4177,22 @@ phase_find_terminal :: proc(p: ^Perf, frame: int) -> bool {
 	_, next, _ := find_term_counts(f)
 	check(p, "Find next goes to an older match", next == 1)
 
-	press(sdl.K_ESCAPE)
+	perf_press(sdl.K_ESCAPE)
 	check(p, "Escape closes the bar", !f.open && len(t.marks) == 0)
 
 	// Toggle sidebar's chord goes to the shell until it is set to work in terminals
 	sidebar := g.sidebar_visible
-	press_chord(.B, sdl.KMOD_LCTRL)
+	perf_press_chord(.B, sdl.KMOD_LCTRL)
 	shell := g.sidebar_visible == sidebar && focused_terminal() == t
 	check(p, "a command not set for terminals leaves its chord to the shell", shell)
 
 	// cmd.exe typed it as ^B, which the next phases' commands would start with
-	press_chord(.BACKSPACE, {})
+	perf_press_chord(.BACKSPACE, {})
 
 	// Set directly: settings_changed would resolve the settings again, dropping the
 	// shell phase_terminal_redraw put in g.settings for the phases after this one
 	g.settings.terminal_commands += {.Toggle_Sidebar}
-	press_chord(.B, sdl.KMOD_LCTRL)
+	perf_press_chord(.B, sdl.KMOD_LCTRL)
 	check(p, "set to work in terminals, it runs there", g.sidebar_visible != sidebar)
 	g.settings.terminal_commands -= {.Toggle_Sidebar}
 	g.sidebar_visible = sidebar
@@ -4235,7 +4235,7 @@ phase_click_caret :: proc(p: ^Perf, frame: int) -> bool {
 
 // A key press, as if typed
 @(private)
-press :: proc(key: sdl.Keycode) {
+perf_press :: proc(key: sdl.Keycode) {
 	event := key_event(key)
 	handle_key_event(&event)
 }
@@ -4243,7 +4243,7 @@ press :: proc(key: sdl.Keycode) {
 
 // A shortcut pressed, with the scancode chords match on
 @(private)
-press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
+perf_press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
 	event := scancode_event(scancode, mod)
 	handle_key_event(&event)
 }
@@ -4362,7 +4362,7 @@ picker_keys: struct {
 @(private = "file")
 picker_press :: proc(key: sdl.Keycode) {
 	t := time.tick_now()
-	press(key)
+	perf_press(key)
 	picker_keys.pressed_ms += ms_since(t)
 }
 
@@ -4378,7 +4378,7 @@ phase_font_picker :: proc(p: ^Perf, frame: int) -> bool {
 	switch {
 	case frame <= 1:
 		p.mark_frame = 0
-		if open_settings_at(.Font_Family, frame) do press(sdl.K_RETURN)
+		if open_settings_at(.Font_Family, frame) do perf_press(sdl.K_RETURN)
 
 	case gfx.fonts_scanning(&g.fonts):
 		if time.tick_since(p.phase_t0) < 30 * time.Second do return false
@@ -4392,11 +4392,11 @@ phase_font_picker :: proc(p: ^Perf, frame: int) -> bool {
 		clear(&p.frames)
 
 	case frame < p.mark_frame + min(STEPS, len(g.fonts.families)):
-		press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 
 	case frame == p.mark_frame + min(STEPS, len(g.fonts.families)):
 		set_string(&shown, g.settings.font_family)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 
 	case g.animating:
 
@@ -5124,8 +5124,8 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		textedit.set_single_selection(e, {0, 0, -1})
 		check(p, "Find opens on the code", run_command(.Find) && f.pane == pp.code)
 
-		type_text(PERF_FIND_QUERY)
-		press(sdl.K_HOME)
+		perf_type(PERF_FIND_QUERY)
+		perf_press(sdl.K_HOME)
 		step, p.mark_frame = 1, frame
 		return false
 	}
@@ -5141,12 +5141,12 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		before := code.sels[code.primary]
-		press_chord(.A, sdl.KMOD_LCTRL)
+		perf_press_chord(.A, sdl.KMOD_LCTRL)
 		all := f.edit.anchor == 0 && f.edit.caret == len(PERF_FIND_QUERY)
 		alone := len(code.sels) == 1 && code.sels[code.primary] == before
 		check(p, "Ctrl+A in the find field selects its text", all)
 		check(p, "Ctrl+A in the find field leaves the editor's selection", alone)
-		press(sdl.K_HOME)
+		perf_press(sdl.K_HOME)
 
 		// A space typed last moves the caret as far as a space in the text spans (the
 		// inked extent doesn't grow, and the last letter's ink can reach past it)
@@ -5187,7 +5187,7 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		scrolled := f.edit.scroll > 0 && f.edit.caret > 15 && f.edit.anchor == 9
 		check(p, "dragging past the find field's end scrolls its text", scrolled)
 		g.mouse_down = false
-		press(sdl.K_HOME)
+		perf_press(sdl.K_HOME)
 		next_step(p, &step, frame)
 
 	case 6: // a double press on "brown"
@@ -5212,7 +5212,7 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 
 		length := buffer.length(&notes.buf)
 		current := f.current
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		went := buffer.length(&notes.buf) > length && f.current == current
 		check(p, "Enter goes to the pane focused after the find field", went)
 		run_command(.Undo)
@@ -5231,12 +5231,12 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		pane_focus(pp.notes)
 		run_command(.Find_Next)
 		check(p, "Find next in another pane moves the bar there", f.pane == pp.notes)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Escape closes the bar", !f.open)
 
 		settings_window_toggle()
-		type_text(PERF_SEARCH)
-		press(sdl.K_HOME)
+		perf_type(PERF_SEARCH)
+		perf_press(sdl.K_HOME)
 		next_step(p, &step, frame)
 
 	case 12: // a press in the settings search after "font"
@@ -5268,13 +5268,13 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		textedit.set_single_selection(code, {0, 0, -1})
 		before := code.sels[code.primary]
 		finder_toggle()
-		type_text("code")
-		press_chord(.A, sdl.KMOD_LCTRL)
+		perf_type("code")
+		perf_press_chord(.A, sdl.KMOD_LCTRL)
 		q := &g.finder.query
 		check(p, "Ctrl+A in the finder selects its query", q.anchor == 0 && q.caret == 4)
 		alone := len(code.sels) == 1 && code.sels[code.primary] == before
 		check(p, "Ctrl+A in the finder leaves the editor's selection", alone)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 
 		pane_focus(pp.terminal)
 		return true
@@ -5417,10 +5417,10 @@ phase_goto_line :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch step {
 	case 1:
-		press_chord(.G, sdl.KMOD_LCTRL)
+		perf_press_chord(.G, sdl.KMOD_LCTRL)
 		opened := g.goto_line.open && g.goto_line.pane == pp.code
 		check(p, "Ctrl+G opens the go to line bar", opened)
-		type_text("1200")
+		perf_type("1200")
 		next_step(p, &step, frame)
 
 	case 2: // the line previewed in the middle
@@ -5433,7 +5433,7 @@ phase_goto_line :: proc(p: ^Perf, frame: int) -> bool {
 		centered := abs(line_middle - view_middle) <= lh
 		check(p, "typing a line scrolls there, to the middle", centered)
 		check(p, "with the caret on it", caret_line_of(code) == 1199)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 3:
@@ -5445,13 +5445,13 @@ phase_goto_line :: proc(p: ^Perf, frame: int) -> bool {
 	case 4:
 		check(p, "Go back returns to where it was", code.sels[code.primary].head == 0)
 		scroll = code.target_y
-		press_chord(.G, sdl.KMOD_LCTRL)
-		type_text("300")
+		perf_press_chord(.G, sdl.KMOD_LCTRL)
+		perf_type("300")
 		next_step(p, &step, frame)
 
 	case 5: // previewed, then Esc
 		moved := caret_line_of(code) == 299 && code.target_y != scroll
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		back := code.sels[code.primary].head == 0 && code.target_y == scroll
 		check(p, "Esc puts the caret and the scroll back", moved && back && !g.goto_line.open)
 
@@ -5462,9 +5462,9 @@ phase_goto_line :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(p, &step, frame)
 
 	case 6:
-		press_chord(.G, sdl.KMOD_LCTRL)
-		type_text("40")
-		press(sdl.K_RETURN)
+		perf_press_chord(.G, sdl.KMOD_LCTRL)
+		perf_type("40")
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 7:
@@ -5562,7 +5562,7 @@ phase_zoom_panes :: proc(p: ^Perf, frame: int) -> bool {
 			cell    = {t.cell_w, t.cell_h},
 			grid    = {t.session.cols, t.session.rows},
 		}
-		press_chord(.KP_PLUS, ctrl)
+		perf_press_chord(.KP_PLUS, ctrl)
 
 	case 2: // only the code zoomed, its caret line in place; zoom out twice
 		zoomed := code.zoom == 1 && code.char_w > z.char_w && text_line_height(code) > z.line_h
@@ -5574,8 +5574,8 @@ phase_zoom_panes :: proc(p: ^Perf, frame: int) -> bool {
 
 		others := notes.kind.scroll_step(notes) == z.notes_h && t.cell_w == z.cell.x
 		check(p, "the other panes keep their size", others)
-		press_chord(.KP_MINUS, ctrl)
-		press_chord(.KP_MINUS, ctrl)
+		perf_press_chord(.KP_MINUS, ctrl)
+		perf_press_chord(.KP_MINUS, ctrl)
 
 	case 3: // the notes get the keys; open the zoom popup
 		check(p, "Ctrl+- zooms out", code.zoom == -1 && text_line_height(code) < z.line_h)
@@ -5608,7 +5608,7 @@ phase_zoom_panes :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a click outside closes the popup", !g.zoom_popup.open)
 		check(p, "and does nothing else", g.panes.focused == pp.notes)
 		pane_focus(pp.terminal)
-		press_chord(.KP_PLUS, ctrl)
+		perf_press_chord(.KP_PLUS, ctrl)
 
 	case 10: // its cells grew and its grid has fewer of them
 		grown := t.zoom == 1 && t.cell_w > z.cell.x && t.cell_h > z.cell.y
@@ -6014,7 +6014,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "Go to symbol in file lists the outline", outline)
 		check(p, "with the caret's symbol selected", selected_label() == "item_10")
 
-		type_text("item_42")
+		perf_type("item_42")
 		finder_restart_search()
 		step, p.mark_frame, step_at = 2, frame, time.tick_now()
 
@@ -6024,7 +6024,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "a query filters it", selected_label() == "item_42")
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		step, p.mark_frame, step_at = 3, frame, time.tick_now()
 
 	case 3: // there; then the project's symbols
@@ -6037,7 +6037,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 
 		check(p, "Enter goes to the symbol", there && !f.open)
 		run_command(.Go_To_Symbol)
-		type_text("item_77")
+		perf_type("item_77")
 		finder_restart_search()
 		lsp_finder_query_changed()
 		step, p.mark_frame, step_at = 4, frame, time.tick_now()
@@ -6050,7 +6050,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "Go to symbol in project asks for the query", found)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		step, p.mark_frame, step_at = 5, frame, time.tick_now()
 
 	case 5: // there; then references to "total"
@@ -6081,7 +6081,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 7: // page through them, then click one with rows below it
 		if waited < 60 {
-			press(sdl.K_PAGEDOWN)
+			perf_press(sdl.K_PAGEDOWN)
 			return false
 		}
 
@@ -6224,7 +6224,7 @@ phase_lsp_completion :: proc(p: ^Perf, frame: int) -> bool {
 		if !cs.open && waited_ms < 3000 {
 			return false
 		}
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		step, p.mark_frame = 8, frame
 
 	case 8: // as text, its placeholder selected; then an item with an import
@@ -6244,7 +6244,7 @@ phase_lsp_completion :: proc(p: ^Perf, frame: int) -> bool {
 		if !cs.open && waited_ms < 3000 {
 			return false
 		}
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		step, p.mark_frame = 10, frame
 
 	case 10: // the import at the top, undone with the item in one step
@@ -6265,7 +6265,7 @@ phase_lsp_completion :: proc(p: ^Perf, frame: int) -> bool {
 		if !cs.open && waited_ms < 3000 {
 			return false
 		}
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc closes the list", !cs.open)
 		return true
 	}
@@ -6315,7 +6315,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		field := line_edit_string(&sr.field)
 		all := sr.field.anchor == 0 && sr.field.caret == len(field)
 		check(p, "Rename opens a field with the name selected", sr.open && field == "total" && all)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc drops it", !sr.open && sr.editor == nil)
 
 		run_command(.Rename)
@@ -6325,8 +6325,8 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		if !sr.open && waited_ms < 3000 {
 			return false
 		}
-		type_text("sum_all")
-		press(sdl.K_RETURN)
+		perf_type("sum_all")
+		perf_press(sdl.K_RETURN)
 		step, step_at = 3, time.tick_now()
 
 	case 3: // the file that isn't open is asked about
@@ -6336,7 +6336,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "a file that isn't open is asked about", g.dialog.open && asking)
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		step, step_at = 4, time.tick_now()
 
 	case 4: // both renamed; the caret stays in the name; undo
@@ -6713,7 +6713,7 @@ phase_lsp_settings :: proc(p: ^Perf, frame: int) -> bool {
 
 		check(p, "On starts it again", started)
 		focus_item(Server_Item(server_row_index("fake")))
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 4: // its page: type root markers
@@ -6721,31 +6721,31 @@ phase_lsp_settings :: proc(p: ^Perf, frame: int) -> bool {
 
 		// Down to Root markers
 		for _ in langs.Server_Field {
-			if w.server_focus != .Root_Markers do press(sdl.K_DOWN)
+			if w.server_focus != .Root_Markers do perf_press(sdl.K_DOWN)
 		}
-		press(sdl.K_RETURN)
-		type_text("x.marker, y.marker")
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
+		perf_type("x.marker, y.marker")
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 5: // applied the next frame; Delete puts the built-in ones back
 		o := langs.find_server_override(g.settings.servers[:], "fake")
 		typed := o != nil && len(o.root_markers) == 2 && o.root_markers[1] == "y.marker"
 		check(p, "a field is edited by keys", typed)
-		press(sdl.K_DELETE)
+		perf_press(sdl.K_DELETE)
 		next_step(p, &step, frame)
 
 	case 6: // Esc goes back to the list, cleared to show the row that adds a server
 		o := langs.find_server_override(g.settings.servers[:], "fake")
 		check(p, "Delete puts a field back as built in", o != nil && o.root_markers == nil)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		check(p, "Esc goes back to the list", w.open && w.server_page == "")
 		line_edit_clear(&w.search)
 		next_step(p, &step, frame)
 
 	case 7: // add a server
 		focus_item(Add_Server_Item{})
-		press(sdl.K_RETURN)
+		perf_press(sdl.K_RETURN)
 		next_step(p, &step, frame)
 
 	case 8: // its page shows; remove it
@@ -7027,7 +7027,7 @@ click_element :: proc(id: clay.ElementId) {
 
 // Text typed, as one event
 @(private)
-type_text :: proc(text: string) {
+perf_type :: proc(text: string) {
 	event := text_event(text)
 	handle_key_event(&event)
 }

@@ -101,6 +101,7 @@ tv_shown :: proc(e: ^Editor) -> string {
 }
 
 
+// A key pressed in an editor, as its pane gets it
 tv_key :: proc(e: ^Editor, k: sdl.Keycode, mod: sdl.Keymod = {}) {
 	editor_handle_key(e, {key = k, mod = mod})
 }

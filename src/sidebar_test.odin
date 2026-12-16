@@ -240,18 +240,14 @@ test_list_reveal_row_padding :: proc(t: ^testing.T) {
 
 @(private = "file")
 send_text :: proc(text: string) -> bool {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	return sidebar_search_handle_event(&event)
 }
 
 
 @(private = "file")
 send_key :: proc(key: sdl.Keycode) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	return sidebar_search_handle_event(&event)
 }
 
@@ -259,10 +255,6 @@ send_key :: proc(key: sdl.Keycode) -> bool {
 // A shortcut, with the scancode the chords match on
 @(private = "file")
 send_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
+	event := scancode_event(scancode, mod)
 	return sidebar_search_handle_event(&event)
 }

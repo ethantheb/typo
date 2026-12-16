@@ -179,7 +179,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 
 		_, page := element_rect(clay.ID("ServerPage"))
 		check(p, "the server's page shows", page && w.server_page == CUSTOM_SERVER)
-		press(sdl.K_ESCAPE)
+		perf_press(sdl.K_ESCAPE)
 		menus_next(p, frame)
 
 	case 13: // the list's first frame back: where it was

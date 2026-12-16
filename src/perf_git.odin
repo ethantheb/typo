@@ -230,17 +230,14 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		text_area_clear(&gv.message)
 
 		// A message typed, then the list's keys
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "Perf commit"
-		handle_key_event(&event)
+		perf_type("Perf commit")
 		message := text_area_string(&gv.message)
 		check(p, "typing goes to the message box", message == "Perf commit")
 		check(p, "a message and staged changes can commit", git_can_commit(message))
 
-		press_key(sdl.K_ESCAPE)
-		press_key(sdl.K_DOWN)
-		press_key(sdl.K_DOWN)
+		perf_press(sdl.K_ESCAPE)
+		perf_press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
 		moved := !gv.typing && gv.selected.area == .Staged && gv.selected.path == "notes.md"
 		check(p, "Esc leaves the box; Down selects rows", moved)
 
@@ -344,7 +341,7 @@ phase_git_diff_scroll :: proc(p: ^Perf, frame: int) -> bool {
 
 	FRAMES :: 240
 	if frame < FRAMES {
-		press_key(frame % 40 == 39 ? sdl.K_PAGEDOWN : sdl.K_DOWN)
+		perf_press(frame % 40 == 39 ? sdl.K_PAGEDOWN : sdl.K_DOWN)
 		return false
 	}
 
@@ -352,11 +349,7 @@ phase_git_diff_scroll :: proc(p: ^Perf, frame: int) -> bool {
 
 	// Next problem (F8) goes to the next change
 	before := dv.target_y
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = .F8
-	event.key.key = sdl.GetKeyFromScancode(.F8, {}, true)
-	handle_key_event(&event)
+	perf_press_chord(.F8, {})
 	check(p, "F8 goes to the next change", dv.target_y > before)
 	return true
 }
@@ -737,11 +730,8 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		result(p, "change marks of the large file after opening", ms_since(gp.since), "ms", 3000)
 
 		textedit.set_single_selection(e, {0, 0, -1})
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "x"
-		handle_key_event(&event)
-		press_key(sdl.K_RETURN)
+		perf_type("x")
+		perf_press(sdl.K_RETURN)
 		gp.since = time.tick_now()
 		step = 1
 
@@ -1365,13 +1355,4 @@ git_perf_end :: proc() {
 	delete(gp.repo)
 	delete(gp.remote)
 	gp^ = {}
-}
-
-
-@(private = "file")
-press_key :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

@@ -1164,7 +1164,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 		g.mouse_down = false
 	case 7:
 		check(p, "a press in a code block takes the keys from the text area", v.typing == "")
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "Copy takes the code dragged over", sp.copied == "alpha beta\ngamma")
 
 	case 8:
@@ -1173,7 +1173,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 	case 9:
 		g.mouse_down = false
 	case 10:
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "a double press in code selects a word", sp.copied == "two")
 
 	case 11:
@@ -1184,7 +1184,7 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 	case 13:
 		g.mouse_down = false
 	case 14:
-		press_chord(.C, sdl.KMOD_CTRL)
+		perf_press_chord(.C, sdl.KMOD_CTRL)
 		check(p, "a drag after a double press takes whole words", sp.copied == "one\nplain two")
 
 	case 15:
