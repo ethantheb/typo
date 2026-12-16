@@ -128,7 +128,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		split, splitting := f.split.?
 		listing := f.open && f.source == .Files && splitting
 		check(p, "Split right lists the files", listing && split.target == sp.code)
-		for c in SPLIT_FILE do type_text(c)
+		type_letters(SPLIT_FILE)
 		next_step(.Chosen, frame)
 
 	case .Chosen:
@@ -138,7 +138,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the file to open is listed", found)
 		if !found do return finish(p)
 
-		press_key(sdl.K_RETURN)
+		press(sdl.K_RETURN)
 		sp.opened = ps.focused
 		next_step(.Opened, frame)
 
@@ -163,7 +163,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		press_chord(.BACKSLASH, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		split, splitting := f.split.?
 		check(p, "Split down lists the files", splitting && split.side == .Bottom)
-		press_key(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		next_step(.Cancelled, frame)
 
 	case .Cancelled:
@@ -190,7 +190,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		press_chord(.P, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT)
 		check(p, "Ctrl+Shift+P shows the commands", f.open && f.source == .Commands)
 		check(p, "with the editor's", slice.contains(f.commands[:], Command.Save))
-		for c in "maximize" do type_text(c)
+		type_letters("maximize")
 		next_step(.Palette_Run, frame)
 
 	case .Palette_Run:
@@ -210,7 +210,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		joined := name_shown && abs(name.w - (bold + rest)) < 4
 		check(p, "the name's matched part runs on into the rest", joined)
 
-		press_key(sdl.K_RETURN)
+		press(sdl.K_RETURN)
 		next_step(.Palette_Back, frame)
 
 	case .Palette_Back:
@@ -220,7 +220,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		first := len(f.commands) > 0 && f.commands[0] == .Maximize_Pane && f.recent > 0
 		check(p, "the command run comes first next time", first)
 		for search_busy(&f.search) do search_step(&f.search, "")
-		press_key(sdl.K_RETURN)
+		press(sdl.K_RETURN)
 		next_step(.Done, frame)
 
 	case .Done:
@@ -319,19 +319,10 @@ press_button :: proc(id: clay.ElementId) {
 }
 
 
+// ASCII text typed a letter at a time
 @(private = "file")
-press_key :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
-}
-
-
-@(private = "file")
-type_text :: proc(c: rune) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(string([]u8{u8(c)}), context.temp_allocator)
-	handle_key_event(&event)
+type_letters :: proc(text: string) {
+	for i in 0 ..< len(text) {
+		type_text(text[i:i + 1])
+	}
 }

@@ -63,13 +63,7 @@ keys_apply :: proc(job: ^Control_Job) {
 	for c in chords {
 		if user_asked() do break
 
-		event: sdl.Event
-		event.type = .KEY_DOWN
-		event.key.key = c.key
-		event.key.scancode = sdl.GetScancodeFromKey(c.key, nil)
-		if c.ctrl do event.key.mod |= sdl.KMOD_LCTRL
-		if c.shift do event.key.mod |= sdl.KMOD_LSHIFT
-		if c.alt do event.key.mod |= sdl.KMOD_LALT
+		event := chord_event(c)
 		handle_key_event(&event)
 		pressed += 1
 	}
@@ -82,9 +76,7 @@ keys_apply :: proc(job: ^Control_Job) {
 
 // Types text as text input
 type_apply :: proc(job: ^Control_Job) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(job.args.text, context.temp_allocator)
+	event := text_event(job.args.text)
 	handle_key_event(&event)
 	job_reply(job, .Ok, fmt.tprintf(`{{"typed":%d}}`, len(job.args.text)))
 }

@@ -2590,10 +2590,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		                lo == 0 && hi == len("rename_me")
 		check(p, "Rename edits the name in the tree", editing_name)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "renamed"
-		handle_key_event(&event)
+		type_text("renamed")
 		press(sdl.K_RETURN)
 		step, since = 3, time.tick_now()
 
@@ -2647,10 +2644,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		new_row := g.rename.active && g.rename.create == .File && g.rename.shown
 		check(p, "New file adds a row to name it in", new_row)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "created.txt"
-		handle_key_event(&event)
+		type_text("created.txt")
 		press(sdl.K_RETURN)
 		step = 8
 
@@ -3438,10 +3432,7 @@ phase_find :: proc(p: ^Perf, frame: int) -> bool {
 		textedit.set_single_selection(e, {0, 0, -1})
 		check(p, "Find opens the bar", run_command(.Find) && f.open && f.typing)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = strings.clone_to_cstring(query, context.temp_allocator)
-		handle_key_event(&event)
+		type_text(query)
 		return false
 	}
 
@@ -3530,10 +3521,7 @@ phase_find_terminal :: proc(p: ^Perf, frame: int) -> bool {
 		opened := run_command(.Find) && f.open && f.pane.content == Pane_Content(t)
 		check(p, "Find opens the bar on the terminal", opened)
 
-		event: sdl.Event
-		event.type = .TEXT_INPUT
-		event.text.text = "lazy dog"
-		handle_key_event(&event)
+		type_text("lazy dog")
 		since = time.tick_now()
 		return false
 	}
@@ -3611,11 +3599,9 @@ phase_click_caret :: proc(p: ^Perf, frame: int) -> bool {
 
 
 // A key press, as if typed
-@(private = "file")
+@(private)
 press :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	handle_key_event(&event)
 }
 
@@ -3623,11 +3609,7 @@ press :: proc(key: sdl.Keycode) {
 // A shortcut pressed, with the scancode chords match on
 @(private)
 press_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
+	event := scancode_event(scancode, mod)
 	handle_key_event(&event)
 }
 
@@ -6367,11 +6349,9 @@ click_element :: proc(id: clay.ElementId) {
 
 
 // Text typed, as one event
-@(private = "file")
+@(private)
 type_text :: proc(text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	handle_key_event(&event)
 }
 

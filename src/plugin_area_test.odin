@@ -101,19 +101,14 @@ box_text :: proc(f: ^Area_Fixture) -> string {
 
 @(private = "file")
 type_text :: proc(f: ^Area_Fixture, text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	_ = plugin_view_handle_event(f.pane, f.view, &event)
 }
 
 
 @(private = "file")
 press :: proc(f: ^Area_Fixture, key: sdl.Keycode, mod: sdl.Keymod = {}) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	event.key.mod = mod
+	event := key_event(key, mod)
 	return plugin_view_handle_event(f.pane, f.view, &event)
 }
 

@@ -375,11 +375,7 @@ test_md_column_keys_do_nothing :: proc(t: ^testing.T) {
 	pane := Pane{content = e}
 	g.panes.focused = &pane
 
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = .DOWN
-	event.key.key = sdl.K_DOWN
-	event.key.mod = sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT | sdl.KMOD_LALT
+	event := scancode_event(.DOWN, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT | sdl.KMOD_LALT)
 	handle_key_event(&event)
 	testing.expect_value(t, len(e.sels), 1)
 	testing.expect_value(t, e.sels[0].anchor, 4)
@@ -411,11 +407,7 @@ test_md_commands_behind_fields :: proc(t: ^testing.T) {
 
 	// The find bar open on it, with the keys
 	g.find.open, g.find.pane, g.find.typing = true, &pane, true
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = .B
-	event.key.key = sdl.GetKeyFromScancode(.B, {}, true)
-	event.key.mod = sdl.KMOD_LCTRL
+	event := scancode_event(.B, sdl.KMOD_LCTRL)
 
 	visible := g.sidebar_visible
 	handle_key_event(&event)

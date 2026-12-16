@@ -50,13 +50,7 @@ press :: proc(t: ^testing.T, chord: string) {
 	pressed, parsed := parse_chord(chord)
 	testing.expectf(t, parsed, "%s doesn't parse", chord)
 
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = pressed.key
-	event.key.scancode = sdl.GetScancodeFromKey(pressed.key, nil)
-	if pressed.ctrl do event.key.mod |= sdl.KMOD_LCTRL
-	if pressed.shift do event.key.mod |= sdl.KMOD_LSHIFT
-	if pressed.alt do event.key.mod |= sdl.KMOD_LALT
+	event := chord_event(pressed)
 
 	_, bound := command_for_key(event.key)
 	testing.expectf(t, bound, "%s isn't bound", chord)

@@ -147,17 +147,13 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 
 @(private = "file")
 type_goto :: proc(text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	goto_line_handle_event(&event)
 }
 
 
 @(private = "file")
 press_goto :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	goto_line_handle_event(&event)
 }

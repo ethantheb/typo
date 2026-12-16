@@ -25,27 +25,14 @@ area_box :: proc(ta: ^Text_Area, chars: int) {
 
 @(private = "file")
 type_text :: proc(ta: ^Text_Area, text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	text_area_event(ta, &event)
 }
 
 
 @(private = "file")
-press_enter :: proc(ta: ^Text_Area) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = sdl.K_RETURN
-	text_area_event(ta, &event)
-}
-
-
-@(private = "file")
-backspace :: proc(ta: ^Text_Area) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = sdl.K_BACKSPACE
+press_key :: proc(ta: ^Text_Area, key: sdl.Keycode) {
+	event := key_event(key)
 	text_area_event(ta, &event)
 }
 
@@ -55,15 +42,6 @@ backspace :: proc(ta: ^Text_Area) {
 area_frame :: proc(ta: ^Text_Area) {
 	textedit.take_changes(ta)
 	text_area_scroll(ta)
-}
-
-
-@(private = "file")
-press_key :: proc(ta: ^Text_Area, key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	text_area_event(ta, &event)
 }
 
 
@@ -104,7 +82,7 @@ test_text_area_wraps :: proc(t: ^testing.T) {
 	testing.expect_value(t, at, 9)
 
 	// A word wider than the box, at the edge; the box grows by rows
-	press_enter(&ta)
+	press_key(&ta, sdl.K_RETURN)
 	type_text(&ta, strings.repeat("x", 25, context.temp_allocator))
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 0)
@@ -146,7 +124,7 @@ test_text_area_home_end_by_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, ta.sels[0].head, 14)
 
 	// A row cut at the edge: End before its last character
-	press_enter(&ta)
+	press_key(&ta, sdl.K_RETURN)
 	type_text(&ta, strings.repeat("x", 15, context.temp_allocator))
 	area_frame(&ta)
 	press_key(&ta, sdl.K_UP)
@@ -202,7 +180,7 @@ test_text_area_scrolls_sideways_only_when_wider :: proc(t: ^testing.T) {
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 0)
 
-	press_enter(&ta)
+	press_key(&ta, sdl.K_RETURN)
 	type_text(&ta, "A line of twenty chr")
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 10 * CHAR_W)
@@ -222,7 +200,7 @@ test_text_area_scrolls_sideways_only_when_wider :: proc(t: ^testing.T) {
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 11 * CHAR_W)
 
-	for _ in 0 ..< 21 do backspace(&ta)
+	for _ in 0 ..< 21 do press_key(&ta, sdl.K_BACKSPACE)
 	area_frame(&ta)
 	testing.expect_value(t, ta.scroll_x, 0)
 	testing.expect_value(t, text_area_string(&ta), "Short\n")
@@ -243,7 +221,7 @@ test_text_area_backspace_in_brackets :: proc(t: ^testing.T) {
 	typed := "fix()"
 	for i in 0 ..< len(typed) do type_text(&ta, typed[i:][:1])
 	press_key(&ta, sdl.K_LEFT)
-	backspace(&ta)
+	press_key(&ta, sdl.K_BACKSPACE)
 	testing.expect_value(t, text_area_string(&ta), "fix)")
 	free_all(context.temp_allocator)
 }

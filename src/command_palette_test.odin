@@ -83,19 +83,14 @@ test_command_palette_keys :: proc(t: ^testing.T) {
 
 @(private = "file")
 send_text :: proc(c: rune) -> bool {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	text := strings.clone_to_cstring(string([]u8{u8(c)}), context.temp_allocator)
-	event.text.text = text
+	event := text_event(string([]u8{u8(c)}))
 	return finder_handle_event(&event)
 }
 
 
 @(private = "file")
 send_key :: proc(key: sdl.Keycode) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	return finder_handle_event(&event)
 }
 
@@ -104,11 +99,7 @@ send_key :: proc(key: sdl.Keycode) -> bool {
 // the chord goes where an unhandled key goes: run as a command
 @(private = "file")
 send_chord :: proc(scancode: sdl.Scancode, mod: sdl.Keymod, palette_closed := false) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
+	event := scancode_event(scancode, mod)
 	if !palette_closed do return finder_handle_event(&event)
 
 	cmd, bound := command_for_key(event.key)

@@ -641,6 +641,47 @@ is_modifier_key :: proc(k: sdl.Keycode) -> bool {
 }
 
 
+// --- Key events made up (typo ctl, the perf suite, tests) ---------------------------
+
+// A key pressed with `mod` held, without its scancode
+key_event :: proc(key: sdl.Keycode, mod: sdl.Keymod = {}) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.key = key
+	event.key.mod = mod
+	return
+}
+
+
+// A key pressed by its scancode (what chords match on), with `mod` held
+scancode_event :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.scancode = scancode
+	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
+	event.key.mod = mod
+	return
+}
+
+
+// A chord's key pressed with its modifiers (the left ones) held
+chord_event :: proc(c: Chord) -> (event: sdl.Event) {
+	event.type = .KEY_DOWN
+	event.key.key = c.key
+	event.key.scancode = sdl.GetScancodeFromKey(c.key, nil)
+	if c.ctrl do event.key.mod |= sdl.KMOD_LCTRL
+	if c.shift do event.key.mod |= sdl.KMOD_LSHIFT
+	if c.alt do event.key.mod |= sdl.KMOD_LALT
+	return
+}
+
+
+// Text typed, as one event (its text in the temp allocator)
+text_event :: proc(text: string) -> (event: sdl.Event) {
+	event.type = .TEXT_INPUT
+	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	return
+}
+
+
 // What adding a binding did
 Binding_Added :: enum {
 	Added,

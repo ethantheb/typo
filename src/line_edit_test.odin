@@ -20,10 +20,7 @@ press_key :: proc(
 ) -> (
 	handled, changed: bool,
 ) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	event.key.mod = mod
+	event := key_event(key, mod)
 	return line_edit_event(le, &event)
 }
 
@@ -31,11 +28,7 @@ press_key :: proc(
 // A shortcut, with the scancode the chords match on
 @(private = "file")
 press_chord :: proc(le: ^Line_Edit, scancode: sdl.Scancode, mod: sdl.Keymod) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.scancode = scancode
-	event.key.key = sdl.GetKeyFromScancode(scancode, {}, true)
-	event.key.mod = mod
+	event := scancode_event(scancode, mod)
 	handled, _ := line_edit_event(le, &event)
 	return handled
 }
@@ -43,9 +36,7 @@ press_chord :: proc(le: ^Line_Edit, scancode: sdl.Scancode, mod: sdl.Keymod) -> 
 
 @(private = "file")
 type_into :: proc(le: ^Line_Edit, text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	line_edit_event(le, &event)
 }
 

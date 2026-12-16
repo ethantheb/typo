@@ -50,9 +50,7 @@ phase_project_picker :: proc(p: ^Perf, frame: int) -> bool {
 		_, row := element_rect(clay.ID("ProjectPickerRow", 0))
 		check(p, "this project first among them", first && row)
 
-		escape: sdl.Event
-		escape.type = .KEY_DOWN
-		escape.key.key = sdl.K_ESCAPE
+		escape := key_event(sdl.K_ESCAPE)
 		project_picker_handle_event(&escape)
 		check(p, "Esc closes it", !g.project_picker.open)
 

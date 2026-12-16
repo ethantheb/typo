@@ -81,13 +81,7 @@ test_plugin_panes_restored :: proc(t: ^testing.T) {
 		g.settings.user.restore_session = saved_restore
 		plugin_settings_destroy(&g.settings.plugins)
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		for p in plugin_host.list do plugins.destroy(p)
 		delete(plugin_host.list)
 		delete(plugin_host.outs)
@@ -358,13 +352,7 @@ test_plugin_files :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(b, transmute([]u8)string("disk\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -461,13 +449,7 @@ test_plugin_file_identity_and_limits :: proc(t: ^testing.T) {
 	if !testing.expectf(t, code == 0, "mklink: %s", output) do return
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -543,13 +525,7 @@ test_plugin_files_reopened :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -589,13 +565,7 @@ test_plugin_commands_reach :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -653,13 +623,7 @@ test_plugin_editor_current :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(a, transmute([]u8)string("alpha beta gamma\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -711,13 +675,7 @@ test_plugin_views_capped :: proc(t: ^testing.T) {
 	p := fake_plugin("many")
 	defer plugins.destroy(p)
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -784,13 +742,7 @@ test_plugin_staged_edits_capped :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(a, transmute([]u8)string("one\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -833,13 +785,7 @@ test_plugin_files_apply_exact :: proc(t: ^testing.T) {
 		g.settings.user.trim_whitespace = saved_trim
 		g.settings.user.final_newline = saved_newline
 		settings_resolve(&g.settings)
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -883,13 +829,7 @@ test_plugin_close_pane_gate :: proc(t: ^testing.T) {
 	defer plugins.destroy(theirs)
 	defer plugins.destroy(driver)
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -928,13 +868,7 @@ test_plugin_renamed_file_reach :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(a, transmute([]u8)string("alpha\n"))
 
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)
@@ -1010,13 +944,7 @@ test_plugin_terminal_and_open_at :: proc(t: ^testing.T) {
 	a := in_dir(root, "a.txt")
 	_ = os.write_entire_file(a, transmute([]u8)string("one\ntwo three\n"))
 	defer {
-		panes_destroy()
-		project_destroy()
-		recent_destroy(&g.recent)
-		workspace_destroy(&g.workspace)
-		state_destroy()
-		config_destroy()
-		lsp_destroy()
+		close_test_project()
 		api_destroy()
 	}
 	open_project(root)

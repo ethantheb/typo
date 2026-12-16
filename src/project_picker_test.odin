@@ -77,19 +77,14 @@ test_project_picker_keys :: proc(t: ^testing.T) {
 
 @(private = "file")
 picker_key :: proc(key: sdl.Keycode, mod: sdl.Keymod) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	event.key.mod = mod
+	event := key_event(key, mod)
 	return project_picker_handle_event(&event)
 }
 
 
 @(private = "file")
 type_filter :: proc(text: string) {
-	event: sdl.Event
-	event.type = .TEXT_INPUT
-	event.text.text = strings.clone_to_cstring(text, context.temp_allocator)
+	event := text_event(text)
 	project_picker_handle_event(&event)
 }
 

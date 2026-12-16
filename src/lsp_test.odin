@@ -423,28 +423,9 @@ test_lsp_completion_while_typing :: proc(t: ^testing.T) {
 	defer stop_fake_server()
 
 	// A function and other words starting with "ta", then an empty line
-	dir := os.temp_directory(context.temp_allocator) or_else "."
-	path := fmt.tprintf("%s/typo-completion-%d.fake", dir, os.get_pid())
 	text := "target_func :: proc() {}\ntab_1 tab_2 tab_3 tab_4 tab_5 tab_6\n\n"
-	_ = os.write_entire_file(path, text)
-	defer os.remove(path)
-
-	// Opened in the focused pane
-	words_init()
-	e := new(Editor)
-	pane := Pane{content = e}
-	append(&g.panes.open, &pane)
-	g.panes.focused = &pane
-	defer {
-		editor_destroy(e)
-		free(e)
-		delete(g.panes.open)
-		g.panes.open = {}
-		g.panes.focused = nil
-		fuzzy.destroy()
-		words_destroy()
-	}
-	editor_open(e, path)
+	e, path := open_focused_file("completion", "fake", text)
+	defer close_focused_file(e, path)
 	testing.expect(t, attach_when_found(e))
 	testing.expect(t, completion_frames(e, completes))
 	at := len(text) - 1
@@ -468,10 +449,7 @@ test_lsp_completion_while_typing :: proc(t: ^testing.T) {
 	// The answers come: the function is listed, and Enter inserts it
 	found := completion_frames(e, target_listed)
 	testing.expect(t, found)
-	enter: sdl.Event
-	enter.type = .KEY_DOWN
-	enter.key.key = sdl.K_RETURN
-	testing.expect(t, lsp_completion_handle_key(&enter))
+	testing.expect(t, press_key(sdl.K_RETURN))
 	line, _ := textedit.line_text(e, 2)
 	testing.expect_value(t, line, "target_func")
 }
@@ -490,28 +468,9 @@ test_lsp_trigger_in_string :: proc(t: ^testing.T) {
 	// A Go file (highlighted, so strings and comments are known) on the fake server
 	@(static) go_extensions := []string{"go"}
 	append(&langs.state.languages, lsp.Language{id = "fake", extensions = go_extensions})
-	dir := os.temp_directory(context.temp_allocator) or_else "."
-	path := fmt.tprintf("%s/typo-trigger-%d.go", dir, os.get_pid())
 	text := "package main\n\n// see a\nvar x = \"a\"\nvar alpha_one = 1\nvar y = \"b\"\n"
-	_ = os.write_entire_file(path, text)
-	defer os.remove(path)
-
-	words_init()
-	e := new(Editor)
-	pane := Pane{content = e}
-	append(&g.panes.open, &pane)
-	g.panes.focused = &pane
-	defer {
-		lsp_completion_destroy()
-		editor_destroy(e)
-		free(e)
-		delete(g.panes.open)
-		g.panes.open = {}
-		g.panes.focused = nil
-		fuzzy.destroy()
-		words_destroy()
-	}
-	editor_open(e, path)
+	e, path := open_focused_file("trigger", "go", text)
+	defer close_focused_file(e, path)
 	testing.expect(t, attach_when_found(e))
 	testing.expect(t, completion_frames(e, completes))
 	cs := &g.lsp.completion
@@ -553,28 +512,9 @@ test_lsp_completion_edits_before_word :: proc(t: ^testing.T) {
 	use_fake_server(t, false)
 	defer stop_fake_server()
 
-	dir := os.temp_directory(context.temp_allocator) or_else "."
-	path := fmt.tprintf("%s/typo-near-cursor-%d.fake", dir, os.get_pid())
 	text := "first\n\n"
-	_ = os.write_entire_file(path, text)
-	defer os.remove(path)
-
-	words_init()
-	e := new(Editor)
-	pane := Pane{content = e}
-	append(&g.panes.open, &pane)
-	g.panes.focused = &pane
-	defer {
-		lsp_completion_destroy()
-		editor_destroy(e)
-		free(e)
-		delete(g.panes.open)
-		g.panes.open = {}
-		g.panes.focused = nil
-		fuzzy.destroy()
-		words_destroy()
-	}
-	editor_open(e, path)
+	e, path := open_focused_file("near-cursor", "fake", text)
+	defer close_focused_file(e, path)
 	testing.expect(t, attach_when_found(e))
 	testing.expect(t, completion_frames(e, completes))
 	at := len(text) - 1
@@ -683,7 +623,7 @@ reset_words :: proc() {
 
 // Writes WORDS_TEXT to a temp file with the extension and opens it in a focused
 // pane, with the words thread running, the caret on the last line. Close with
-// close_words_file
+// close_focused_file
 @(private = "file")
 open_words_file :: proc(
 	t: ^testing.T,
@@ -693,8 +633,22 @@ open_words_file :: proc(
 	e: ^Editor,
 	path: string,
 ) {
+	e, path = open_focused_file("words", ext, text)
+
+	at := len(text) - 1
+	textedit.set_single_selection(e, {at, at, -1})
+	testing.expect(t, completion_frames(e, words_collected))
+	return e, path
+}
+
+
+// Writes `text` to a temp file named for `name` with the extension and opens
+// it in a focused pane, with the words thread running. Close with
+// close_focused_file
+@(private = "file")
+open_focused_file :: proc(name, ext, text: string) -> (e: ^Editor, path: string) {
 	dir := os.temp_directory(context.temp_allocator) or_else "."
-	path = fmt.tprintf("%s/typo-words-%d.%s", dir, os.get_pid(), ext)
+	path = fmt.tprintf("%s/typo-%s-%d.%s", dir, name, os.get_pid(), ext)
 	_ = os.write_entire_file(path, text)
 
 	words_init()
@@ -704,16 +658,12 @@ open_words_file :: proc(
 	append(&g.panes.open, pane)
 	g.panes.focused = pane
 	editor_open(e, path)
-
-	at := len(text) - 1
-	textedit.set_single_selection(e, {at, at, -1})
-	testing.expect(t, completion_frames(e, words_collected))
 	return e, path
 }
 
 
 @(private = "file")
-close_words_file :: proc(e: ^Editor, path: string) {
+close_focused_file :: proc(e: ^Editor, path: string) {
 	lsp_completion_destroy()
 	pane := g.panes.focused
 	editor_destroy(e)
@@ -774,9 +724,7 @@ alpha_listed :: proc() -> bool {
 
 @(private = "file")
 press_key :: proc(key: sdl.Keycode) -> bool {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
+	event := key_event(key)
 	return lsp_completion_handle_key(&event)
 }
 
@@ -790,7 +738,7 @@ test_words_without_server :: proc(t: ^testing.T) {
 	use_words("fallback")
 	defer reset_words()
 	e, path := open_words_file(t, "code")
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 
 	// Carets on the last two lines
 	second := len(WORDS_TEXT) - 2
@@ -836,7 +784,7 @@ test_words_not_past_lex_cut :: proc(t: ^testing.T) {
 	long := strings.repeat("1 + ", syntax.LEX_LINE_MAX / 4 + 100, context.temp_allocator)
 	text := fmt.tprintf("alpha_one alpha_two\nx := %s\n\n", long)
 	e, path := open_words_file(t, "go", text)
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 
 	// At the end of the long line
 	end := buffer.line_end(&e.buf, 1)
@@ -867,7 +815,7 @@ test_trigger_past_lex_cut :: proc(t: ^testing.T) {
 	long := strings.repeat("1 + ", syntax.LEX_LINE_MAX / 4 + 100, context.temp_allocator)
 	text := fmt.tprintf("alpha_one alpha_two\nx := %s\n\n", long)
 	e, path := open_words_file(t, "go", text)
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 	testing.expect(t, attach_when_found(e))
 	testing.expect(t, completion_frames(e, completes))
 
@@ -901,7 +849,7 @@ test_words_collected_again :: proc(t: ^testing.T) {
 	use_words("fallback")
 	defer reset_words()
 	e, path := open_words_file(t, "code")
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 
 	type_text(e, "gamma_four")
 	testing.expect(t, words_busy())
@@ -921,7 +869,7 @@ test_words_trigger_and_disabled :: proc(t: ^testing.T) {
 	use_words("fallback")
 	defer reset_words()
 	e, path := open_words_file(t, "code")
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 
 	// One letter: words only when asked for
 	type_text(e, "b")
@@ -987,7 +935,7 @@ test_words_fallback :: proc(t: ^testing.T) {
 		use_words("fallback")
 		defer reset_words()
 		e, path := open_words_file(t, "fake")
-		defer close_words_file(e, path)
+		defer close_focused_file(e, path)
 		testing.expect(t, attach_when_found(e))
 		testing.expect(t, completion_frames(e, completes))
 
@@ -1022,7 +970,7 @@ test_words_replaced_by_late_answer :: proc(t: ^testing.T) {
 		use_words("fallback")
 		defer reset_words()
 		e, path := open_words_file(t, "fake")
-		defer close_words_file(e, path)
+		defer close_focused_file(e, path)
 		testing.expect(t, attach_when_found(e))
 		testing.expect(t, completion_frames(e, completes))
 
@@ -1058,7 +1006,7 @@ test_words_enabled :: proc(t: ^testing.T) {
 	use_words("enabled")
 	defer reset_words()
 	e, path := open_words_file(t, "fake")
-	defer close_words_file(e, path)
+	defer close_focused_file(e, path)
 	testing.expect(t, attach_when_found(e))
 	testing.expect(t, completion_frames(e, completes))
 
@@ -1228,28 +1176,8 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 		}
 
 		// The server's copy
-		params := fmt.tprintf(`{{"uri":%s}}`, lsp.to_json(e.lsp.uri))
-		lsp.request_json(c.client, "fake/text", params)
-		got: [dynamic]lsp.Event
-		defer free_events(&got)
-		answered := poll_until(c, &got, proc(c: ^langs.Client, got: []lsp.Event) -> bool {
-			for ev in got {
-				_, is_response := ev.(lsp.Response)
-				if is_response do return true
-			}
-			return false
-		})
-		testing.expect(t, answered)
+		buffer_text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+		testing.expect_value(t, fake_server_text(t, c, &e), buffer_text)
 		testing.expect_value(t, c.encoding, utf16 ? lsp.Encoding.UTF16 : lsp.Encoding.UTF8)
-
-		for ev in got {
-			r, is_response := ev.(lsp.Response)
-			if !is_response do continue
-
-			raw, _ := r.result.(lsp.Raw_Result)
-			server_text, _ := lsp.parse_json(string(raw)).(json.String)
-			buffer_text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-			testing.expect_value(t, server_text, buffer_text)
-		}
 	}
 }

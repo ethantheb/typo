@@ -117,7 +117,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		if waiting(asked, since) do return false
 
 		check(p, "a change under unsaved edits asks", asked)
-		key_press(sdl.K_ESCAPE) // keep my version
+		press(sdl.K_ESCAPE) // keep my version
 		next_step(&step, &since)
 
 	case 5: // kept: saving doesn't ask again
@@ -134,7 +134,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		run_command(.Save)
 		_, overwriting := d.purpose.(Overwriting)
 		check(p, "saving over a newer version on disk asks", d.open && overwriting)
-		key_press(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		next_step(&step, &since)
 
 	case 6: // that version reloads, as the file has no unsaved edits
@@ -261,13 +261,4 @@ tree_shows :: proc(path: string) -> bool {
 		if g.workspace.nodes[i].path == path do return true
 	}
 	return false
-}
-
-
-@(private = "file")
-key_press :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

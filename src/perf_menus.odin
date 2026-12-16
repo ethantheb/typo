@@ -156,7 +156,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 
 		_, page := element_rect(clay.ID("ServerPage"))
 		check(p, "the server's page shows", page && w.server_page == CUSTOM_SERVER)
-		press_key(sdl.K_ESCAPE)
+		press(sdl.K_ESCAPE)
 		menus_next(p, frame)
 
 	case 12: // the list's first frame back: where it was
@@ -301,13 +301,4 @@ focus_row :: proc(item: Setting_Item) {
 	for x, i in w.items {
 		if x == item do w.focus = i
 	}
-}
-
-
-@(private = "file")
-press_key :: proc(key: sdl.Keycode) {
-	event: sdl.Event
-	event.type = .KEY_DOWN
-	event.key.key = key
-	handle_key_event(&event)
 }

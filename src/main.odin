@@ -772,7 +772,7 @@ handle_key_event :: proc(event: ^sdl.Event) {
 	}
 
 	// A key (not a modifier alone) closes the hover popup; Esc only does that
-	if g.lsp.hover.open && event.type == .KEY_DOWN && !is_modifier(event.key.key) {
+	if g.lsp.hover.open && event.type == .KEY_DOWN && !is_modifier_key(event.key.key) {
 		lsp_hover_close()
 		if escape do return
 	}
@@ -816,17 +816,6 @@ handle_key_event :: proc(event: ^sdl.Event) {
 		return
 	}
 	if e != nil do editor_handle_key(e, event.key)
-}
-
-
-@(private = "file")
-is_modifier :: proc(key: sdl.Keycode) -> bool {
-	switch key {
-	case sdl.K_LCTRL, sdl.K_RCTRL, sdl.K_LSHIFT, sdl.K_RSHIFT, sdl.K_LALT, sdl.K_RALT,
-	     sdl.K_LGUI, sdl.K_RGUI:
-		return true
-	}
-	return false
 }
 
 
