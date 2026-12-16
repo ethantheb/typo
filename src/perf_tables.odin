@@ -2,6 +2,7 @@ package editor
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 
 import clay "../vendor/clay-odin"
@@ -63,7 +64,7 @@ phase_tables :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 2:
 		// Its columns once fitted to the pane
-		tc.edges = clone_edges(e)
+		tc.edges = slice.clone(mdview.table_edges(&e.md_view, HEADER))
 
 	case 3 ..= TYPING_END:
 		// A key a frame: the character typed the frame before starts where
@@ -89,7 +90,7 @@ phase_tables :: proc(p: ^Perf, frame: int) -> bool {
 
 	case TYPING_END + 1:
 		check(p, "typed text starts where the caret was", tc.in_step)
-		same := slice_equal(tc.edges, mdview.table_edges(&e.md_view, HEADER))
+		same := slice.equal(tc.edges, mdview.table_edges(&e.md_view, HEADER))
 		if !same {
 			fmt.printfln("    %v, then %v", tc.edges, mdview.table_edges(&e.md_view, HEADER))
 		}
@@ -200,25 +201,6 @@ table_line :: proc(e: ^Editor) -> bool {
 @(private = "file")
 caret_x :: proc(e: ^Editor) -> f32 {
 	return mdview.caret_at(&e.md_view, e.sels[0].head).x
-}
-
-
-@(private = "file")
-clone_edges :: proc(e: ^Editor) -> []f32 {
-	edges := mdview.table_edges(&e.md_view, HEADER)
-	out := make([]f32, len(edges))
-	copy(out, edges)
-	return out
-}
-
-
-@(private = "file")
-slice_equal :: proc(a, b: []f32) -> bool {
-	if len(a) != len(b) do return false
-	for x, k in a {
-		if x != b[k] do return false
-	}
-	return true
 }
 
 

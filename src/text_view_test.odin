@@ -80,7 +80,7 @@ destroy_text_editor :: proc(e: ^Editor) {
 // The text with "|" at each caret, "[...]" around each selection ("]...[" when
 // its head is at its start)
 tv_shown :: proc(e: ^Editor) -> string {
-	text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	text := buffer.text(&e.buf)
 	sb := strings.builder_make(context.temp_allocator)
 	at := 0
 	for s in e.sels {

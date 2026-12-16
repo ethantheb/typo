@@ -493,7 +493,7 @@ test_lsp_trigger_in_string :: proc(t: ^testing.T) {
 	// Typing an escape in a string ("\n") asks nothing: the escape is the
 	// string's
 	lsp_completion_close()
-	now := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	now := buffer.text(&e.buf)
 	in_b := strings.index(now, "\"b\"") + len("\"b")
 	textedit.set_single_selection(e, {in_b, in_b, -1})
 	editor_text_input(e, "\\")
@@ -1062,8 +1062,7 @@ test_lsp_open_with_unsent_edits :: proc(t: ^testing.T) {
 	textedit.insert(&e, "!", .Other)
 	textedit.take_changes(&e)
 
-	buffer_text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-	testing.expect_value(t, fake_server_text(t, c, &e), buffer_text)
+	testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(&e.buf))
 }
 
 
@@ -1176,8 +1175,7 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 		}
 
 		// The server's copy
-		buffer_text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-		testing.expect_value(t, fake_server_text(t, c, &e), buffer_text)
+		testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(&e.buf))
 		testing.expect_value(t, c.encoding, utf16 ? lsp.Encoding.UTF16 : lsp.Encoding.UTF8)
 	}
 }

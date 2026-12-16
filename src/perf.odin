@@ -5321,7 +5321,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		functions := strings.count(buffer_text(e), " :: proc")
+		functions := strings.count(buffer.text(&e.buf), " :: proc")
 		outline := listed && len(f.items) == 2 * functions
 		outline = outline && f.items[0].label == "item_0" && f.items[1].depth == 1
 		check(p, "Go to symbol in file lists the outline", outline)
@@ -5386,7 +5386,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		uses := count_words(buffer_text(e), "total")
+		uses := count_words(buffer.text(&e.buf), "total")
 		check(p, "Find references lists every one", listed && len(f.items) == uses)
 		first := listed ? f.items[0].label : ""
 		check(p, "each with its line", strings.has_prefix(first, "item_0 :: proc"))
@@ -5614,7 +5614,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch step {
 	case 0: // Rename on "total", then Esc
-		uses = count_words(buffer_text(e), "total")
+		uses = count_words(buffer.text(&e.buf), "total")
 		at := text_offset(e, "total") + 2
 		textedit.set_single_selection(e, {at, at, -1})
 		run_command(.Rename)
@@ -5657,7 +5657,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		text := buffer_text(e)
+		text := buffer.text(&e.buf)
 		renamed := count_words(text, "total") == 0 && count_words(text, "sum_all") == uses
 		check(p, "every use in the open file is renamed", renamed)
 		data, _ := os.read_entire_file(uses_path, context.temp_allocator)
@@ -5667,7 +5667,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the caret stays in the name", in_name)
 
 		run_command(.Undo)
-		check(p, "one undo takes it back", count_words(buffer_text(e), "total") == uses)
+		check(p, "one undo takes it back", count_words(buffer.text(&e.buf), "total") == uses)
 
 		// A line for the server's edit to change
 		textedit.insert(e, "\n// FIXME\n")
@@ -5679,7 +5679,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		step, step_at = 6, time.tick_now()
 
 	case 6:
-		made := strings.contains(buffer_text(e), "// FIXED")
+		made := strings.contains(buffer.text(&e.buf), "// FIXED")
 		if !made && waited_ms < 3000 {
 			return false
 		}
@@ -5741,17 +5741,10 @@ selected_label :: proc() -> string {
 }
 
 
-// An editor's whole text (temp)
-@(private = "file")
-buffer_text :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
 // Where `s` first is in an editor's text, or 0
 @(private = "file")
 text_offset :: proc(e: ^Editor, s: string) -> int {
-	return max(strings.index(buffer_text(e), s), 0)
+	return max(strings.index(buffer.text(&e.buf), s), 0)
 }
 
 

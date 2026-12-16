@@ -216,16 +216,14 @@ test_reload_keeps_carets :: proc(t: ^testing.T) {
 	hunks := diff.lines(transmute([]u8)old, transmute([]u8)new, context.temp_allocator)
 	reload_apply(&e, hunks, transmute([]u8)new)
 
-	text := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf), context.temp_allocator))
-	testing.expect_value(t, text, new)
+	testing.expect_value(t, buffer.text(&e.buf), new)
 	testing.expect_value(t, e.sels[0].head, strings.index(new, "second") + 3)
 	testing.expect_value(t, e.sels[1].head, strings.index(new, "fifth") + 2)
 	testing.expect(t, !buffer.is_modified(&e.buf), "the text is the file's")
 
 	// One undo step back to the text before
 	textedit.undo(&e)
-	text = string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf), context.temp_allocator))
-	testing.expect_value(t, text, old)
+	testing.expect_value(t, buffer.text(&e.buf), old)
 	testing.expect(t, buffer.is_modified(&e.buf), "the text before isn't the file's")
 }
 

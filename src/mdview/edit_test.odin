@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -239,7 +240,7 @@ caret_view :: proc(text: string) -> ^View {
 expect_cell_keys :: proc(t: ^testing.T, e: ^View, keys, want: string, loc := #caller_location) {
 	play(t, e, keys, loc = loc)
 
-	got := md_text(e)
+	got := buffer.text(&e.buf)
 	h := e.sels[0].head
 	with_caret := strings.concatenate({got[:h], "‸", got[h:]}, context.temp_allocator)
 	testing.expect_value(t, with_caret, want, loc = loc)
@@ -347,7 +348,7 @@ test_md_table_line_breaks :: proc(t: ^testing.T) {
 	defer destroy_view(s)
 	textedit.set_single_selection(s, {2, 4, -1})
 	expect_cell_keys(t, s, "↵", "| <br>‸ | cd |\n|---|---|")
-	cell_drag(s, {2, 2, -1}, strings.index(md_text(s), "cd") + 1)
+	cell_drag(s, {2, 2, -1}, strings.index(buffer.text(&s.buf), "cd") + 1)
 	expect_cell_keys(t, s, "↵", "| <br>‸ | |\n|---|---|")
 }
 
@@ -371,17 +372,17 @@ test_md_table_cell_selection :: proc(t: ^testing.T) {
 	defer destroy_view(e)
 
 	// A triple click selects the text of its cell
-	at := strings.index(md_text(e), "22")
+	at := strings.index(buffer.text(&e.buf), "22")
 	lo, hi, ok := cell_text_at(e, at + 1)
 	testing.expect(t, ok)
 	testing.expect_value(t, [2]int{lo, hi}, [2]int{at, at + 2})
-	_, _, ok = cell_text_at(e, strings.index(md_text(e), "---"))
+	_, _, ok = cell_text_at(e, strings.index(buffer.text(&e.buf), "---"))
 	testing.expect(t, !ok)
 
 	// Into another cell: a selection per row
 	origin := Selection{2, 2, -1}
 	textedit.set_single_selection(e, origin)
-	testing.expect(t, cell_drag(e, origin, strings.index(md_text(e), "44") + 1))
+	testing.expect(t, cell_drag(e, origin, strings.index(buffer.text(&e.buf), "44") + 1))
 	testing.expect_value(t, len(e.sels), 3)
 	testing.expect_value(t, selected_text(e, e.sels[0]), "a | bb ")
 	testing.expect_value(t, selected_text(e, e.sels[2]), "3 | 44 ")
@@ -414,18 +415,18 @@ test_md_table_cell_selection :: proc(t: ^testing.T) {
 
 	// Typing over them is one undo step, the first character (which empties
 	// the cells) and the rest
-	cell_drag(e, origin, strings.index(md_text(e), "44") + 1)
+	cell_drag(e, origin, strings.index(buffer.text(&e.buf), "44") + 1)
 	play(t, e, "xy")
-	testing.expect_value(t, md_text(e), "| xy | |\n|---|---|\n| xy | |\n| xy | |")
+	testing.expect_value(t, buffer.text(&e.buf), "| xy | |\n|---|---|\n| xy | |\n| xy | |")
 	textedit.undo(e)
-	testing.expect_value(t, md_text(e), "| a | bb |\n|---|---|\n| 1 | 22 |\n| 3 | 44 |")
+	testing.expect_value(t, buffer.text(&e.buf), "| a | bb |\n|---|---|\n| 1 | 22 |\n| 3 | 44 |")
 
 	// Deleting over them
 	e.mdv.cell_drag = false
 	textedit.set_single_selection(e, {2, 2, -1})
-	cell_drag(e, {2, 2, -1}, strings.index(md_text(e), "22") + 1)
+	cell_drag(e, {2, 2, -1}, strings.index(buffer.text(&e.buf), "22") + 1)
 	play(t, e, "⌫")
-	testing.expect_value(t, md_text(e), "|  | |\n|---|---|\n|  | |\n| 3 | 44 |")
+	testing.expect_value(t, buffer.text(&e.buf), "|  | |\n|---|---|\n|  | |\n| 3 | 44 |")
 	testing.expect_value(t, line_layout(e, 0).kind, Line_Kind.Table)
 }
 
@@ -441,7 +442,7 @@ test_md_new_table_typing :: proc(t: ^testing.T) {
 	run_command(e, .Table)
 
 	header := 2
-	first := slice_clone_f32(table_at(e, header).edges)
+	first := slice.clone(table_at(e, header).edges, context.temp_allocator)
 
 	// "Name", Tab, "Value", Tab, "x": each character where the caret was
 	for r in "Name⇥Value⇥x" {
@@ -451,7 +452,7 @@ test_md_new_table_typing :: proc(t: ^testing.T) {
 
 		start := caret_place_at(e, e.sels[0].head - 1)
 		testing.expectf(t, start == before, "%q drawn at %v, the caret was at %v", r, start, before)
-		testing.expectf(t, edges_equal(table_at(e, header).edges, first), "%q resized columns", r)
+		testing.expectf(t, slice.equal(table_at(e, header).edges, first), "%q resized columns", r)
 	}
 
 	// A text longer than a third of the table widens its column, the others
@@ -461,24 +462,6 @@ test_md_new_table_typing :: proc(t: ^testing.T) {
 	edges := table_at(e, header).edges
 	testing.expect(t, edges[2] - edges[1] > first[2] - first[1], "the column didn't widen")
 	testing.expect_value(t, edges[1] - edges[0], edges[3] - edges[2])
-}
-
-
-@(private = "file")
-slice_clone_f32 :: proc(s: []f32) -> []f32 {
-	out := make([]f32, len(s), context.temp_allocator)
-	copy(out, s)
-	return out
-}
-
-
-@(private = "file")
-edges_equal :: proc(a, b: []f32) -> bool {
-	if len(a) != len(b) do return false
-	for x, k in a {
-		if x != b[k] do return false
-	}
-	return true
 }
 
 
@@ -499,14 +482,8 @@ selected_text :: proc(e: ^View, s: Selection) -> string {
 
 
 @(private = "file")
-md_text :: proc(e: ^View) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
-@(private = "file")
 expect_after :: proc(t: ^testing.T, e: ^View, want: string, loc := #caller_location) {
-	got := md_text(e)
+	got := buffer.text(&e.buf)
 	at := e.sels[0].head
 	got = strings.concatenate({got[:at], "|", got[at:]}, context.temp_allocator)
 	testing.expect_value(t, got, want, loc = loc)
@@ -722,7 +699,7 @@ test_md_copy_takes_markers :: proc(t: ^testing.T) {
 	for c in cuts {
 		e := md_editor_selecting(c[0])
 		_ = textedit.copy_text(e, true)
-		testing.expect_value(t, md_text(e), c[1])
+		testing.expect_value(t, buffer.text(&e.buf), c[1])
 		destroy_view(e)
 	}
 
@@ -800,12 +777,12 @@ test_md_caretless :: proc(t: ^testing.T) {
 	e.mdv.caretless = true
 	type_text(e, "x")
 	testing.expect(t, !e.mdv.caretless)
-	testing.expect_value(t, md_text(e), "x# Title\n\nSome **bold** text.")
+	testing.expect_value(t, buffer.text(&e.buf), "x# Title\n\nSome **bold** text.")
 	e.mdv.caretless = true
 	key.key = sdl.K_BACKSPACE
 	testing.expect(t, textedit.key(e, key))
 	testing.expect(t, !e.mdv.caretless)
-	testing.expect_value(t, md_text(e), "# Title\n\nSome **bold** text.")
+	testing.expect_value(t, buffer.text(&e.buf), "# Title\n\nSome **bold** text.")
 }
 
 
@@ -1232,9 +1209,9 @@ test_md_typing_lists :: proc(t: ^testing.T) {
 		} else {
 			press(e, sdl.K_BACKSPACE)
 		}
-		testing.expect_value(t, md_text(e), "1. a\n2. c")
+		testing.expect_value(t, buffer.text(&e.buf), "1. a\n2. c")
 		textedit.undo(e)
-		testing.expect_value(t, md_text(e), "1. a\n2. b\n3. c")
+		testing.expect_value(t, buffer.text(&e.buf), "1. a\n2. b\n3. c")
 	}
 	{
 		e := view_at("1. a|\n2. b")
@@ -1440,7 +1417,7 @@ test_md_typing_like_obsidian :: proc(t: ^testing.T) {
 		end := buffer.length(&e.buf)
 		append(&e.sels, Selection{end, end, -1})
 		play(t, e, "⏎x")
-		testing.expect_value(t, md_text(e), "- a\n- x\n- b\n- x")
+		testing.expect_value(t, buffer.text(&e.buf), "- a\n- x\n- b\n- x")
 	}
 
 	// Tab on several selected items indents each under the one before
@@ -1449,9 +1426,9 @@ test_md_typing_like_obsidian :: proc(t: ^testing.T) {
 		defer destroy_view(e)
 		textedit.set_single_selection(e, {buffer.line_start(&e.buf, 1), buffer.length(&e.buf), -1})
 		play(t, e, "⇥")
-		testing.expect_value(t, md_text(e), "- a\n  - b\n  - c")
+		testing.expect_value(t, buffer.text(&e.buf), "- a\n  - b\n  - c")
 		play(t, e, "⇤")
-		testing.expect_value(t, md_text(e), "- a\n- b\n- c")
+		testing.expect_value(t, buffer.text(&e.buf), "- a\n- b\n- c")
 	}
 }
 

@@ -10,6 +10,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -1145,17 +1146,8 @@ test_agent_typed_while_loading :: proc(t: ^testing.T) {
 			append(&order, text)
 		}
 	}
-	testing.expectf(t, slice_equal(order[:], {"what is x?", "x is one.", "typed"}), "%v", order)
-}
-
-
-@(private = "file")
-slice_equal :: proc(a, b: []string) -> bool {
-	if len(a) != len(b) do return false
-	for x, i in a {
-		if x != b[i] do return false
-	}
-	return true
+	want := []string{"what is x?", "x is one.", "typed"}
+	testing.expectf(t, slice.equal(order[:], want), "%v", order)
 }
 
 

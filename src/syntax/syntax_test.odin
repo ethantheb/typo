@@ -139,22 +139,7 @@ test_tree_sitter_incremental :: proc(t: ^testing.T) {
 		highlighter_update(&h, &b, buffer.take_changes(&b))
 		if !wait_for_parse(t, &h, &b) do return
 
-		// Compared with a fresh parse
-		incremental := highlight_all(&h, &b)
-		text := string(buffer.read_alloc(&b, 0, buffer.length(&b)))
-		fresh_b := make_buffer(text)
-		fresh: Highlighter
-		highlighter_open(&fresh, &fresh_b, "demo.odin")
-		expected := highlight_all(&fresh, &fresh_b)
-
-		got := string(transmute([]u8)incremental)
-		want := string(transmute([]u8)expected)
-		if !testing.expect_value(t, got, want) {
-			log.infof("step %d text:\n%s", step, text)
-		}
-
-		highlighter_close(&fresh)
-		buffer.buffer_destroy(&fresh_b)
+		expect_fresh_parse(t, &h, &b, step)
 		free_all(context.temp_allocator)
 		if t.error_count > 0 do break
 	}
@@ -194,26 +179,32 @@ test_tree_sitter_parse_on_thread :: proc(t: ^testing.T) {
 
 		if !wait_for_parse(t, &h, &b) do return
 
-		// Compared with a fresh parse
-		incremental := highlight_all(&h, &b)
-		text := string(buffer.read_alloc(&b, 0, buffer.length(&b)))
-		fresh_b := make_buffer(text)
-		fresh: Highlighter
-		highlighter_open(&fresh, &fresh_b, "demo.odin")
-		expected := highlight_all(&fresh, &fresh_b)
-
-		got := string(transmute([]u8)incremental)
-		want := string(transmute([]u8)expected)
-		if !testing.expect_value(t, got, want) {
-			log.infof("step %d text:\n%s", step, text)
-		}
-
-		highlighter_close(&fresh)
-		buffer.buffer_destroy(&fresh_b)
+		expect_fresh_parse(t, &h, &b, step)
 		free_all(context.temp_allocator)
 		if t.error_count > 0 do break
 	}
 	testing.expect(t, went_to_thread, "no parse went to another thread")
+}
+
+
+// The tree highlights the text exactly like a fresh parse of it
+@(private = "file")
+expect_fresh_parse :: proc(t: ^testing.T, h: ^Highlighter, b: ^buffer.Buffer, step: int) {
+	incremental := highlight_all(h, b)
+	text := buffer.text(b)
+	fresh_b := make_buffer(text)
+	fresh: Highlighter
+	highlighter_open(&fresh, &fresh_b, "demo.odin")
+	expected := highlight_all(&fresh, &fresh_b)
+
+	got := string(transmute([]u8)incremental)
+	want := string(transmute([]u8)expected)
+	if !testing.expect_value(t, got, want) {
+		log.infof("step %d text:\n%s", step, text)
+	}
+
+	highlighter_close(&fresh)
+	buffer.buffer_destroy(&fresh_b)
 }
 
 

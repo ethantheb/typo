@@ -167,7 +167,7 @@ test_md_table_ops_refused :: proc(t: ^testing.T) {
 	ref = {0, .Row, 0, 1, e.buf.version}
 	textedit.insert(e, "x", .Typing)
 	testing.expect(t, !table_edit(e, ref, .Insert_After))
-	testing.expect_value(t, text_of(e), "| ax |\n|---|")
+	testing.expect_value(t, buffer.text(&e.buf), "| ax |\n|---|")
 
 	// A view without its document (a file that isn't Markdown since)
 	ref = {0, .Row, 0, 1, e.buf.version}
@@ -175,7 +175,7 @@ test_md_table_ops_refused :: proc(t: ^testing.T) {
 	e.md = nil
 	testing.expect(t, !table_edit(e, ref, .Insert_After))
 	e.md = doc
-	testing.expect_value(t, text_of(e), "| ax |\n|---|")
+	testing.expect_value(t, buffer.text(&e.buf), "| ax |\n|---|")
 }
 
 
@@ -199,7 +199,7 @@ test_md_table_handles :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_shown(e, t_), Shown{-1, -1, false})
 
 	// The caret's cell shows its row's and column's handles
-	cell := strings.index(text_of(e), "4")
+	cell := strings.index(buffer.text(&e.buf), "4")
 	textedit.set_single_selection(e, {cell, cell, -1})
 	testing.expect_value(t, table_shown(e, t_), Shown{2, 1, true})
 
@@ -211,14 +211,14 @@ test_md_table_handles :: proc(t: ^testing.T) {
 	ref, asked := test_table_menu.?
 	testing.expect(t, asked, "no menu")
 	testing.expect_value(t, ref, Table_Ref{0, .Row, 1, 3, e.buf.version})
-	testing.expect_value(t, text_of(e), TABLE + "\n\nafter")
+	testing.expect_value(t, buffer.text(&e.buf), TABLE + "\n\nafter")
 
 	// Its item, then one undo step back
 	testing.expect(t, table_edit(e, ref, .Insert_After))
 	want := "| a | b |\n|---|:-:|\n| 1 | 2 |\n|  |  |\n| 3 | 4 |\n\nafter"
-	testing.expect_value(t, text_of(e), want)
+	testing.expect_value(t, buffer.text(&e.buf), want)
 	textedit.undo(e)
-	testing.expect_value(t, text_of(e), TABLE + "\n\nafter")
+	testing.expect_value(t, buffer.text(&e.buf), TABLE + "\n\nafter")
 
 	// The first column's handle dragged past the last column
 	handle, _ = table_control_rect(e, 0, .Column_Handle, 0)
@@ -227,7 +227,7 @@ test_md_table_handles :: proc(t: ^testing.T) {
 	drag(e, center(handle), {right.x - 2, handle.y})
 	testing.expect(t, test_table_menu == nil, "a drag asked for a menu")
 	moved := "| b | a |\n|:-:|---|\n| 2 | 1 |\n| 4 | 3 |\n\nafter"
-	testing.expect_value(t, text_of(e), moved)
+	testing.expect_value(t, buffer.text(&e.buf), moved)
 	textedit.undo(e)
 
 	// The last row's handle dragged above the header
@@ -235,7 +235,7 @@ test_md_table_handles :: proc(t: ^testing.T) {
 	box, _ := table_rect(e, 0)
 	drag(e, center(handle), {handle.x, box.y + 2})
 	header := "| 3 | 4 |\n|---|:-:|\n| a | b |\n| 1 | 2 |\n\nafter"
-	testing.expect_value(t, text_of(e), header)
+	testing.expect_value(t, buffer.text(&e.buf), header)
 	textedit.undo(e)
 
 	// The + bars, the caret going to the new row or column
@@ -248,9 +248,9 @@ test_md_table_handles :: proc(t: ^testing.T) {
 	bar, _ = table_control_rect(e, 0, .Add_Column)
 	click(e, center(bar))
 	with_col := "| a | b |  |\n|---|:-:|---|\n| 1 | 2 |  |\n| 3 | 4 |  |\n\nafter"
-	testing.expect_value(t, text_of(e), with_col)
+	testing.expect_value(t, buffer.text(&e.buf), with_col)
 	textedit.undo(e)
-	testing.expect_value(t, text_of(e), TABLE + "\n\nafter")
+	testing.expect_value(t, buffer.text(&e.buf), TABLE + "\n\nafter")
 
 	// Away from the controls, the press is the text's
 	in_cell := [2]f32{box.x + 20, box.y + box.h / 2}
@@ -289,7 +289,7 @@ test_md_table_handles_under_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_shown(e, t_), Shown{0, -1, true})
 
 	// With the caret in the table, its column's handle shows and opens its menu
-	cell := strings.index(text_of(e), "2")
+	cell := strings.index(buffer.text(&e.buf), "2")
 	textedit.set_single_selection(e, {cell, cell, -1})
 	handle, _ = table_control_rect(e, 1, .Column_Handle, 1)
 	click(e, center(handle))
@@ -319,19 +319,19 @@ test_md_table_controls_in_view_only :: proc(t: ^testing.T) {
 	// The + bar below it, and the right one's part past the view's bottom
 	bar, _ := table_control_rect(e, 0, .Add_Row)
 	click(e, center(bar))
-	testing.expect_value(t, text_of(e), TABLE + "\n\nafter")
+	testing.expect_value(t, buffer.text(&e.buf), TABLE + "\n\nafter")
 
 	right, _ := table_control_rect(e, 0, .Add_Column)
 	below := [2]f32{right.x + right.w / 2, box.y + box.h - 2}
 	click(e, below)
-	testing.expect_value(t, text_of(e), TABLE + "\n\nafter")
+	testing.expect_value(t, buffer.text(&e.buf), TABLE + "\n\nafter")
 	test_input = {mouse_pos = below}
 	testing.expect_value(t, table_shown(e, table_at(e, 0)), Shown{-1, -1, false})
 
 	// Its part in the view still adds a column
 	click(e, {right.x + right.w / 2, box.y + 4})
 	with_col := "| a | b |  |\n|---|:-:|---|\n| 1 | 2 |  |\n| 3 | 4 |  |\n\nafter"
-	testing.expect_value(t, text_of(e), with_col)
+	testing.expect_value(t, buffer.text(&e.buf), with_col)
 }
 
 
@@ -379,7 +379,8 @@ expect_table_cases :: proc(t: ^testing.T, cases: []Table_Case, loc := #caller_lo
 		// One undo step back
 		textedit.undo(e)
 		original, _ := strings.replace_all(c.before, "‸", "", context.temp_allocator)
-		testing.expectf(t, text_of(e) == original, "undo gave %q", text_of(e), loc = loc)
+		undone := buffer.text(&e.buf)
+		testing.expectf(t, undone == original, "undo gave %q", undone, loc = loc)
 	}
 }
 
@@ -395,16 +396,10 @@ table_view :: proc(text: string) -> ^View {
 }
 
 
-@(private = "file")
-text_of :: proc(e: ^View) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
 // The text with "‸" at the primary caret
 @(private = "file")
 marked_text :: proc(e: ^View) -> string {
-	s := text_of(e)
+	s := buffer.text(&e.buf)
 	h := e.sels[e.primary].head
 	return strings.concatenate({s[:h], "‸", s[h:]}, context.temp_allocator)
 }

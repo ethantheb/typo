@@ -519,7 +519,7 @@ change_doc :: proc(c: ^Client, x: Change_Command) {
 		return
 	case .Full:
 		clear(&changes)
-		append(&changes, Content_Change{text = doc_text(doc)})
+		append(&changes, Content_Change{text = buffer.text(&doc.text)})
 	case .Incremental:
 	}
 	params := Did_Change_Params{{doc.uri, int(doc.version)}, changes[:]}
@@ -536,7 +536,7 @@ save_doc :: proc(c: ^Client, x: Save_Command) {
 	}
 
 	params := Did_Save_Params{document = {doc.uri}}
-	if w.caps.save_text do params.text = doc_text(doc)
+	if w.caps.save_text do params.text = buffer.text(&doc.text)
 	notify(c, "textDocument/didSave", to_json(params))
 }
 
@@ -649,13 +649,6 @@ same_file :: proc(a, b: string) -> bool {
 	} else {
 		return a == b
 	}
-}
-
-
-// The document's whole text, from the temp allocator
-@(private = "file")
-doc_text :: proc(doc: ^Doc) -> string {
-	return string(buffer.read_alloc(&doc.text, 0, buffer.length(&doc.text)))
 }
 
 

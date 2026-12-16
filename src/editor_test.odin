@@ -39,12 +39,6 @@ destroy_editor :: proc(e: ^Editor) {
 }
 
 
-@(private = "file")
-contents :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
-}
-
-
 // A path for a test file in the temp directory
 @(private = "file")
 temp_test_path :: proc(name: string) -> string {
@@ -63,13 +57,13 @@ test_multi_cursor_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(e.sels), 3)
 
 	textedit.insert(&e, "> ")
-	testing.expect_value(t, contents(&e), "> one\n> two\n> three")
+	testing.expect_value(t, buffer.text(&e.buf), "> one\n> two\n> three")
 
 	textedit.delete_text(&e, -1, word = false)
-	testing.expect_value(t, contents(&e), ">one\n>two\n>three")
+	testing.expect_value(t, buffer.text(&e.buf), ">one\n>two\n>three")
 
 	textedit.undo(&e)
-	testing.expect_value(t, contents(&e), "> one\n> two\n> three")
+	testing.expect_value(t, buffer.text(&e.buf), "> one\n> two\n> three")
 
 	textedit.single_cursor(&e)
 	testing.expect_value(t, len(e.sels), 1)
@@ -87,7 +81,7 @@ test_newline_keeps_indent :: proc(t: ^testing.T) {
 	textedit.insert(&e, "if x {")
 	editor_handle_key(&e, {key = sdl.K_RETURN})
 	textedit.insert(&e, "y")
-	testing.expect_value(t, contents(&e), "\tx = 1\n\tif x {\n\t\ty")
+	testing.expect_value(t, buffer.text(&e.buf), "\tx = 1\n\tif x {\n\t\ty")
 }
 
 

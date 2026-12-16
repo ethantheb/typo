@@ -17,12 +17,6 @@ make_buffer :: proc(s: string) -> Buffer {
 
 
 @(private = "file")
-contents :: proc(b: ^Buffer) -> string {
-	return string(read_alloc(b, 0, length(b)))
-}
-
-
-@(private = "file")
 check_lines :: proc(t: ^testing.T, b: ^Buffer, ref: string) {
 	expected_lines := strings.count(ref, "\n") + 1
 	testing.expect_value(t, line_count(b), expected_lines)
@@ -72,16 +66,16 @@ test_basic_edits :: proc(t: ^testing.T) {
 	replace(&b, 5, 0, ", there")
 	replace(&b, 0, 1, "J")
 	end(&b, sels)
-	testing.expect_value(t, contents(&b), "Jello, there\nworld")
+	testing.expect_value(t, text(&b), "Jello, there\nworld")
 	check_lines(t, &b, "Jello, there\nworld")
 
 	_, ok := undo(&b)
 	testing.expect(t, ok)
-	testing.expect_value(t, contents(&b), "hello\nworld")
+	testing.expect_value(t, text(&b), "hello\nworld")
 
 	_, ok = redo(&b)
 	testing.expect(t, ok)
-	testing.expect_value(t, contents(&b), "Jello, there\nworld")
+	testing.expect_value(t, text(&b), "Jello, there\nworld")
 }
 
 
@@ -138,7 +132,7 @@ test_random_against_reference :: proc(t: ^testing.T) {
 		end(&b, {})
 		if changed do append(&snapshots, strings.clone(string(ref[:])))
 
-		testing.expect_value(t, contents(&b), string(ref[:]))
+		testing.expect_value(t, text(&b), string(ref[:]))
 		if step % 50 == 0 do check_lines(t, &b, string(ref[:]))
 		free_all(context.temp_allocator)
 	}
@@ -148,7 +142,7 @@ test_random_against_reference :: proc(t: ^testing.T) {
 	for i := len(snapshots) - 2; i >= 0; i -= 1 {
 		_, ok := undo(&b)
 		testing.expect(t, ok)
-		testing.expect_value(t, contents(&b), snapshots[i])
+		testing.expect_value(t, text(&b), snapshots[i])
 	}
 	_, ok := undo(&b)
 	testing.expect(t, !ok)
@@ -156,7 +150,7 @@ test_random_against_reference :: proc(t: ^testing.T) {
 	// Then redo it all
 	for i in 1 ..< len(snapshots) {
 		redo(&b)
-		testing.expect_value(t, contents(&b), snapshots[i])
+		testing.expect_value(t, text(&b), snapshots[i])
 	}
 	check_lines(t, &b, snapshots[len(snapshots) - 1])
 }
@@ -177,13 +171,13 @@ test_no_op_step_keeps_redo :: proc(t: ^testing.T) {
 	end(&b, {})
 	_, redone := redo(&b)
 	testing.expect(t, redone)
-	testing.expect_value(t, contents(&b), "a")
+	testing.expect_value(t, text(&b), "a")
 
 	undo(&b)
 	type_char(&b, "b", 2)
 	_, redone = redo(&b)
 	testing.expect(t, !redone)
-	testing.expect_value(t, contents(&b), "b")
+	testing.expect_value(t, text(&b), "b")
 }
 
 
@@ -199,14 +193,14 @@ test_typing_coalesces :: proc(t: ^testing.T) {
 		sel[0] = {i + 1, i + 1, -1}
 		end(&b, sel)
 	}
-	testing.expect_value(t, contents(&b), "hello")
+	testing.expect_value(t, text(&b), "hello")
 
 	// One undo step for the whole word, and one tree node for all of it
 	testing.expect_value(t, len(b.history.groups), 1)
 	testing.expect_value(t, len(b.nodes) - 1 - len(b.free), 1)
 
 	undo(&b)
-	testing.expect_value(t, contents(&b), "")
+	testing.expect_value(t, text(&b), "")
 }
 
 
@@ -239,7 +233,7 @@ test_typing_during_a_write :: proc(t: ^testing.T) {
 	testing.expect(t, is_modified(&b), "typed during the write")
 
 	undo(&b)
-	testing.expect_value(t, contents(&b), "ab")
+	testing.expect_value(t, text(&b), "ab")
 	testing.expect(t, !is_modified(&b), "back to the written text")
 
 	// A failed write saves nothing
@@ -263,11 +257,11 @@ test_typing_during_a_write :: proc(t: ^testing.T) {
 test_large_blocks :: proc(t: ^testing.T) {
 	// Spans many newline-index blocks
 	rand.reset(99)
-	text := strings.repeat("line of text\r\n", 20_000)
-	b := make_buffer(text)
+	lines := strings.repeat("line of text\r\n", 20_000)
+	b := make_buffer(lines)
 	defer {
 		buffer_destroy(&b)
-		delete(text)
+		delete(lines)
 	}
 
 	testing.expect(t, b.crlf)
@@ -280,9 +274,9 @@ test_large_blocks :: proc(t: ^testing.T) {
 	replace(&b, 100_000, 50_000, "X\n")
 	end(&b, {})
 
-	ref := strings.concatenate({text[:100_000], "X\n", text[150_000:]})
+	ref := strings.concatenate({lines[:100_000], "X\n", lines[150_000:]})
 	defer delete(ref)
-	testing.expect_value(t, contents(&b), ref)
+	testing.expect_value(t, text(&b), ref)
 	testing.expect_value(t, line_count(&b), strings.count(ref, "\n") + 1)
 	testing.expect_value(t, line_start(&b, 15_000), nth_line_start(ref, 15_000))
 }
@@ -325,7 +319,7 @@ test_change_log :: proc(t: ^testing.T) {
 	rand.reset(777)
 	b := make_buffer(random_text(300))
 	defer buffer_destroy(&b)
-	prev := strings.clone(contents(&b))
+	prev := strings.clone(text(&b))
 	defer delete(prev)
 
 	for step in 0 ..< 300 {
@@ -345,7 +339,7 @@ test_change_log :: proc(t: ^testing.T) {
 		}
 
 		// Its change, applied to the previous contents, gives the new ones
-		cur := contents(&b)
+		cur := text(&b)
 		changes := take_changes(&b)
 		if cur == prev {
 			testing.expect(t, len(changes) <= 1)
@@ -393,11 +387,11 @@ test_chunk_at :: proc(t: ^testing.T) {
 		strings.write_bytes(&sb, chunk)
 		offset += len(chunk)
 	}
-	testing.expect_value(t, strings.to_string(sb), contents(&b))
+	testing.expect_value(t, strings.to_string(sb), text(&b))
 	testing.expect_value(t, len(chunk_at(&b, length(&b))), 0)
 
 	// Starting mid-piece returns the rest of that piece
-	whole := contents(&b)
+	whole := text(&b)
 	for offset in 0 ..< length(&b) {
 		chunk := chunk_at(&b, offset)
 		testing.expect_value(t, string(chunk), whole[offset:][:len(chunk)])
@@ -412,12 +406,12 @@ test_replace_untracked :: proc(t: ^testing.T) {
 	defer buffer_destroy(&b)
 
 	replace_untracked(&b, 2, 3, "e and\nt")
-	testing.expect_value(t, contents(&b), "one and\ntwo\nthree")
+	testing.expect_value(t, text(&b), "one and\ntwo\nthree")
 	testing.expect_value(t, line_count(&b), 3)
 	testing.expect_value(t, line_start(&b, 2), 12)
 
 	replace_untracked(&b, 0, length(&b), "")
-	testing.expect_value(t, contents(&b), "")
+	testing.expect_value(t, text(&b), "")
 	testing.expect_value(t, len(b.changes), 0)
 	testing.expect_value(t, len(b.history.groups), 0)
 }

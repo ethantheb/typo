@@ -16,12 +16,6 @@ make_buffer :: proc(s: string) -> Buffer {
 
 
 @(private = "file")
-contents :: proc(b: ^Buffer) -> string {
-	return string(read_alloc(b, 0, length(b)))
-}
-
-
-@(private = "file")
 snapshot_text :: proc(s: ^Snapshot) -> string {
 	return string(snapshot_read_alloc(s, 0, s.length))
 }
@@ -76,7 +70,7 @@ test_snapshot_keeps_text :: proc(t: ^testing.T) {
 	replace(&b, 6, 4, "row\nsplit")
 	end(&b, sels)
 
-	before := strings.clone(contents(&b))
+	before := strings.clone(text(&b))
 	defer delete(before)
 	s := snapshot(&b)
 	defer snapshot_release(&s)
@@ -161,7 +155,7 @@ test_snapshot_block_boundaries :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 	check_pieces_in_blocks(t, &b)
-	testing.expect_value(t, contents(&b), string(ref[:]))
+	testing.expect_value(t, text(&b), string(ref[:]))
 
 	// The first snapshot still reads as it was
 	check_snapshot(t, &s, whole)
@@ -199,15 +193,15 @@ test_snapshot_read_on_another_thread :: proc(t: ^testing.T) {
 		n := length(&b)
 		offset := rand.int_max(n + 1)
 		remove := min(rand.int_max(40), n - offset)
-		text := strings.repeat("new text\n", rand.int_max(200), context.temp_allocator)
+		inserted := strings.repeat("new text\n", rand.int_max(200), context.temp_allocator)
 
 		begin(&b, .Other, u64(step) * 10 * COALESCE_NS, sels)
-		replace(&b, offset, remove, text)
+		replace(&b, offset, remove, inserted)
 		end(&b, sels)
 		if step % 7 == 3 do undo(&b)
 
 		// Hand over the text and what it should read as
-		check := Snapshot_Check{snapshot(&b), strings.clone(contents(&b))}
+		check := Snapshot_Check{snapshot(&b), strings.clone(text(&b))}
 		sync.guard(&reader.mutex)
 		append(&reader.queue, check)
 		free_all(context.temp_allocator)

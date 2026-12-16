@@ -60,7 +60,7 @@ destroy_md_editor :: proc(e: ^Editor) {
 
 @(private = "file")
 expect_after :: proc(t: ^testing.T, e: ^Editor, want: string, loc := #caller_location) {
-	got := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	got := buffer.text(&e.buf)
 	at := e.sels[0].head
 	with_caret := strings.concatenate({got[:at], "|", got[at:]}, context.temp_allocator)
 	testing.expect_value(t, with_caret, want, loc = loc)
@@ -147,7 +147,7 @@ test_md_hidden_caret_commands :: proc(t: ^testing.T) {
 	expect_after(t, e, "x|")
 
 	editor_run_command(e, .Undo)
-	got := string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	got := buffer.text(&e.buf)
 	testing.expect_value(t, got, "# Title\n\nSome text.")
 }
 
@@ -194,7 +194,7 @@ test_md_commands :: proc(t: ^testing.T) {
 		append(&e.sels, Selection{7, 7, -1})
 		visible := g.sidebar_visible
 		testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
-		testing.expect_value(t, md_text(e), "**one** **two**\n\nthree")
+		testing.expect_value(t, buffer.text(&e.buf), "**one** **two**\n\nthree")
 		testing.expect_value(t, len(e.sels), 2)
 		testing.expect_value(t, g.sidebar_visible, visible)
 
@@ -203,7 +203,7 @@ test_md_commands :: proc(t: ^testing.T) {
 		textedit.set_single_selection(e, {0, 0, -1})
 		testing.expect(t, run_command(.Markdown_Table))
 		want := "**one** **two**\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n\nthree"
-		testing.expect_value(t, md_text(e), want)
+		testing.expect_value(t, buffer.text(&e.buf), want)
 		testing.expect_value(t, e.sels[0].head, len("**one** **two**\n\n| "))
 
 		// Heading level up by its key
@@ -214,11 +214,11 @@ test_md_commands :: proc(t: ^testing.T) {
 
 		// Each undone in turn
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, md_text(e), want)
+		testing.expect_value(t, buffer.text(&e.buf), want)
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, md_text(e), "**one** **two**\n\nthree")
+		testing.expect_value(t, buffer.text(&e.buf), "**one** **two**\n\nthree")
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, md_text(e), "one two\n\nthree")
+		testing.expect_value(t, buffer.text(&e.buf), "one two\n\nthree")
 	}
 
 	// In a code file, Ctrl+B toggles the sidebar and the palette leaves them out
@@ -234,7 +234,7 @@ test_md_commands :: proc(t: ^testing.T) {
 	visible := g.sidebar_visible
 	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL))
 	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
-	testing.expect_value(t, md_text(code), "x := 1")
+	testing.expect_value(t, buffer.text(&code.buf), "x := 1")
 	testing.expect(t, !command_applies(.Markdown_Table))
 	testing.expect(t, !command_applies(.Markdown_Bold))
 }
@@ -265,9 +265,9 @@ test_md_bold_over_cells :: proc(t: ^testing.T) {
 	testing.expect(t, e.kind.drag(e, origin, strings.index(TABLE, "two") + 1, false))
 
 	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
-	testing.expect_value(t, md_text(e), "| a | b |\n| --- | --- |\n| **one** | **two** |")
+	testing.expect_value(t, buffer.text(&e.buf), "| a | b |\n| --- | --- |\n| **one** | **two** |")
 	editor_run_command(e, .Undo)
-	testing.expect_value(t, md_text(e), TABLE)
+	testing.expect_value(t, buffer.text(&e.buf), TABLE)
 }
 
 
@@ -411,7 +411,7 @@ test_md_commands_behind_fields :: proc(t: ^testing.T) {
 
 	visible := g.sidebar_visible
 	handle_key_event(&event)
-	testing.expect_value(t, md_text(e), "one two")
+	testing.expect_value(t, buffer.text(&e.buf), "one two")
 	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
 	g.find.open, g.find.pane, g.find.typing = false, nil, false
 
@@ -481,12 +481,6 @@ press_chord_now :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> bool {
 
 	cmd, bound := command_for_key(key)
 	return bound && run_command(cmd)
-}
-
-
-@(private = "file")
-md_text :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
 }
 
 

@@ -20,12 +20,6 @@ destroy_view :: proc(v: ^View) {
 }
 
 
-@(private = "file")
-contents :: proc(v: ^View) -> string {
-	return string(buffer.read_alloc(&v.buf, 0, buffer.length(&v.buf)))
-}
-
-
 @(test)
 test_columns :: proc(t: ^testing.T) {
 	text := "\tab\tc"
@@ -45,10 +39,10 @@ test_multiple_carets :: proc(t: ^testing.T) {
 	append(&v.sels, Selection{4, 4, -1}, Selection{8, 8, -1})
 
 	insert(&v, "> ")
-	testing.expect_value(t, contents(&v), "> one\n> two\n> three")
+	testing.expect_value(t, buffer.text(&v.buf), "> one\n> two\n> three")
 
 	delete_text(&v, -1, word = false)
-	testing.expect_value(t, contents(&v), ">one\n>two\n>three")
+	testing.expect_value(t, buffer.text(&v.buf), ">one\n>two\n>three")
 }
 
 
@@ -68,7 +62,7 @@ test_apply_edits :: proc(t: ^testing.T) {
 		{lo = 3, hi = 5, text = "foo(x)", selects = true, sel = {4, 5}, primary = true},
 	}
 	apply_edits(&v, .Other, edits)
-	testing.expect_value(t, contents(&v), "// top\nfoo(x)\nfoo(x)")
+	testing.expect_value(t, buffer.text(&v.buf), "// top\nfoo(x)\nfoo(x)")
 	testing.expect_value(t, len(v.sels), 2)
 	if len(v.sels) == 2 {
 		testing.expect_value(t, v.sels[0], Selection{11, 12, -1})
@@ -77,7 +71,7 @@ test_apply_edits :: proc(t: ^testing.T) {
 	}
 
 	undo(&v)
-	testing.expect_value(t, contents(&v), "fo\nfo")
+	testing.expect_value(t, buffer.text(&v.buf), "fo\nfo")
 
 	// Edits that select nothing (a rename): the carets stay in their words, at
 	// the same distance in, and move with the text before them
@@ -85,7 +79,7 @@ test_apply_edits :: proc(t: ^testing.T) {
 	append(&v.sels, Selection{1, 1, -1}, Selection{5, 5, -1})
 	renames := []Text_Edit{{lo = 0, hi = 2, text = "bar"}, {lo = 3, hi = 5, text = "bar"}}
 	apply_edits(&v, .Other, renames)
-	testing.expect_value(t, contents(&v), "bar\nbar")
+	testing.expect_value(t, buffer.text(&v.buf), "bar\nbar")
 	testing.expect_value(t, len(v.sels), 2)
 	if len(v.sels) == 2 {
 		testing.expect_value(t, v.sels[0], Selection{1, 1, -1})
@@ -97,14 +91,14 @@ test_apply_edits :: proc(t: ^testing.T) {
 	v.primary = 1
 	one := []Text_Edit{{lo = 4, hi = 4, text = "x", selects = true, sel = {1, 1}}}
 	apply_edits(&v, .Other, one)
-	testing.expect_value(t, contents(&v), "bar\nxbar")
+	testing.expect_value(t, buffer.text(&v.buf), "bar\nxbar")
 	testing.expect_value(t, len(v.sels), 1)
 	testing.expect_value(t, v.primary, 0)
 
 	// Selections given for the text after the edits
 	moved := []Selection{{0, 3, -1}}
 	apply_edits(&v, .Other, {{lo = 0, hi = 0, text = "a"}}, moved = moved)
-	testing.expect_value(t, contents(&v), "abar\nxbar")
+	testing.expect_value(t, buffer.text(&v.buf), "abar\nxbar")
 	testing.expect_value(t, v.sels[0], Selection{0, 3, -1})
 }
 
@@ -173,28 +167,28 @@ test_move_lines :: proc(t: ^testing.T) {
 	// A caret on "two" moves its line up, and stops at the top
 	set_single_selection(&v, {5, 5, -1})
 	move_lines(&v, -1)
-	testing.expect_value(t, contents(&v), "two\none\nthree\nfour")
+	testing.expect_value(t, buffer.text(&v.buf), "two\none\nthree\nfour")
 	testing.expect_value(t, v.sels[0].head, 1)
 	move_lines(&v, -1)
-	testing.expect_value(t, contents(&v), "two\none\nthree\nfour")
+	testing.expect_value(t, buffer.text(&v.buf), "two\none\nthree\nfour")
 
 	// A selection ending at a line's start doesn't take that line
 	set_single_selection(&v, {0, 8, -1})
 	move_lines(&v, +1)
-	testing.expect_value(t, contents(&v), "three\ntwo\none\nfour")
+	testing.expect_value(t, buffer.text(&v.buf), "three\ntwo\none\nfour")
 	testing.expect_value(t, v.sels[0], Selection{6, 14, -1})
 
 	// Carets on touching lines move as one block, down to the last line
 	clear(&v.sels)
 	append(&v.sels, Selection{6, 6, -1}, Selection{10, 10, -1})
 	move_lines(&v, +1)
-	testing.expect_value(t, contents(&v), "three\nfour\ntwo\none")
+	testing.expect_value(t, buffer.text(&v.buf), "three\nfour\ntwo\none")
 	move_lines(&v, +1)
-	testing.expect_value(t, contents(&v), "three\nfour\ntwo\none")
+	testing.expect_value(t, buffer.text(&v.buf), "three\nfour\ntwo\none")
 
 	// One undo step back
 	undo(&v)
-	testing.expect_value(t, contents(&v), "three\ntwo\none\nfour")
+	testing.expect_value(t, buffer.text(&v.buf), "three\ntwo\none\nfour")
 }
 
 
@@ -206,7 +200,7 @@ test_move_lines_crlf :: proc(t: ^testing.T) {
 
 	set_single_selection(&v, {3, 3, -1})
 	move_lines(&v, +1)
-	testing.expect_value(t, contents(&v), "a\r\nc\r\nbb")
+	testing.expect_value(t, buffer.text(&v.buf), "a\r\nc\r\nbb")
 	testing.expect_value(t, v.sels[0].head, 6)
 }
 

@@ -77,7 +77,7 @@ edits_for_changes :: proc(b: ^buffer.Buffer, changes: []buffer.Change) -> []Edit
 @(private = "file")
 whole_text :: proc(b: ^buffer.Buffer) -> []Edit {
 	edits := make([]Edit, 1, context.temp_allocator)
-	edits[0] = {0, -1, string(buffer.read_alloc(b, 0, buffer.length(b)))}
+	edits[0] = {0, -1, buffer.text(b)}
 	return edits
 }
 
