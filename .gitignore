@@ -2,6 +2,8 @@ build/
 *.pdb
 *.exe
 *.res
+.typo/
 resume.txt
 todo.md
 __pycache__/
+review_*
