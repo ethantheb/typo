@@ -29,10 +29,11 @@ find_hc :: proc(allocator := context.allocator) -> string {
 }
 
 
-// Starts `hc connect`. False if it can't be started
+// Starts `hc connect`. False if it can't be started. The core it may start
+// runs the user's terminals, so it keeps the user's environment
 @(private)
 connect_start :: proc(p: ^process.Process, hc: string) -> bool {
-	options := process.Spawn_Options{discard_stderr = true, detached = true}
+	options := process.Spawn_Options{discard_stderr = true, detached = true, search_cwd = true}
 	ok, _ := process.process_spawn(p, {hc, "connect"}, "", options)
 	return ok
 }

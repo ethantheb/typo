@@ -82,7 +82,7 @@ write_json :: proc(sb: ^strings.Builder, value: Value) {
 
 // A finite float as JSON and TOML both read it, a float again: 1.0 keeps its
 // ".0", as 1 would read back as an integer
-@(private = "file")
+@(private)
 write_float :: proc(sb: ^strings.Builder, v: f64) {
 	buf: [64]u8
 	text := strings.trim_prefix(strconv.write_float(buf[:], v, 'g', -1, 64), "+")

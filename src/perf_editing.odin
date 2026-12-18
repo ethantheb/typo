@@ -120,6 +120,9 @@ phase_all_occurrences :: proc(p: ^Perf, frame: int) -> bool {
 COLUMNS_WIDE :: 6
 @(private = "file")
 COLUMNS_LINES :: 3
+// Frames the editor may take to be laid out
+@(private = "file")
+COLUMNS_LAYOUT_WAIT :: 60
 
 
 phase_columns :: proc(p: ^Perf, frame: int) -> bool {
@@ -127,10 +130,22 @@ phase_columns :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) rulers: string
 	@(static) ruler_text: [16]u8
 	@(static) first, col, ruler: int
+	@(static) waited: int // frames before the editor was laid out
 	e := focused_editor()
-	lh := f32(text_line_height(e))
 
-	switch frame {
+	// A file the phase before opened may not be laid out yet: its columns
+	// are worked out from its size
+	if frame == 0 do waited = 0
+	if frame == waited && !(e.shown && e.char_w > 0) {
+		waited += 1
+		if waited < COLUMNS_LAYOUT_WAIT do return false
+
+		check(p, "the editor is laid out", false)
+		return true
+	}
+
+	lh := f32(text_line_height(e))
+	switch frame - waited {
 	case 0:
 		mouse = g.mouse_pos
 		textedit.set_single_selection(e, {0, 0, -1})

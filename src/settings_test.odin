@@ -21,6 +21,38 @@ test_project_cannot_set_the_shell :: proc(t: ^testing.T) {
 }
 
 
+// A shell whose program is a path that isn't absolute would be read from
+// typo's current folder (the system folder): a problem, and not taken. A name
+// on PATH and an absolute path, quoted or with spaces, are
+@(test)
+test_relative_shell_is_a_problem :: proc(t: ^testing.T) {
+	relative := []string{`bin\sh.exe -l`, `".\my shell.cmd"`, "./zsh"}
+	for shell in relative {
+		text := strings.concatenate({"[terminal]\nshell = '", shell, "'\n"}, context.temp_allocator)
+		l := settings_parse(text, .User)
+		testing.expectf(t, l.values.terminal_shell == "", "%s was taken", shell)
+		testing.expect_value(t, l.problems, SHELL_PATH_PROBLEM)
+		loaded_settings_destroy(&l)
+	}
+
+	taken := []string{"zsh -l", "/bin/zsh"}
+	when ODIN_OS == .Windows {
+		taken = {
+			"pwsh -NoLogo",
+			`"C:\Program Files\Git\bin\bash.exe" --login`,
+			`C:\Program Files\PowerShell\7\pwsh.exe`,
+		}
+	}
+	for shell in taken {
+		text := strings.concatenate({"[terminal]\nshell = '", shell, "'\n"}, context.temp_allocator)
+		l := settings_parse(text, .User)
+		testing.expect_value(t, l.values.terminal_shell, shell)
+		testing.expect_value(t, l.problems, "")
+		loaded_settings_destroy(&l)
+	}
+}
+
+
 // Every setting a project could use to name something to run is the user's
 // only: free text (a string with no list of choices, not picked from a list)
 // has to say whether a project may set it

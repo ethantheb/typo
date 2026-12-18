@@ -4,6 +4,7 @@ import "core:path/filepath"
 import "core:strings"
 
 import clay "../vendor/clay-odin"
+import sdl "../vendor/sdl3"
 import "gfx"
 import "langs"
 import "mdview"
@@ -17,9 +18,11 @@ import "textedit"
 // the shelf's + and the status bar's terminal button (what new terminals are),
 // on a keybinding's or a language server's row in the settings window, a
 // plugin's select (its options, plugin_view.odin) or a rendered table's row or
-// column handle (a left press: mdview/table_controls.odin). A
-// chosen item runs at the start of the next frame (context_menu_frame). A press
-// outside the menu, or Esc, closes it
+// column handle (a left press: mdview/table_controls.odin). The File menu
+// (file_menu.odin, a left press on its button) is one too. A
+// chosen item runs at the start of the next frame (context_menu_frame). Up and
+// Down highlight items, Enter chooses one (menu_handle_event). A press
+// outside the menu, or Esc, closes it; so does a shortcut, which then runs
 
 
 Menu_Command :: enum {
@@ -42,6 +45,7 @@ Menu_Command :: enum {
 	Default_Local,  // new terminals run here
 	Default_Pinned, // new terminals run in herdr-core
 	Close_Pane,
+	App_Command,    // runs the item's `command` as its keys would (the File menu)
 	Editor_Command, // runs the item's `command` in the editor
 	Open_Change_Diff, // the change's diff, beside the editor
 	Stage_Change,
@@ -62,7 +66,7 @@ Menu_Item :: struct {
 	icon:      gfx.Icon,
 	cmd:       Menu_Command,
 	danger:    bool,
-	command:   Command, // of an Editor_Command item, its shortcut shown beside it
+	command:   Command, // of an App_ or Editor_Command item, its shortcut shown beside it
 	table_op:  mdview.Table_Op, // of a Table_Edit item
 	disabled:  bool,
 	separator: bool, // a line between groups, not an item
@@ -86,17 +90,23 @@ Context_Menu :: struct {
 	change: Change_Ref,   // the change mark it is for, in the pane's editor
 	choice: Plugin_Choice, // the plugin's select it is for
 	table:  mdview.Table_Ref, // the table row or column it is for, in the pane's editor
+	file_menu: bool,      // the File menu (file_menu.odin), its button lit
+	anchor: gfx.Rect,     // the button it drops from (the File menu's), else empty
+	hot:    Maybe(int),   // the item highlighted, under the pointer or moved to with keys
+	pointer: [2]f32,      // where the pointer was last frame, or when it opened
+	reveal: bool,         // the keys moved the highlight: scroll to it
 }
 
 // A plugin's select the menu lists the options of; its strings are its own,
 // as the plugin's tree may be replaced while it is open
 Plugin_Choice :: struct {
-	plugin: ^plugins.Plugin,
-	view:   u32,
-	node:   string,                     // owned
-	values: [MENU_MAX_ITEMS]string,     // owned
-	labels: [MENU_MAX_ITEMS]string,     // owned
-	tips:   [MENU_MAX_ITEMS]string,     // owned
+	plugin:   ^plugins.Plugin,
+	view:     u32,
+	node:     string,                 // owned
+	values:   [MENU_MAX_ITEMS]string, // owned
+	labels:   [MENU_MAX_ITEMS]string, // owned
+	tips:     [MENU_MAX_ITEMS]string, // owned
+	decision: bool,                   // the select is a decision: typo ctl's input can't choose
 }
 
 MENU_WIDTH            :: 180
@@ -226,13 +236,14 @@ EDITOR_ITEMS := [?]Menu_Item {
 }
 
 
-@(private = "file")
+@(private)
 menu_open :: proc(items: []Menu_Item, path: string, pane: ^Pane, place: Rename_Place) {
 	menu_close()
 
 	m := &g.menu
 	m.open = true
 	m.at = g.mouse_pos
+	m.pointer = g.mouse_pos
 	m.count = copy(m.items[:], items)
 	m.path = strings.clone(path)
 	m.pane = pane
@@ -255,6 +266,77 @@ menu_close :: proc() {
 }
 
 
+// Keys while a menu is open: Up and Down move the highlight over the items
+// that apply, Enter chooses the highlighted one, Esc closes. A shortcut
+// closes the menu and goes on as it would without it (false); other keys and
+// text stay here
+menu_handle_event :: proc(event: ^sdl.Event) -> bool {
+	m := &g.menu
+	if !m.open do return false
+	if event.type != .KEY_DOWN do return true
+
+	switch event.key.key {
+	case sdl.K_ESCAPE:
+		menu_close()
+	case sdl.K_UP:
+		if menu_takes_input() do menu_step(-1)
+	case sdl.K_DOWN:
+		if menu_takes_input() do menu_step(+1)
+	case sdl.K_RETURN, sdl.K_KP_ENTER:
+		if i, ok := m.hot.?; ok && menu_takes_input() {
+			m.chosen = m.items[i].cmd
+			m.chosen_index = i
+		}
+	case:
+		if _, is_command := command_for_key(event.key); is_command {
+			menu_close()
+			return false
+		}
+	}
+	return true
+}
+
+
+// Whether this frame's pointer and press, or the key being handled, may move
+// the highlight or choose an item: a plugin's decision (its select's
+// `decision`) takes only the user's own input, not what typo ctl feeds in
+@(private = "file")
+menu_takes_input :: proc() -> bool {
+	return !g.menu.choice.decision || !g.control_input
+}
+
+
+// Whether item i is highlighted
+menu_lit :: proc(i: int) -> bool {
+	hot, ok := g.menu.hot.?
+	return ok && hot == i
+}
+
+
+// Moves the highlight to the next item that applies in direction `dir`,
+// around past either end; from none, to the first or the last
+@(private = "file")
+menu_step :: proc(dir: int) {
+	m := &g.menu
+	from, has := m.hot.?
+	if !has {
+		from = dir > 0 ? -1 : m.count
+	}
+
+	for step in 1 ..= m.count {
+		i := (from + dir * step + 2 * m.count) % m.count
+		item := m.items[i]
+		if item.separator || item.disabled {
+			continue
+		}
+
+		m.hot = i
+		m.reveal = true
+		return
+	}
+}
+
+
 // The menu of a plugin's select, at `at` (under it): its options, the chosen
 // one checked, each with its tooltip
 open_plugin_menu :: proc(v: ^Plugin_View, n: ^plugins.Node, at: [2]f32) {
@@ -263,10 +345,12 @@ open_plugin_menu :: proc(v: ^Plugin_View, n: ^plugins.Node, at: [2]f32) {
 	m := &g.menu
 	m.open = true
 	m.at = at
+	m.pointer = g.mouse_pos
 	m.opened = g.frame
 	m.choice.plugin = v.plugin
 	m.choice.view = v.id
 	m.choice.node = strings.clone(n.id)
+	m.choice.decision = .Decision in n.flags
 
 	m.count = min(len(n.options), MENU_MAX_ITEMS)
 	for o, i in n.options[:m.count] {
@@ -469,7 +553,7 @@ terminal_items :: proc(t: ^Terminal) -> []Menu_Item {
 	if t.persistent {
 		items[2] = {label = "Unpin", icon = .Pin_Off, cmd = .Unpin_Terminal}
 	} else {
-		items[2].disabled = persist_missing()
+		items[2].disabled = persist_missing() || !persist_possible()
 	}
 	return items
 }
@@ -591,6 +675,7 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Default_Local:   persist_set_wanted(false)
 	case .Default_Pinned:  persist_set_wanted(true)
 	case .Close_Pane:      pane_close(m.pane)
+	case .App_Command:     run_command(m.items[m.chosen_index].command)
 	case .Open_Change_Diff, .Stage_Change, .Revert_Change:
 		run_change_command(cmd)
 	case .Git_Open_Changes, .Git_Mark_Resolved, .Git_Stage, .Git_Unstage, .Git_Discard:
@@ -661,24 +746,15 @@ context_menu_ui :: proc() {
 	width: f32 = MENU_WIDTH
 	items_h: f32 = 0
 	for item in m.items[:m.count] {
-		if item.cmd == .Editor_Command do width = MENU_WIDTH_SHORTCUTS
+		if shows_shortcut(item) do width = MENU_WIDTH_SHORTCUTS
 		if item.cmd == .Plugin_Choice do width = MENU_WIDTH_CHOICES
 		items_h += item.separator ? MENU_SEPARATOR_HEIGHT : MENU_ROW_HEIGHT
 	}
 
-	// Items past the window's height scroll (a plugin's long select)
+	// Items past the room they have scroll (a plugin's long select)
 	header_h: f32 = header != "" ? 26 : 0
-	room := f32(g.window_h) - 16 - header_h
-	scrolls := items_h > room
-	list_h := scrolls ? max(room, MENU_ROW_HEIGHT) : items_h
-	h := 8 + header_h + list_h
-
-	// Below the pointer, or above it where there is no room below
-	x := clamp(m.at.x, 4, f32(g.window_w) - width - 4)
-	y := m.at.y
-	if y + h > f32(g.window_h) - 4 {
-		y = max(m.at.y - h, 4)
-	}
+	x, y, list_h := menu_place(width, 8 + header_h, items_h)
+	scrolls := list_h < items_h
 
 	if clay.UI(clay.ID("ContextMenu"))(raised_panel(
 		layout = {
@@ -705,6 +781,10 @@ context_menu_ui :: proc() {
 		if scrolls && g.frame <= m.opened + 1 {
 			reveal_checked(list) // once the list is laid out
 		}
+		if hot, ok := m.hot.?; ok && m.reveal {
+			m.reveal = false
+			if scrolls do reveal_item(list, hot)
+		}
 		if clay.UI(list)({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFixed(list_h)},
@@ -729,30 +809,103 @@ MENU_LAYER :: 120
 menu_list_drag: Maybe(f32)
 
 
-// Scrolls a long menu to its checked item (all of its rows are items)
+// Where a menu goes, given its width, its height beside its rows (`frame`)
+// and its rows' height, and how tall its list of rows is (less than the rows
+// where it scrolls): at the pointer, or above it where there is no room below.
+// A menu from a button drops below it, or rises above it in the window's
+// lower half (the status bar), never over what is beyond the button (the
+// caption strip)
+@(private = "file")
+menu_place :: proc(width, frame, rows: f32) -> (x, y, list_h: f32) {
+	m := &g.menu
+	window := [2]f32{f32(g.window_w), f32(g.window_h)}
+
+	// At the pointer
+	a := m.anchor
+	if a == {} {
+		x = clamp(m.at.x, 4, window.x - width - 4)
+		list_h = min(rows, max(window.y - 8 - frame, MENU_ROW_HEIGHT))
+		y = m.at.y
+		if y + frame + list_h > window.y - 4 {
+			y = max(m.at.y - frame - list_h, 4)
+		}
+		return
+	}
+
+	// From a button
+	x = clamp(a.x, 4, window.x - width - 4)
+	if a.y + a.h / 2 < window.y / 2 {
+		y = a.y + a.h + 4
+		list_h = min(rows, max(window.y - 4 - y - frame, MENU_ROW_HEIGHT))
+	} else {
+		bottom := a.y - 4
+		list_h = min(rows, max(bottom - 4 - frame, MENU_ROW_HEIGHT))
+		y = bottom - frame - list_h
+	}
+	return
+}
+
+
+// Scrolls a long menu to its checked item
 @(private = "file")
 reveal_checked :: proc(list: clay.ElementId) {
 	m := &g.menu
 	for item, i in m.items[:m.count] {
-		if item.checked {
-			list_reveal_row(clay.GetScrollContainerData(list), i, MENU_ROW_HEIGHT)
-		}
+		if item.checked do reveal_item(list, i)
 	}
 }
 
 
-// The menu's items
+// Scrolls a long menu to show item i
+@(private = "file")
+reveal_item :: proc(list: clay.ElementId, i: int) {
+	scroll := clay.GetScrollContainerData(list)
+	if !scroll.found do return
+
+	// The item's place in the list
+	top: f32 = 0
+	for item in g.menu.items[:i] {
+		top += item.separator ? MENU_SEPARATOR_HEIGHT : MENU_ROW_HEIGHT
+	}
+
+	// scrollPosition is negative: content offset upward
+	view := scroll.scrollContainerDimensions.height
+	if top < -scroll.scrollPosition.y {
+		scroll.scrollPosition.y = -top
+	} else if top + MENU_ROW_HEIGHT > -scroll.scrollPosition.y + view {
+		scroll.scrollPosition.y = -(top + MENU_ROW_HEIGHT - view)
+	}
+}
+
+
+// Whether an item runs a command, whose key it shows at its right
+@(private = "file")
+shows_shortcut :: proc(item: Menu_Item) -> bool {
+	return item.cmd == .App_Command || item.cmd == .Editor_Command
+}
+
+
+// The menu's items, the highlighted one lit: the one the pointer moved onto,
+// or the keys moved to since (a decision's, by the user's own pointer only)
 @(private = "file")
 menu_items_ui :: proc() {
 	m := &g.menu
+	moved := g.mouse_pos != m.pointer && menu_takes_input()
+	m.pointer = g.mouse_pos
+	if moved do m.hot = nil
+
 	for item, i in m.items[:m.count] {
 		if item.separator {
 			menu_separator()
 			continue
 		}
 
-		// Its colors: red for a danger, faint while it doesn't apply
 		id := clay.ID("MenuItem", u32(i))
+		if moved && !item.disabled && pointer_in(id) {
+			m.hot = i
+		}
+
+		// Its colors: red for a danger, faint while it doesn't apply
 		text_color := item.danger ? gfx.theme.error : gfx.theme.text
 		icon_color := item.danger ? gfx.theme.error : gfx.theme.text_dim
 		if item.disabled {
@@ -766,12 +919,12 @@ menu_items_ui :: proc() {
 				childGap = 9,
 				childAlignment = {y = .Center},
 			},
-			backgroundColor = clay.Hovered() && !item.disabled ? gfx.theme.hover : {},
+			backgroundColor = menu_lit(i) ? gfx.theme.hover : {},
 			cornerRadius = clay.CornerRadiusAll(5),
 		}) {
 			if item.cmd != .Plugin_Choice do icon(item.icon, icon_color, 14)
 			label(item.label, text_color, FONT_SIZE_SIDEBAR)
-			if item.cmd == .Editor_Command {
+			if shows_shortcut(item) {
 				push_right()
 				label(first_chord_label(item.command), gfx.theme.text_faint, FONT_SIZE_SMALL)
 			}
@@ -784,7 +937,7 @@ menu_items_ui :: proc() {
 		if item.cmd == .Plugin_Choice && m.choice.tips[i] != "" {
 			tooltip(id, m.choice.tips[i])
 		}
-		if clicked(id) && !item.disabled {
+		if clicked(id) && !item.disabled && menu_takes_input() {
 			m.chosen = item.cmd
 			m.chosen_index = i
 		}

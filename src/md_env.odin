@@ -16,7 +16,9 @@ md_env_init :: proc() {
 		input            = md_input,
 		text_line_height = text_line_height,
 		wake             = wake_main_loop,
-		files            = md_files,
+		index_generation = md_index_generation,
+		index_hold       = finder_index_hold,
+		index_release    = finder_index_release,
 		ensure_index     = finder_ensure_index,
 		open_file        = md_open_file,
 		open_url         = md_open_url,
@@ -51,8 +53,8 @@ md_input :: proc() -> mdview.Input {
 
 
 @(private = "file")
-md_files :: proc() -> []string {
-	return g.finder.files[:]
+md_index_generation :: proc() -> u64 {
+	return g.finder.generation
 }
 
 

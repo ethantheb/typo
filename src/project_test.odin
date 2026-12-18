@@ -57,7 +57,7 @@ pinned = ["src/a.odin", "notes.md"]
 	testing.expect_value(t, s.font_size, 18)
 
 	// The project's file as written reads back the same
-	again := settings_parse(project_settings_text(&s.project, {"src/a.odin"}), .Project)
+	again := settings_parse(new_project_file(&s, {"src/a.odin"}), .Project)
 	defer loaded_settings_destroy(&again)
 	testing.expect(t, again.read && again.problems == "")
 	testing.expect_value(t, again.set, s.project.set)
@@ -69,7 +69,18 @@ pinned = ["src/a.odin", "notes.md"]
 	settings_clear_project(&s)
 	testing.expect_value(t, s.theme, "one-dark")
 	testing.expect_value(t, s.recent_files, SETTINGS[.Recent_Files].default.(int))
-	testing.expect_value(t, project_settings_text(&s.project, nil), "")
+	testing.expect_value(t, new_project_file(&s, nil), "")
+}
+
+
+// What a new .typo/settings.toml holds for a project's layer and pins (temp)
+@(private = "file")
+new_project_file :: proc(s: ^Settings, pinned: []string) -> string {
+	edits := settings_edits(nil, settings_entries(s, .Project, pinned))
+	edited := settings_edit_text("", edits, .Project)
+	delete(edited.problems)
+	delete(edited.refused)
+	return edited.text
 }
 
 

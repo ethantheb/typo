@@ -57,7 +57,7 @@ Output is JSON on stdout; a problem is one line on stderr.
                                       a plugin pane's own commands; without one,
                                       the commands it has. An argument "-" is the
                                       text piped in (the Agent pane: send, ask,
-                                      read, status, wait, permit, cancel, new)
+                                      read, status, wait, cancel, new)
   typo ctl restart [--exe <path>]     saves, quits and starts typo again in this
                                       project (this typo, or --exe); pinned
                                       terminals (yours) come back
@@ -66,9 +66,14 @@ P and Q are panes: p<id> (from ls), "self" (the terminal you run in), "focused",
 or an open file's path. S is left, right, top or bottom. open, terminal and diff
 take the user's focus only with --focus; focus and maximize move it (and do
 --pane may leave it on a maximized pane). Closing a file with unsaved changes, or
-a terminal running a program, asks the user; while they're being asked every
-request is refused ("try again once they answer"). To commit or push, run git
-yourself.
+a terminal running a program, asks the user, and every request is refused until
+they answer ("try again once they answer"). A plugin pane's decision (the Agent
+pane's permission prompt or mode) only the user answers: keys, clicks and the
+pointer from typo ctl never reach it, and while one shows only ls, ui,
+screenshot, wait, log and plugin go on. That stops the direct approval of a
+prompt and nothing else: whoever may run typo ctl (or a shell) can run any
+program through it, so a user allowing typo ctl in an agent gives it that. To
+commit or push, run git yourself.
 
 ## Testing typo
 

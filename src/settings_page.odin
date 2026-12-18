@@ -35,9 +35,14 @@ SETTINGS_MARGIN :: 48 // above and below the panel
 
 SETTINGS_PAD    :: 16  // inside the panel, above and below, and beside the categories
 CONTENT_PAD     :: 24  // beside the settings
+CLOSE_INSET     :: 8   // the close button from the panel's top and right edges
 HEADER_HEIGHT   :: 32  // the title, the search field, the scope switch
 HEADER_GAP      :: 12  // under the title and the search field
 HEADER_FONT     :: 16
+
+// The header's controls end where the rows' controls do, clear of the close
+// button in the corner
+HEADER_RIGHT :: SCROLLBAR_GUTTER + ROW_PAD_X
 
 NAV_WIDTH       :: 212 // the categories' column
 NAV_RAIL_WIDTH  :: 60  // as icons, in a narrow window
@@ -62,7 +67,12 @@ CONTROL_FONT_SIZE :: 13
 TEXT_MIN_WIDTH    :: 200 // a row's text narrower than this puts its control under it
 TEXT_SLACK        :: 2   // a measured width's margin over Clay's (which measures each word)
 
-HINT_GAP          :: 12  // between the key hints' groups
+// The key hints: each its keys in a pill, then what they do
+HINT_GAP          :: 16  // between hints
+HINT_KEY_GAP      :: 6   // between a hint's pill and its words
+HINT_PILL_HEIGHT  :: 22
+HINT_PILL_PAD     :: 8   // beside the keys in their pill
+HINT_PILL_RADIUS  :: 5
 
 // The least a row is: its control and padding
 ROW_MIN_HEIGHT :: CONTROL_HEIGHT + 2 * ROW_PAD_Y
@@ -145,6 +155,7 @@ settings_page :: proc(width, height: f32) {
 		} else {
 			settings_content(content_width, rail)
 		}
+		close_button()
 	}
 }
 
@@ -442,11 +453,12 @@ settings_content :: proc(width: f32, rail: bool) {
 	w := &g.settings_window
 
 	if clay.UI(clay.ID("SettingsContent"))({layout = page_column(width)}) {
-		// The category's name, the scope switch and the close button; with the
-		// categories as icons, the search field, and the name under it
+		// The category's name and the scope switch; with the categories as
+		// icons, the search field, and the name under it
 		if clay.UI()({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFixed(HEADER_HEIGHT)},
+				padding = {right = HEADER_RIGHT},
 				childAlignment = {y = .Center},
 				childGap = HEADER_GAP,
 			},
@@ -457,7 +469,6 @@ settings_content :: proc(width: f32, rail: bool) {
 				content_title()
 			}
 			scope_switch()
-			close_button()
 		}
 		if rail {
 			if clay.UI()({
@@ -561,11 +572,26 @@ control_button :: proc(
 }
 
 
-@(private)
+// The close button, in the panel's top right corner over either page. It
+// floats, so the page's fade doesn't reach it: it fades in as the page does
+@(private = "file")
 close_button :: proc() {
-	id := clay.ID("SettingsClose")
-	if icon_button(id, .Close, CONTROL_HEIGHT, 18, "Close", "Esc") {
-		settings_window_toggle()
+	if clay.UI(clay.ID("SettingsCorner"))({
+		floating = {
+			attachTo = .Parent,
+			attachment = {element = .RightTop, parent = .RightTop},
+			offset = {-CLOSE_INSET, CLOSE_INSET},
+			zIndex = POPUP_LAYER + 1,
+			clipTo = .AttachedParent,
+		},
+		backgroundColor = gfx.theme.panel,
+		overlayColor = clear_overlay(gfx.theme.panel),
+		transition = transition({.OverlayColor}, enter = .Fade),
+	}) {
+		id := clay.ID("SettingsClose")
+		if icon_button(id, .Close, CONTROL_HEIGHT, 18, "Close", "Esc") {
+			settings_window_toggle()
+		}
 	}
 }
 
@@ -594,8 +620,10 @@ search_field :: proc() {
 		finish_text_edit(commit = true)
 	}
 
-	focused := w.recording == nil && w.editing == nil && w.zone == .Search
-	look := Field_Look{height = HEADER_HEIGHT}
+	// A server's page takes every key (server_page_handle_event)
+	typing := w.recording == nil && w.editing == nil && w.server_page == ""
+	focused := typing && w.zone == .Search
+	look := Field_Look{height = HEADER_HEIGHT, holder = .Settings}
 	text_field(id, &w.search, "Search settings", focused, look)
 }
 
@@ -1345,13 +1373,13 @@ footer_hints :: proc(id: clay.ElementId) {
 	switch w.zone {
 	case .Search:
 		if len(w.search.text) > 0 {
-			key_hints(id, "↓ results", "Ctrl+PgUp/PgDn category", "Esc clear")
+			key_hints(id, "↓ results", "Ctrl+↑↓ category", "Esc clear")
 		} else {
-			key_hints(id, "↓ settings", "Tab categories", "Ctrl+PgUp/PgDn category")
+			key_hints(id, "↓ settings", "Tab categories", "Ctrl+↑↓ category")
 		}
 		return
 	case .Categories:
-		key_hints(id, "↑↓ category", "→ or Enter its settings", "Tab settings")
+		key_hints(id, "↑↓ category", "→/Enter its settings", "Tab settings")
 		return
 	case .Rows:
 	}
@@ -1402,9 +1430,10 @@ setting_reset_keys :: proc(x: Setting) -> string {
 }
 
 
-// Key hints, each group of words its own text with a gap between groups.
-// Groups that don't fit the room the hints had last frame are left out, from
-// the last; an empty one is skipped
+// Key hints, each its keys ("Ctrl+↑↓", keys that do the same joined
+// with "/") and after the first space what they do: the keys in a pill, the
+// words beside it. Hints that don't fit the room the hints had last frame are
+// left out, from the last; an empty one is skipped
 @(private)
 key_hints :: proc(id: clay.ElementId, hints: ..string) {
 	room := max(f32)
@@ -1423,12 +1452,46 @@ key_hints :: proc(id: clay.ElementId, hints: ..string) {
 		for hint in hints {
 			if hint == "" do continue
 
-			width := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_SMALL, hint)
+			keys, _, words := strings.partition(hint, " ")
+			width := hint_width(keys, words)
 			if used > 0 do width += HINT_GAP
-			if used + width + TEXT_SLACK > room do break
+			if used + width > room do break
 			used += width
 
-			label(hint, gfx.theme.text_dim, FONT_SIZE_SMALL)
+			key_hint(keys, words)
 		}
+	}
+}
+
+
+// A hint's width as laid out: its pill, the gap and its words
+@(private = "file")
+hint_width :: proc(keys, words: string) -> f32 {
+	width := clay_text_width(keys, .Body, FONT_SIZE_SMALL) + 2 * HINT_PILL_PAD
+	if words != "" {
+		width += HINT_KEY_GAP + clay_text_width(words, .Body, FONT_SIZE_SMALL)
+	}
+	return width
+}
+
+
+// A hint: its keys in a pill drawn as a binding chip is, then what they do
+@(private = "file")
+key_hint :: proc(keys, words: string) {
+	if clay.UI()({layout = {childGap = HINT_KEY_GAP, childAlignment = {y = .Center}}}) {
+		if clay.UI()({
+			layout = {
+				sizing = {height = clay.SizingFixed(HINT_PILL_HEIGHT)},
+				padding = {left = HINT_PILL_PAD, right = HINT_PILL_PAD},
+				childAlignment = {y = .Center},
+			},
+			backgroundColor = gfx.theme.bg,
+			cornerRadius = clay.CornerRadiusAll(HINT_PILL_RADIUS),
+			border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		}) {
+			label(keys, gfx.theme.text, FONT_SIZE_SMALL)
+		}
+
+		if words != "" do label(words, gfx.theme.text_dim, FONT_SIZE_SMALL)
 	}
 }

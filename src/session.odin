@@ -1,6 +1,8 @@
 package editor
 
 import "core:encoding/json"
+import "core:io"
+import "core:math"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
@@ -8,9 +10,12 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 import sdl "../vendor/sdl3"
 import "git"
+import "herdr"
+import "localpath"
 import "mdview"
 import "textedit"
 
@@ -65,6 +70,7 @@ Session_Pane :: struct {
 	rendered:   bool, // a Markdown file shown rendered
 	zoom:       int,  // percent; 0 (left out) for 100
 	gone:       bool `json:"-"`, // its file wasn't there when the session was read
+	dropped:    bool `json:"-"`, // not restored: the file named it as typo never would
 }
 
 Session_Tile :: struct {
@@ -233,7 +239,9 @@ session_saving_destroy :: proc() {
 // so restoring doesn't look on the UI thread. Called where the session is read
 session_mark_gone :: proc(s: ^Session, root: string) {
 	for &sp in s.panes {
-		if sp.file == "" do continue
+		if sp.file == "" || sp.dropped {
+			continue
+		}
 
 		full := sp.file
 		if !filepath.is_abs(full) {
@@ -384,12 +392,25 @@ save_tile :: proc(t: ^Tile, index: map[^Pane]int) -> Session_Tile {
 
 // --- Restoring ---------------------------------------------------------------------
 
-// Parses a session.json (on any thread), in `allocator`
+// Parses a session.json (on any thread), in `allocator`. The file is the
+// project's and may have come with its repository, so it is read as
+// untrusted: past what typo writes it is refused, and what it holds is kept
+// to what typo could have written (session_sanitize)
 session_parse :: proc(data: []u8, allocator: mem.Allocator) -> (s: Session, ok: bool) {
+	// The parser goes down a level per array or object, and makes a pane or a
+	// tile of each object
+	if len(data) > SESSION_MAX_BYTES do return {}, false
+	shape := json_shape(data)
+	if shape.depth > SESSION_MAX_DEPTH || shape.objects > SESSION_MAX_OBJECTS {
+		return {}, false
+	}
+	if shape.values > SESSION_MAX_VALUES do return {}, false
+
 	s = {focused = -1, maximized = -1} // if the file leaves them out
 	if json.unmarshal(data, &s, allocator = allocator) != nil {
 		return {}, false
 	}
+	session_sanitize(&s)
 	return s, true
 }
 
@@ -441,11 +462,13 @@ restore_window :: proc(w, h: i32, maximized: bool) {
 // Opens the saved panes: files with their caret, scroll and zoom, terminals
 // under their names with their zoom (a persistent one shows its herdr-core
 // terminal), the Git pane with its message. A file that is gone, or listed
-// twice, leaves a nil
+// twice, and a pane dropped as the file was read, leave a nil
 restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 	panes := make([]^Pane, len(saved), context.temp_allocator)
 
 	for sp, i in saved {
+		if sp.dropped do continue
+
 		zoom := sp.zoom > 0 ? textedit.zoom_step(sp.zoom) : 0
 
 		// A plugin's pane waits for its plugin (plugin_views_frame)
@@ -577,6 +600,203 @@ pane_at :: proc(panes: []^Pane, i: int) -> ^Pane {
 		return nil
 	}
 	return panes[i]
+}
+
+
+// --- Reading a session as untrusted ------------------------------------------------
+
+// A session file past these is refused
+SESSION_MAX_BYTES   :: 1024 * 1024
+SESSION_MAX_DEPTH   :: 128 // arrays and objects within each other (the split tree's)
+SESSION_MAX_OBJECTS :: 1024 // panes, the split tree's tiles, the window
+SESSION_MAX_VALUES  :: 32 * 1024 // keys and values, arrays and objects
+
+// What a session keeps, at most: further panes and open folders are dropped,
+// longer names and the Git pane's message cut, a longer plugin state dropped
+SESSION_PANES_MAX   :: 128
+SESSION_FOLDERS_MAX :: 4096
+SESSION_NAME_MAX    :: 256
+SESSION_MESSAGE_MAX :: 64 * 1024
+SESSION_ID_MAX      :: 128 // a herdr-core core's id
+SESSION_WINDOW_MAX  :: 32767
+
+
+// Reads a project's session.json as far as SESSION_MAX_BYTES and a byte more
+// (temp): false if it isn't there, can't be read or is longer
+session_read :: proc(path: string) -> (data: []u8, ok: bool) {
+	f, err := os.open(path)
+	if err != nil do return nil, false
+	defer os.close(f)
+
+	buf := make([]u8, SESSION_MAX_BYTES + 1, context.temp_allocator)
+	n := 0
+	for n < len(buf) {
+		got, read_err := os.read(f, buf[n:])
+		n += got
+		if read_err == io.Error.EOF || (read_err == nil && got == 0) {
+			break
+		}
+		if read_err != nil do return nil, false
+	}
+	if n > SESSION_MAX_BYTES do return nil, false
+	return buf[:n], true
+}
+
+
+// What a JSON5 document holds, read with the parser's own tokenizer without
+// building anything
+@(private = "file")
+Json_Shape :: struct {
+	depth:   int, // how deep arrays and objects go
+	objects: int,
+	values:  int, // keys and values, arrays and objects
+}
+
+
+@(private = "file")
+json_shape :: proc(data: []u8) -> (shape: Json_Shape) {
+	t := json.make_tokenizer(string(data), .JSON5)
+	depth := 0
+	for {
+		token, err := json.get_token(&t)
+		if err != nil || token.kind == .EOF {
+			return
+		}
+
+		#partial switch token.kind {
+		case .Open_Brace, .Open_Bracket:
+			depth += 1
+			shape.depth = max(shape.depth, depth)
+			shape.values += 1
+			if token.kind == .Open_Brace do shape.objects += 1
+		case .Close_Brace, .Close_Bracket:
+			depth -= 1
+		case .Colon, .Comma:
+		case:
+			shape.values += 1
+		}
+	}
+}
+
+
+// Keeps a session read from a file to what typo could have written: counts
+// and lengths within bounds, numbers finite, no path typo doesn't write
+// (looking at it may connect to another machine), each herdr-core terminal
+// named once. Before anything looks at its paths (session_mark_gone)
+@(private = "file")
+session_sanitize :: proc(s: ^Session) {
+	s.window.w = clamp(s.window.w, 0, SESSION_WINDOW_MAX)
+	s.window.h = clamp(s.window.h, 0, SESSION_WINDOW_MAX)
+	s.expanded = local_paths(s.expanded[:min(len(s.expanded), SESSION_FOLDERS_MAX)])
+	s.recent_files = local_paths(s.recent_files[:min(len(s.recent_files), RECENT_MAX_FILES)])
+	for &tile in s.layout do tile_sanitize(&tile)
+
+	s.panes = s.panes[:min(len(s.panes), SESSION_PANES_MAX)]
+	for &sp, i in s.panes {
+		pane_sanitize(&sp)
+
+		// A terminal named twice would show in two panes, and closing one ends it
+		if sp.herdr == "" do continue
+		for earlier in s.panes[:i] {
+			if earlier.herdr == sp.herdr && !earlier.dropped {
+				sp.dropped = true
+			}
+		}
+	}
+}
+
+
+@(private = "file")
+pane_sanitize :: proc(sp: ^Session_Pane) {
+	sp.name = cut_text(sp.name, SESSION_NAME_MAX)
+	sp.plugin = cut_text(sp.plugin, SESSION_NAME_MAX)
+	sp.kind = cut_text(sp.kind, SESSION_NAME_MAX)
+	sp.message = cut_text(sp.message, SESSION_MESSAGE_MAX)
+	if len(sp.state) > PLUGIN_STATE_MAX do sp.state = ""
+
+	sp.caret = max(sp.caret, 0)
+	sp.scroll_y = finite_scroll(sp.scroll_y)
+	sp.scroll_x = f32(finite_scroll(f64(sp.scroll_x)))
+
+	// A file named as typo never names one (it may be on another machine), or
+	// a terminal on another machine or named past what herdr-core gives: not
+	// restored
+	if foreign_path(sp.file) || foreign_path(sp.from) {
+		sp.dropped = true
+	}
+	if sp.herdr != "" {
+		named := herdr.local_address(sp.herdr) && len(sp.herdr_core) <= SESSION_ID_MAX
+		if !named do sp.dropped = true
+	}
+}
+
+
+// A split's ratio, finite; restore_tile clamps it
+@(private = "file")
+tile_sanitize :: proc(t: ^Session_Tile) {
+	if math.is_nan(t.ratio) || math.is_inf(t.ratio) {
+		t.ratio = 0.5
+	}
+	for &child in t.children do tile_sanitize(&child)
+}
+
+
+// The paths typo could have written, in place (foreign_path)
+@(private = "file")
+local_paths :: proc(paths: []string) -> []string {
+	n := 0
+	for path in paths {
+		if foreign_path(path) do continue
+
+		paths[n] = path
+		n += 1
+	}
+	return paths[:n]
+}
+
+
+// Whether a path from a session is one typo never writes there: on Windows,
+// any starting with a separator (\\server\share, \\?\UNC, \??\UNC, \\.\pipe,
+// \x), as typo writes them relative to the project or with a drive (X:\).
+// Opening such a path, or only asking whether it is there, may connect to
+// another machine. A project on a share keeps its files' paths relative to it.
+// Nor what content may not name (localpath.resolve): a device's name (CON,
+// com1.txt), a drive's own current folder (C:x), characters no file has
+@(private = "file")
+foreign_path :: proc(path: string) -> bool {
+	when ODIN_OS == .Windows {
+		if path == "" do return false
+		if is_separator(path[0]) do return true
+
+		// Any drive does as the base: only a relative path is joined to it
+		_, local := localpath.resolve(`C:\`, path)
+		return !local
+	} else {
+		return false
+	}
+}
+
+
+// `text` cut to at most `limit` bytes, not inside a character
+@(private = "file")
+cut_text :: proc(text: string, limit: int) -> string {
+	if len(text) <= limit do return text
+
+	end := limit
+	for end > 0 && !utf8.rune_start(text[end]) {
+		end -= 1
+	}
+	return text[:end]
+}
+
+
+// A scroll position: finite and not negative, else the top
+@(private = "file")
+finite_scroll :: proc(x: f64) -> f64 {
+	if math.is_nan(x) || math.is_inf(x) || x < 0 {
+		return 0
+	}
+	return x
 }
 
 

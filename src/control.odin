@@ -14,7 +14,6 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -50,13 +49,13 @@ Control_Job :: struct {
 }
 
 // The terminals whose shells may control the window, by their shell's process
-@(private = "file")
+@(private)
 Control_Root :: struct {
 	pane: u32,
 	pid:  int,
 }
 
-@(private = "file")
+@(private)
 roots: struct {
 	mutex: sync.Mutex,
 	list:  [dynamic]Control_Root,
@@ -134,14 +133,18 @@ control_answer :: proc(call: ipc.Control_Call, userdata: rawptr) -> ipc.Control_
 	ipc.slot_release(slot)
 	if !answered do return {.Error, ipc.error_json("the request was dropped")}
 
-	// What the UI thread handed over, encoded here: a screenshot's pixels, the
-	// panes; a restart the window agreed to: the new typo, then the reply
+	// What the UI thread handed over, read as the request it answers (never by
+	// a reply's text, which a plugin's answer may be): a screenshot's pixels,
+	// the panes, a restart the window agreed to (the new typo starts here)
 	if data != nil {
-		if cmd == "screenshot" do return screenshot_save(data, out)
-		return ls_encode((^Ls_Data)(data))
-	}
-	if job_is_restart(reply) {
-		return restart_launch(call, reply)
+		switch cmd {
+		case "screenshot":
+			return screenshot_save(data, out)
+		case "ls":
+			return ls_encode((^Ls_Data)(data))
+		case "restart":
+			return restart_launch(call, (^Restart_Plan)(data))
+		}
 	}
 	return reply
 }
@@ -212,10 +215,14 @@ control_frame :: proc() {
 		active_frame()
 		return
 	}
+
+	// None goes on while the user is asked something; while a pane shows them
+	// a decision, only those that leave input, the focus and the layout alone
 	if user_asked() {
-		turn_away_queued()
+		turn_away_queued(all = true)
 		return
 	}
+	if decision_shown() do turn_away_queued(all = false)
 	if control_waits() do return
 
 	// The next request, one a frame
@@ -255,17 +262,45 @@ control_frame :: proc() {
 }
 
 
-// Answers every queued request that the user is being asked something, so no
-// client waits on them (holding a connection) and none answers it for them
+// Answers the queued requests the user's question holds back, so no client
+// waits on them (holding a connection) and none answers it for them: all of
+// them, or those that don't pass while a pane shows a decision
 @(private = "file")
-turn_away_queued :: proc() {
+turn_away_queued :: proc(all: bool) {
+	refused := make([dynamic]^Control_Job, context.temp_allocator)
+
 	sync.lock(&jobs.mutex)
-	queued := slice.clone(jobs.queue[:], context.temp_allocator)
-	clear(&jobs.queue)
+	kept := 0
+	for job in jobs.queue {
+		if !all && passes_decision(job.args.cmd) {
+			jobs.queue[kept] = job
+			kept += 1
+		} else {
+			append(&refused, job)
+		}
+	}
+	resize(&jobs.queue, kept)
 	sync.unlock(&jobs.mutex)
 
-	problem := "typo is asking the user something; try again once they answer"
-	for job in queued do job_reply(job, .Error, ipc.error_json(problem))
+	asked := "typo is asking the user something; try again once they answer"
+	deciding := "typo is asking the user to decide something in a pane; until they " +
+		"answer only ls, ui, screenshot, wait, log and plugin go on"
+	problem := all ? asked : deciding
+	for job in refused do job_reply(job, .Error, ipc.error_json(problem))
+}
+
+
+// Whether a request goes on while a pane shows the user a decision: it only
+// looks, or reaches a plugin's own commands (none of which answers a decision).
+// Those that move input, the focus or the layout could put the decision under
+// the user's pointer or Enter, so they wait for the answer
+@(private = "file")
+passes_decision :: proc(cmd: string) -> bool {
+	switch cmd {
+	case "ls", "ui", "screenshot", "wait", "log", "plugin":
+		return true
+	}
+	return false
 }
 
 
@@ -288,9 +323,32 @@ control_waits :: proc() -> bool {
 
 
 // Whether the user is being asked something (a dialog, the unsaved-changes
-// flow): requests are turned away meanwhile, so none answers it for them
+// flow)
 user_asked :: proc() -> bool {
 	return g.unsaved.then != nil || g.dialog.open
+}
+
+
+// Whether a plugin pane shows the user a decision: a decision's button (the
+// Agent pane's permission prompt) or the open menu of a decision's select
+decision_shown :: proc() -> bool {
+	if g.menu.open && g.menu.choice.decision {
+		return true
+	}
+
+	for p in g.panes.open {
+		v, is_view := p.content.(^Plugin_View)
+		if is_view && v.tree != nil && v.tree.asks {
+			return true
+		}
+	}
+	return false
+}
+
+
+// Whether the user is asked or decides something: typo ctl's keys stop there
+user_decides :: proc() -> bool {
+	return user_asked() || decision_shown()
 }
 
 
@@ -486,7 +544,7 @@ ls_reply :: proc(job: ^Control_Job) {
 
 
 // On the connection's thread: the panes as JSON, freeing what was handed over
-@(private = "file")
+@(private)
 ls_encode :: proc(data: ^Ls_Data) -> ipc.Control_Reply {
 	defer ls_free(data)
 
@@ -652,10 +710,61 @@ restart_go :: proc(job: ^Control_Job) {
 		return
 	}
 
-	exe := ipc.json_string(job.exe)
-	project := ipc.json_string(g.workspace.root)
-	parts := []string{`{"restart":`, exe, `,"project":`, project, "}"}
-	job_reply(job, .Ok, strings.concatenate(parts, context.temp_allocator))
+	// What to start, handed over with the reply (restart_launch)
+	plan := restart_plan(job.exe)
+	if !ipc.slot_fill(job.slot, .Ok, "", plan) do restart_plan_free(plan)
+	job_done(job)
+}
+
+
+// A restart the window agreed to, for the thread that starts the new typo
+// (the connection's, or one of its own): what it starts and where
+@(private = "file")
+Restart_Plan :: struct {
+	exe:     string, // "" for this same program
+	project: string, // "" for none
+	after:   int,    // this typo's pid, which the new one waits for
+}
+
+
+// The plan, on the heap
+@(private = "file")
+restart_plan :: proc(exe: string) -> ^Restart_Plan {
+	heap := runtime.heap_allocator()
+	plan := new(Restart_Plan, heap)
+	plan.exe = strings.clone(exe, heap)
+	plan.project = strings.clone(g.workspace.root, heap)
+	plan.after = os.get_pid()
+	return plan
+}
+
+
+@(private = "file")
+restart_plan_free :: proc(plan: ^Restart_Plan) {
+	heap := runtime.heap_allocator()
+	delete(plan.exe, heap)
+	delete(plan.project, heap)
+	free(plan, heap)
+}
+
+
+// Starts `exe` --after <pid> <project> (--empty without one); its handle goes
+// with this process, which quits next
+@(private = "file")
+restart_start :: proc(plan: ^Restart_Plan, exe: string) -> bool {
+	heap := runtime.heap_allocator()
+	after := fmt.aprintf("%d", plan.after, allocator = heap)
+	defer delete(after, heap)
+
+	project := plan.project != "" ? plan.project : "--empty"
+	command := [4]string{exe, "--after", after, project}
+	p, err := os.process_start({command = command[:]})
+	if err != nil do return false
+
+	// Its window may come to the front as it shows, as this one is: the leave
+	// outlasts this typo, until the user's next input elsewhere
+	allow_foreground(p.pid)
+	return true
 }
 
 
@@ -683,36 +792,15 @@ restart_frame :: proc() {
 }
 
 
-// Whether a reply is restart_go's
-@(private = "file")
-job_is_restart :: proc(reply: ipc.Control_Reply) -> bool {
-	return reply.status == .Ok && strings.has_prefix(reply.json, `{"restart":`)
-}
-
-
 // On the connection's thread: starts the new typo, which waits for this one to
 // end, and tells the window to quit; the reply for the client
 @(private = "file")
-restart_launch :: proc(call: ipc.Control_Call, reply: ipc.Control_Reply) -> ipc.Control_Reply {
-	Plan :: struct {
-		restart: string,
-		project: string,
-	}
-	plan: Plan
-	if json.unmarshal_string(reply.json, &plan, allocator = context.temp_allocator) != nil {
-		return {.Error, ipc.error_json("typo could not read its restart")}
-	}
+restart_launch :: proc(call: ipc.Control_Call, plan: ^Restart_Plan) -> ipc.Control_Reply {
+	defer restart_plan_free(plan)
 
-	after := fmt.tprintf("%d", os.get_pid())
-	desc := os.Process_Desc {
-		command = {plan.restart, "--after", after, plan.project},
-	}
-	// Its handle goes with this process, which quits next
-	_, err := os.process_start(desc)
-
-	if err != nil {
+	if !restart_start(plan, plan.exe) {
 		restart_result(.Failed)
-		return {.Error, ipc.error_json(fmt.tprintf("typo couldn't start %s", plan.restart))}
+		return {.Error, ipc.error_json(fmt.tprintf("typo couldn't start %s", plan.exe))}
 	}
 
 	// The window quits once the reply was sent: quitting cuts off what's unsent
@@ -729,20 +817,10 @@ restart_app :: proc() {
 }
 
 
-@(private = "file")
-Restart_Plan :: struct {
-	project: string, // owned, on the heap
-	after:   int,    // this typo's pid, which the new one waits for
-}
-
-
 // Starts the new typo from a thread of its own; restart_frame quits once it did
 @(private = "file")
 restart_app_launch :: proc() {
-	heap := runtime.heap_allocator()
-	plan := new(Restart_Plan, heap)
-	plan.project = strings.clone(g.workspace.root, heap)
-	plan.after = os.get_pid()
+	plan := restart_plan("")
 	thread.create_and_start_with_poly_data(plan, restart_app_proc, self_cleanup = true)
 }
 
@@ -750,24 +828,13 @@ restart_app_launch :: proc() {
 // On the restart's thread: this same program, waiting for this typo to end
 @(private = "file")
 restart_app_proc :: proc(plan: ^Restart_Plan) {
-	heap := runtime.heap_allocator()
-	defer free(plan, heap)
-	defer delete(plan.project, heap)
+	defer restart_plan_free(plan)
 
-	// The command: typo --after <pid> [project]
+	heap := runtime.heap_allocator()
 	exe, exe_err := os.get_executable_path(heap)
 	defer delete(exe, heap)
-	after := fmt.aprintf("%d", plan.after, allocator = heap)
-	defer delete(after, heap)
-	command := [4]string{exe, "--after", after, plan.project}
-	count := plan.project != "" ? 4 : 3
 
-	// Its handle goes with this process, which quits next
-	ok := exe_err == nil
-	if ok {
-		_, err := os.process_start({command = command[:count]})
-		ok = err == nil
-	}
+	ok := exe_err == nil && restart_start(plan, exe)
 	restart_result(.Launched if ok else .Failed)
 }
 

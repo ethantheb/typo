@@ -253,6 +253,7 @@ close_plugin_project :: proc() {
 // included; bad entries are problems; a project can't set them
 @(test)
 test_plugin_settings_round_trip :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	text := `[plugins]
 disabled = ["agent", "gone"]
 
@@ -276,10 +277,12 @@ nested = { a = 1, "b c" = true }
 		testing.expect_value(t, gone.json, `{"command":["x","y z"],"nested":{"a":1,"b c":true}}`)
 	}
 
-	// Written and read again: the same
+	// Written to a new file, as to one that holds none of it, and read again:
+	// the same
 	dir := temp_project("plugin-settings")
 	defer os.remove_all(dir)
 	s.path = strings.clone(in_dir(dir, "settings.toml"))
+	settings_file_destroy(&s.files[.User])
 	settings_save(&s)
 	data, _ := os.read_entire_file(s.path, context.temp_allocator)
 	written := string(data)

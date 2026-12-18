@@ -2,10 +2,13 @@ package editor
 
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:time"
 import "core:unicode/utf8"
 
 import clay "../vendor/clay-odin"
+import "owned"
+import "process"
 import "term"
 import sdl "../vendor/sdl3"
 import ttf "../vendor/sdl3/ttf"
@@ -43,6 +46,8 @@ Terminal :: struct {
 	initialized: bool,
 	spawned:     bool,   // a shell has been started at least once
 	command:     string, // owned; run in the shell when it first starts
+	run:         term.Shell_Command, // owned; if set, runs in its place, `command` shown
+	own_command: bool,   // its shell runs a command typo wrote (panes_run_program)
 	cwd:         string, // owned; where its shell starts, "" for the project's folder
 	persistent:  bool,   // runs in herdr-core, and outlives typo; kept on restart
 	address:     string, // owned; the herdr-core terminal to show when first shown
@@ -82,6 +87,10 @@ Terminal :: struct {
 	// the terminal or the view is scrolled up
 	area:     gfx.Rect,     // the element's rect from the last layout
 	bar_drag: Maybe(f32),   // the grab's place in the thumb while dragged
+
+	// What tells the cursor's moves typing's echo from output (cursor_snaps)
+	typed_at:   time.Tick, // the last key or text sent to the program
+	rows_built: int, // rows rebuilt this frame
 }
 
 Term_Run :: struct {
@@ -111,30 +120,35 @@ Term_Row :: struct {
 // --- Lifecycle ---------------------------------------------------------------------
 
 // Creates the terminal state; the shell starts on the first frame it is shown,
-// once its size is known. It runs in herdr-core if the setting says so
+// once its size is known. It runs in herdr-core if the setting says so and a
+// project is open
 terminal_init :: proc(t: ^Terminal) -> bool {
 	if t.initialized do return true
 
 	t.initialized = term.session_init(&t.session, 80, 24, wake_main_loop, nil)
-	t.persistent = persist_wanted()
+	t.persistent = persist_new()
 	terminal_apply_theme(t)
 	return t.initialized
 }
 
 
 // Frees the terminal, ending its program (a persistent one too: closing its
-// pane ends it). terminal_detach before keeps a persistent one running
+// pane ends it, one from the session never shown included, once herdr-core
+// shows it is typo's). terminal_detach before keeps a persistent one running,
+// shown or not
 terminal_destroy :: proc(t: ^Terminal) {
 	if t.initialized {
 		term.session_kill(&t.session)
 		term.session_destroy(&t.session)
-	} else if t.address != "" {
+	}
+	if t.address != "" {
 		persist_kill(t.address, t.core_id) // from the session, never shown
 	}
 	for &row in t.rows do row_destroy(&row)
 	delete(t.rows)
 	delete(t.marks)
 	delete(t.command)
+	shell_command_destroy(t.run)
 	delete(t.cwd)
 	delete(t.address)
 	delete(t.core_id)
@@ -143,13 +157,11 @@ terminal_destroy :: proc(t: ^Terminal) {
 
 
 // Lets go of the program without ending it: a persistent terminal goes on in
-// herdr-core (typo quitting); a local shell ends. One from the session never
-// shown forgets its address, so terminal_destroy doesn't end it
+// herdr-core (quitting, leaving the project); a local shell ends. One from the
+// session never shown (initialized all the same: every pane's terminal is)
+// forgets its address, so terminal_destroy doesn't end it
 terminal_detach :: proc(t: ^Terminal) {
-	if t.initialized {
-		term.session_detach(&t.session)
-		return
-	}
+	if t.initialized do term.session_detach(&t.session)
 
 	delete(t.address)
 	delete(t.core_id)
@@ -161,15 +173,21 @@ terminal_detach :: proc(t: ^Terminal) {
 // it has one. A program that ended is let go of first
 terminal_start_shell :: proc(t: ^Terminal) {
 	term.session_kill(&t.session)
-	shell := g.settings.terminal_shell != "" ? g.settings.terminal_shell : term.default_shell()
+
+	// The shell with its program's full path, looked up when the setting
+	// changed (settings_resolve): herdr-core and pty_spawn never look for it
+	// in a folder
+	shell := term.shell_resolved(g.settings.terminal_shell)
 	t.shell_len = copy(t.shell_name[:], term.shell_display_name(shell))
 
 	line := shell
 	if t.command != "" {
-		line = term.shell_running(shell, t.command)
 		term.session_print_notice(&t.session, t.command)
+		line = command_line(t, shell)
 		delete(t.command)
+		shell_command_destroy(t.run)
 		t.command = ""
+		t.run = {}
 	}
 
 	spawned := false
@@ -183,7 +201,7 @@ terminal_start_shell :: proc(t: ^Terminal) {
 			line,
 			terminal_cwd(t),
 			g.settings.bundled_conpty,
-			ipc_shell_env(),
+			terminal_env(t, ipc_shell_env()),
 		)
 	}
 	if !spawned {
@@ -191,12 +209,51 @@ terminal_start_shell :: proc(t: ^Terminal) {
 		term.session_print_notice(&t.session, notice)
 	}
 	t.spawned = true
+	t.own_command = false // a shell started again is the user's own
 }
 
 
-// Where a terminal's shell starts: its own folder, else the project's
+// The line starting `shell` running the terminal's command (temp): the
+// program typo wrote it for, by its path and its arguments quoted for the
+// shell, else the command as given. Only the shell if it can't be written
+@(private = "file")
+command_line :: proc(t: ^Terminal, shell: string) -> string {
+	if t.run.program == "" do return term.shell_running(shell, t.command)
+
+	text, ok := term.shell_command_text(shell, t.run)
+	if !ok {
+		notice := "Its arguments can't be written for this shell: run it yourself."
+		term.session_print_notice(&t.session, notice)
+		return shell
+	}
+	return term.shell_running(shell, text)
+}
+
+
+// A terminal's shell's environment, `base` and for a command typo wrote
+// NoDefaultCurrentDirectoryInExePath, so cmd finds what it runs by name on
+// PATH only (temp)
+terminal_env :: proc(t: ^Terminal, base: []string) -> []string {
+	return t.own_command ? process.with_no_cwd_programs(base) : base
+}
+
+
+// Frees a command's strings
+shell_command_destroy :: proc(c: term.Shell_Command) {
+	delete(c.program)
+	owned.delete_all(c.args)
+	delete(c.words)
+}
+
+
+// Where a terminal's shell starts: its own folder, else the project's, else
+// (an empty window) the user's home folder, not typo's own (the system folder)
 terminal_cwd :: proc(t: ^Terminal) -> string {
-	return t.cwd != "" ? t.cwd : g.workspace.root
+	if t.cwd != "" do return t.cwd
+	if g.workspace.root != "" do return g.workspace.root
+
+	home, _ := os.user_home_dir(context.temp_allocator)
+	return home
 }
 
 
@@ -355,6 +412,7 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 	terminal_scroll(t)
 
 	// A repaint shows once whole, all of it
+	t.rows_built = 0
 	if pump.repainting {
 		t.full_redraw = true
 		return
@@ -508,6 +566,7 @@ update_rows :: proc(t: ^Terminal) {
 		term.render_state_row_get(s.row_iter, .Dirty, &row_dirty)
 		if full || row_dirty {
 			build_row(t, &t.rows[y])
+			t.rows_built += 1
 		}
 	}
 
@@ -669,8 +728,11 @@ draw_terminal :: proc(t: ^Terminal, b: clay.BoundingBox, scale: f32) {
 	bold_font := gfx.text_get_font(&gfx.text_system, .Editor_Bold, size)
 	if bold_font == nil do bold_font = font
 
+	// The cursor goes through the caret motion while it has the keys, which
+	// draws it on its way where the terminal is drawn, past the grid's clip
+	moves := cursor_moves(t)
+	if moves do gfx.carets_begin(terminal_carets(t))
 	gfx.push_clip_box(b)
-	defer gfx.pop_clip()
 
 	ox, oy := t.view.x * scale, (t.view.y - t.scroll_frac) * scale
 	adv, lh := t.cell_w * scale, t.cell_h * scale
@@ -725,7 +787,10 @@ draw_terminal :: proc(t: ^Terminal, b: clay.BoundingBox, scale: f32) {
 		}
 	}
 
-	draw_cursor(t, font, ox, oy, adv, lh, text_dy, line_w, box_line)
+	draw_cursor(t, font, ox, oy, adv, lh, text_dy, line_w, box_line, moves)
+	gfx.pop_clip()
+	if moves do gfx.carets_end()
+
 	draw_terminal_scrollbar(t, scale)
 }
 
@@ -737,15 +802,30 @@ term_cell_x :: proc(ox, adv: f32, col: int) -> f32 {
 }
 
 
-// The cursor; `box_line` is the line width of characters drawn as shapes
+// Whether the cursor goes through the caret motion: the setting is on and
+// the terminal has the keys
+@(private = "file")
+cursor_moves :: proc(t: ^Terminal) -> bool {
+	return g.settings.animated_caret && focused_terminal() == t && keys_holder() == .Pane
+}
+
+
+// The cursor; `box_line` is the line width of characters drawn as shapes,
+// `moves` says it goes through the caret motion
 @(private = "file")
 draw_cursor :: proc(
 	t: ^Terminal,
 	font: ^ttf.Font,
 	ox, oy, adv, lh, text_dy, line_w, box_line: f32,
+	moves: bool,
 ) {
 	c := t.cursor
 	if !c.visible || !c.viewport_has_value || int(c.viewport_y) >= len(t.rows) {
+		return
+	}
+
+	// While the keys are in a field over the panes, the one cursor is there
+	if focused_terminal() == t && caret_away() {
 		return
 	}
 
@@ -768,6 +848,26 @@ draw_cursor :: proc(
 	// Steady: programs asking for a blinking cursor get it shown always
 	style := c.visual_style
 	if focused_terminal() != t do style = .Block_Hollow
+
+	// The caret motion draws it while it is on its way
+	if moves && style != .Block_Hollow {
+		cursor := gfx.Caret{at = cursor_place(t, col), box = {x, y, w, h}, color = color}
+		switch style {
+		case .Bar:
+			cursor.box, cursor.radius = gfx.caret_bar(x, y, h, gfx.scale)
+		case .Underline:
+			cursor.box = {x, y + h - 2 * line_w, w, 2 * line_w}
+		case .Block, .Block_Hollow:
+			if glyph != 0 && !gfx.is_box_glyph(glyph) {
+				buf, n := utf8.encode_rune(glyph)
+				cursor.glyph = gfx.text_get(&gfx.text_system, font, string(buf[:n]))
+				cursor.glyph_at = {x, y + text_dy}
+				cursor.glyph_color = to_color(t.colors.background)
+			}
+		}
+
+		if gfx.caret_moves(cursor) do return
+	}
 
 	switch style {
 	case .Block:
@@ -792,6 +892,59 @@ draw_cursor :: proc(
 		gfx.fill_rect(x, y, line_w, h, color)
 		gfx.fill_rect(x + w - line_w, y, line_w, h, color)
 	}
+}
+
+
+// Output that isn't typing's echo, or that rebuilt more rows than this, makes
+// the cursor jump rather than move: the screen scrolled under it, or a program
+// redrew it
+TERMINAL_ECHO      :: 300 * time.Millisecond
+TERMINAL_ECHO_ROWS :: 3
+
+
+// The cursor's place in the terminal's text: its row in the history and column,
+// so scrolling through the history doesn't move it
+@(private = "file")
+cursor_place :: proc(t: ^Terminal, col: int) -> int {
+	_, offset, _ := term.session_rows(&t.session)
+	row := int(offset) + int(t.cursor.viewport_y)
+	return row << 16 | col
+}
+
+
+// The focused terminal's cursor as a caret owner this frame, while it has the
+// keys. Its grid lays it out: the cells' size and the grid's columns and rows
+// (the pane resizes it once it settles)
+@(private = "file")
+terminal_carets :: proc(t: ^Terminal) -> gfx.Caret_Owner {
+	scale := gfx.scale
+	area := t.area
+	s := &t.session
+	layout := gfx.caret_layout(t.cell_w, t.cell_h, scale, f32(s.cols), f32(s.rows))
+
+	c := t.cursor
+	return {
+		id     = u64(uintptr(t)),
+		keys   = true,
+		count  = 1,
+		at     = cursor_place(t, int(c.viewport_x)),
+		typing = true,
+		snap   = cursor_snaps(t),
+		layout = layout,
+		origin = {t.view.x * scale, t.view.y * scale},
+		clip   = {area.x * scale, area.y * scale, area.w * scale, area.h * scale},
+		cell   = t.cell_w * scale,
+	}
+}
+
+
+// Whether the cursor jumps this frame rather than move: it follows typing's
+// echo only, not output on its own, the screen scrolling or a program
+// redrawing it, so streaming output doesn't keep frames coming
+@(private)
+cursor_snaps :: proc(t: ^Terminal) -> bool {
+	echo := t.typed_at != {} && time.tick_since(t.typed_at) < TERMINAL_ECHO
+	return !echo || t.rows_built > TERMINAL_ECHO_ROWS
 }
 
 

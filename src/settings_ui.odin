@@ -1,6 +1,7 @@
 package editor
 
 import "core:fmt"
+import "core:math"
 import "core:slice"
 import "core:strings"
 
@@ -75,6 +76,8 @@ Settings_Window :: struct {
 
 	editing:         Maybe(Setting), // text setting being typed into
 	edit:            Line_Edit, // the text setting or server field being typed into
+	slider_drag:     Maybe(Setting), // a slider held: in effect as it moves, saved when let go
+	slider_moved:    bool,           // the slider held changed its value
 
 	// The option list of a picker setting, and the settings shown below it
 	picking:         bool,
@@ -274,7 +277,7 @@ setting_display :: proc(s: ^Setting_Values, x: Setting) -> string {
 	case ^int:
 		return fmt.tprintf("%d", v^)
 	case ^f64:
-		return format_decimal(v^)
+		return number_text(x, v^)
 	case ^string:
 		i, is_theme := gfx.theme_index(v^)
 		if x == .Theme && is_theme {
@@ -423,8 +426,12 @@ settings_window_handle_event :: proc(event: ^sdl.Event) -> bool {
 		}
 		return true
 
-	case ctrl && (key.key == sdl.K_PAGEUP || key.key == sdl.K_PAGEDOWN):
-		step_category(key.key == sdl.K_PAGEUP ? -1 : +1)
+	case ctrl && (key.key == sdl.K_UP || key.key == sdl.K_PAGEUP):
+		step_category(-1)
+		return true
+
+	case ctrl && (key.key == sdl.K_DOWN || key.key == sdl.K_PAGEDOWN):
+		step_category(+1)
 		return true
 
 	case key.key == sdl.K_TAB:
@@ -524,11 +531,22 @@ rows_key :: proc(key: sdl.KeyboardEvent) -> bool {
 			focus_row(w.focus - 1)
 		}
 
-	case sdl.K_HOME:
-		focus_row(0)
-
-	case sdl.K_END:
-		focus_row(len(w.items) - 1)
+	case sdl.K_HOME, sdl.K_END:
+		// A slider's ends, else the first or last row
+		x, is_setting := focused.(Setting)
+		switch {
+		case is_setting && SETTINGS[x].slider:
+			info := SETTINGS[x]
+			end := key.key == sdl.K_HOME ? info.min : info.max
+			if setting_value(shown_values(x), x).(^f64)^ != end {
+				setting_value(edit_values(x), x).(^f64)^ = end
+				scope_changed()
+			}
+		case key.key == sdl.K_HOME:
+			focus_row(0)
+		case:
+			focus_row(len(w.items) - 1)
+		}
 
 	case sdl.K_PAGEDOWN:
 		page_focus(+1)
@@ -541,10 +559,7 @@ rows_key :: proc(key: sdl.KeyboardEvent) -> bool {
 		dir := key.key == sdl.K_LEFT ? -1 : +1
 		#partial switch x in focused {
 		case Setting:
-			if !SETTINGS[x].picker {
-				setting_step(edit_values(x), x, dir)
-				scope_changed()
-			}
+			if !SETTINGS[x].picker do step_setting(x, dir)
 		case Server_Item:
 			server_item_step(x, dir)
 		case Plugin_Item:
@@ -570,6 +585,24 @@ rows_key :: proc(key: sdl.KeyboardEvent) -> bool {
 }
 
 
+// Left or Right on a setting's row: the step goes to the scope's layer only if
+// it changes the value shown (a project would set it otherwise)
+@(private = "file")
+step_setting :: proc(x: Setting, dir: int) {
+	shown := shown_values(x)
+	stepped: Setting_Values
+	setting_copy(&stepped, shown, x)
+	setting_step(&stepped, x, dir)
+	defer if text, is_text := setting_value(&stepped, x).(^string); is_text {
+		delete(text^)
+	}
+	if setting_same(&stepped, shown, x) do return
+
+	setting_copy(edit_values(x), &stepped, x)
+	scope_changed()
+}
+
+
 // Starts typing into a text setting, with the caret at the end
 @(private = "file")
 start_text_edit :: proc(x: Setting) {
@@ -591,6 +624,10 @@ finish_text_edit :: proc(commit: bool) {
 	if !commit do return
 
 	value := strings.trim_space(line_edit_string(&w.edit))
+	if x == .Terminal_Shell && relative_shell(value) {
+		show_notice("Shell not changed", SHELL_PATH_PROBLEM)
+		return
+	}
 	if value != setting_value(shown_values(x), x).(^string)^ {
 		set_string(setting_value(edit_values(x), x).(^string), value)
 		scope_changed()
@@ -1199,6 +1236,8 @@ settings_picker_keep :: proc() {
 // Before the layout: applies the picker's click from the last frame
 settings_window_frame :: proc() {
 	w := &g.settings_window
+	slider_frame()
+
 	click := w.picker_click
 	w.picker_click = nil
 	if !w.open || !w.picking {
@@ -1550,6 +1589,11 @@ setting_control :: proc(x: Setting) {
 		}
 
 	case ^int, ^f64:
+		if info.slider {
+			slider(x, list)
+			break
+		}
+
 		dir := stepper(x, list)
 		if dir != 0 {
 			setting_step(edit_values(x), x, dir)
@@ -1703,6 +1747,162 @@ stepper_button :: proc(
 }
 
 
+// A slider's value's room, right of its track, and its thumb's radius
+SLIDER_VALUE_WIDTH :: 44
+SLIDER_THUMB       :: 7
+SLIDER_TRACK       :: 4 // the track's thickness
+
+
+// What the renderer draws for a slider: its track, filled to the value, and
+// the thumb there
+Slider_Draw :: struct {
+	value: f32, // 0..1 along the track
+	hot:   bool, // under the pointer or held
+}
+
+
+// A number setting as a track with a thumb, and its value as a percentage. A
+// press on the track holds it (slider_frame takes the thumb there), outside
+// the row too, until let go. Left and Right step it, Home and End go to its
+// ends (rows_key)
+@(private = "file")
+slider :: proc(x: Setting, within: clay.ElementId) {
+	w := &g.settings_window
+	info := SETTINGS[x]
+	id := slider_id(x)
+	if clicked(id, within) {
+		w.slider_drag = x
+		w.slider_moved = false
+	}
+
+	value := setting_value(shown_values(x), x).(^f64)^
+	span := info.max - info.min
+	along := span > 0 ? f32((value - info.min) / span) : 0
+	hot := w.slider_drag == x || (ui_interactive() && pointer_in(id))
+
+	if clay.UI()({
+		layout = {
+			sizing = {clay.SizingFixed(CONTROL_WIDTH), clay.SizingFixed(CONTROL_HEIGHT)},
+			childGap = 8,
+			childAlignment = {y = .Center},
+		},
+	}) {
+		draw := Slider_Draw{value = clamp(along, 0, 1), hot = hot}
+		if clay.UI(id)({
+			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
+			custom = {customData = new_clone(Custom_Data(draw), context.temp_allocator)},
+		}) {}
+
+		if clay.UI()({
+			layout = {
+				sizing = {width = clay.SizingFixed(SLIDER_VALUE_WIDTH)},
+				childAlignment = {x = .Right},
+			},
+		}) {
+			label(number_text(x, value), gfx.theme.text_bright, CONTROL_FONT_SIZE)
+		}
+	}
+}
+
+
+slider_id :: proc(x: Setting) -> clay.ElementId {
+	return clay.ID("SettingSlider", u32(x))
+}
+
+
+// Before the layout: a held slider's value follows the pointer along its
+// track, in effect at once (the layout may use what a change replaces, so not
+// while it is declared); let go, or its window closed, a value it changed is
+// applied in full and saved
+@(private = "file")
+slider_frame :: proc() {
+	w := &g.settings_window
+	x, held := w.slider_drag.?
+	if !held do return
+
+	// Where the pointer is, a click's release too
+	r, laid_out := element_rect(slider_id(x))
+	if w.open && laid_out {
+		slider_drag_to(x, r)
+	}
+
+	if !g.mouse_down || !w.open {
+		w.slider_drag = nil
+		if w.slider_moved do scope_changed()
+		w.slider_moved = false
+	}
+}
+
+
+// A held slider's value where the pointer is over its track `r` (logical
+// pixels): only a new value goes to the scope's layer (a project then sets
+// it), in effect but not saved
+@(private = "file")
+slider_drag_to :: proc(x: Setting, r: gfx.Rect) {
+	info := SETTINGS[x]
+	inner := max(r.w - 2 * SLIDER_THUMB, 1)
+	along := clamp((g.mouse_pos.x - r.x - SLIDER_THUMB) / inner, 0, 1)
+
+	// Whole percents of its range
+	span := info.max - info.min
+	value := info.min + math.round(f64(along) * 100) / 100 * span
+	if setting_value(shown_values(x), x).(^f64)^ == value do return
+
+	setting_value(edit_values(x), x).(^f64)^ = value
+	g.settings_window.slider_moved = true
+	preview_setting(x)
+}
+
+
+// One setting's value in effect at once, as settings_resolve would make it,
+// without applying every setting again (which goes to every terminal, server
+// and plugin): a slider while it is dragged, applied in full when let go
+@(private = "file")
+preview_setting :: proc(x: Setting) {
+	s := &g.settings
+	from := x in s.project.set ? &s.project.values : &s.user
+	setting_copy(&s.values, from, x)
+}
+
+
+// Draws a slider in its box (pixels): the track, accent up to the value, and
+// the thumb, larger under the pointer
+draw_slider :: proc(d: Slider_Draw, b: clay.BoundingBox, scale: f32) {
+	thumb := math.round(SLIDER_THUMB * scale)
+	track := math.round(SLIDER_TRACK * scale)
+	left := b.x + thumb
+	width := max(b.width - 2 * thumb, 0)
+	mid := math.round(b.y + b.height / 2)
+	at := math.round(left + width * d.value)
+
+	// The track, then its part up to the value
+	r := track / 2
+	corners := clay.CornerRadius{r, r, r, r}
+	top := mid - math.round(track / 2)
+	gfx.fill_rounded_rect({left, top, width, track}, corners, gfx.theme.border)
+	gfx.fill_rounded_rect({left, top, at - left, track}, corners, gfx.theme.accent)
+
+	// The thumb
+	radius := d.hot ? thumb + math.round(scale) : thumb
+	color := d.hot ? gfx.theme.accent_hover : gfx.theme.accent
+	disc := clay.BoundingBox{at - radius, mid - radius, 2 * radius, 2 * radius}
+	gfx.fill_rounded_rect(disc, {radius, radius, radius, radius}, color)
+}
+
+
+// A number setting's value as the window shows it: a slider's as a percentage
+// of its range
+@(private = "file")
+number_text :: proc(x: Setting, v: f64) -> string {
+	info := SETTINGS[x]
+	if !info.slider do return format_decimal(v)
+
+	span := info.max - info.min
+	percent := span > 0 ? (v - info.min) / span * 100 : 0
+	return fmt.tprintf("%d%%", int(math.round(percent)))
+}
+
+
 // Shows a picker setting's value; click or Enter to open its list
 @(private = "file")
 picker_button :: proc(x: Setting, value: string) {
@@ -1774,6 +1974,7 @@ text_setting_field :: proc(x: Setting) {
 		size = CONTROL_FONT_SIZE,
 		radius = CONTROL_RADIUS,
 		within = list,
+		holder = .Settings,
 	}
 	text_field(id, editing ? &w.edit : nil, default, editing, look, value)
 	if !editing do tooltip(id, "Edit", "Enter")
@@ -2187,7 +2388,7 @@ picker_page :: proc(width, height: f32) {
 		placeholder := x == .Theme ? "Filter themes" : "Filter fonts"
 		filter_id := clay.ID("PickerFilter")
 		if clicked(filter_id) do w.extra_focus = -1
-		look := Field_Look{height = HEADER_HEIGHT}
+		look := Field_Look{height = HEADER_HEIGHT, holder = .Settings}
 		text_field(filter_id, &w.filter, placeholder, w.extra_focus < 0, look)
 
 		// The options

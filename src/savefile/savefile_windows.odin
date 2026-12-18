@@ -3,6 +3,8 @@ package savefile
 import "core:fmt"
 import win "core:sys/windows"
 
+import "../longpath"
+
 foreign import kernel32 "system:Kernel32.lib"
 
 @(default_calling_convention = "system")
@@ -23,40 +25,121 @@ REPLACEFILE_IGNORE_MERGE_ERRORS :: 0x2
 @(private = "file")
 REPLACEFILE_IGNORE_ACL_ERRORS :: 0x4
 
+// For tests: called in place of ReplaceFileW
+@(private, thread_local)
+test_replace_file: proc(target, tmp, backup: win.wstring) -> bool
+
+// Where a file is, as far as the system tells
+@(private = "file")
+Place :: enum {
+	There,
+	Gone,    // not found
+	Unknown, // it can't be looked at (a network error, access denied)
+}
+
 
 // Puts `tmp` in place of `target`. ReplaceFileW keeps the original's
-// attributes, ACLs, streams and creation time
+// attributes, ACLs, streams and creation time. It moves the original to a
+// backup name of save's own, deleted once the new text is in place, so a
+// replace that fails half way leaves it where the problem can say
 @(private)
-replace :: proc(tmp, target: string, exists: bool) -> string {
-	tmp_w := win.utf8_to_wstring(tmp, context.temp_allocator)
-	target_w := win.utf8_to_wstring(target, context.temp_allocator)
+replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) {
+	tmp_w := longpath.wide(tmp)
+	target_w := longpath.wide(target)
+	if !exists do return put_new(tmp_w, target_w)
 
-	if exists {
-		flags := win.DWORD(REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS)
-		if ReplaceFileW(target_w, tmp_w, nil, flags, nil, nil) do return ""
+	backup := temporary_name(target)
+	backup_w := longpath.wide(backup)
+	if replace_file(target_w, tmp_w, backup_w) {
+		win.DeleteFileW(backup_w)
+		return .Replaced, ""
+	}
+	problem := fmt.tprintf("it can't be replaced (error %d)", win.GetLastError())
 
-		// Still there: nothing changed. Gone (deleted meanwhile, or moved
-		// aside by a replace that failed half way, errors 1176 and 1177): a
-		// plain move puts the new text there
-		code := win.GetLastError()
-		if win.GetFileAttributesW(target_w) != win.INVALID_FILE_ATTRIBUTES {
-			return fmt.tprintf("it can't be replaced (error %d)", code)
+	switch look(target_w) {
+	case .There:
+		// As it was (held open by another program, denied, a file system that
+		// can't replace): written where it is
+		return .Held, problem
+
+	case .Unknown:
+		// Left alone, unless the replace moved it aside
+		if look(backup_w) == .There {
+			return .Lost, fmt.tprintf("%s; the original is in %s", problem, backup)
 		}
+		return .Failed, problem
+
+	case .Gone:
 	}
 
-	if !win.MoveFileExW(tmp_w, target_w, win.MOVEFILE_REPLACE_EXISTING) {
-		return fmt.tprintf("it can't be put in place (error %d)", win.GetLastError())
+	// Gone: deleted meanwhile, or moved to the backup name by a replace that
+	// failed half way (error 1177). The new text goes there unless something
+	// else did meanwhile
+	outcome, put_problem := put_new(tmp_w, target_w)
+	moved_aside := look(backup_w) == .There
+	if outcome == .Replaced {
+		if moved_aside do win.DeleteFileW(backup_w)
+		return .Replaced, ""
 	}
-	return ""
+	if moved_aside {
+		return .Lost, fmt.tprintf("%s; the original is in %s", put_problem, backup)
+	}
+	return .Lost, put_problem
+}
+
+
+// Puts `tmp` at `target`, where nothing is: a file that came meanwhile stays
+@(private = "file")
+put_new :: proc(tmp_w, target_w: win.wstring) -> (Replace_Outcome, string) {
+	if win.MoveFileExW(tmp_w, target_w, 0) do return .Replaced, ""
+
+	code := win.GetLastError()
+	if code == win.ERROR_ALREADY_EXISTS || code == win.ERROR_FILE_EXISTS {
+		return .Failed, "another program made it meanwhile"
+	}
+	return .Failed, fmt.tprintf("it can't be put in place (error %d)", code)
+}
+
+
+@(private = "file")
+replace_file :: proc(target_w, tmp_w, backup_w: win.wstring) -> bool {
+	if test_replace_file != nil {
+		return test_replace_file(target_w, tmp_w, backup_w)
+	}
+
+	flags := win.DWORD(REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS)
+	return bool(ReplaceFileW(target_w, tmp_w, backup_w, flags, nil, nil))
+}
+
+
+@(private = "file")
+look :: proc(path_w: win.wstring) -> Place {
+	if win.GetFileAttributesW(path_w) != win.INVALID_FILE_ATTRIBUTES {
+		return .There
+	}
+
+	switch win.GetLastError() {
+	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND:
+		return .Gone
+	}
+	return .Unknown
+}
+
+
+// Whether the file is marked read-only
+@(private)
+read_only :: proc(path: string) -> bool {
+	attrs := win.GetFileAttributesW(longpath.wide(path))
+	if attrs == win.INVALID_FILE_ATTRIBUTES do return false
+	return attrs & win.FILE_ATTRIBUTE_READONLY != 0
 }
 
 
 // How many names the file has (hard links); 1 if it can't be told
 @(private)
 link_count :: proc(path: string) -> int {
-	path_w := win.utf8_to_wstring(path, context.temp_allocator)
 	handle := win.CreateFileW(
-		path_w,
+		longpath.wide(path),
 		0,
 		win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
 		nil,

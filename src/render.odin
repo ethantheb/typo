@@ -16,10 +16,22 @@ import "gfx"
 render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scale: f32) {
 	gfx.begin_frame()
 	g.frame_clips = 0 // counted for the perf suite (see ROW_CLIP_BUDGET)
+	carets_frame_begin()
+	defer carets_frame_end()
 
+	layer: Maybe(i16)
 	for i in 0 ..< commands.length {
 		cmd := clay.RenderCommandArray_Get(commands, i)
 		b := scale_box(cmd.boundingBox, scale)
+
+		// A layer drawn whole: a caret travelling into it goes over it all.
+		// Clay sorts its roots by z, but what it emits closing an element (a
+		// border, a clip's end) carries z 0: only a higher z starts a layer
+		drawn, started := layer.?
+		if !started || cmd.zIndex > drawn {
+			if started do gfx.carets_layer_end()
+			layer = cmd.zIndex
+		}
 
 		#partial switch cmd.commandType {
 		case .Rectangle:
@@ -35,6 +47,7 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 
 			text := gfx.text_get(&gfx.text_system, font, s)
 			gfx.draw_text(text, math.round(b.x), math.round(b.y), data.textColor)
+			if g.perf != nil do perf_text_drawn(s, cmd.boundingBox)
 
 		case .Border:
 			data := cmd.renderData.border
@@ -78,6 +91,8 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 				draw_diff_side(c, b, scale)
 			case Caption_Glyph:
 				draw_caption_glyph(c, b, scale)
+			case Slider_Draw:
+				draw_slider(c, b, scale)
 			}
 
 		case .Image:

@@ -13,9 +13,10 @@ import "../ipc"
 // `typo <files>` run in a typo terminal: sends the files to that window,
 // prints its answer and returns the exit code. Not forwarded (a new window
 // starts) when there is no endpoint or it doesn't answer, with --new,
-// --terminal or --perf, or when a path is a folder
+// --terminal, --empty or --perf, or when a path is a folder
 forward_to_window :: proc(args: Args) -> (exit_code: int, forwarded: bool) {
-	if args.new_window || args.terminal || args.perf || len(args.paths) == 0 {
+	starts_window := args.new_window || args.terminal || args.empty || args.perf
+	if starts_window || len(args.paths) == 0 {
 		return 0, false
 	}
 	endpoint := os.get_env(ipc.ENV_NAME, context.temp_allocator)

@@ -6,7 +6,9 @@ package ipc
 // ("project:<hash of its folder>"). Each typo window lists its endpoint under
 // the project it shows, in a folder only the current user can use (a file
 // named after its process, holding the endpoint); a client tries the newest
-// first. Endpoints read there still go through connect's checks
+// first. Endpoints read there still go through connect's checks. A typo about
+// to open a project in a new window asks the window showing it to come to the
+// front instead (raise_project_window)
 
 import "core:fmt"
 import "core:hash"
@@ -86,6 +88,25 @@ project_forget :: proc(name, endpoint: string) {
 			_ = os.remove(info.fullpath)
 		}
 	}
+}
+
+
+// Asks the typo window showing the project at `root` to come to the front;
+// false if no window shows it (or none answers). Entries of windows that
+// exited are forgotten
+raise_project_window :: proc(root: string) -> bool {
+	name := project_name(root)
+	for endpoint in project_endpoints(name) {
+		reply, err := send(endpoint, {command = .Raise, paths = {root}})
+		switch err {
+		case .None:
+			if reply.ok do return true
+		case .Not_Running:
+			project_forget(name, endpoint)
+		case .Failed:
+		}
+	}
+	return false
 }
 
 

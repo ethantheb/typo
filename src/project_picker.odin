@@ -10,6 +10,7 @@ import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "fuzzy"
 import "gfx"
+import "ipc"
 
 // Recent projects: a small popup (Open project, or the sidebar's open folder
 // button) listing the folders typo opened, most recent first (state.json),
@@ -53,7 +54,6 @@ project_picker_toggle :: proc() {
 	}
 
 	if g.finder.open do finder_close()
-	g.sidebar_search.open = false
 	pp^ = {open = true, opened_at = g.frame, filter = pp.filter}
 	line_edit_clear(&pp.filter)
 }
@@ -202,9 +202,21 @@ Launch :: struct {
 }
 
 
-// Starts another typo on `folder` (a new window: a typo started outside its
-// terminals never hands its folder to this one), off the UI thread
+// Stands in for starting another typo (the perf suite), given the folder
+launch_hook: proc(folder: string)
+
+
+// Starts another typo (a new window: a typo started outside its terminals
+// never hands its folder to this one) on `folder`, or with no project for ""
+// (typo --empty), off the UI thread. A folder a typo window already shows
+// brings that window to the front instead: two windows on one project would
+// share its pinned terminals and its session
 launch_window :: proc(folder: string) {
+	if launch_hook != nil {
+		launch_hook(folder)
+		return
+	}
+
 	exe, err := os.get_executable_path(context.temp_allocator)
 	if err != nil do return
 
@@ -221,14 +233,29 @@ launch_window :: proc(folder: string) {
 // goes on if this one quits first
 @(private = "file")
 launch_proc :: proc(l: ^Launch) {
-	heap := runtime.heap_allocator()
-	desc := os.Process_Desc{command = {l.exe, l.folder}}
-	p, err := os.process_start(desc)
+	// The window showing the project, if any, else a new typo
+	raised := l.folder != "" && ipc.raise_project_window(l.folder)
+	p: os.Process
+	started := false
+	if !raised {
+		command := []string{l.exe, l.folder}
+		if l.folder == "" do command[1] = "--empty"
 
+		err: os.Error
+		p, err = os.process_start({command = command})
+		started = err == nil
+	}
+
+	heap := runtime.heap_allocator()
 	delete(l.exe, heap)
 	delete(l.folder, heap)
 	free(l, heap)
-	if err == nil do _, _ = os.process_wait(p)
+	free_all(context.temp_allocator)
+	if !started do return
+
+	// Its window comes to the front when it shows, as this one is
+	allow_foreground(p.pid)
+	if front_when_shown(p) do _, _ = os.process_wait(p)
 }
 
 
@@ -267,7 +294,12 @@ project_picker_ui :: proc() {
 		},
 		floating = floating,
 	)) {
-		look := Field_Look{height = 28, size = FONT_SIZE_SMALL, padding = 8}
+		look := Field_Look {
+			height  = 28,
+			size    = FONT_SIZE_SMALL,
+			padding = 8,
+			holder  = .Project_Picker,
+		}
 		text_field(clay.ID("ProjectPickerFilter"), &pp.filter, "Recent projects", true, look)
 		picker_rows()
 	}

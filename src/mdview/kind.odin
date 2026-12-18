@@ -74,7 +74,7 @@ kind_frame_end :: proc(v: ^textedit.View) {
 
 @(private = "file")
 kind_ready :: proc(v: ^textedit.View) -> bool {
-	return !images_loading(md(v))
+	return !media_loading(md(v))
 }
 
 

@@ -5,8 +5,8 @@ package editor
 // and a `[plugins.<name>]` table per plugin with its settings (declared in its
 // manifest's [[settings]], merged with their defaults on the plugin's thread,
 // docs/plugins.md). typo keeps each table without knowing it (as JSON for the
-// plugin, and each value as TOML text), so a plugin's table survives the
-// plugin being removed or failing, and is written back as it was read. Both
+// plugin, and each value as TOML text); settings.toml is edited in place, so a
+// plugin's table stays as written, whether or not the plugin is there. Both
 // are the user's only: a project's settings travel with its repository, and a
 // plugin's settings can name programs.
 //
@@ -120,26 +120,6 @@ parse_disabled :: proc(out: ^Plugin_Settings, value: toml.Value, problems: ^[dyn
 		}
 		if !slice.contains(out.disabled[:], name) {
 			append(&out.disabled, strings.clone(name))
-		}
-	}
-}
-
-
-// The [plugins] section and each plugin's table, as settings.toml has them
-plugin_settings_write :: proc(sb: ^strings.Builder, s: ^Plugin_Settings) {
-	names := make([dynamic]string, context.temp_allocator)
-	for name in s.disabled do append(&names, toml.quote(name))
-	joined := strings.join(names[:], ", ", context.temp_allocator)
-	fmt.sbprintf(sb, "\n[%s]\n%s = [%s]\n", PLUGINS_SECTION, PLUGINS_DISABLED, joined)
-
-	for t in s.tables {
-		fmt.sbprintf(sb, "\n[%s.%s]\n", PLUGINS_SECTION, toml.key(t.name))
-
-		// One key to a line, the values lined up
-		width := 0
-		for v in t.values do width = max(width, len(toml.key(v.key)))
-		for v in t.values {
-			fmt.sbprintf(sb, "%-*s = %s\n", width, toml.key(v.key), v.toml)
 		}
 	}
 }

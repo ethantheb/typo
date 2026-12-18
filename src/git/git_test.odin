@@ -3,12 +3,15 @@ package git
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
 import lg "../../vendor/libgit2"
 import "../process"
+import "../trash"
 
 
 // The bound structs are the size libgit2's headers make them (x64), so a
@@ -161,7 +164,7 @@ test_log_marks_unpushed :: proc(t: ^testing.T) {
 
 // A repository of its own for a test, in a temp folder, with a committed
 // file "a.txt". Skipped (empty dir) without git on PATH
-@(private = "file")
+@(private)
 temp_repo :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
 	if process.find_executable("git", context.temp_allocator) == "" {
 		log.info("git isn't on PATH; skipped")
@@ -198,7 +201,7 @@ git :: proc(t: ^testing.T, dir: string, args: ..string, loc := #caller_location)
 }
 
 
-@(private = "file")
+@(private)
 write :: proc(dir, name, text: string) {
 	path := fmt.tprintf("%s/%s", dir, name)
 	_ = os.make_directory_all(parent_folder_of(path))
@@ -236,7 +239,7 @@ status_of :: proc(t: ^testing.T, r: ^Repo) -> Status {
 }
 
 
-@(private = "file")
+@(private)
 has :: proc(s: ^Status, area: Area, path: string, kind: Kind) -> bool {
 	e, found := find_entry(s, area, path)
 	return found && e.kind == kind
@@ -703,6 +706,482 @@ test_unwritten_stage_leaves_nothing_staged :: proc(t: ^testing.T) {
 }
 
 
+// A file staged, or files staged and committed, in a terminal after typo's
+// last status are kept when typo discards another file's changes: libgit2
+// would check out from the index as that status read it and write it back
+@(test)
+test_discard_keeps_changes_made_elsewhere :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-elsewhere")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "b.txt", "b\n")
+	write(dir, "c.txt", "c\n")
+	git(t, dir, "add", "b.txt", "c.txt")
+	git(t, dir, "commit", "-q", "-m", "b and c")
+
+	// b.txt and c.txt changed; a status reads the index
+	write(dir, "b.txt", "B\n")
+	write(dir, "c.txt", "C\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+
+	// b.txt staged in a terminal, then c.txt discarded
+	git(t, dir, "add", "b.txt")
+	testing.expect_value(t, discard_seen(t, &r, &s, {"c.txt"}), "")
+	testing.expect_value(t, read(dir, "c.txt"), "c\n")
+	testing.expect_value(t, git(t, dir, "diff", "--cached", "--name-only"), "b.txt")
+	status_destroy(&s)
+
+	// a.txt changed and c.txt again; a status; a.txt and b.txt committed in a
+	// terminal, then c.txt discarded: nothing staged reverts that commit
+	write(dir, "a.txt", "one\nTWO\nthree\n")
+	write(dir, "c.txt", "C\n")
+	s = status_of(t, &r)
+	git(t, dir, "commit", "-q", "-m", "elsewhere", "a.txt", "b.txt")
+	testing.expect_value(t, discard_seen(t, &r, &s, {"c.txt"}), "")
+	testing.expect_value(t, read(dir, "c.txt"), "c\n")
+	testing.expect_value(t, git(t, dir, "diff", "--cached", "--name-only"), "")
+	testing.expect_value(t, git(t, dir, "status", "--porcelain"), "")
+	status_destroy(&s)
+}
+
+
+// A discard goes on only while each file is as the status showed it: a file
+// removed from the index (git rm --cached: a checkout of a file gone from the
+// index deletes it), staged again or changed on disk meanwhile is kept, and so
+// is one whose checkout would delete what the work tree has instead: a folder
+// where the file was, a file where its folder was. Each reason gets a line,
+// naming its first file; the other files are discarded
+@(test)
+test_discard_refuses_files_changed_elsewhere :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-refused")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	for name in ([]string{"b", "c", "e", "f", "g", "h", "d/x"}) {
+		write(dir, fmt.tprintf("%s.txt", name), fmt.tprintf("%s\n", name))
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "files")
+
+	// Every file changed; e.txt is a folder of new files now, and folder d a file
+	for name in ([]string{"a", "b", "c", "f", "g", "h"}) {
+		upper := strings.to_upper(fmt.tprintf("%s\n", name), context.temp_allocator)
+		write(dir, fmt.tprintf("%s.txt", name), upper)
+	}
+	_ = os.remove(fmt.tprintf("%s/e.txt", dir))
+	write(dir, "e.txt/new.txt", "new\n")
+	_ = os.remove_all(fmt.tprintf("%s/d", dir))
+	write(dir, "d", "a file of its own\n")
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "e.txt", .Deleted), "e.txt listed as deleted")
+	testing.expect(t, has(&s, .Changes, "d/x.txt", .Deleted), "d/x.txt listed as deleted")
+
+	// Meanwhile a.txt and f.txt removed from the index, b.txt staged, g.txt
+	// and h.txt written (h.txt as long as before)
+	git(t, dir, "rm", "-q", "--cached", "a.txt", "f.txt")
+	git(t, dir, "add", "b.txt")
+	write(dir, "g.txt", "written meanwhile\n")
+	write(dir, "h.txt", "W\n")
+	later := time.time_add(time.now(), 5 * time.Second)
+	_ = os.change_times(fmt.tprintf("%s/h.txt", dir), later, later)
+
+	// Each alone
+	Kept :: struct {
+		path, why: string,
+	}
+	alone := []Kept {
+		{"a.txt", "it was removed from the index meanwhile"},
+		{"b.txt", "its staged version changed meanwhile"},
+		{"d/x.txt", "a file is where its folder was, which discarding would delete"},
+		{"e.txt", "it is a folder now, which discarding would delete"},
+		{"g.txt", "it changed on disk meanwhile"},
+		{"h.txt", "it changed on disk meanwhile"},
+	}
+	for k in alone {
+		problem, discarded := discard(&r, {k.path}, seen_in(t, &s, {k.path}))
+		want := fmt.tprintf("%s can't be discarded (%s)", k.path, k.why)
+		testing.expect_value(t, problem, want)
+		testing.expect(t, !discarded, k.path)
+	}
+
+	// All at once: a line per reason, and c.txt discarded
+	all := []string{"a.txt", "b.txt", "c.txt", "d/x.txt", "e.txt", "f.txt", "g.txt", "h.txt"}
+	problem, discarded := discard(&r, all, seen_in(t, &s, all))
+	lines := []string {
+		"a.txt and 1 more can't be discarded (it was removed from the index meanwhile)",
+		"b.txt can't be discarded (its staged version changed meanwhile)",
+		"d/x.txt can't be discarded (a file is where its folder was, which discarding " +
+		"would delete)",
+		"e.txt can't be discarded (it is a folder now, which discarding would delete)",
+		"g.txt and 1 more can't be discarded (it changed on disk meanwhile)",
+	}
+	testing.expect_value(t, problem, strings.join(lines, "\n", context.temp_allocator))
+	testing.expect(t, discarded, "c.txt is discarded")
+
+	testing.expect_value(t, read(dir, "a.txt"), "A\n")
+	testing.expect_value(t, read(dir, "b.txt"), "B\n")
+	testing.expect_value(t, read(dir, "c.txt"), "c\n")
+	testing.expect_value(t, read(dir, "d"), "a file of its own\n")
+	testing.expect_value(t, read(dir, "e.txt/new.txt"), "new\n")
+	testing.expect_value(t, read(dir, "f.txt"), "F\n")
+	testing.expect_value(t, read(dir, "g.txt"), "written meanwhile\n")
+	testing.expect_value(t, read(dir, "h.txt"), "W\n")
+	testing.expect_value(t, git(t, dir, "show", ":b.txt"), "B")
+	staged := git(t, dir, "ls-files")
+	testing.expect(t, !strings.contains(staged, "a.txt"), "a.txt stays unstaged")
+
+	// An untracked file staged in a terminal meanwhile isn't deleted
+	write(dir, "d.txt", "d\n")
+	s2 := status_of(t, &r)
+	status_destroy(&s2)
+	git(t, dir, "add", "d.txt")
+	d_kept := delete_untracked(&r, {"d.txt"}, to_trash = false)
+	testing.expect_value(t, d_kept, "d.txt can't be deleted (it was staged meanwhile)")
+	testing.expect_value(t, read(dir, "d.txt"), "d\n")
+}
+
+
+// A folder on a file's way that became a link (a junction on Windows) to a
+// folder outside the work tree: a checkout would write through it
+@(test)
+test_discard_refuses_a_link_on_the_way :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-link")
+	if !ok do return
+	defer os.remove_all(dir)
+	outside := fmt.tprintf("%s-outside", dir)
+	_ = os.make_directory_all(outside)
+	defer os.remove_all(outside)
+
+	write(dir, "d/x.txt", "x\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "d")
+
+	// d/x.txt changed; then folder d a link to a folder with an x.txt of its own
+	write(dir, "d/x.txt", "X\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+
+	write(outside, "x.txt", "outside\n")
+	link := full_path(dir, "d")
+	_ = os.remove_all(link)
+	if !link_folder(t, link, native_path(outside, context.temp_allocator)) do return
+	defer os.remove(link) // the link alone, before the work tree goes
+
+	problem := discard_seen(t, &r, &s, {"d/x.txt"})
+	want := "d/x.txt can't be discarded (a folder on its way is a link, which discarding " +
+		"would write through)"
+	testing.expect_value(t, problem, want)
+	testing.expect_value(t, read(outside, "x.txt"), "outside\n")
+}
+
+
+// Makes `link` a link to the folder `target`: a junction on Windows, which
+// takes no privilege
+@(private = "file")
+link_folder :: proc(t: ^testing.T, link, target: string) -> bool {
+	when ODIN_OS == .Windows {
+		args := []string{"cmd", "/c", "mklink", "/J", link, target}
+		code, output := run(args, "", nil, context.temp_allocator)
+		testing.expectf(t, code == 0, "mklink: %s", output)
+		return code == 0
+	} else {
+		made := os.symlink(target, link) == nil
+		testing.expect(t, made, "the link is made")
+		return made
+	}
+}
+
+
+// A submodule moved to another commit: typo doesn't check one out, and the
+// discard says so
+@(test)
+test_discard_leaves_a_submodule :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-submodule")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// sub, a repository of its own, recorded at its first commit
+	sub := fmt.tprintf("%s/sub", dir)
+	_ = os.make_directory_all(sub)
+	git(t, sub, "init", "-q", "-b", "main")
+	git(t, sub, "config", "user.name", "Typo Test")
+	git(t, sub, "config", "user.email", "test@example.com")
+	git(t, sub, "config", "commit.gpgsign", "false")
+	write(sub, "s.txt", "s\n")
+	git(t, sub, "add", "-A")
+	git(t, sub, "commit", "-q", "-m", "s")
+	git(t, dir, "add", "sub")
+	git(t, dir, "commit", "-q", "-m", "sub")
+
+	// Its next commit
+	write(sub, "s.txt", "s2\n")
+	git(t, sub, "commit", "-q", "-a", "-m", "s2")
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "sub", .Modified), "sub listed as changed")
+
+	problem := discard_seen(t, &r, &s, {"sub"})
+	want := "sub can't be discarded (it is a submodule, which typo doesn't check out)"
+	testing.expect_value(t, problem, want)
+	testing.expect_value(t, read(sub, "s.txt"), "s2\n")
+}
+
+
+// A lock left on the index (by a program at work, or one that stopped
+// halfway): nothing is checked out, rather than files checked out and the
+// write refused
+@(test)
+test_discard_with_the_index_locked :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-locked")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "a.txt", "changed\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+
+	lock := fmt.tprintf("%s/.git/index.lock", dir)
+	write(dir, ".git/index.lock", "")
+	problem, discarded := discard(&r, {"a.txt"}, seen_in(t, &s, {"a.txt"}))
+	testing.expect(t, strings.has_prefix(problem, "the index is locked"), problem)
+	testing.expect(t, strings.has_suffix(problem, "so nothing was discarded"), problem)
+	testing.expect(t, !discarded, "nothing discarded")
+	testing.expect_value(t, read(dir, "a.txt"), "changed\n")
+
+	// Once it is gone
+	_ = os.remove(lock)
+	testing.expect_value(t, discard_seen(t, &r, &s, {"a.txt"}), "")
+	testing.expect_value(t, read(dir, "a.txt"), "one\ntwo\nthree\n")
+}
+
+
+// A file added with git add -N is new work whose staged version is empty: it
+// goes to the trash before the discard empties it, as git would
+@(test)
+test_discard_trashes_a_new_file_first :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "discard-new")
+	if !ok do return
+	defer os.remove_all(dir)
+	aside = fmt.tprintf("%s-trash", dir)
+	_ = os.make_directory_all(aside)
+	defer os.remove_all(aside)
+	trash_for_tests = move_aside
+	defer trash_for_tests = nil
+
+	write(dir, "new.txt", "new work\n")
+	git(t, dir, "add", "-N", "new.txt")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+	testing.expect(t, has(&s, .Changes, "new.txt", .Modified), "new.txt listed as changed")
+
+	testing.expect_value(t, discard_seen(t, &r, &s, {"new.txt"}), "")
+	testing.expect_value(t, read(dir, "new.txt"), "")
+	testing.expect_value(t, read(aside, "new.txt"), "new work\n")
+}
+
+
+// Where move_aside puts files, as the trash would take them
+@(private = "file", thread_local)
+aside: string
+
+
+@(private = "file")
+move_aside :: proc(path: string) -> trash.Result {
+	name := path[strings.last_index_any(path, "/\\") + 1:]
+	if os.rename(path, fmt.tprintf("%s/%s", aside, name)) != nil do return .Failed
+	return .Done
+}
+
+
+// libgit2's patch: writing an index whose file another program changed since
+// it was read is refused, so its change isn't lost. The file's checksum tells,
+// or its stamp with index.skipHash (git writes no checksum then); an index
+// read again is written
+@(test)
+test_index_write_refuses_a_changed_file :: proc(t: ^testing.T) {
+	refuses_a_changed_index(t, "stale-index", skip_hash = false)
+	refuses_a_changed_index(t, "stale-index-nohash", skip_hash = true)
+}
+
+
+@(private = "file")
+refuses_a_changed_index :: proc(t: ^testing.T, name: string, skip_hash: bool) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, name)
+	if !ok do return
+	defer os.remove_all(dir)
+
+	// With index.skipHash, the index as git writes it: no checksum
+	if skip_hash {
+		git(t, dir, "config", "index.skipHash", "true")
+		write(dir, "x.txt", "x\n")
+		git(t, dir, "add", "x.txt")
+		index_file := read(dir, ".git/index")
+		trailer := index_file[len(index_file) - 20:]
+		testing.expect_value(t, trailer, string(make([]u8, 20, context.temp_allocator)))
+	}
+
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	s := status_of(t, &r)
+	status_destroy(&s)
+
+	// b.txt staged in a terminal; the index in memory written as the status read it
+	write(dir, "b.txt", "b\n")
+	git(t, dir, "add", "b.txt")
+	index: ^lg.Index
+	testing.expect_value(t, lg.repository_index(&index, r.handle), lg.OK)
+	defer lg.index_free(index)
+	testing.expect_value(t, lg.index_write(index), lg.EMODIFIED)
+	testing.expect(t, strings.contains(git(t, dir, "ls-files"), "b.txt"), "b.txt stays staged")
+
+	// Staging reads it again and keeps b.txt
+	write(dir, "c.txt", "c\n")
+	testing.expect_value(t, stage(&r, {"c.txt"}), "")
+	files := git(t, dir, "ls-files")
+	testing.expect(t, strings.contains(files, "b.txt") && strings.contains(files, "c.txt"))
+}
+
+
+// Another program's write between typo's read of the index and its write (a
+// git add in a terminal just then): typo's write is refused under the index's
+// lock and its change made again on what was written. A discard checks out
+// again from the index as it is then, unless that changed the file's staged
+// version
+@(test)
+test_index_change_made_again_after_a_write_between :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "write-between")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "b.txt", "b\n")
+	write(dir, "c.txt", "c\n")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+	before_index_write = add_elsewhere
+	defer before_index_write = nil
+
+	// b.txt staged by "a terminal" while typo stages c.txt
+	elsewhere = {dir = dir, path = "b.txt"}
+	testing.expect_value(t, stage(&r, {"c.txt"}), "")
+	testing.expect_value(t, elsewhere.writes, 1)
+	staged := git(t, dir, "diff", "--cached", "--name-only")
+	testing.expect_value(t, staged, "b.txt\nc.txt")
+
+	// b.txt changed and staged by "a terminal" while typo discards a.txt's
+	// change: checked out again from what it wrote
+	git(t, dir, "commit", "-q", "-m", "b and c")
+	write(dir, "a.txt", "changed\n")
+	s := status_of(t, &r)
+	elsewhere = {dir = dir, path = "b.txt", text = "b meanwhile\n"}
+	testing.expect_value(t, discard_seen(t, &r, &s, {"a.txt"}), "")
+	testing.expect_value(t, elsewhere.writes, 1)
+	testing.expect_value(t, read(dir, "a.txt"), "one\ntwo\nthree\n")
+	testing.expect_value(t, git(t, dir, "show", ":b.txt"), "b meanwhile")
+	status_destroy(&s)
+
+	// a.txt itself changed and staged meanwhile, after its checkout: the work
+	// tree has what was asked, the index what the program staged, and both are
+	// said
+	write(dir, "a.txt", "changed\n")
+	s = status_of(t, &r)
+	elsewhere = {dir = dir, path = "a.txt", text = "staged meanwhile\n"}
+	problem, discarded := discard(&r, {"a.txt"}, seen_in(t, &s, {"a.txt"}))
+	want := "a.txt's changes were discarded, but its staged version changed meanwhile, " +
+		"which was kept"
+	testing.expect_value(t, problem, want)
+	testing.expect(t, !discarded, "the write that took is the other program's")
+	testing.expect_value(t, read(dir, "a.txt"), "staged meanwhile\n")
+	testing.expect_value(t, git(t, dir, "show", ":a.txt"), "staged meanwhile")
+	testing.expect_value(t, git(t, dir, "diff", "--name-only"), "")
+	status_destroy(&s)
+}
+
+
+// Each file as a status lists its change, for a discard
+@(private = "file")
+seen_in :: proc(
+	t: ^testing.T,
+	s: ^Status,
+	paths: []string,
+	loc := #caller_location,
+) -> []Seen {
+	seen := make([]Seen, len(paths), context.temp_allocator)
+	for rel, i in paths {
+		e, found := find_entry(s, .Changes, rel)
+		testing.expectf(t, found, "%s is listed as changed", rel, loc = loc)
+		seen[i] = e.seen
+	}
+	return seen
+}
+
+
+// Discards files' changes as a status listed them; what went wrong
+@(private = "file")
+discard_seen :: proc(
+	t: ^testing.T,
+	r: ^Repo,
+	s: ^Status,
+	paths: []string,
+	loc := #caller_location,
+) -> string {
+	problem, _ := discard(r, paths, seen_in(t, s, paths, loc))
+	return problem
+}
+
+
+// What add_elsewhere does, once: `path` written with `text` (unless empty)
+// and staged by git
+@(private = "file", thread_local)
+elsewhere: struct {
+	dir:    string,
+	path:   string,
+	text:   string,
+	writes: int,
+}
+
+
+@(private = "file")
+add_elsewhere :: proc(r: ^Repo) {
+	if elsewhere.writes > 0 do return
+	elsewhere.writes += 1
+
+	if elsewhere.text != "" do write(elsewhere.dir, elsewhere.path, elsewhere.text)
+	run([]string{"git", "add", elsewhere.path}, elsewhere.dir, nil, context.temp_allocator)
+}
+
+
 // Sets a file's modification time
 @(private = "file")
 set_file_time :: proc(path: string, second: i64, nanoseconds: u32) {
@@ -783,7 +1262,9 @@ test_stage_unstage_discard :: proc(t: ^testing.T) {
 	status_destroy(&s)
 
 	// Discarding checks out the index's version; deleting removes the file
-	testing.expect_value(t, discard(&r, {"a.txt"}), "")
+	s = status_of(t, &r)
+	testing.expect_value(t, discard_seen(t, &r, &s, {"a.txt"}), "")
+	status_destroy(&s)
 	testing.expect_value(t, read(dir, "a.txt"), "one\ntwo\nthree\n")
 	testing.expect_value(t, delete_untracked(&r, {"c.txt"}, to_trash = false), "")
 	testing.expect(t, !os.exists(fmt.tprintf("%s/c.txt", dir)))
@@ -893,13 +1374,14 @@ test_unborn_branch :: proc(t: ^testing.T) {
 
 // --- The worker --------------------------------------------------------------------
 
-@(private = "file")
+@(private)
 test_wake :: proc "contextless" (data: rawptr) {}
 
 
 // Takes the worker's events until `want` returns true for one, or 10 s pass;
-// returns whether it did. Statuses are kept in `last`
-@(private = "file")
+// returns whether it did, and the failures handed over meanwhile. Statuses are
+// kept in `last`
+@(private)
 wait_for :: proc(
 	w: ^Worker,
 	last: ^Status,
@@ -912,7 +1394,10 @@ wait_for :: proc(
 	start := time.tick_now()
 	for time.tick_since(start) < 10 * time.Second {
 		for &e in worker_take(w) {
-			if f, failed := e.(Op_Failed); failed {
+			#partial switch f in e {
+			case Op_Failed:
+				append(&failures, strings.clone(f.message, context.temp_allocator))
+			case Status_Failed:
 				append(&failures, strings.clone(f.message, context.temp_allocator))
 			}
 			if want(&e) do done = true
@@ -930,9 +1415,16 @@ wait_for :: proc(
 }
 
 
-@(private = "file")
+@(private)
 is_status :: proc(e: ^Event) -> bool {
 	_, ok := e.(Status_Ready)
+	return ok
+}
+
+
+@(private)
+is_status_failure :: proc(e: ^Event) -> bool {
+	_, ok := e.(Status_Failed)
 	return ok
 }
 
@@ -977,6 +1469,66 @@ test_worker_stages_and_commits :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(last.entries), 0)
 	log := git(t, dir, "log", "-1", "--format=%s")
 	testing.expect_value(t, log, "Second commit")
+}
+
+
+// A push that failed carries what runs it again: git's full path, its
+// arguments each whole (a branch named "a&calc;$(calc)" is one, never joined
+// into a line a shell would read) and the folder it ran in
+@(test)
+test_failed_push_keeps_its_words :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "rerun")
+	if !ok do return
+	defer os.remove_all(dir)
+	git(t, dir, "checkout", "-q", "-b", "a&calc;$(calc)")
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	wait_for(&w, &last, is_status)
+
+	// No origin: the push fails, publishing the branch
+	testing.expect_value(t, last.branch, "a&calc;$(calc)")
+	testing.expect(t, worker_run(&w, .Push, op_args(.Push, &last)))
+	rerun_folder = dir
+	got, _ := wait_for(&w, &last, proc(e: ^Event) -> bool {
+		d, is_done := e.(Remote_Done)
+		is_push := is_done && d.op == .Push
+		if !is_push do return false
+
+		want := []string{"push", "--set-upstream", "origin", "a&calc;$(calc)"}
+		same := len(d.args) == len(want)
+		for arg, i in d.args {
+			same &&= arg == want[i]
+		}
+		full_path := filepath.is_abs(d.program)
+		return !d.ok && same && full_path && same_folder(d.cwd, rerun_folder)
+	})
+	testing.expect(t, got)
+}
+
+
+// The folder test_failed_push_keeps_its_words's push runs in
+@(private = "file")
+rerun_folder: string
+
+
+// Whether two paths name one folder, whatever their separators and case
+@(private = "file")
+same_folder :: proc(a, b: string) -> bool {
+	return strings.equal_fold(folder_key(a), folder_key(b))
+}
+
+
+// A folder's path with / for its separators and none at its end (temp)
+@(private = "file")
+folder_key :: proc(path: string) -> string {
+	slashed, _ := strings.replace_all(path, `\`, "/", context.temp_allocator)
+	return strings.trim_right(slashed, "/")
 }
 
 
@@ -1036,6 +1588,255 @@ test_worker_reports_failures :: proc(t: ^testing.T) {
 	// Only git's words about credentials count as wanting them
 	testing.expect(t, !auth_failed("fatal: No configured push destination."))
 	testing.expect(t, auth_failed("fatal: Authentication failed for 'https://x'"))
+}
+
+
+// A refresh asked for right after a status waits out REFRESH_GAP, not the next
+// poll
+@(test)
+test_worker_refreshes_after_the_gap :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "gap")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	wait_for(&w, &last, is_status)
+
+	start := time.tick_now()
+	worker_refresh(&w)
+	got, _ := wait_for(&w, &last, is_status)
+	took := time.tick_since(start)
+	testing.expect(t, got, "the status arrives")
+	testing.expectf(t, took < POLL - REFRESH_GAP, "it came after %v", took)
+}
+
+
+// A status that fails is tried again. Failing once (the work tree changed while
+// it was read), nothing is handed over but the status after it. Failing through
+// its quick tries, the failure is handed over once, after their waits; then the
+// worker rests and tries again on its own, and the status after it follows
+@(test)
+test_worker_retries_a_failed_status :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "retry")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	wait_for(&w, &last, is_status)
+
+	// Failing once: the retry's status, no failure
+	write(dir, "a.txt", "changed\n")
+	worker_fail_statuses(&w, 1)
+	worker_refresh(&w)
+	got, failures := wait_for(&w, &last, is_status)
+	testing.expect(t, got, "the retry's status arrives")
+	testing.expectf(t, len(failures) == 0, "failures handed over: %v", failures)
+	testing.expect(t, has(&last, .Changes, "a.txt", .Modified))
+
+	// Failing through the quick tries: handed over once, after their waits
+	worker_fail_statuses(&w, STATUS_TRIES)
+	start := time.tick_now()
+	worker_refresh(&w)
+	got, failures = wait_for(&w, &last, is_status_failure)
+	reported := time.tick_now()
+	testing.expect(t, got, "the failure is handed over")
+	testing.expectf(t, len(failures) == 1, "failures handed over: %v", failures)
+	quick := retry_wait(1) + retry_wait(2)
+	took := time.tick_diff(start, reported)
+	testing.expectf(t, took >= quick, "handed over after %v", took)
+
+	// The worker rests, then tries again on its own
+	testing.expect(t, rests(&w), "a failure handed over isn't busy")
+	got, failures = wait_for(&w, &last, is_status)
+	healed := time.tick_since(reported)
+	testing.expect(t, got, "the status after it arrives unasked")
+	testing.expectf(t, len(failures) == 0, "failures handed over: %v", failures)
+	testing.expectf(t, healed >= retry_wait(STATUS_TRIES) - TICK_SLACK, "after %v", healed)
+}
+
+
+// Refreshes asked for during the quick tries count as tries, so a failure that
+// lasts is handed over though they keep coming (a work tree being written).
+// Once it was, a refresh asked for starts the tries over: failing once more, it
+// is tried again at the quick pace, not the slow one
+@(test)
+test_worker_starts_the_tries_over :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "over")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	wait_for(&w, &last, is_status)
+
+	// Failing for good while refreshes keep being asked for
+	worker_fail_statuses(&w, 1000)
+	reported := false
+	start := time.tick_now()
+	for !reported && time.tick_since(start) < 3 * time.Second {
+		worker_refresh(&w)
+		time.sleep(50 * time.Millisecond)
+		reported = len(take_events(&w, &last)) > 0
+	}
+	testing.expect(t, reported, "the failure is handed over")
+	testing.expect(t, rests(&w), "then the worker rests")
+
+	// Asked again, failing once more for the same reason
+	worker_fail_statuses(&w, 1)
+	start = time.tick_now()
+	worker_refresh(&w)
+	got, failures := wait_for(&w, &last, is_status)
+	took := time.tick_since(start)
+	testing.expect(t, got, "the status arrives")
+	testing.expectf(t, len(failures) == 0, "failures handed over: %v", failures)
+	testing.expectf(t, took < retry_wait(STATUS_TRIES), "it came after %v", took)
+}
+
+
+// While the status keeps failing the worker tries again on its own, each wait
+// twice the last up to STATUS_RETRY_MAX, without handing the same failure over
+// again; another reason is handed over once its quick tries fail
+@(test)
+test_worker_retries_slowly_while_it_fails :: proc(t: ^testing.T) {
+	// The waits
+	testing.expect_value(t, retry_wait(1), STATUS_RETRY)
+	testing.expect_value(t, retry_wait(2), 2 * STATUS_RETRY)
+	testing.expect_value(t, retry_wait(3), 4 * STATUS_RETRY)
+	testing.expect_value(t, retry_wait(10), STATUS_RETRY_MAX)
+	testing.expect_value(t, retry_wait(1000), STATUS_RETRY_MAX)
+
+	dir, ok := temp_repo(t, "slowly")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	wait_for(&w, &last, is_status)
+
+	// Failing for good
+	worker_fail_statuses(&w, 1000, "held open")
+	worker_refresh(&w)
+	got, failures := wait_for(&w, &last, is_status_failure)
+	reported := time.tick_now()
+	testing.expect(t, got && len(failures) == 1, "the failure is handed over")
+	testing.expect(t, rests(&w), "a failure handed over isn't busy")
+
+	// The next try comes after its wait, handing nothing over
+	tried, in_time := next_try(&w)
+	testing.expect(t, in_time, "tried again")
+	if in_time {
+		waited := time.tick_diff(reported, tried)
+		wait := retry_wait(STATUS_TRIES)
+		testing.expectf(t, waited >= wait - TICK_SLACK, "tried again after %v", waited)
+		testing.expectf(t, waited < wait + time.Second, "tried again after %v", waited)
+	}
+
+	// What that try hands over, if anything, comes right after it
+	time.sleep(200 * time.Millisecond)
+	failures = take_events(&w, &last)
+	testing.expectf(t, len(failures) == 0, "failures handed over: %v", failures)
+
+	// Another reason, asked again: handed over once its quick tries failed
+	worker_fail_statuses(&w, 1000, "deleted meanwhile")
+	worker_refresh(&w)
+	got, failures = wait_for(&w, &last, is_status_failure)
+	testing.expect(t, got, "the new failure is handed over")
+	testing.expectf(t, len(failures) == 1, "failures handed over: %v", failures)
+	if len(failures) == 1 do testing.expect_value(t, failures[0], "deleted meanwhile")
+
+	// Failing no more
+	worker_fail_statuses(&w, 0)
+	worker_refresh(&w)
+	got, _ = wait_for(&w, &last, is_status)
+	testing.expect(t, got, "the status arrives")
+}
+
+
+// An error's message without the system's line break, and the fallback for one
+// that is only space (an empty problem would read as success)
+@(test)
+test_error_messages :: proc(t: ^testing.T) {
+	testing.expect_value(t, error_message("could not open 'a'\r\n", "none"), "could not open 'a'")
+	testing.expect_value(t, error_message(" \r\n", "none"), "none")
+	testing.expect_value(t, error_message("", "none"), "none")
+	testing.expect_value(t, error_message(nil, "none"), "none")
+}
+
+
+// How much earlier than its due time a try can look, the test seeing events a
+// little after they happen
+@(private = "file")
+TICK_SLACK :: 50 * time.Millisecond
+
+
+// Waits (2 s at most) until the worker has nothing to do; whether it did
+@(private = "file")
+rests :: proc(w: ^Worker) -> bool {
+	for i := 0; i < 400 && worker_busy(w); i += 1 {
+		time.sleep(5 * time.Millisecond)
+	}
+	return !worker_busy(w)
+}
+
+
+// Waits (5 s at most) for the next status the test made fail to be tried; when
+@(private = "file")
+next_try :: proc(w: ^Worker) -> (at: time.Tick, ok: bool) {
+	left := forced_left(w)
+	start := time.tick_now()
+	for time.tick_since(start) < 5 * time.Second {
+		if forced_left(w) < left do return time.tick_now(), true
+		time.sleep(2 * time.Millisecond)
+	}
+	return {}, false
+}
+
+
+@(private = "file")
+forced_left :: proc(w: ^Worker) -> int {
+	sync.guard(&w.mutex)
+	return w.fail_statuses
+}
+
+
+// Takes the events waiting, keeping a status in `last`; the failures among them
+@(private = "file")
+take_events :: proc(w: ^Worker, last: ^Status) -> [dynamic]string {
+	failures := make([dynamic]string, context.temp_allocator)
+	for &e in worker_take(w) {
+		#partial switch f in e {
+		case Op_Failed:     append(&failures, strings.clone(f.message, context.temp_allocator))
+		case Status_Failed: append(&failures, strings.clone(f.message, context.temp_allocator))
+		case Status_Ready:
+			status_destroy(last)
+			last^ = f.status
+			e = nil
+		}
+		event_destroy(&e)
+	}
+	return failures
 }
 
 

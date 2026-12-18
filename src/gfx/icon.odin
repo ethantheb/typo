@@ -61,6 +61,10 @@ Icon :: enum u8 {
 	Puzzle,
 	Keyboard,
 	Sliders,
+	Menu,
+	Save,
+	History,
+	Log_Out,
 	// Files by kind (file_icons.odin in the app picks them)
 	File,
 	File_Braces,
@@ -142,6 +146,10 @@ ICON_GLYPHS := [Icon]string {
 	.Puzzle          = "\ue29c", // puzzle
 	.Keyboard        = "\ue284", // keyboard
 	.Sliders         = "\ue29a", // sliders-horizontal
+	.Menu            = "\ue115", // menu
+	.Save            = "\ue14d", // save
+	.History         = "\ue1f5", // history
+	.Log_Out         = "\ue10e", // log-out
 	.File            = "\ue0c0", // file
 	.File_Braces     = "\ue36c", // file-braces-corner (apart from file-code at 16 px)
 	.File_Sliders    = "\ue5a0", // file-sliders

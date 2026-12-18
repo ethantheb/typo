@@ -6,7 +6,8 @@ import "gfx"
 // Perf phase: typo's own window frame (window_frame.odin). The caption strip is
 // laid out across the top with the panes below it, and the system's hit test
 // gets each kind of place right: the edges and corners resize, the strip drags,
-// its buttons and the folder's name are typo's, as are the panes, and the
+// its buttons, the folder's name and the File menu's button are typo's, as are
+// the panes, and the
 // background drags unless a popup is open; maximized, there are no edges
 
 
@@ -74,10 +75,12 @@ phase_window_frame :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the strip drags the window", hit({w / 2, TITLE_BAR_HEIGHT / 2}) == .Caption)
 		check(p, "its maximize button is the system's", hit_middle(b[.Maximize]) == .Maximize)
 
+		menu, _ := element_rect(file_menu_id())
 		typos := hit_middle(b[.Minimize]) == .Client &&
 		         hit_middle(b[.Close]) == .Client &&
-		         hit_middle(name) == .Client
-		check(p, "minimize, close and the folder's name are typo's", typos)
+		         hit_middle(name) == .Client &&
+		         hit_middle(menu) == .Client
+		check(p, "minimize, close, the folder's name and the menu are typo's", typos)
 
 		// The panes and the background
 		pane := g.panes.focused

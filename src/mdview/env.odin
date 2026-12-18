@@ -34,12 +34,18 @@ Env :: struct {
 	// The text view's row height at the view's zoom, kept when switching views
 	text_line_height: proc(v: ^textedit.View) -> int,
 
-	// Makes an idle main loop run a frame; called from the image decoding threads
+	// Makes an idle main loop run a frame; called from the media threads
 	wake:         proc "contextless" (userdata: rawptr),
 
-	// The files of the workspace (empty until indexed), and a request to index it
-	files:        proc() -> []string,
-	ensure_index: proc(),
+	// The workspace's index of files, which wikilinks are found in: its
+	// generation changes when a walk of the folder ends or the index is
+	// dropped. Once built whole, a media thread may search it: held, it stays
+	// as it is until let go (index_release, on the UI thread); not ok while it
+	// is built. And a request to build it
+	index_generation: proc() -> u64,
+	index_hold:       proc() -> (files: []string, ok: bool),
+	index_release:    proc(),
+	ensure_index:     proc(),
 
 	// A link to another file, at the heading it names ("" for none)
 	open_file:    proc(path, heading: string),

@@ -241,6 +241,7 @@ load_landed :: proc(e: ^Editor, r: ^Load_Result) {
 @(private = "file")
 editor_wire :: proc(e: ^Editor, r: ^Load_Result) {
 	e.buf = r.buf
+	textedit.col_table_clear(&e.col_table) // columns of the text it replaced
 	e.hl = r.hl
 	e.new_file = r.status == .New_File
 	e.large = buffer.length(&e.buf) > LARGE_FILE_BYTES

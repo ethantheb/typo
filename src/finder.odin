@@ -115,6 +115,13 @@ Finder :: struct {
 	stale:     bool,            // files changed on disk since indexing began
 	files:     [dynamic]string, // full paths, in discovery order
 	root_len:  int,             // prefix length to strip for display
+
+	// The index as others search it on their threads (finder_index_hold):
+	// `generation` changes when a walk ends or the index is dropped, and a
+	// list dropped while held waits in `retired` until no one holds it
+	generation: u64,
+	holds:      int,
+	retired:    [dynamic][dynamic]string,
 }
 
 // A fuzzy search of a source's rows, scored a slice per frame (search_step):
@@ -166,7 +173,6 @@ finder_toggle :: proc() {
 finder_open :: proc(source: Finder_Source, what := "") {
 	f := &g.finder
 	if f.open do finder_close()
-	g.sidebar_search.open = false // one list of files at a time
 
 	f.open = true
 	f.opened_at = g.frame
@@ -225,21 +231,67 @@ finder_close :: proc() {
 // The searches of the files start again
 finder_invalidate :: proc() {
 	f := &g.finder
+	if f.shared != nil || len(f.files) > 0 {
+		f.generation += 1
+	}
 	stop_indexer()
 
-	// A large index is freed on another thread (a path at a time takes a while;
-	// the paths come from the heap, which any thread may free to)
-	if len(f.files) > FREE_ON_THREAD {
-		old := f.files
-		f.files = make([dynamic]string, 0, len(old) / 2)
-		thread.create_and_start_with_poly_data(old, free_paths, self_cleanup = true)
+	// A list another thread searches waits until it is let go
+	if f.holds > 0 {
+		append(&f.retired, f.files)
+		f.files = {}
 	} else {
-		for path in f.files do delete(path)
-		clear(&f.files)
+		free_files(&f.files)
 	}
 
 	if f.source == .Files do finder_restart_search()
-	sidebar_search_restart()
+}
+
+
+// Frees an index's paths, leaving the list empty. A large one is freed on
+// another thread (a path at a time takes a while; the paths come from the
+// heap, which any thread may free to)
+@(private = "file")
+free_files :: proc(files: ^[dynamic]string) {
+	if len(files) > FREE_ON_THREAD {
+		old := files^
+		files^ = make([dynamic]string, 0, len(old) / 2)
+		thread.create_and_start_with_poly_data(old, free_paths, self_cleanup = true)
+	} else {
+		for path in files do delete(path)
+		clear(files)
+	}
+}
+
+
+// The workspace's index for another thread to search, if a walk has built it
+// whole (else not ok): the list stays as it is, its paths too, until
+// finder_index_release
+finder_index_hold :: proc() -> (files: []string, ok: bool) {
+	f := &g.finder
+	if f.shared == nil || f.indexing {
+		return
+	}
+
+	f.holds += 1
+	return f.files[:], true
+}
+
+
+// Lets go of a list finder_index_hold gave; one dropped meanwhile is freed
+// once none holds it
+finder_index_release :: proc() {
+	f := &g.finder
+	if f.holds == 0 do return
+
+	f.holds -= 1
+	if f.holds > 0 do return
+
+	for &files in f.retired {
+		free_files(&files)
+		delete(files)
+	}
+	clear(&f.retired)
 }
 
 
@@ -270,6 +322,13 @@ finder_files_changed :: proc() {
 
 finder_destroy :: proc() {
 	finder_invalidate()
+
+	// What other threads searched (they have stopped: mdview.images_destroy)
+	g.finder.holds = min(g.finder.holds, 1)
+	finder_index_release()
+	delete(g.finder.retired)
+	g.finder.retired = nil
+
 	clear_items()
 	search_destroy(&g.finder.search)
 	delete(g.finder.items)
@@ -295,14 +354,14 @@ finder_frame :: proc() {
 		append(&f.files, ..f.shared.pending[:])
 		clear(&f.shared.pending)
 		f.indexing = !f.shared.done
+		if !f.indexing do f.generation += 1
 	}
 
 	// Files changed on disk: index again if the files are listed, else drop the
 	// index until it is needed
 	if f.stale && !f.indexing {
 		finder_invalidate()
-		finder_lists_files := f.open && f.source == .Files
-		if finder_lists_files || g.sidebar_search.open {
+		if f.open && f.source == .Files {
 			start_indexer()
 		}
 	}
@@ -846,7 +905,8 @@ finder_ui :: proc() {
 
 	panel := clay.ID("Finder")
 	if modal(panel, FINDER_WIDTH, clay.SizingFit(), 64, clay.PaddingAll(6), 6) {
-		text_field(clay.ID("FinderInput"), &f.query, query_hint(), true)
+		look := Field_Look{holder = .Finder}
+		text_field(clay.ID("FinderInput"), &f.query, query_hint(), true, look)
 		finder_results()
 	}
 }

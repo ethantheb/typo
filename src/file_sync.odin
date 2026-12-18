@@ -113,22 +113,35 @@ disk_path_changed :: proc(e: ^Editor) {
 	delete(e.disk.path)
 	e.disk.path = strings.clone(e.path)
 
-	stamp, exists := file_stamp(e.path)
+	stamp, err := file_stamp(e.path)
 	e.disk.stamp = stamp
-	e.disk.generation = watch_file_open(e.path, e.disk.hash, stamp, exists)
+	e.disk.generation = watch_file_open(e.path, e.disk.hash, stamp, exists = err != .Missing)
 }
 
 
-// Saves, first asking if the file changed on disk since typo read it
+// Saves, first asking if the file on disk isn't what typo last read or wrote
 save_or_ask :: proc(e: ^Editor) {
-	if !changed_since_read(e) {
-		editor_save(e)
-		return
+	if !ask_overwrite(e) do editor_save(e)
+}
+
+
+// Asks before saving over a file on disk typo hasn't read (save_or_ask, and
+// the unsaved-changes flow's Save with `in_flow`, which the answer goes on
+// with). False if there is nothing to ask
+ask_overwrite :: proc(e: ^Editor, in_flow := false) -> bool {
+	doubt := disk_doubt(e)
+	what: string
+	switch doubt {
+	case .None:    return false
+	case .Changed: what = "changed on disk since it was read"
+	case .There:   what = "is on disk now"
+	case .Unseen:  what = "can't be looked at, so it may be on disk now"
 	}
 
 	message := fmt.tprintf(
-		"%s changed on disk since it was read. Save your version over it?",
+		"%s %s. Save your version over it?",
 		relative_to_root(e.path),
+		what,
 	)
 	dialog_show(
 		"Changed on disk",
@@ -137,8 +150,9 @@ save_or_ask :: proc(e: ^Editor) {
 		{{"Save over it", .Danger}, {"Cancel", .Normal}},
 		focus = 1,
 		cancel = 1,
-		purpose = Overwriting{strings.clone(e.disk.path)},
+		purpose = Overwriting{strings.clone(e.disk.path), in_flow},
 	)
+	return true
 }
 
 
@@ -167,24 +181,43 @@ reload_answer :: proc(path: string, reload: bool) {
 		return
 	}
 
-	// The version on disk isn't a change anymore; saving replaces it unasked
+	// The version on disk isn't a change anymore (nor new, for a file opened as
+	// new); saving replaces it unasked
 	e.disk.stamp = version.stamp
+	e.new_file = false
 	watch_file_kept(e.disk.path, version.stamp)
 	delete(version.data)
 }
 
 
-// Whether the file on disk isn't the one typo last read or wrote: a version
-// is waiting for an answer, or the file's size or time differ
+// Why a save would go over a file on disk typo hasn't read
 @(private = "file")
-changed_since_read :: proc(e: ^Editor) -> bool {
-	if e.disk.pending != nil do return true
+Disk_Doubt :: enum {
+	None,
+	Changed, // a version waits for an answer, or the file's size or time differ
+	There,   // a file opened as new, or deleted, is there now
+	Unseen,  // one of those can't be looked at, so it may be
+}
+
+
+// Whether the file on disk isn't the one typo last read or wrote. Not while a
+// write of typo's own is under way
+@(private = "file")
+disk_doubt :: proc(e: ^Editor) -> Disk_Doubt {
+	if e.disk.pending != nil do return .Changed
+	if e.save.id != 0 do return .None
+
+	stamp, err := file_stamp(e.path)
 	if e.new_file || e.disk.missing {
-		return false
+		switch err {
+		case .None:          return .There
+		case .Missing:       return .None
+		case .Busy, .Failed: return .Unseen
+		}
 	}
 
-	stamp, exists := file_stamp(e.path)
-	return exists && stamp != e.disk.stamp
+	if err != .None do return .None
+	return stamp != e.disk.stamp ? .Changed : .None
 }
 
 
@@ -241,10 +274,11 @@ file_changed :: proc(r: File_Changed) {
 		return
 	}
 
-	// Back after it was missing, as typo last had it
+	// Back after it was missing, or made where a new file was, as typo has it
 	e.disk.missing = false
 	if r.same {
 		e.disk.stamp = r.version.stamp
+		e.new_file = false
 		delete(r.version.data)
 		return
 	}

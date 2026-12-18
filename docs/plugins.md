@@ -13,7 +13,12 @@ design, "Phases" in what order it comes.
   and thread each, inbox and outbox, the sandbox, `plugin.toml` manifests
   (`manifest.odin`; one written for a newer `api` than typo's is refused), processes
   with the `process` capability (`child.odin`: a reader thread per stream posting
-  lines, then the exit). With `control` too (granted only beside `process`), spawn's
+  lines, then the exit; started as `process_spawn` starts any child, by full path,
+  never finding programs in the project; a `cwd` goes through the app's
+  `plugin_full_path` first, `env.folder_path`, so a process never starts in another
+  machine's folder; without one in the project's folder, as servers start, else the
+  home folder: `Env.project_root`). With
+  `control` too (granted only beside `process`), spawn's
   `control = <view>` starts a process with `TYPO_IPC` that, with what it runs,
   controls the window through `typo ctl` as that view's pane (agent_control.md, Who
   is calling).
@@ -81,16 +86,24 @@ design, "Phases" in what order it comes.
     read (anywhere with `fs = "any"`, in the project with `fs = "project"`).
   - `panes.open` needs nothing in the project, as the user sees the file and the
     plugin doesn't; outside it, `fs = "any"`. The path is resolved where it really
-    leads first (`..`, links, junctions), on the plugin's thread.
+    leads first (`..`, links, junctions), on the plugin's thread. Before anything
+    looks at it, a path to another machine than the project's share or to a device
+    is refused, whatever the plugin's `fs` (`plugin_full_path`, `localpath.resolve`),
+    and so is one through a symbolic link or junction below the project's folder that
+    leads to another machine (`localpath.links_stay_local`, which reads the links on
+    the plugin's thread): paths often come from what the plugin shows, and looking at
+    one on another machine signs in there with the user's credentials. A path from
+    the root of a drive (`\x`), as a relative one, needs a project open.
   - `panes.set_state {view, state}` keeps a table with one of the plugin's panes
     (`PLUGIN_STATE_MAX`, 4 KB as JSON); session.json saves it, and a restored pane's
     `open` gets it.
   - `terminal.run {command, cwd?}` needs `process`: a typo terminal running the
     command (`panes_run_in_terminal`), in the project's folder or `cwd` (relative to
-    the project, a folder that is there).
+    the project, a folder that is there, through `plugin_full_path` as any path).
   - `commands.run` refuses what typo ctl's `do` refuses (`DO_REFUSED`: commands that
-    wait for a person at the keys, restarting typo). Commands that only move the
-    view, the carets, the find bar's options or the panes need nothing
+    wait for a person at the keys, opening a window, restarting or quitting typo).
+    Commands that only move the view, the carets, the find bar's options or the
+    panes need nothing
     (`VIEW_COMMANDS`); Close pane closes one of the plugin's own panes freely, any
     other pane (a file, a terminal, the Git pane, another plugin's) only with
     `control`, whose processes drive the window anyway; ones that can start a shell
@@ -114,7 +127,8 @@ design, "Phases" in what order it comes.
   {line?, limit?})` (lines from `line`, at most `limit`, sliced in Odin) and
   `typo.files.write(path, text)`, each returning the text (or true) or `nil, why`.
   A relative path is the project's; the real path decides, inside the project unless
-  `fs = "any"`. `files.open` (prepared on the plugin's thread) hands the plugin a
+  `fs = "any"`; another machine's or a device's isn't looked at, as for `panes.open`.
+  `files.open` (prepared on the plugin's thread) hands the plugin a
   token: for a file open in an editor (found by its path or where that leads,
   `pane_with_real_file`, as `panes.open` finds it), a snapshot of its text
   (`buffer.snapshot`, taken on the UI thread, which copies only the piece list); else
@@ -185,8 +199,9 @@ design, "Phases" in what order it comes.
     `accent_text`, underlined while hovered, its destination in the tooltip, and a
     click follows it as rendered Markdown does (`mdview.link_action`: web and mail
     addresses open, files open in typo from the project's folder, anything else
-    asks). Such a text takes at most `rich_rows` lines (one per `RICH_LINE_BYTES` and
-    line break, what its elements are counted by); past them, in a very narrow
+    and a path to another machine asks, a path that names no file does nothing).
+    Such a text takes at most `rich_rows` lines (one per `RICH_LINE_BYTES` and line
+    break, what its elements are counted by); past them, in a very narrow
     pane, the rest is plain. Over the tree's element budget texts lose their spans
     first, oldest first. The nodes count against the tree's limits as any do.
   - `diff({old, new, path?})`: a Myers line diff (`diff.line_hunks`) of the two texts,
@@ -210,6 +225,16 @@ design, "Phases" in what order it comes.
     it changed (`areas_frame`); `history` (oldest first, the last
     `TEXTAREA_HISTORY_MAX` kept) is walked by Up on its first row and Down on its
     last, the draft coming back past the newest.
+  - `decision = true` on a button or select marks a choice only the user makes
+    (`Node_Flag.Decision`; the Agent pane's permission prompt and mode). It takes
+    the user's own presses only: input `typo ctl` feeds (`keys`, `type`, `click`,
+    `drag`, `hover`, `g.control_input`) doesn't press it or its key, nor move or
+    choose in the menu it opened. A tree with a decision button that isn't
+    disabled asks the user (`Tree.asks`, worked out on the plugin's thread):
+    meanwhile, and while a decision select's menu is open, typo ctl's requests
+    that move input, the focus or the layout are turned away (`decision_shown`;
+    those that look go on). This stops the direct approval of a prompt only, not
+    an agent that runs other programs (docs/agent_control.md, Not a sandbox).
 
   Colors are theme names (`tree.odin`'s `color_of`). Text areas and scrolls keep their
   state on the UI thread, keyed by node id, and lose it when a tree no longer has the
@@ -249,7 +274,10 @@ design, "Phases" in what order it comes.
   `default` of its type and a `description`; a manifest with a bad one is invalid. The
   user sets them in settings.toml's `[plugins.<name>]` (user-only: a project's file
   setting `[plugins]` is a problem). typo keeps each table as JSON without knowing it,
-  written back as read, so tables of plugins that aren't installed (or broke) survive.
+  and edits settings.toml in place (only the keys it changes), so tables of plugins
+  that aren't installed (or broke) survive as written. The settings window's Reset
+  all is the exception: it takes out every `[plugins.<name>]` table whole, of
+  plugins installed or not, unknown keys too, with `[plugins] disabled`.
   Before the plugin's entry runs, `typo.settings` holds the defaults under the user's
   values; a value of the wrong type or a key the manifest doesn't declare is a problem
   (the plugin's log, and its row in the settings window) and the default is used. A
@@ -283,7 +311,11 @@ design, "Phases" in what order it comes.
   answers once its turn ends). The request waits on the UI thread, outside typo
   ctl's queue, so other requests go on; it is dropped when its client goes away,
   and fails when the plugin stops or `PLUGIN_CONTROL_TIMEOUT` (30 s, `--timeout`
-  up to an hour) passes. An answer is cut to what one typo ctl frame holds.
+  up to an hour) passes. An answer is cut to what one typo ctl frame holds. An
+  answer is only ever a reply: whatever its text, it doesn't act as another typo
+  ctl command's (a restart's plan comes from the restart request itself). A
+  decision the user makes isn't a control command: a request may come from the
+  pane's own agent (`self`), or from any program through a terminal it starts.
 - **Timers**: `typo.after(ms, fn)` runs `fn` as a task of its own once `ms` have
   passed and returns a timer whose `:cancel()` stops it. The plugin's thread keeps
   them soonest first (`Lua_Host.timers`, at most `TIMERS_MAX`, 64, each within
@@ -356,8 +388,14 @@ design, "Phases" in what order it comes.
   `typo.files`; terminal requests are refused. A command's card shows its output's
   last `TERMINAL_LINES` lines as they stream (the end kept, `TERMINAL_KEEP`), the
   result replacing them, and a failed exit code. The agent is started with
-  `control`, so it and its commands use `typo ctl` as the pane. Settings: `command`,
-  `model`, `mode`.
+  `control`, so it and its commands use `typo ctl` as the pane. Its control commands
+  (`send`, `ask`, `read`, `status`, `wait`, `cancel`, `new`) don't answer permission
+  prompts: the prompt's buttons and the mode select are decisions, so the agent
+  can't approve its own requests or switch to a mode that skips them through the
+  pane; `wait` answers once a prompt waits for the user. That is all a prompt
+  holds: an agent the user lets run `typo ctl` (or Bash) without asking runs any
+  program, through a terminal (`typo ctl terminal -- <command>`, or `keys` and
+  `type` into one) or a restart. Settings: `command`, `model`, `mode`.
   Commands: Agent: Open pane, Agent: New session, Agent: Ask about the selection
   (which waits for the pane to know its project and the session to be ready).
 - **Tests**: `src/plugins/plugins_test.odin` (calls and where they can yield, the
@@ -366,8 +404,9 @@ design, "Phases" in what order it comes.
   limits, the problems kept per view, the outbox, errors, a failed entry running
   nothing more, the log, runaway callbacks, processes and their lines' bound, the
   manifest); `nodes_test.odin` (code, Markdown, diffs and selects, their limits, ids
-  kept short, a pane waiting for its kind); `settings_test.odin` (settings merged
-  with problems, bad `[[settings]]`, writing an open file); `agent_test.odin` (the
+  kept short, a pane waiting for its kind, decision buttons and selects);
+  `settings_test.odin` (settings merged with problems, bad `[[settings]]`, writing
+  an open file); `agent_test.odin` (the
   Agent pane against a fake ACP agent: a turn with streaming, thought, tool call,
   permission and diff, usage and title; queue, Stop (tool calls cancelled), New and
   the agent ending; the install card; restoring with Continue conversation and
@@ -377,19 +416,24 @@ design, "Phases" in what order it comes.
   refused mode, a null result, no project; start failures, a write refused, updates
   that aren't what they should be, a large entry read, the history's bound; display
   terminals, the system prompt and `control`; spawn's `control` refused without the
-  capability); `src/plugin_test.odin` (the API's
+  capability; permission prompts and the mode as decisions, answered by the user's
+  press only, not by any control command); `src/plugin_test.odin` (the API's
   capability gates, where `panes.open` reaches, trees reaching only their own views,
-  the frame's budget, a select's long menu);
+  the frame's budget, a select's long menu); `src/plugin_control_test.odin` (control
+  round trips, failures, a plugin's reply never acting as a restart);
   `src/plugin_restore_test.odin` (panes restored with their plugin present, failed,
   turned off and removed; plugins found between runs and an invalid manifest; the
   settings round trip with an unknown plugin's table; palette recents; files, their
   refusals, an editor reached through a junction, limits and tokens; `terminal.run`
   and `panes.open` at a column); `src/toml/json_test.odin`; perf phases `a plugin's
   pane rendering every frame, another stuck` (perf_plugins.odin, `plugin_limit`; it
-  also scrolls the pane's `follow` scroll with the wheel and its scroll bar) and `a
+  also scrolls the pane's `follow` scroll with the wheel and its scroll bar), `a
   plugin's pane with big diffs` (more than Clay's default elements and words, a button
-  under them, a select longer than the window) and `selecting and copying a plugin
-  pane's code` (a drag, a double press and a drag by words, Copy, the Copy button).
+  under them, a select longer than the window), `selecting and copying a plugin
+  pane's code` (a drag, a double press and a drag by words, Copy, the Copy button)
+  and `decisions only the user makes` (perf_decisions.odin: typo ctl's clicks,
+  keys and pointer pressing or highlighting no decision, its requests that move
+  input, the focus or the layout turned away while one is shown).
 
 Not built yet: everything else below (documents, keys, decorations, providers,
 sidebar panels, http, secrets, activation, hot reload, the install prompt). Manifest
@@ -679,7 +723,9 @@ attack, a plugin that turns bad in an update, not containing a determined one.
 - **Workspace trust.** `.typo/plugins` never runs on its own: a cloned repository
   shouldn't run code. The project's settings can't enable a plugin (user only).
 - **The user decides**, as with agents: committing and pushing through the API, and
-  closing what has unsaved changes, go through the user's own confirmation.
+  closing what has unsaved changes, go through the user's own confirmation. A
+  plugin's own prompts for the user are `decision` nodes, pressed by the user only
+  (Built, Plugin panes).
 - **No native plugins.** DLLs would sidestep all of the above; Lua and out-of-process
   plugins over IPC cover the ceiling.
 - **Resources, for every plugin** (the "no stutters" part, whatever its intent): a

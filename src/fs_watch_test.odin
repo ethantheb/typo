@@ -258,8 +258,8 @@ test_save_records_what_it_wrote :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(data), "> hello\nworld\n")
 	testing.expect_value(t, e.disk.hash, file_hash(data))
 
-	stamp, exists := file_stamp(path)
-	testing.expect(t, exists)
+	stamp, err := file_stamp(path)
+	testing.expect_value(t, err, Read_Error.None)
 	testing.expect_value(t, e.disk.stamp, stamp)
 
 	// An empty file too

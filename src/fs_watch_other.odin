@@ -149,11 +149,14 @@ clear_snapshot :: proc(m: ^map[string]Snapshot_Entry) {
 
 // --- Reading files -----------------------------------------------------------------
 
-file_stamp :: proc(path: string) -> (stamp: File_Stamp, exists: bool) {
-	info, err := os.stat(path, context.temp_allocator)
-	if err != nil do return {}, false
+// A file's size and modification time. Missing only when it isn't there; any
+// other failure says nothing about whether it is
+file_stamp :: proc(path: string) -> (stamp: File_Stamp, err: Read_Error) {
+	info, stat_err := os.stat(path, context.temp_allocator)
+	if stat_err == .Not_Exist do return {}, .Missing
+	if stat_err != nil do return {}, .Failed
 
-	return {info.size, time.to_unix_nanoseconds(info.modification_time)}, true
+	return {info.size, time.to_unix_nanoseconds(info.modification_time)}, .None
 }
 
 

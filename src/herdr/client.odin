@@ -36,6 +36,7 @@ Stream_State :: enum {
 	Ended,    // the program exited or was killed (Stream_Info.ended)
 	Gone,     // no such terminal (removed, or on another core)
 	Failed,   // it couldn't be started (Stream_Info.failure)
+	Refused,  // not the terminal it was expected to be (Expect): never attached
 }
 
 // A new terminal
@@ -51,6 +52,7 @@ Spec :: struct {
 Stream_Info :: struct {
 	state:   Stream_State,
 	address: string,
+	core:    string, // the core it is on: the one it was started on or expected on
 	ended:   Ended,
 	failure: string,
 	pid:     int,  // its program's process, as of the last attach; 0 if unknown
@@ -104,7 +106,7 @@ Stream :: struct {
 	id:        int,
 	spec:      Spec, // owned; for a terminal not started yet
 	address:   string, // owned; "" until it has started
-	core:      string, // owned; the core it is on, if known: on another, it is gone
+	expect:    Expect, // owned; what its terminal must be (core set once started)
 	size:      Size,
 	display:   Display, // owned strings
 	history:   int,
@@ -113,6 +115,7 @@ Stream :: struct {
 	failure:   string, // owned
 	channel:   u32, // while attached, on connection `gen`
 	gen:       int,
+	checked:   int, // the connection its terminal was started or checked on; 0 if none
 	automatic: bool, // the core takes Automatic_Input
 	asked:     Size, // the size the last attach asked for
 	sent:      [8]Size, // sizes typo set lately, to tell another viewer's
@@ -203,12 +206,14 @@ Cmd_Detach :: struct {
 	gen:     int,
 }
 
-// End a terminal and remove it, unless it is on another core than the one
-// connected (`core`, if known)
+// End a terminal and remove it: at once if it was started or checked on the
+// connection it goes out on (`checked`), else once the core's facts show it
+// is what `expect` says (on the core connected, with its labels)
 @(private)
 Cmd_Kill :: struct {
 	address: string, // owned
-	core:    string, // owned
+	expect:  Expect, // owned
+	checked: int,    // Stream.checked; 0 if never
 }
 
 @(private)
@@ -216,7 +221,8 @@ Pending :: struct {
 	id:      int,
 	kind:    Pending_Kind,
 	stream:  int,
-	address: string, // owned, for Kill
+	address: string, // owned, for Check, Kill and Remove
+	expect:  Expect, // owned: what Check checks; for Run, what its terminal is
 }
 
 @(private)
@@ -226,6 +232,7 @@ Pending_Kind :: enum {
 	Get,
 	Attach,
 	Read,
+	Check, // a terminal.get before a kill
 	Kill,
 	Remove,
 }
@@ -262,14 +269,16 @@ client_start :: proc(c: ^Client, labels: []string, wake: Notify_Proc, wake_data:
 
 
 // Stops the threads and frees the streams; their terminals go on. Commands
-// queued (a pane just closed) still go out if connected
+// queued (a pane just closed) still go out if connected or connecting, and
+// kills under way are seen through, within STOP_FLUSH (flushing)
 client_stop :: proc(c: ^Client) {
 	if c.reader == nil do return
 
-	// Let the writer send what is queued: it signals once it has written
+	// Let the writer send what is queued (it signals once it has written) and
+	// the core answer the kills (reply_arrived signals)
 	deadline := time.tick_add(time.tick_now(), STOP_FLUSH)
 	sync.lock(&c.mutex)
-	for c.status == .Connected && (len(c.commands) > 0 || c.writing) {
+	for flushing(c) {
 		left := time.tick_diff(time.tick_now(), deadline)
 		if left <= 0 do break
 		_ = sync.cond_wait_with_timeout(&c.cond, &c.mutex, left)
@@ -290,7 +299,7 @@ client_stop :: proc(c: ^Client) {
 	delete(c.streams)
 	for cmd in c.commands do command_free(cmd)
 	delete(c.commands)
-	for p in c.pending do delete(p.address)
+	for p in c.pending do pending_free(p)
 	delete(c.pending)
 	reader_destroy(&c.frames)
 	owned.delete_all(c.labels)
@@ -343,16 +352,22 @@ stream_start :: proc(
 		env    = owned.clone_all(spec.env),
 		labels = owned.clone_all(spec.labels),
 	}
+
+	// Its labels are what it is from then on; its core, once it has started
+	s.expect.labels = owned.clone_all(spec.labels)
 	queue(c, Cmd_Open{s.id})
 	return s
 }
 
 
-// A stream for a terminal that exists (its address, on the core `core_id` if
-// known), attached once connected
+// A stream for a terminal that exists (its address), attached once
+// connected, and only if the core's facts show it is what `expect` says:
+// otherwise its state is Refused (or Gone, on another core) and nothing is
+// sent to it
 stream_attach :: proc(
 	c: ^Client,
-	address, core_id: string,
+	address: string,
+	expect: Expect,
 	size: Size,
 	display: Display,
 	history: int,
@@ -361,7 +376,7 @@ stream_attach :: proc(
 	sync.guard(&c.mutex)
 	s := new_stream(c, size, display, history)
 	s.address = strings.clone(address)
-	s.core = strings.clone(core_id)
+	s.expect = clone_expect(expect, c.allocator)
 	queue(c, Cmd_Open{s.id})
 	return s
 }
@@ -411,6 +426,7 @@ stream_info :: proc(s: ^Stream, c: ^Client) -> Stream_Info {
 	return {
 		state = s.state,
 		address = strings.clone(s.address, context.temp_allocator),
+		core = strings.clone(s.expect.core, context.temp_allocator),
 		ended = ended,
 		failure = strings.clone(s.failure, context.temp_allocator),
 		pid = s.pid,
@@ -450,16 +466,17 @@ stream_focus :: proc(s: ^Stream, c: ^Client, focused: bool) {
 
 
 // Lets go of a stream: detaches, and with `kill` ends and removes its
-// terminal. `s` is freed
+// terminal (checked again, as client_kill does). Not one refused or gone.
+// `s` is freed
 stream_close :: proc(s: ^Stream, c: ^Client, kill: bool) {
 	uitime.timed(&ui_share)
 	sync.guard(&c.mutex)
 	if s.state == .Attached && s.gen == c.gen {
 		queue(c, Cmd_Detach{s.channel, s.gen})
 	}
-	if kill && s.address != "" {
+	if kill && s.address != "" && s.state != .Refused && s.state != .Gone {
 		address := strings.clone(s.address, c.allocator)
-		queue(c, Cmd_Kill{address, strings.clone(s.core, c.allocator)})
+		queue(c, Cmd_Kill{address, clone_expect(s.expect, c.allocator), s.checked})
 	}
 
 	for x, i in c.streams {
@@ -472,13 +489,17 @@ stream_close :: proc(s: ^Stream, c: ^Client, kill: bool) {
 }
 
 
-// Ends and removes the terminal at `address` (on the core `core_id`, if
-// given) that no stream shows: one the session had, closed before it was shown
-client_kill :: proc(c: ^Client, address, core_id: string) {
+// Ends and removes the terminal at `address` that no stream shows (one the
+// session had, closed before it was shown), once the core's facts show it is
+// what `expect` says; else nothing happens to it
+client_kill :: proc(c: ^Client, address: string, expect: Expect) {
 	uitime.timed(&ui_share)
 	sync.guard(&c.mutex)
-	core := strings.clone(core_id, c.allocator)
-	queue(c, Cmd_Kill{strings.clone(address, c.allocator), core}) // and connects
+	kill := Cmd_Kill {
+		address = strings.clone(address, c.allocator),
+		expect  = clone_expect(expect, c.allocator),
+	}
+	queue(c, kill) // and connects
 }
 
 
@@ -490,7 +511,7 @@ stream_free :: proc(c: ^Client, s: ^Stream) {
 	delete(s.spec.line)
 	delete(s.spec.cwd)
 	delete(s.address)
-	delete(s.core)
+	delete_expect(s.expect)
 	delete_display(s.display)
 	delete(s.ended.reason)
 	delete(s.failure)
@@ -535,8 +556,48 @@ command_free :: proc(cmd: Command) {
 	case Cmd_Input: delete(x.data)
 	case Cmd_Kill:
 		delete(x.address)
-		delete(x.core)
+		delete_expect(x.expect)
 	}
+}
+
+
+// Whether what was asked of the core still has to reach it (mutex held):
+// commands not written, a kill not answered, or commands queued while the
+// line is being made (a pane closed just after typo started)
+@(private = "file")
+flushing :: proc(c: ^Client) -> bool {
+	#partial switch c.status {
+	case .Connected:
+		return len(c.commands) > 0 || c.writing || kills_pending(c)
+	case .Looking, .Found, .Connecting:
+		return len(c.commands) > 0
+	}
+	return false
+}
+
+
+// Whether a kill is under way (mutex held): its check or its kill not
+// answered yet, or a terminal starting for a stream already closed, which is
+// ended once started
+@(private = "file")
+kills_pending :: proc(c: ^Client) -> bool {
+	for p in c.pending {
+		switch p.kind {
+		case .Check, .Kill:
+			return true
+		case .Run:
+			if find_stream(c, p.stream) == nil do return true
+		case .Subscribe, .Get, .Attach, .Read, .Remove:
+		}
+	}
+	return false
+}
+
+
+@(private = "file")
+pending_free :: proc(p: Pending) {
+	delete(p.address)
+	delete_expect(p.expect)
 }
 
 
@@ -560,12 +621,16 @@ attached_stream :: proc(c: ^Client, id: int) -> ^Stream {
 }
 
 
+// The stream showing a terminal, for its events: not one refused, which only
+// named it
 @(private = "file")
 stream_by_address :: proc(c: ^Client, address: string) -> ^Stream {
 	if address == "" do return nil
 
 	for s in c.streams {
-		if s.address == address do return s
+		if s.address == address && s.state != .Refused {
+			return s
+		}
 	}
 	return nil
 }
@@ -887,29 +952,42 @@ reply_arrived :: proc(c: ^Client, payload: []u8) {
 		}
 	}
 	if !found do return
-	defer delete(p.address)
+	defer pending_free(p)
+	defer sync.cond_broadcast(&c.cond) // client_stop waits for kills
 
 	failed := m.error.kind != ""
-	if p.kind == .Subscribe {
+	switch p.kind {
+	case .Subscribe:
 		channel, _ := get_int(m.result, "channel")
 		if !failed do c.events = u32(channel)
 		return
-	}
-	if p.kind == .Kill {
+	case .Check:
+		// Ended only if it is what the kill expects
+		facts := decode_facts(m.result)
+		if !failed && labels_match(facts, p.expect) {
+			send_terminal_request(c, .Kill, -1, "terminal.kill", p.address)
+		}
+		return
+	case .Kill:
 		// Then removed, unless it is already gone
 		if m.error.kind != "not_found" {
 			send_terminal_request(c, .Remove, -1, "terminal.rm", p.address)
 		}
 		return
+	case .Remove:
+		return
+	case .Run, .Get, .Attach, .Read:
 	}
-	if p.kind == .Remove do return
 
 	s := find_stream(c, p.stream)
 	if s == nil {
-		// Closed while starting: end what it started
+		// Closed while starting: end what it started, at once (it was started
+		// on this connection)
 		if p.kind == .Run && !failed {
-			address := get_string(m.result, "address")
-			queue(c, Cmd_Kill{address = strings.clone(address, c.allocator)})
+			address := strings.clone(get_string(m.result, "address"), c.allocator)
+			expect := clone_expect(p.expect, c.allocator)
+			owned.set(&expect.core, c.core_id, c.allocator)
+			queue(c, Cmd_Kill{address, expect, c.gen})
 		}
 		return
 	}
@@ -919,7 +997,7 @@ reply_arrived :: proc(c: ^Client, payload: []u8) {
 	case .Get:      get_answered(c, s, m)
 	case .Attach:   attach_answered(c, s, m)
 	case .Read:     read_answered(c, s, m)
-	case .Subscribe, .Kill, .Remove:
+	case .Subscribe, .Check, .Kill, .Remove:
 	}
 }
 
@@ -933,7 +1011,10 @@ run_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 		return
 	}
 
+	// Started here: on this core from now on
 	owned.set(&s.address, get_string(m.result, "address"), c.allocator)
+	owned.set(&s.expect.core, c.core_id, c.allocator)
+	s.checked = c.gen
 	send_attach(c, s)
 }
 
@@ -949,7 +1030,14 @@ get_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 		return
 	}
 
+	// Not attached, typed into or ended unless it is what it was expected to be
 	facts := decode_facts(m.result)
+	if !labels_match(facts, s.expect) {
+		set_state(c, s, .Refused)
+		return
+	}
+	s.checked = c.gen
+
 	if facts.state == "live" {
 		send_attach(c, s)
 		return
@@ -1067,7 +1155,7 @@ disconnected :: proc(c: ^Client) {
 	sync.guard(&c.mutex)
 	c.status = .Connecting
 	c.events = 0
-	for p in c.pending do delete(p.address)
+	for p in c.pending do pending_free(p)
 	clear(&c.pending)
 
 	for s in c.streams {
@@ -1128,7 +1216,8 @@ send_terminal_request :: proc(
 }
 
 
-// Registers a request and queues its frame for the writer
+// Registers a request (with what its answer is checked against, for Check)
+// and queues its frame for the writer
 @(private = "file")
 send_request :: proc(
 	c: ^Client,
@@ -1137,6 +1226,7 @@ send_request :: proc(
 	address: string,
 	method: string,
 	params: any,
+	expect := Expect{},
 ) {
 	id := c.next_id
 	pending := Pending {
@@ -1144,6 +1234,7 @@ send_request :: proc(
 		kind    = kind,
 		stream  = stream,
 		address = strings.clone(address, c.allocator),
+		expect  = clone_expect(expect, c.allocator),
 	}
 	append(&c.pending, pending)
 	request(c, id, method, params)
@@ -1219,10 +1310,15 @@ encode_command :: proc(c: ^Client, cmd: Command, out: ^[dynamic]u8) {
 		s := find_stream(c, x.stream)
 		if s == nil do return
 
+		// A terminal not started here is looked at first (get_answered checks
+		// its labels): only on the core it is expected on, named for sure
 		switch {
 		case s.address == "":
-			send_request(c, .Run, s.id, "", "terminal.run", run_params(s))
-		case s.core != "" && s.core != c.core_id:
+			params := run_params(s)
+			send_request(c, .Run, s.id, "", "terminal.run", params, s.expect)
+		case s.expect.core == "" || c.core_id == "" || !local_address(s.address):
+			set_state(c, s, .Refused)
+		case s.expect.core != c.core_id:
 			set_state(c, s, .Gone)
 		case:
 			send_terminal_request(c, .Get, s.id, "terminal.get", s.address)
@@ -1275,9 +1371,22 @@ encode_command :: proc(c: ^Client, cmd: Command, out: ^[dynamic]u8) {
 		frame_append(out, x.channel, .Close, nil)
 
 	case Cmd_Kill:
-		on_another_core := x.core != "" && x.core != c.core_id
-		if on_another_core do return
-		send_terminal_request(c, .Kill, -1, "terminal.kill", x.address)
+		// Started or checked on this connection: ended at once, so a pane
+		// closed as typo quits still ends its terminal
+		if x.checked != 0 && x.checked == c.gen {
+			send_terminal_request(c, .Kill, -1, "terminal.kill", x.address)
+			return
+		}
+
+		// Any other only on this core, named for sure, and only once its facts
+		// show it is what the kill expects (reply_arrived)
+		known := x.expect.core != "" && x.expect.core == c.core_id
+		if !known || !local_address(x.address) {
+			return
+		}
+
+		params := Terminal_Params{x.address}
+		send_request(c, .Check, -1, x.address, "terminal.get", params, x.expect)
 	}
 }
 
@@ -1315,6 +1424,31 @@ pairs_map :: proc(pairs: []string) -> map[string]string {
 		if eq > 0 do m[pair[:eq]] = pair[eq + 1:]
 	}
 	return m
+}
+
+
+@(private = "file")
+clone_expect :: proc(e: Expect, allocator: runtime.Allocator) -> Expect {
+	folder := Folder {
+		key     = strings.clone(e.folder.key, allocator),
+		real    = strings.clone(e.folder.real, allocator),
+		resolve = e.folder.resolve,
+	}
+	return {
+		core = strings.clone(e.core, allocator),
+		labels = owned.clone_all(e.labels, allocator),
+		fold = e.fold,
+		folder = folder,
+	}
+}
+
+
+@(private = "file")
+delete_expect :: proc(e: Expect) {
+	delete(e.core)
+	owned.delete_all(e.labels)
+	delete(e.folder.key)
+	delete(e.folder.real)
 }
 
 

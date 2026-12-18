@@ -189,6 +189,68 @@ test_pane_waits_for_its_kind :: proc(t: ^testing.T) {
 }
 
 
+// A button or select marked `decision` is one (only the user's own input acts
+// on it), any other node isn't; a tree showing a decision's button the user
+// can press asks them something, one whose decision buttons are off or that
+// has only a decision's select doesn't
+@(test)
+test_decision_nodes :: proc(t: ^testing.T) {
+	source := `
+		typo.ui.register_pane("k", { render = function(view)
+		  if view.state.answered then
+		    return ui.column({}, {
+		      ui.button({ id = "off", label = "Allow", decision = true, disabled = true }),
+		      ui.select({ id = "mode", value = "a", decision = true,
+		        options = { { value = "a", label = "A" } } }),
+		    })
+		  end
+		  return ui.column({}, {
+		    ui.button({ id = "allow", label = "Allow", decision = true }),
+		    ui.button({ id = "show", label = "Show" }),
+		    ui.text("words", { id = "words", decision = true }),
+		  })
+		end })
+		typo.on("answer", function()
+		  for _, view in ipairs(typo.ui.views("k")) do
+		    view.state.answered = true
+		    view:update()
+		  end
+		end)
+	`
+	p := start_test_plugin(source)
+	defer destroy(p)
+
+	// Asked
+	post_event(p, "view_open", `{"view":1,"kind":"k"}`)
+	out, ok := next_tree(t, p)
+	if !testing.expect(t, ok) do return
+	testing.expect(t, out.tree.asks, "a decision's button shows")
+	testing.expect(t, decides(t, out.tree, "allow"))
+	testing.expect(t, !decides(t, out.tree, "show"))
+	testing.expect(t, !decides(t, out.tree, "words"))
+	tree_destroy(out.tree)
+
+	// Answered: its button off, and a decision's select
+	post_event(p, "answer", "{}")
+	out, ok = next_tree(t, p)
+	if !testing.expect(t, ok) do return
+	testing.expect(t, !out.tree.asks, "nothing is asked")
+	testing.expect(t, decides(t, out.tree, "mode"))
+	tree_destroy(out.tree)
+}
+
+
+// Whether the node with that id is a decision (a failure if there is none)
+@(private = "file")
+decides :: proc(t: ^testing.T, tree: ^Tree, id: string, loc := #caller_location) -> bool {
+	for n in tree.nodes {
+		if n.id == id do return .Decision in n.flags
+	}
+	testing.expectf(t, false, "no node %q", id, loc = loc)
+	return false
+}
+
+
 // Diffs past the tree's limits: a diff cut past TREE_MAX_RUNS keeps only lines
 // whose runs are in the node's, a long one draws NODE_MAX_LINES and counts the
 // rest, one with a side past TREE_MAX_TEXT says it isn't shown, and the tree

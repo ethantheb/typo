@@ -57,6 +57,28 @@ command_program :: proc(command: string) -> string {
 }
 
 
+// Whether a program named in the settings is a path with a folder that isn't
+// absolute ("bin\x", "./x"): it would be read from typo's current folder, the
+// system folder, so the settings take a name on PATH or an absolute path
+program_is_relative :: proc(program: string) -> bool {
+	has_folder := strings.contains_any(program, `/\`)
+	return has_folder && !filepath.is_abs(program)
+}
+
+
+// What follows the program on a command line (a slice of `command`)
+command_args :: proc(command: string) -> string {
+	s := strings.trim_left_space(command)
+	if strings.has_prefix(s, `"`) {
+		end := strings.index_byte(s[1:], '"')
+		return end < 0 ? "" : s[1:][end + 1:]
+	}
+
+	end := strings.index_any(s, " \t")
+	return end < 0 ? "" : s[end:]
+}
+
+
 // What INSTALLERS says about the program a command runs. A program it doesn't
 // list is named as it is and weighs UNKNOWN_INSTALLER_WEIGHT
 installer_for :: proc(command: string) -> Installer {

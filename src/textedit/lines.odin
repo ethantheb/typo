@@ -19,17 +19,17 @@ delete_lines :: proc(v: ^View) {
 	blocks, block_of := line_blocks(v)
 	count := buffer.line_count(&v.buf)
 
+	// The selection each block's caret takes its column from: the primary if
+	// in the block, else the block's last
+	chosen := make([]int, len(blocks), context.temp_allocator)
+	for k, i in block_of do chosen[k] = i
+	chosen[block_of[v.primary]] = v.primary
+
 	edits := make([]Text_Edit, len(blocks), context.temp_allocator)
 	for block, k in blocks {
-		// The caret's column, from the primary selection in the block if any
-		col := 0
-		for s, i in v.sels {
-			if block_of[i] != k do continue
-
-			text, start := line_text_at(v, s.head)
-			col = visual_col(text, s.head - start)
-			if i == v.primary do break
-		}
+		head := v.sels[chosen[k]].head
+		text, start := line_text_at(v, head)
+		col := visual_col(text, head - start)
 
 		lo := buffer.line_start(&v.buf, block.first)
 		hi: int

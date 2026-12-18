@@ -1,11 +1,13 @@
 package ipc
 
 // Messages between a running typo and `typo <file>` started in one of its
-// terminals. Every message is a frame: its payload's length (u32, little
-// endian), then the payload, a list of fields each ended by a NUL byte (which
-// no path can contain). The first field names the protocol and its version.
+// terminals, or another typo window. Every message is a frame: its payload's
+// length (u32, little endian), then the payload, a list of fields each ended
+// by a NUL byte (which no path can contain). The first field names the
+// protocol and its version.
 //
 //   request:  "typo-ipc/1" "open" <absolute path>...
+//             "typo-ipc/1" "raise" <project folder>   (the window showing it)
 //   reply:    "typo-ipc/1" ("ok" | "error") <message>...
 
 import "core:encoding/endian"
@@ -27,12 +29,14 @@ MAX_LINES      :: MAX_PATHS + 1 // a reply's messages
 FRAME_HEADER :: 4
 
 Command :: enum {
-	Open, // open files in the window
+	Open,  // open files in the window
+	Raise, // come to the front if showing the project (its folder the path)
 }
 
 @(private = "file")
 COMMAND_NAMES := [Command]string {
-	.Open = "open",
+	.Open  = "open",
+	.Raise = "raise",
 }
 
 Request :: struct {
@@ -184,9 +188,10 @@ decode_request :: proc(
 	}
 	if !found do return {}, .Bad_Command
 
-	// Its paths
+	// Its paths: one project for raise
+	most := req.command == .Raise ? 1 : MAX_PATHS
 	if len(paths) == 0 do return {}, .No_Paths
-	if len(paths) > MAX_PATHS do return {}, .Too_Many
+	if len(paths) > most do return {}, .Too_Many
 	for path in paths {
 		if !valid_path(path) do return {}, .Bad_Path
 	}

@@ -7,7 +7,9 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 
+import "lsp"
 import "savefile"
+import "term"
 import "toml"
 import sdl "../vendor/sdl3"
 import "gfx"
@@ -21,9 +23,9 @@ import "textedit"
 // set wins for that project (project.odin). The values in effect, read through
 // g.settings, are worked out from the two (settings_resolve). Keybindings and
 // language servers' tables are the user's only, as are settings marked
-// user_only. settings.toml is created with defaults on first run, rewritten
-// whenever the settings window changes it, and read again when edited by hand;
-// after startup both files are read and written on the config thread
+// user_only. A change made in typo is edited into its file in place, only the
+// keys it changed (settings_file.odin), and a file edited by hand is read
+// again; after startup both files are read and written on the config thread
 // (config_io.odin).
 //
 // Each setting is described once in SETTINGS; loading, saving, resetting and
@@ -42,6 +44,7 @@ Settings :: struct {
 	path:              string, // settings.toml
 	error:             string, // problem with settings.toml as last read, or ""
 	project_error:     string, // likewise for the project's
+	files:             [Settings_Scope]Settings_File, // each layer's file, as last read or written
 }
 
 // A value for each setting in SETTINGS (strings owned)
@@ -56,6 +59,8 @@ Setting_Values :: struct {
 	font_weight:          int,
 	line_height:          f64, // times the font size
 	letter_spacing:       f64, // logical pixels
+	animated_caret:       bool, // carets move to where they go (gfx/caret_motion.odin)
+	caret_trail:          f64,  // 0..1: from a short slide to a long trail
 	auto_close:           bool, // typing pairs of brackets and quotes
 	insert_spaces:        bool, // indent with spaces (unless the file indents otherwise)
 	indent_size:          int,  // spaces a level takes with insert_spaces
@@ -63,7 +68,7 @@ Setting_Values :: struct {
 	trim_whitespace:      bool, // saving trims spaces at lines' ends
 	final_newline:        bool, // saving ends the file with a line break
 	rulers:               string, // columns marked with a line: ", "-separated
-	highlight_words:      bool,   // the word at the caret is marked where else it is
+	highlight_words:      bool,   // the selected text is marked where else it is
 	highlight_brackets:   bool,   // the bracket beside the caret and its match marked
 	smooth_scroll:        bool,
 	scroll_lines:         int, // a wheel notch, in files and diffs (lists in proportion)
@@ -123,6 +128,8 @@ Setting :: enum {
 	Font_Weight,
 	Line_Height,
 	Letter_Spacing,
+	Animated_Caret, // under its own heading
+	Caret_Trail,
 
 	// Editing
 	Auto_Close,
@@ -246,6 +253,7 @@ Setting_Info :: struct {
 	section:     Section,
 	heading:     string, // starts a group under this subheading (to the next one)
 	picker:      bool, // a string setting chosen from a list (see settings_ui.odin)
+	slider:      bool, // a number setting dragged along a track, shown as a percentage
 	user_only:   bool, // not set per project: it applies before or across projects
 }
 
@@ -417,6 +425,30 @@ SETTINGS := [Setting]Setting_Info {
 		max         = 5,
 		step        = 0.25,
 	},
+	.Animated_Caret = {
+		section     = .Appearance,
+		heading     = "Caret",
+		key         = "animated_caret",
+		name        = "Animated caret",
+		description = "The caret moves to where it goes, and when the keys go to another " +
+		              "pane or field, it travels there.",
+		keywords    = "cursor smooth animation trail motion neovide",
+		default     = false,
+	},
+	.Caret_Trail = {
+		section     = .Appearance,
+		key         = "caret_trail",
+		name        = "Caret trail",
+		description = "From a quick slide at 0%, as VS Code's, to a long, stretchy trail at " +
+		              "100%, as Neovide's. Typing leaves a smear behind the caret that " +
+		              "grows with it. Moving to another pane animates above 0%.",
+		keywords    = "cursor smooth animation trail motion neovide strength",
+		default     = f64(0.3),
+		min         = 0,
+		max         = 1,
+		step        = 0.05,
+		slider      = true,
+	},
 	.Auto_Close = {
 		section     = .Editing,
 		key         = "auto_close",
@@ -484,7 +516,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "highlight_occurrences",
 		name        = "Highlight occurrences",
-		description = "Mark the other places of the word or text selected at the caret.",
+		description = "Mark the other places of the text selected, when it is on one line.",
 		keywords    = "highlight occurrences word symbol selection match",
 		default     = true,
 	},
@@ -717,6 +749,8 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Font_Weight:          return &s.font_weight
 	case .Line_Height:          return &s.line_height
 	case .Letter_Spacing:       return &s.letter_spacing
+	case .Animated_Caret:       return &s.animated_caret
+	case .Caret_Trail:          return &s.caret_trail
 	case .Auto_Close:           return &s.auto_close
 	case .Insert_Spaces:        return &s.insert_spaces
 	case .Indent_Size:          return &s.indent_size
@@ -835,6 +869,9 @@ settings_resolve :: proc(s: ^Settings) {
 		from := x in s.project.set ? &s.project.values : &s.user
 		setting_copy(&s.values, from, x)
 	}
+
+	// The shell's program, looked up on a thread before a terminal starts it
+	if s == &g.settings do term.shell_prefetch(s.terminal_shell)
 }
 
 
@@ -869,7 +906,8 @@ setting_step :: proc(s: ^Setting_Values, x: Setting, dir: int) {
 // --- Load / save -------------------------------------------------------------------
 
 // Called once at startup, before the window shows: works out the path, then
-// reads (or creates) the file at once, and has the config thread watch it
+// reads the file at once, and has the config thread watch it. Without one,
+// nothing is written until a setting changes
 settings_init :: proc(s: ^Settings) {
 	settings_reset_all(s)
 
@@ -884,13 +922,11 @@ settings_init :: proc(s: ^Settings) {
 		return
 	}
 
-	if os.exists(s.path) {
-		settings_load(s)
-	} else {
-		settings_save(s)
-	}
+	unread := settings_load(s)
 
+	// Watched from its time as read; one that couldn't be read is read again
 	mtime, _ := os.last_write_time_by_name(s.path)
+	if unread do mtime = CONFIG_READ_AGAIN
 	config_watch(.User_Settings, s.path, mtime)
 }
 
@@ -905,16 +941,20 @@ settings_destroy :: proc(s: ^Settings) {
 	delete(s.path)
 	delete(s.error)
 	delete(s.project_error)
+	for &f in s.files do settings_file_destroy(&f)
 	s^ = {}
 }
 
 
 // Reads settings.toml at once (at startup, and in tests). On a syntax error
-// the current settings are kept; invalid values fall back to their defaults.
-// Either way the problem is shown in the settings window
-settings_load :: proc(s: ^Settings) {
+// the current settings are kept, and changes aren't written until it is
+// fixed; invalid values fall back to their defaults. Either way the problem
+// is shown in the settings window. `unread` when it couldn't be read at all
+settings_load :: proc(s: ^Settings) -> (unread: bool) {
 	loaded := settings_read_file(s.path, .User)
+	unread = loaded.unread
 	settings_take_user(s, &loaded)
+	return
 }
 
 
@@ -922,6 +962,7 @@ settings_load :: proc(s: ^Settings) {
 Loaded_Settings :: struct {
 	read:              bool, // read and parsed; else `problems` says why, and nothing is set
 	missing:           bool, // there is no such file (not read)
+	unread:            bool, // it couldn't be read (another program held it): read again
 	values:            Setting_Values,
 	set:               bit_set[Setting], // the values it sets: all, for the user's
 	bindings:          Bindings,                       // the user's
@@ -937,17 +978,17 @@ Loaded_Settings :: struct {
 // user's gives every value, the defaults where it leaves one out or has an
 // invalid one; a project's only what it sets
 settings_read_file :: proc(path: string, scope: Settings_Scope) -> (l: Loaded_Settings) {
-	if !os.exists(path) {
+	data, err := read_file_shared(path, context.temp_allocator)
+	switch err {
+	case .None:
+		return settings_parse(string(data), scope)
+	case .Missing:
 		l.missing = true
-		return
-	}
-
-	data, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil {
+	case .Busy, .Failed:
+		l.unread = true
 		l.problems = fmt.aprintf("could not read %s", path)
-		return
 	}
-	return settings_parse(string(data), scope)
+	return
 }
 
 
@@ -984,7 +1025,7 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 			problem := fmt.tprintf("%s is set in your own settings.toml", path)
 			append(&problems, problem)
 		case !set_from_toml(&l.values, x, v):
-			append(&problems, setting_problem(&l.values, x, path))
+			append(&problems, setting_problem(&l.values, x, v, path))
 		case:
 			l.set += {x}
 		}
@@ -1009,9 +1050,28 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 		}
 		parse_pinned(&l.pinned, doc, &problems)
 	}
+	section_problems(doc, scope, &problems)
 
 	l.problems = strings.join(problems[:], "; ")
 	return
+}
+
+
+// A section typo reads that is a value there: nothing in it is read, and
+// typo can't write into it
+@(private = "file")
+section_problems :: proc(doc: ^toml.Document, scope: Settings_Scope, problems: ^[dynamic]string) {
+	sections := make([dynamic]string, context.temp_allocator)
+	for key in SECTION_KEYS do append(&sections, key)
+	if scope == .Project do append(&sections, PINNED_SECTION)
+
+	for key in sections {
+		v, found := doc.root[key]
+		_, is_table := v.(^toml.Table)
+		if found && !is_table {
+			append(problems, fmt.tprintf("%s must be a table, [%s]", key, key))
+		}
+	}
 }
 
 
@@ -1132,14 +1192,30 @@ PINNED_NAME    :: "pinned"
 PINNED_KEY     :: PINNED_SECTION + "." + PINNED_NAME
 
 
-// Puts what settings.toml says in place of the user's settings (taking it). On
-// a problem reading it, the settings stay as they were
+// Puts what settings.toml says in place of the user's settings (taking it).
+// Without the file they are the defaults, as it sets nothing. On a problem
+// reading it they stay as they were, and changes are written or not as
+// settings_file.odin says
 settings_take_user :: proc(s: ^Settings, l: ^Loaded_Settings) {
 	defer loaded_settings_destroy(l)
 
-	set_string(&s.error, l.problems)
-	if !l.read do return
+	f := &s.files[.User]
+	switch {
+	case l.missing:
+		settings_reset_all(s)
+		settings_file_taken(s, .User)
+		set_string(&s.error, "")
+		return
+	case l.unread:
+		set_string(&s.error, settings_file_unread(f, l.problems))
+		return
+	case !l.read:
+		f.unreadable = true
+		set_string(&s.error, not_saved(l.problems))
+		return
+	}
 
+	set_string(&s.error, l.problems)
 	setting_values_destroy(&s.user)
 	s.user, l.values = l.values, {}
 	s.bindings = l.bindings
@@ -1150,20 +1226,31 @@ settings_take_user :: proc(s: ^Settings, l: ^Loaded_Settings) {
 	plugin_settings_destroy(&s.plugins)
 	s.plugins, l.plugins = l.plugins, {}
 	settings_resolve(s)
+	settings_file_taken(s, .User)
 }
 
 
 // Puts what a project's settings file says in place of the project's layer
-// (taking it; its pinned files are the project's to take first). A missing
-// file sets nothing; on a problem reading it, the layer stays as it was
+// (taking it; its pinned files are the project's to take first, and what the
+// file says is noted once they are, project_settings_taken). A missing file
+// sets nothing; on a problem reading it, the layer stays as it was, and
+// changes are written or not as settings_file.odin says
 settings_take_project :: proc(s: ^Settings, l: ^Loaded_Settings) {
 	defer loaded_settings_destroy(l)
 
-	set_string(&s.project_error, l.problems)
+	f := &s.files[.Project]
+	if l.unread {
+		set_string(&s.project_error, settings_file_unread(f, l.problems))
+		return
+	}
 	if !l.read && !l.missing {
+		f.unreadable = true
+		set_string(&s.project_error, not_saved(l.problems))
 		return
 	}
 
+	f.unreadable = false
+	set_string(&s.project_error, l.problems)
 	setting_values_destroy(&s.project.values)
 	s.project.values, l.values = l.values, {}
 	s.project.set = l.set
@@ -1204,15 +1291,30 @@ set_from_toml :: proc(s: ^Setting_Values, x: Setting, v: toml.Value) -> bool {
 		if info.choices != nil && !contains(info.choices, str) {
 			return false
 		}
+		if x == .Terminal_Shell && relative_shell(str) {
+			return false
+		}
 		set_string(dst, str)
 	}
 	return true
 }
 
 
-// What is wrong with a setting's value, read at `path`
+// Whether a shell's command line names its program by a path that isn't
+// absolute, which would be read from typo's current folder (the system folder)
+@(private)
+relative_shell :: proc(shell: string) -> bool {
+	return lsp.program_is_relative(lsp.command_program(shell))
+}
+
+
+// Why a shell isn't taken
+SHELL_PATH_PROBLEM :: "terminal.shell must name its program on PATH or by an absolute path"
+
+
+// What is wrong with a setting's value `v`, read at `path`
 @(private = "file")
-setting_problem :: proc(s: ^Setting_Values, x: Setting, path: string) -> string {
+setting_problem :: proc(s: ^Setting_Values, x: Setting, v: toml.Value, path: string) -> string {
 	info := SETTINGS[x]
 
 	switch _ in setting_value(s, x) {
@@ -1231,6 +1333,9 @@ setting_problem :: proc(s: ^Setting_Values, x: Setting, path: string) -> string 
 		if info.choices != nil {
 			choices := strings.join(info.choices, ", ", context.temp_allocator)
 			return fmt.tprintf("%s must be one of: %s", path, choices)
+		}
+		if _, is_string := v.(string); is_string && x == .Terminal_Shell {
+			return SHELL_PATH_PROBLEM
 		}
 	}
 	return fmt.tprintf("%s must be a string", path)
@@ -1254,32 +1359,6 @@ contains :: proc(list: []string, s: string) -> bool {
 }
 
 
-// Writes the user's settings, replacing the file atomically, before returning
-// (at startup, and in tests). The file then holds valid settings, so a problem
-// reported by the last load no longer applies
-settings_save :: proc(s: ^Settings) {
-	if s.path == "" do return
-
-	if _, ok := write_file_atomic(s.path, settings_text(s)); ok {
-		set_string(&s.error, "")
-	}
-}
-
-
-// Like settings_save, but the file is written on the config thread. A save
-// that is still waiting is replaced
-settings_save_later :: proc(s: ^Settings) {
-	if s.path == "" do return
-
-	config_post(Config_Write{
-		path    = strings.clone(s.path),
-		text    = strings.clone(settings_text(s)),
-		watched = .User_Settings,
-	})
-	set_string(&s.error, "")
-}
-
-
 // Writes the file as a save does (savefile.save; on any thread). Returns its
 // new time
 write_file_atomic :: proc(path, text: string) -> (mtime: time.Time, ok: bool) {
@@ -1297,129 +1376,12 @@ write_file_atomic :: proc(path, text: string) -> (mtime: time.Time, ok: bool) {
 }
 
 
-// settings.toml's text for the user's settings (temp)
-@(private = "file")
-settings_text :: proc(s: ^Settings) -> string {
-	sb := strings.builder_make(context.temp_allocator)
-	for key, section in SECTION_KEYS {
-		lines := make([dynamic]Toml_Line, context.temp_allocator)
-
-		if section == .Keybindings {
-			for info, cmd in COMMANDS {
-				chords := make([dynamic]string, context.temp_allocator)
-				for c in s.bindings[cmd] {
-					if chord_bound(c) do append(&chords, toml.quote(format_chord(c)))
-				}
-
-				value: string
-				if len(chords) == 1 {
-					value = chords[0]
-				} else {
-					joined := strings.join(chords[:], ", ", context.temp_allocator)
-					value = fmt.tprintf("[%s]", joined)
-				}
-				append(&lines, Toml_Line{info.key, value})
-			}
-		} else {
-			for info, x in SETTINGS {
-				if info.section != section do continue
-				append(&lines, Toml_Line{info.key, toml_value(&s.user, x)})
-			}
-		}
-		if key == TERMINAL_COMMANDS_SECTION {
-			append(&lines, Toml_Line{TERMINAL_COMMANDS_NAME, terminal_commands_toml(s)})
-		}
-		if section == .Plugins {
-			plugin_settings_write(&sb, &s.plugins)
-			continue
-		}
-
-		if section != min(Section) do strings.write_byte(&sb, '\n')
-		write_toml_section(&sb, key, lines[:])
-
-		if section == .Language_Servers do langs.write_server_overrides(&sb, s.servers[:])
-	}
-	return strings.to_string(sb)
-}
-
-
-// The commands that work while a terminal has focus, as a TOML list (temp)
-@(private = "file")
-terminal_commands_toml :: proc(s: ^Settings) -> string {
-	names := make([dynamic]string, context.temp_allocator)
-	for cmd in s.terminal_commands {
-		append(&names, toml.quote(COMMANDS[cmd].key))
-	}
-	return fmt.tprintf("[%s]", strings.join(names[:], ", ", context.temp_allocator))
-}
-
-
-// A project's .typo/settings.toml text (temp): the values it sets, then its
-// pinned files (paths as written)
-project_settings_text :: proc(layer: ^Setting_Layer, pinned: []string) -> string {
-	sb := strings.builder_make(context.temp_allocator)
-	for key, section in SECTION_KEYS {
-		lines := make([dynamic]Toml_Line, context.temp_allocator)
-		for info, x in SETTINGS {
-			if info.section == section && x in layer.set {
-				append(&lines, Toml_Line{info.key, toml_value(&layer.values, x)})
-			}
-		}
-		if len(lines) == 0 do continue
-
-		if strings.builder_len(sb) > 0 do strings.write_byte(&sb, '\n')
-		write_toml_section(&sb, key, lines[:])
-	}
-
-	// The pinned files, one to a line
-	if len(pinned) > 0 {
-		if strings.builder_len(sb) > 0 do strings.write_byte(&sb, '\n')
-
-		fmt.sbprintf(&sb, "[%s]\n%s = [\n", PINNED_SECTION, PINNED_NAME)
-		for path in pinned do fmt.sbprintf(&sb, "\t%s,\n", toml.quote(path))
-		strings.write_string(&sb, "]\n")
-	}
-	return strings.to_string(sb)
-}
-
-
-// A key and its value, as a line of a settings file
-@(private = "file")
-Toml_Line :: struct {
-	key, value: string,
-}
-
-
-// "[section]", then its lines, their values lined up in one column
-@(private = "file")
-write_toml_section :: proc(sb: ^strings.Builder, section: string, lines: []Toml_Line) {
-	width := 0
-	for line in lines do width = max(width, len(line.key))
-
-	fmt.sbprintf(sb, "[%s]\n", section)
-	for line in lines do fmt.sbprintf(sb, "%-*s = %s\n", width, line.key, line.value)
-}
-
-
-// A setting's value as TOML (temp)
-@(private = "file")
-toml_value :: proc(s: ^Setting_Values, x: Setting) -> string {
-	switch v in setting_value(s, x) {
-	case ^bool:   return fmt.tprintf("%v", v^)
-	case ^int:    return fmt.tprintf("%d", v^)
-	case ^f64:    return format_decimal(v^)
-	case ^string: return toml.quote(v^)
-	}
-	return ""
-}
-
-
 // The user's settings changed (a value, the keybindings or the servers'
-// tables): they are worked out again, saved (on the config thread) and pushed
-// into the running editor
+// tables): they are worked out again, what changed is written to settings.toml
+// (on the config thread) and they are pushed into the running editor
 settings_changed :: proc() {
 	settings_resolve(&g.settings)
-	settings_save_later(&g.settings)
+	settings_save(&g.settings)
 	apply_settings()
 }
 
@@ -1436,17 +1398,21 @@ project_settings_changed :: proc() {
 // A settings file changed on disk was read again (config_io.odin): its values
 // replace its layer's, and apply
 settings_file_read :: proc(file: Watched_File, l: ^Loaded_Settings) {
+	readable := l.read || l.missing
 	switch file {
 	case .User_Settings:
 		settings_take_user(&g.settings, l)
 	case .Project_Settings:
-		if l.read || l.missing {
+		if readable {
 			project_pins_read(l.pinned[:])
 			g.project.has_file = !l.missing
 		}
 		settings_take_project(&g.settings, l)
+		if readable do project_settings_taken()
 	}
-	apply_settings()
+
+	// A file that couldn't be read or doesn't parse changed nothing
+	if readable do apply_settings()
 }
 
 

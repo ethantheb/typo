@@ -541,7 +541,7 @@ git_view_ui :: proc(p: ^Pane, gv: ^Git_View) {
 		return
 	}
 	if !gs.loaded {
-		centered_message("Reading the repository…")
+		centered_message(git_waiting_message())
 		return
 	}
 
@@ -557,6 +557,7 @@ git_view_ui :: proc(p: ^Pane, gv: ^Git_View) {
 		text_area(clay.ID("GitMessage"), &gv.message, "Message", gv.typing)
 		action_row(gv)
 		note_line()
+		status_problem_line()
 		file_list(p, gv)
 	}
 }
@@ -736,9 +737,6 @@ note_line :: proc() {
 	text := git_note_shown()
 	if text == "" do return
 
-	seconds := git_remote_seconds()
-	if seconds > 0 do text = fmt.tprintf("%s %d s", text, seconds)
-
 	if clay.UI()({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
@@ -758,6 +756,47 @@ note_line :: proc() {
 			if button(clay.ID("GitCancel"), "Cancel", tip) do git_remote_cancel()
 		}
 	}
+}
+
+
+// Why the status can't be read, while the worker keeps trying (the files listed
+// are the last status read); all of it in the tooltip
+@(private = "file")
+status_problem_line :: proc() {
+	text := git_status_problem_text()
+	if text == "" do return
+
+	// Cut with "…" to the width it had last frame
+	id := clay.ID("GitStatusProblem")
+	if rect, laid_out := element_rect(id); laid_out {
+		text = fitted_text(text, rect.w, FONT_SIZE_SMALL)
+	}
+
+	if clay.UI(id)({
+		layout = {sizing = {width = clay.SizingGrow()}},
+		clip = {horizontal = true},
+	}) {
+		label(text, gfx.theme.error, FONT_SIZE_SMALL)
+	}
+	tooltip(id, g.git.status_problem)
+}
+
+
+// "Status failed: <why>" while the status can't be read, else "" (temp)
+@(private)
+git_status_problem_text :: proc() -> string {
+	problem := g.git.status_problem
+	if problem == "" do return ""
+	return fmt.tprintf("Status failed: %s", problem)
+}
+
+
+// What the pane says until a status is in: that the first failed (the worker
+// keeps trying), else that it is being read (temp)
+@(private)
+git_waiting_message :: proc() -> string {
+	failed := git_status_problem_text()
+	return failed != "" ? failed : "Reading the repository…"
 }
 
 

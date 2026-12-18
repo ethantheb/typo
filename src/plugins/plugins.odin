@@ -46,6 +46,14 @@ Env :: struct {
 	// started with `control` adds to its environment ("NAME=value" entries,
 	// temp), so it and what it runs reach the window as `typo ctl` does
 	control_env: proc() -> []string,
+
+	// From a plugin's thread: the folder a process it starts runs in (spawn's
+	// `cwd`), as a full path relative to the project (temp), or why it can't
+	// be used (another machine's, a link to one). Reads the disk
+	folder_path: proc(path: string) -> (full: string, problem: string),
+
+	// From a plugin's thread: the project's folder, "" without one (temp)
+	project_root: proc() -> string,
 }
 
 env: Env

@@ -154,7 +154,7 @@ File_Check :: struct {
 	started: time.Tick,
 	stamp:   File_Stamp, // at the previous look, to tell whether it holds still
 	looks:   int,
-	busy:    int,  // reads refused because another program holds the file
+	busy:    int,  // looks put off: another program holds the file, or it can't be looked at
 	absent:  bool, // missing at the previous look
 }
 
@@ -778,11 +778,17 @@ look_at_opened :: proc(t: ^Watch_Thread, keys: []string) {
 }
 
 
-// Schedules a check of each file that came, went, or isn't the version known
+// Schedules a check of each file that came, went, or isn't the version known.
+// One that can't be looked at now is looked at again at the next poll
 @(private = "file")
 look_at :: proc(t: ^Watch_Thread, candidates: []Poll_Candidate, now: time.Tick) {
 	for c in candidates {
-		stamp, exists := file_stamp(c.path)
+		stamp, err := file_stamp(c.path)
+		if err == .Busy || err == .Failed {
+			continue
+		}
+
+		exists := err == .None
 		came_or_went := exists == c.missing
 		rewritten := exists && stamp != c.known && stamp != c.seen
 		if came_or_went || rewritten {
@@ -865,9 +871,13 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 	}
 	if !registered do return true
 
-	// Gone: unless it comes back soon, as when an editor replaces it
-	stamp, exists := file_stamp(c.path)
-	if !exists {
+	// Gone: unless it comes back soon, as when an editor replaces it. One that
+	// can't be looked at (a network error, access denied) isn't gone: it is
+	// looked at again, as one another program holds
+	stamp, stamp_err := file_stamp(c.path)
+	switch stamp_err {
+	case .None:
+	case .Missing:
 		if f.missing do return true
 		if !c.absent {
 			c.absent = true
@@ -876,6 +886,8 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 		}
 		hand_over_missing(c)
 		return true
+	case .Busy, .Failed:
+		return look_again(c, now)
 	}
 	c.absent = false
 
@@ -902,12 +914,7 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 		c.due = now
 		return false
 	case .Busy:
-		c.busy += 1
-		if time.tick_diff(c.started, now) > WATCH_BUSY_MAX do return true
-
-		backoff := min(WATCH_STABLE << uint(min(c.busy, 5)), time.Second)
-		c.due = time.tick_add(now, backoff)
-		return false
+		return look_again(c, now)
 	case .Failed:
 		return true
 	}
@@ -924,6 +931,19 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 
 	hand_over_version(c, Disk_Version{data, file_hash(data), stamp})
 	return true
+}
+
+
+// Looks at a file again a little later, backing off, until WATCH_BUSY_MAX
+// after the check started. Returns true when done
+@(private = "file")
+look_again :: proc(c: ^File_Check, now: time.Tick) -> bool {
+	c.busy += 1
+	if time.tick_diff(c.started, now) > WATCH_BUSY_MAX do return true
+
+	backoff := min(WATCH_STABLE << uint(min(c.busy, 5)), time.Second)
+	c.due = time.tick_add(now, backoff)
+	return false
 }
 
 

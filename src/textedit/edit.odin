@@ -561,7 +561,10 @@ Run :: struct {
 // is uncolored. line_style may be nil. A character the font lacks (`has_glyph`
 // false) is drawn by a fallback font with its own advance, so it gets a run of
 // its own, keeping later columns on the grid. With letter spacing (`spaced`)
-// every character is a run of its own
+// every character is a run of its own. The walk along the line starts at byte
+// `from`, at column `from_col`: a character's start no character before which
+// reaches past first_col (a Line_Cols window's), so a long line scrolled
+// sideways isn't walked from its start
 visible_runs :: proc(
 	text: string,
 	line_hl: []syntax.Highlight,
@@ -569,6 +572,8 @@ visible_runs :: proc(
 	first_col, count: int,
 	spaced: bool,
 	has_glyph: proc(r: rune) -> bool,
+	from := 0,
+	from_col := 0,
 ) -> []Run {
 	Span :: struct {
 		lo, hi: int, // into sb
@@ -581,8 +586,9 @@ visible_runs :: proc(
 	spans := make([dynamic]Span, context.temp_allocator)
 	sb := strings.builder_make(context.temp_allocator)
 	open := false // the last span may be extended
-	col := 0
-	for r, i in text {
+	col := from_col
+	for r, k in text[from:] {
+		i := from + k
 		if col >= first_col + count do break
 		next := next_col(col, r)
 		defer col = next

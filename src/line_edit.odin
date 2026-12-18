@@ -57,10 +57,12 @@ Field_Look :: struct {
 	edge:    clay.Color, // the border; by default the accent while focused
 	fit:     bool, // at least as wide as its text, so a Fit parent grows with it
 	within:  clay.ElementId, // the scroll area it sits in, if any (see clicked)
+	holder:  Keys_Holder, // what it takes the keys for when focused (required): its caret moves
 }
 
 // What the renderer draws in a text field's box
 Field_Draw :: struct {
+	id:          u32, // the field's element id
 	text:        string, // or the placeholder, while there is no text
 	placeholder: bool,
 	lo, hi:      int, // the selection
@@ -69,6 +71,7 @@ Field_Draw :: struct {
 	size:        u16,
 	color:       clay.Color,
 	focused:     bool, // draws the caret and the selection
+	holder:      Keys_Holder,
 }
 
 // The commands a field takes itself
@@ -148,7 +151,6 @@ field_has_keys :: proc() -> bool {
 	       g.finder.open ||
 	       g.goto_line.open ||
 	       g.project_picker.open ||
-	       g.sidebar_search.open ||
 	       g.rename.active ||
 	       g.lsp.rename.open ||
 	       g.settings_window.open
@@ -356,16 +358,20 @@ line_edit_event :: proc(le: ^Line_Edit, event: ^sdl.Event) -> (handled, changed:
 	#partial switch event.type {
 	case .TEXT_INPUT:
 		replace_selection(le, string(event.text.text), typing = true)
+		caret_typed()
 		return true, true
 
 	case .KEY_DOWN:
 		if handled, changed = line_edit_key(le, event.key); handled {
+			if changed do caret_typed()
 			return
 		}
 
 		cmd, bound := command_for_key(event.key)
 		if bound && cmd in FIELD_COMMANDS {
-			return true, line_edit_command(le, cmd)
+			changed = line_edit_command(le, cmd)
+			if changed do caret_commanded()
+			return true, changed
 		}
 	}
 	return false, false
@@ -497,6 +503,7 @@ text_field :: proc(
 ) {
 	look := field_look(look)
 	focused := focused && le != nil
+	assert(!focused || look.holder != .None, "a focused field names its keys holder")
 
 	// The mouse and the scroll, from last frame's layout
 	if le != nil {
@@ -520,6 +527,7 @@ text_field :: proc(
 		border = {color = edge, width = clay.BorderOutside(1)},
 	}) {
 		draw := field_draw(le, placeholder, focused, look, text)
+		draw.id = id.id
 
 		// A fitting field is at least as wide as its text
 		content := clay.SizingGrow()
@@ -565,7 +573,12 @@ field_draw :: proc(
 	look: Field_Look,
 	text: string,
 ) -> Field_Draw {
-	d := Field_Draw{size = look.size, focused = focused, color = gfx.theme.text_bright}
+	d := Field_Draw {
+		size    = look.size,
+		focused = focused,
+		color   = gfx.theme.text_bright,
+		holder  = look.holder,
+	}
 
 	s := text
 	if le != nil {
@@ -726,8 +739,17 @@ field_scroll :: proc(id: clay.ElementId, le: ^Line_Edit, look: Field_Look, focus
 // --- Drawing -----------------------------------------------------------------------
 
 // Draws a text field's contents in its box (pixels): the selection, the text
-// and the caret, clipped to the box
+// and the caret, clipped to the box. The caret goes through the caret motion,
+// which draws it on its way where the field is drawn, past the box
 draw_text_field :: proc(d: Field_Draw, b: clay.BoundingBox, scale: f32) {
+	if d.focused do gfx.carets_begin(field_carets(d, b, scale))
+	field_contents(d, b, scale)
+	if d.focused do gfx.carets_end()
+}
+
+
+@(private = "file")
+field_contents :: proc(d: Field_Draw, b: clay.BoundingBox, scale: f32) {
 	ts := &gfx.text_system
 	font := gfx.text_get_font(ts, .Body, d.size)
 	if font == nil do return
@@ -754,6 +776,6 @@ draw_text_field :: proc(d: Field_Draw, b: clay.BoundingBox, scale: f32) {
 
 	if d.focused {
 		caret := gfx.text_caret_x(ts, .Body, d.size, d.text, d.caret) * scale
-		gfx.draw_caret(math.round(x + caret), y, height, scale, gfx.theme.caret)
+		gfx.draw_text_caret(0, d.caret, math.round(x + caret), y, height, scale, gfx.theme.caret)
 	}
 }

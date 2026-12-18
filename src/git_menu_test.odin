@@ -223,6 +223,77 @@ test_git_menu_items_run :: proc(t: ^testing.T) {
 }
 
 
+// A discard goes with the files as the dialog asked about them: a file removed
+// from the index (which a checkout would delete), staged again in a terminal
+// or written again while it asks stays as it is on disk, and the failure names
+// it
+@(test)
+test_discard_keeps_files_changed_while_asking :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	dir := menu_repo(t)
+	if dir == "" do return
+	defer os.remove_all(dir)
+
+	write_in(dir, "a.txt", "a changed\n")
+	write_in(dir, "c.txt", "c changed\n")
+
+	git_init()
+	defer git_destroy()
+	git_open_folder(dir)
+	if !wait_listed(.Changes, "c.txt") || !listed(.Changes, "a.txt") {
+		testing.fail_now(t, "the status arrives")
+	}
+
+	// a.txt removed from the index while the dialog asks
+	git_menu_run(.Git_Discard, git_full_path("a.txt"))
+	testing.expect_value(t, g.dialog.title, "Discard a.txt?")
+	run_git(t, dir, "rm", "-q", "--cached", "a.txt")
+	g.dialog.choice = 0
+	dialog_frame()
+	git_settle()
+	testing.expect_value(t, read_in(dir, "a.txt"), "a changed\n")
+	testing.expect_value(t, g.dialog.title, "Discarding failed")
+	want := "a.txt can't be discarded (it was removed from the index meanwhile)"
+	testing.expect(t, strings.contains(g.dialog.message, want), g.dialog.message)
+	dialog_close()
+
+	// c.txt's change staged while the dialog asks
+	git_menu_run(.Git_Discard, git_full_path("c.txt"))
+	testing.expect_value(t, g.dialog.title, "Discard c.txt?")
+	run_git(t, dir, "add", "c.txt")
+	g.dialog.choice = 0
+	dialog_frame()
+	git_settle()
+	testing.expect_value(t, read_in(dir, "c.txt"), "c changed\n")
+	testing.expect_value(t, run_git(t, dir, "show", ":c.txt"), "c changed")
+	testing.expect_value(t, g.dialog.title, "Discarding failed")
+	want = "c.txt can't be discarded (its staged version changed meanwhile)"
+	testing.expect(t, strings.contains(g.dialog.message, want), g.dialog.message)
+	dialog_close()
+
+	// dir/s.txt written again while the dialog asks about both of dir's files:
+	// dir/d.txt is discarded, and the title says not all were
+	write_in(dir, "dir/d.txt", "d changed\n")
+	write_in(dir, "dir/s.txt", "s changed\n")
+	git_workspace_changed()
+	if !wait_listed(.Changes, "dir/s.txt") || !listed(.Changes, "dir/d.txt") {
+		testing.fail_now(t, "the changes are listed")
+	}
+	git_menu_run(.Git_Discard, git_full_path("dir"))
+	testing.expect_value(t, g.dialog.title, "Discard 2 files?")
+	write_in(dir, "dir/s.txt", "s written meanwhile\n")
+	g.dialog.choice = 0
+	dialog_frame()
+	git_settle()
+	testing.expect_value(t, read_in(dir, "dir/d.txt"), "d\n")
+	testing.expect_value(t, read_in(dir, "dir/s.txt"), "s written meanwhile\n")
+	testing.expect_value(t, g.dialog.title, "Some changes were kept")
+	want = "dir/s.txt can't be discarded (it changed on disk meanwhile)"
+	testing.expect_value(t, g.dialog.message, want)
+	dialog_close()
+}
+
+
 // A folder holding a repository of its own: Stage all and Discard all leave it
 // and act on the rest, the Git pane's discard of it says why nothing happens,
 // and a change the worker can't make shows in a dialog

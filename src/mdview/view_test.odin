@@ -6,6 +6,7 @@ import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -23,6 +24,8 @@ import "../textedit"
 test_input: Input
 @(private)
 test_files: [dynamic]string
+@(private)
+test_indexing: bool // the workspace's index is being built
 @(private, thread_local)
 test_opened: string
 @(private, thread_local)
@@ -35,11 +38,13 @@ test_env :: proc() {
 		config           = env_config,
 		input            = env_input,
 		text_line_height = env_text_line_height,
-		files        = env_files,
-		ensure_index = env_ensure_index,
-		open_file    = env_open_file,
-		open_url     = env_open_url,
-		table_menu   = env_table_menu,
+		index_generation = env_index_generation,
+		index_hold       = env_index_hold,
+		index_release    = env_index_release,
+		ensure_index     = env_ensure_index,
+		open_file        = env_open_file,
+		open_url         = env_open_url,
+		table_menu       = env_table_menu,
 	}
 }
 
@@ -74,10 +79,22 @@ env_input :: proc() -> Input {
 }
 
 
+// The tests' index is always built whole; adding a file to it is a new one
 @(private = "file")
-env_files :: proc() -> []string {
-	return test_files[:]
+env_index_generation :: proc() -> u64 {
+	return u64(len(test_files))
 }
+
+
+@(private = "file")
+env_index_hold :: proc() -> (files: []string, ok: bool) {
+	if test_indexing do return
+	return test_files[:], true
+}
+
+
+@(private = "file")
+env_index_release :: proc() {}
 
 
 @(private = "file")
@@ -136,12 +153,29 @@ destroy_view :: proc(e: ^View) {
 
 
 // Ctrl+click's links: a scheme the system would hand to some program asks
-// first; a file: URL opens the file in typo, not through the system. (Web
-// addresses go to the browser, so they aren't clicked here)
+// first, and so does a path to another machine; one that names no file (a
+// device's, a drive's own folder) does nothing; a file: URL opens the file in
+// typo, not through the system, once it is found there. A click waiting on
+// its file is dropped by any other. (Web addresses go to the browser, so they
+// aren't clicked here)
 @(test)
 test_link_schemes :: proc(t: ^testing.T) {
+	sync.guard(&media_lock)
+	defer images_destroy()
+
+	// A local file (named for this process, as other test runs may be at the
+	// same point), and a document beside it. Nothing else is looked at
+	dir := os.temp_directory(context.temp_allocator) or_else "."
+	name := fmt.tprintf("typo-link-test-%d.md", os.get_pid())
+	path, _ := filepath.join({dir, name}, context.temp_allocator)
+	_ = os.write_entire_file(path, "# Linked\n")
+	defer os.remove(path)
+	disk_watch_begin(dir)
+	defer disk_watch_end()
+
 	e := make_view("x\n\ntext")
 	defer destroy_view(e)
+	e.path = strings.clone(filepath.join({dir, "index.md"}, context.temp_allocator) or_else "")
 
 	asked := []string {
 		"ms-msdt:/id PCWDiagnostic",
@@ -152,26 +186,72 @@ test_link_schemes :: proc(t: ^testing.T) {
 		`file:///\\host\share\a.md`,
 		`\\host\share\a.md`,
 		"//host/share/a.md",
+		"%5C%5Chost%5Cshare%5Ca.md",
+		"/%2Fhost/share/a.md",
 	}
 	for url in asked {
 		test_opened = ""
 		open_link(e, url, wiki = false)
+		media_settle()
 		testing.expectf(t, test_opened == "asked", "%q: %q", url, test_opened)
 	}
+	when ODIN_OS == .Windows {
+		no_file := []string{"CON", "nul.md", "C:a.md", "%5C%3F%3F%5CUNC%5Ch%5Cs%5Ca.md"}
+		for link in no_file {
+			test_opened = ""
+			open_link(e, link, wiki = false)
+			media_settle()
+			testing.expectf(t, test_opened == "", "%q: %q", link, test_opened)
+		}
+	}
 
-	// A local file: URL, to a file that exists (named for this process, as
-	// other test runs may be at the same point)
-	dir := os.temp_directory(context.temp_allocator) or_else "."
-	name := fmt.tprintf("typo-link-test-%d.md", os.get_pid())
-	path, _ := filepath.join({dir, name}, context.temp_allocator)
-	_ = os.write_entire_file(path, "# Linked\n")
-	defer os.remove(path)
-
+	// A local file: URL, or the file's name: opened once looked up
 	slashed, _ := strings.replace_all(path, `\`, "/", context.temp_allocator)
 	url := strings.has_prefix(slashed, "/") ? "file://" : "file:///"
+	for link in ([]string{strings.concatenate({url, slashed}, context.temp_allocator), name}) {
+		test_opened = ""
+		open_link(e, link, wiki = false)
+		testing.expectf(t, test_opened == "", "%q: opened before it was looked up", link)
+		media_settle()
+		testing.expectf(t, test_opened == "opened", "%q: %q", link, test_opened)
+	}
+
+	// A file that isn't there, by its name or a wikilink; the file by a wikilink
+	Click :: struct {
+		link:   string,
+		wiki:   bool,
+		opened: string,
+	}
+	clicks := []Click {
+		{"missing.md", false, ""},
+		{"missing", true, ""},
+		{strings.trim_suffix(name, ".md"), true, "opened"},
+	}
+	for c in clicks {
+		test_opened = ""
+		open_link(e, c.link, c.wiki)
+		media_settle()
+		testing.expectf(t, test_opened == c.opened, "%q: %q", c.link, test_opened)
+	}
+
+	// A click still waiting is dropped by any other click: a heading's, a
+	// link that asks, one to no file
+	for next in ([]string{"#x", "ms-msdt:x", "CON"}) {
+		test_opened = ""
+		open_link(e, name, wiki = false)
+		open_link(e, next, wiki = false)
+		media_settle()
+		testing.expectf(t, test_opened != "opened", "%q: the first click's file opened", next)
+	}
+
+	// A click still waiting when its view goes away is dropped
+	other := make_view("x")
+	other.path = strings.clone(e.path)
 	test_opened = ""
-	open_link(e, strings.concatenate({url, slashed}, context.temp_allocator), wiki = false)
-	testing.expect_value(t, test_opened, "opened")
+	open_link(other, name, wiki = false)
+	destroy_view(other)
+	media_settle()
+	testing.expect_value(t, test_opened, "")
 }
 
 
@@ -485,6 +565,7 @@ test_md_resize :: proc(t: ^testing.T) {
 // Ctrl+click on a footnote reference goes to its definition
 @(test)
 test_md_footnote_link :: proc(t: ^testing.T) {
+	sync.guard(&media_lock) // a click drops one waiting on its file
 	e := make_view("See this[^1].\n\nmore\n\n[^1]: The note.")
 	defer destroy_view(e)
 

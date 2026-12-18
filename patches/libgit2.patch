@@ -159,7 +159,7 @@ index 654145e..de0b6b7 100644
  		if ((error = git_diff__oid_for_entry(
  				&noid, &diff->base, nitem, nmode, update_check)) < 0)
 diff --git a/src/libgit2/index.c b/src/libgit2/index.c
-index 9b0c746..0a412a3 100644
+index 9b0c746..464256a 100644
 --- a/src/libgit2/index.c
 +++ b/src/libgit2/index.c
 @@ -731,7 +731,10 @@ static bool is_racy_entry(git_index *index, const git_index_entry *entry)
@@ -174,6 +174,64 @@ index 9b0c746..0a412a3 100644
  }
  
  /*
+@@ -814,6 +817,49 @@ int git_index_set_version(git_index *index, unsigned int version)
+ 	return 0;
+ }
+ 
++/*
++ * Refuse to write over an index file that changed since this index read or
++ * wrote it (typo's patch): another program's change (git add in a terminal)
++ * would be lost. Checked under the index's lock, which keeps the file as it
++ * is until the write; the caller reads the index again and redoes its change.
++ * The file's checksum tells, or its stamp when it has none (index.skipHash).
++ */
++static int index_file_unchanged(git_index *index)
++{
++	unsigned char checksum[GIT_HASH_MAX_SIZE];
++	unsigned char zero[GIT_HASH_MAX_SIZE] = { 0 };
++	size_t checksum_size = git_oid_size(index->oid_type);
++	git_futils_filestamp stamp = index->stamp;
++	bool exists = git_fs_path_exists(index->index_file_path);
++	ssize_t bytes_read;
++	int fd, changed;
++
++	if (!exists || !index->on_disk) {
++		changed = exists != (bool)index->on_disk;
++	} else {
++		if ((fd = p_open(index->index_file_path, O_RDONLY)) < 0)
++			return fd;
++
++		bytes_read = -1;
++		if (p_lseek(fd, (0 - (ssize_t)checksum_size), SEEK_END) >= 0)
++			bytes_read = p_read(fd, checksum, checksum_size);
++		p_close(fd);
++
++		if (bytes_read < (ssize_t)checksum_size)
++			changed = 1;
++		else if (memcmp(checksum, zero, checksum_size) != 0)
++			changed = memcmp(checksum, index->checksum, checksum_size) != 0;
++		else if ((changed = git_futils_filestamp_check(&stamp, index->index_file_path)) < 0)
++			return changed;
++	}
++
++	if (!changed)
++		return 0;
++
++	git_error_set(GIT_ERROR_INDEX, "another program changed the index meanwhile");
++	return GIT_EMODIFIED;
++}
++
+ int git_index_write(git_index *index)
+ {
+ 	git_indexwriter writer = GIT_INDEXWRITER_INIT;
+@@ -822,6 +868,7 @@ int git_index_write(git_index *index)
+ 	truncate_racily_clean(index);
+ 
+ 	if ((error = git_indexwriter_init(&writer, index)) == 0 &&
++		(error = index_file_unchanged(index)) == 0 &&
+ 		(error = git_indexwriter_commit(&writer)) == 0)
+ 		index->dirty = 0;
+ 
 diff --git a/src/libgit2/index.h b/src/libgit2/index.h
 index de8a9cf..dec2dd9 100644
 --- a/src/libgit2/index.h

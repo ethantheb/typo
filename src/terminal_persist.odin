@@ -11,6 +11,7 @@ package editor
 
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 
 import clay "../vendor/clay-odin"
@@ -19,9 +20,12 @@ import "herdr"
 import "term"
 
 
-// The labels typo's terminals carry (and the events typo follows)
+// The labels typo's terminals carry (and the events typo follows), and the
+// key of the one naming their project's folder
 @(private = "file")
 LABEL_TYPO :: "typo=1"
+@(private = "file")
+LABEL_PROJECT :: "typo.project"
 
 @(private = "file")
 persist: struct {
@@ -62,6 +66,19 @@ persist_look_again :: proc() {
 // Whether new terminals run in herdr-core (the terminal backend setting)
 persist_wanted :: proc() -> bool {
 	return g.settings.terminal_backend == "herdr"
+}
+
+
+// Whether a terminal can be pinned here: not in a window with no project,
+// where nothing would attach it again once the window closed
+persist_possible :: proc() -> bool {
+	return g.workspace.root != ""
+}
+
+
+// Whether a new terminal here runs in herdr-core
+persist_new :: proc() -> bool {
+	return persist_wanted() && persist_possible()
 }
 
 
@@ -120,13 +137,14 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 	s := &t.session
 	display := persist_display()
 
-	// The terminal the session had, at the size it was let go at
+	// The terminal the session had, at the size it was let go at, if herdr-core
+	// shows it is one typo started for this project
 	if t.address != "" {
 		term.session_attach_remote(
 			s,
 			&persist.client,
 			t.address,
-			t.core_id,
+			persist_expect(t.core_id),
 			display,
 			herdr.DEFAULT_HISTORY,
 			herdr.Size{t.let_go_at.x, t.let_go_at.y},
@@ -148,7 +166,7 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 	spec := herdr.Spec {
 		argv   = command_argv(line),
 		cwd    = terminal_cwd(t),
-		env    = persist_env(),
+		env    = terminal_env(t, persist_env()),
 		labels = persist_labels(),
 	}
 	if len(spec.argv) == 0 do spec.line = line
@@ -157,17 +175,15 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 }
 
 
-// The ids the session keeps for a persistent terminal: its address and its
-// core. A terminal not shown since the session opened keeps the ones it had
+// The ids the session keeps for a persistent terminal: its address and the
+// core it is on. A terminal not shown since the session opened keeps the ones
+// it had, and one refused the ones it was named by
 persist_ids :: proc(t: ^Terminal) -> (address, core_id: string) {
 	if !t.persistent do return "", ""
 	if t.address != "" do return t.address, t.core_id
+	if !persist.started do return "", ""
 
-	address = term.session_remote_address(&t.session)
-	if address == "" || !persist.started {
-		return "", ""
-	}
-	return address, herdr.client_status(&persist.client).core_id
+	return term.session_remote_ids(&t.session)
 }
 
 
@@ -182,19 +198,76 @@ persist_size :: proc(t: ^Terminal) -> [2]u16 {
 
 
 // Ends a herdr-core terminal no pane shows: one from the session whose pane
-// closed before it was shown
+// closed before it was shown, if herdr-core shows it is one typo started for
+// this project
 persist_kill :: proc(address, core_id: string) {
-	if persist.started do herdr.client_kill(&persist.client, address, core_id)
+	if !persist.started do return
+	herdr.client_kill(&persist.client, address, persist_expect(core_id))
 }
 
 
-// A terminal from the session: attached to its herdr-core terminal once shown,
-// at `size` (its columns and rows when typo let go of it, {} if not known)
+// A terminal from the session: attached to its herdr-core terminal once
+// shown, at `size` (its columns and rows when typo let go of it; {} if not
+// known, or not a size a grid takes). The session is the project's file, so
+// nothing is sent to that terminal, or ends it, before herdr-core shows it is
+// one typo started for this project, on the core named (persist_expect)
 persist_restore :: proc(t: ^Terminal, address, core_id: string, size: [2]u16) {
 	t.persistent = true
 	t.address = strings.clone(address)
 	t.core_id = strings.clone(core_id)
-	t.let_go_at = size
+	t.let_go_at = term.remote_size_valid({size.x, size.y}) ? size : {}
+}
+
+
+// What a terminal named by the session must be (temp): on the core it names,
+// and labeled as typo labels the terminals it starts in this project
+// (persist_labels). The project's folder compares without case on Windows
+// (not on macOS, whose volumes usually don't care either), or by where it
+// leads: the project opened another way (an 8.3 name, a subst or mapped
+// drive, a junction, a link) still has its terminals
+@(private = "file")
+persist_expect :: proc(core_id: string) -> herdr.Expect {
+	folder := herdr.Folder {
+		key     = LABEL_PROJECT,
+		real    = g.project.real_root,
+		resolve = persist_resolve,
+	}
+	return {
+		core   = core_id,
+		labels = persist_labels(),
+		fold   = ODIN_OS == .Windows,
+		folder = folder,
+	}
+}
+
+
+// Where a project's folder a terminal's label names leads (temp), for
+// herdr.Expect on the client's thread: "" for a path typo never labels a
+// terminal with (not absolute, or a device's)
+@(private = "file")
+persist_resolve :: proc(path: string) -> string {
+	if !filepath.is_abs(path) || device_path(path) {
+		return ""
+	}
+	return resolved_path(path)
+}
+
+
+// Whether a path names a device or the system's namespace rather than a
+// folder (`\\.\`, `\\?\`, `\??\`)
+@(private = "file")
+device_path :: proc(path: string) -> bool {
+	when ODIN_OS == .Windows {
+		if len(path) < 4 || !is_separator(path[0]) || !is_separator(path[3]) {
+			return false
+		}
+
+		win32 := is_separator(path[1]) && (path[2] == '.' || path[2] == '?')
+		nt := path[1] == '?' && path[2] == '?'
+		return win32 || nt
+	} else {
+		return false
+	}
 }
 
 
@@ -240,6 +313,6 @@ persist_env :: proc() -> []string {
 persist_labels :: proc() -> []string {
 	labels := make([]string, 2, context.temp_allocator)
 	labels[0] = LABEL_TYPO
-	labels[1] = fmt.tprintf("typo.project=%s", g.workspace.root)
+	labels[1] = fmt.tprintf("%s=%s", LABEL_PROJECT, g.workspace.root)
 	return labels
 }

@@ -66,6 +66,53 @@ test_server_fields :: proc(t: ^testing.T) {
 }
 
 
+// A server's program by a path that isn't absolute is a problem, kept as
+// written but never looked for (typo's current folder is the system folder);
+// a name on PATH and an absolute path aren't
+@(test)
+test_relative_program_paths :: proc(t: ^testing.T) {
+	src := `
+[lsp.a]
+path = "bin/a-server"
+
+[lsp.b]
+command = ['.\b-server.exe', "--stdio"]
+
+[lsp.c]
+command = ["c-server", "--stdio"]
+
+[lsp.d]
+path = 'C:\tools\d-server.exe'
+command = ['.\ignored.exe']
+`
+	doc, err := toml.parse(src)
+	testing.expect_value(t, err.line, 0)
+	defer toml.destroy(doc)
+
+	overrides: [dynamic]Server_Override
+	problems: [dynamic]string
+	defer {
+		server_overrides_clear(&overrides)
+		delete(overrides)
+		delete(problems)
+	}
+	load_server_overrides(&overrides, doc, &problems)
+
+	testing.expect_value(t, len(problems), 2)
+	if len(problems) == 2 {
+		testing.expect_value(t, problems[0], "lsp.a.path must be an absolute path")
+		want := "lsp.b.command must name its program on PATH or by an absolute path"
+		testing.expect_value(t, problems[1], want)
+	}
+	a := find_server_override(overrides[:], "a")
+	testing.expect(t, a != nil && a.path == "bin/a-server", "kept as written")
+
+	// Not found, at once, whatever the current folder holds
+	path, known := program_path("bin/a-server")
+	testing.expect(t, known && path == "")
+}
+
+
 // Install commands in settings.toml: one string (as older files have it) or a
 // list, an empty list for none; written back the same way, and winning over
 // the built-in commands
@@ -174,6 +221,7 @@ test_server_installs :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(installs.offered), 3)
 	if len(installs.offered) == 3 {
 		testing.expect_value(t, installs.offered[0].command, "npm install -g x")
+		testing.expect_value(t, installs.offered[0].program, "C:/node/npm.cmd")
 		testing.expect_value(t, installs.offered[1].command, "pip install x")
 		testing.expect_value(t, installs.offered[2].command, "cargo install x")
 		testing.expect(t, installs.offered[2].builds && !installs.offered[0].builds)

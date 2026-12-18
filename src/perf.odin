@@ -79,6 +79,11 @@ Perf :: struct {
 	read_wanted:      bool,
 	read_area:        sdl.Rect, // device pixels
 	read_back:        [][4]u8,  // owned; the area as last read, row by row
+
+	// The texts a frame drew in an area (want_texts)
+	texts_frame:      u64,
+	texts_area:       gfx.Rect,
+	texts:            [dynamic]string, // owned
 }
 
 Frame_Part :: enum {
@@ -100,6 +105,7 @@ Share_Kind :: enum {
 	Syntax,
 	Marks,
 	Plugin,
+	Media,
 }
 
 Phase :: struct {
@@ -132,12 +138,16 @@ Phase :: struct {
 	// after edits, taking parses from their thread, highlighting what is drawn);
 	// 0 = not reported
 	syntax_limit: f64,
-	// Limit (ms) on the text view's marks (the word at the caret elsewhere, the
+	// Limit (ms) on the text view's marks (the selected text elsewhere, the
 	// matching bracket) in any frame; 0 = not reported
 	marks_limit:  f64,
 	// Limit (ms) on plugins' work on the UI thread in any frame (taking what
 	// they hand over, answering calls); 0 = not reported
 	plugin_limit: f64,
+	// Limit (ms) on rendered Markdown's media work on the UI thread in any frame
+	// (taking images and lookups, following the workspace's index); 0 = not
+	// reported
+	media_limit:  f64,
 	idle:         bool, // let the app sleep between frames
 }
 
@@ -222,6 +232,12 @@ PHASES := [?]Phase {
 	{name = "resizing the window, Markdown (rendered)", step = phase_resize, frame_limit = 8},
 	{name = "spaces and tabs in Markdown (rendered)", step = phase_md_whitespace},
 	{name = "zooming 4 MB Markdown (rendered)", step = phase_zoom_markdown, frame_limit = 8},
+	{
+		name        = "wikilinks while the index is built (rendered)",
+		step        = phase_wikilinks, // perf_wikilinks.odin
+		frame_limit = 8,
+		media_limit = 1,
+	},
 	{name = "file finder", step = phase_finder, frame_limit = 8},
 	{name = "open and recent files in the finder", step = phase_finder_ranks},
 	{name = "settings window", step = phase_settings, frame_limit = 8},
@@ -231,9 +247,9 @@ PHASES := [?]Phase {
 	{name = "keybindings too wide for their row", step = phase_settings_binding_room},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
 	// perf_polish.odin
-	{name = "bracket marks, search panel and border looks", step = phase_polish},
+	{name = "bracket marks and border looks", step = phase_polish},
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
-	{name = "sidebar behind the panes, its search", step = phase_sidebar, frame_limit = 8},
+	{name = "sidebar behind the panes", step = phase_sidebar, frame_limit = 8},
 	// perf_sidebar_size.odin
 	{name = "sidebar width and side", step = phase_sidebar_size, frame_limit = 8},
 	// perf_tree.odin
@@ -324,6 +340,10 @@ PHASES := [?]Phase {
 	{name = "a large file asks first; Cancel opens nothing", step = phase_large_asks},
 	{name = "closing a file while it loads", step = phase_close_loading},
 	{name = "8 MB single-line file", step = phase_long_line, frame_limit = 25},
+	{
+		name = "many marks, selections, problems and carets on long lines", // perf_long_line.odin
+		step = phase_long_line_marks,
+	},
 	{name = "terminal full-screen redraws", step = phase_terminal_redraw, frame_limit = 12},
 	{name = "block elements and box drawing fill their cells", step = phase_box_glyphs},
 	{name = "terminal full of block characters", step = phase_terminal_blocks, frame_limit = 12},
@@ -348,6 +368,12 @@ PHASES := [?]Phase {
 	{name = "typo <file> in the terminal", step = phase_ipc_open},
 	// perf_control.odin
 	{name = "typo ctl in the terminal", step = phase_control, control_limit = 1},
+	{
+		name          = "decisions only the user makes", // perf_decisions.odin
+		step          = phase_decisions,
+		control_limit = 1,
+		plugin_limit  = 1,
+	},
 	{name = "closing a terminal that runs a program", step = phase_terminal_close},
 	{
 		name        = "persistent terminal (herdr-core)",
@@ -356,6 +382,7 @@ PHASES := [?]Phase {
 	},
 	{name = "recent projects popup", step = phase_project_picker},
 	{name = "typo's window frame", step = phase_window_frame},
+	{name = "the File menu", step = phase_file_menu}, // perf_file_menu.odin
 	{name = "go to line", step = phase_goto_line},
 	{name = "text fields with the mouse and keys", step = phase_text_fields},
 	{name = "zooming panes", step = phase_zoom_panes},
@@ -394,6 +421,7 @@ PHASES := [?]Phase {
 		frame_limit = 8,
 		lsp_limit   = 1,
 	},
+	{name = "the animated caret everywhere, its slider", step = phase_caret}, // perf_caret.odin
 	{name = "idle with the terminal focused", step = phase_idle, idle = true},
 }
 
@@ -432,6 +460,8 @@ perf_end :: proc() {
 	for f in p.failures do delete(f)
 	delete(p.failures)
 	delete(p.read_back)
+	for s in p.texts do delete(s)
+	delete(p.texts)
 	free(p)
 	g.perf = nil
 
@@ -642,6 +672,7 @@ share_of :: proc(kind: Share_Kind) -> (share: ^uitime.Share, name: string) {
 	case .Syntax:   return &syntax.ui_share, "highlighting"
 	case .Marks:    return &marks_ui, "word and bracket marks"
 	case .Plugin:   return &plugins.ui_share, "plugins"
+	case .Media:    return &mdview.media_ui, "Markdown's images and links"
 	}
 	return nil, ""
 }
@@ -660,6 +691,7 @@ share_limits :: proc(phase: Phase) -> [Share_Kind]f64 {
 		.Syntax   = phase.syntax_limit,
 		.Marks    = phase.marks_limit,
 		.Plugin   = phase.plugin_limit,
+		.Media    = phase.media_limit,
 	}
 }
 
@@ -927,6 +959,32 @@ want_frame :: proc(p: ^Perf, r: gfx.Rect) {
 	s := gfx.scale
 	p.read_area = {i32(r.x * s), i32(r.y * s), i32(r.w * s), i32(r.h * s)}
 	p.read_wanted = true
+}
+
+
+// Asks for the texts this frame draws within an area (logical pixels), in
+// p.texts by the next frame's step
+@(private)
+want_texts :: proc(p: ^Perf, r: gfx.Rect) {
+	for s in p.texts do delete(s)
+	clear(&p.texts)
+	p.texts_area = r
+	p.texts_frame = g.frame
+}
+
+
+// A text render_clay_commands draws: kept if a step asked for its area this
+// frame (want_texts)
+perf_text_drawn :: proc(s: string, box: clay.BoundingBox) {
+	p := g.perf
+	if p == nil || p.texts_frame != g.frame || p.texts_area == {} {
+		return
+	}
+
+	middle := [2]f32{box.x + box.width / 2, box.y + box.height / 2}
+	if gfx.rect_contains(p.texts_area, middle) {
+		append(&p.texts, strings.clone(s))
+	}
 }
 
 
@@ -1696,9 +1754,13 @@ phase_word_completion :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
+// Page by page, the word at the caret selected each time, so its other places
+// in view are marked
 @(private = "file")
 phase_scroll :: proc(p: ^Perf, frame: int) -> bool {
-	textedit.move(focused_editor(), .Page_Down, false)
+	e := focused_editor()
+	textedit.move(e, .Page_Down, false)
+	textedit.select_next(e)
 	return frame == 120
 }
 
@@ -2014,15 +2076,15 @@ phase_settings :: proc(p: ^Perf, frame: int) -> bool {
 
 	case frame <= 16:
 		// Every category, one a frame
-		perf_press_chord(.PAGEDOWN, sdl.KMOD_LCTRL)
+		perf_press_chord(.DOWN, sdl.KMOD_LCTRL)
 
 	case frame == 17:
 		switching := slowest_frame(p, 6, 17)
 		name := "showing another category, slowest frame CPU"
 		result(p, name, switching, "ms", SETTINGS_FRAME_MAX)
-		check(p, "Ctrl+PgDn goes through the categories", w.category == .Advanced)
-		perf_press_chord(.PAGEUP, sdl.KMOD_LCTRL)
-		check(p, "Ctrl+PgUp goes back", w.category == .Keybindings)
+		check(p, "Ctrl+Down goes through the categories", w.category == .Advanced)
+		perf_press_chord(.UP, sdl.KMOD_LCTRL)
+		check(p, "Ctrl+Up goes back", w.category == .Keybindings)
 
 	case frame == 18:
 		perf_press(sdl.K_DOWN)
@@ -3274,31 +3336,21 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// The sidebar behind the panes and its search field. Two panes, one above the
-// other, part across the search field. Shown: the panes start a gap right of it
-// and its rows react. Hidden: it stays laid out under the panes, a rename in
-// it is dropped, a press where a row was doesn't reach it, and nothing of it
-// shows between the panes (read back from the window). Sliding back: rows the
-// panes still cover don't react.
-// A press on the field opens its panel, growing out of the field into the
-// sidebar's column, level with the panes, over the tree (whose rows under it
-// don't react); Page Down scrolls the row it selects into view, whole; typed
-// keys list the files matching, a press on one opens it and the panel shrinks
-// back into the field, keeping what it holds as it was open (a press on the
-// field's place meanwhile opens it again), and Escape empties and closes it.
-// Each step waits for the panes to settle
+// The sidebar behind the panes. Two panes, one above the other, part across
+// the shelf's heading. Shown: the panes start a gap right of it and its rows
+// react. Hidden: it stays laid out under the panes, a rename in it is dropped,
+// a press where a row was doesn't reach it, and nothing of it shows between
+// the panes (read back from the window). Sliding back: rows the panes still
+// cover don't react. Then the tree selects the focused file's row, and Find
+// file opens the finder. Each step waits for the panes to settle
 @(private = "file")
 phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
-	@(static) row_at: [2]f32  // a folder's row, while shown
-	@(static) before: string  // the file open before, reopened at the end
+	@(static) row_at: [2]f32 // a folder's row, while shown
+	@(static) before: string // the file open before, reopened at the end
 	@(static) mouse: [2]f32
-	@(static) early: gfx.Rect // the search's panel as it opens
-	sep := os.Path_Separator
 	folder := path_in_dir(p, "sidebar_dir")
-	// In a folder whose name makes its row in the search's panel wider than it
-	deep := "deep_folder_with_a_name_long_enough_to_make_its_row_wider_than_the_panel"
-	target := path_in_dir(p, fmt.tprintf("sidebar_dir%c%s%csidebar_target.txt", sep, deep, sep))
+	target := path_in_dir(p, fmt.tprintf("sidebar_dir%csidebar_target.txt", os.Path_Separator))
 	below := path_in_dir(p, "sidebar_below.txt")
 
 	if frame == 0 {
@@ -3307,31 +3359,24 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 			before = strings.clone(e.path)
 		}
 
-		// A file in a folder, in the tree and the index; another to split with
-		_ = os.make_directory_all(parent_dir(target))
+		// A file in a folder, in the tree; another to split with
+		_ = os.make_directory_all(folder)
 		_ = os.write_entire_file(target, transmute([]u8)string("target\n"))
 		_ = os.write_entire_file(below, transmute([]u8)string("below\n"))
-		for i in 0 ..< SIDEBAR_PAGE_FILES {
-			page := sidebar_page_file(p, i)
-			_ = os.write_entire_file(page, transmute([]u8)string("page\n"))
-		}
 		workspace_refresh(&g.workspace)
 		finder_invalidate()
 
 		g.sidebar_visible = true
-		split_across_search(below)
+		split_across_shelf(below)
 		p.mark_frame = frame
 		return false
 	}
-	// Step 4 looks while the panes slide back, step 6 while the panel opens,
-	// steps 10 and 15 while it closes
-	sliding := step == 4 || step == 6 || step == 10 || step == 15
+	// Step 4 looks while the panes slide back
+	sliding := step == 4
 	if (g.animating && !sliding) || frame < p.mark_frame + 2 {
 		return false
 	}
 
-	s := &g.sidebar_search
-	panel_id := clay.ID("SidebarSearchPanel")
 	sidebar, laid_out := element_rect(clay.ID("Sidebar"))
 	area, _ := element_rect(clay.ID("WorkArea"))
 	left := panes_left()
@@ -3398,219 +3443,26 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "showing: covered rows don't react", covered && !on_row)
 		next_step(p, &step, frame)
 
-	case 5: // press the search field
-		at, _ := element_center(clay.ID("SidebarSearch"))
-		g.mouse_pos, g.mouse_pressed, g.mouse_down, g.mouse_clicks = at, true, true, 1
-		next_step(p, &step, frame)
-
-	case 6: // the panel opens, growing
-		g.mouse_down = false
-		check(p, "a press on the field opens its panel", s.open)
-
-		early, _ = element_rect(panel_id)
-		next_step(p, &step, frame)
-
-	case 7: // grown out of the field into the sidebar's column; open files first
-		if sidebar_search_busy() do return false
-
-		panel, _ := element_rect(panel_id)
-		grew := early.h > 0 && early.h < panel.h && early.w < panel.w
-		check(p, "the panel grows as it opens", grew)
-
-		column := sidebar.x + PANE_GAP == panel.x && panel.w == sidebar_width()
-		check(p, "into the sidebar's column, a gap from the panes", column)
-		check(p, "and doesn't reach over them", panel.x + panel.w + PANE_GAP == area.x)
-		level := panel.y == area.y && panel.y + panel.h == area.y + area.h
-		check(p, "level with the panes, top and bottom", level)
-
-		field, _ := element_rect(clay.ID("SidebarSearch"))
-		check(p, "its field is at its top", field.x == panel.x + 1 && field.y == panel.y + 1)
-
-		results := s.search.results
-		open_first := false
-		if len(results) > 0 {
-			rank, ranked, _ := search_file_rank(&s.search, results[0].index)
-			open_first = ranked && rank.open
-		}
-		check(p, "with no query it lists the open files first", open_first)
-
-		// A page down, past the rows in view
-		perf_press(sdl.K_PAGEDOWN)
-		next_step(p, &step, frame)
-
-	case 8: // the row selected scrolled into view, whole; then a query
-		if sidebar_search_busy() do return false
-
-		list, _ := element_rect(clay.ID("SidebarResults"))
-		results := s.search.results
-		row: gfx.Rect
-		if s.selected < len(results) {
-			row, _ = element_rect(search_row_id(g.finder.files[results[s.selected].index]))
-		}
-		scroll := clay.GetScrollContainerData(clay.ID("SidebarResults"))
-		scrolled := scroll.found && scroll.scrollPosition.y < 0
-		whole := row.y >= list.y && row.y + row.h <= list.y + list.h
-		check(p, "Page Down scrolls its row into view, whole", scrolled && whole)
-
-		perf_type("sidebar_target")
-		next_step(p, &step, frame)
-
-	case 9: // the files match in the panel, the tree stays; press the one found
-		if sidebar_search_busy() do return false
-
-		_, listed := element_rect(clay.ID("SidebarResults"))
-		results := s.search.results
-		found := listed && len(results) > 0 && same_path(g.finder.files[results[0].index], target)
-		check(p, "typing lists the matching files", found)
-
-		tree, laid_out := element_rect(clay.ID("SidebarFiles"))
-		check(p, "and the tree stays laid out under the panel", laid_out)
-
-		// Its rows under the panel don't react
-		g.mouse_pos = {tree.x + tree.w / 2, tree.y + TREE_ROW_HEIGHT / 2}
-		_, on_row := tree_row_under_pointer()
-		check(p, "the tree's rows under it don't react", !on_row && search_panel_covers_pointer())
-
-		// A row wider than the panel cuts its text, and leaves the field alone
-		panel, _ := element_rect(panel_id)
-		field, _ := element_rect(clay.ID("SidebarSearch"))
-		clear, _ := element_rect(clay.ID("SidebarSearchClear"))
-		list := clay.GetScrollContainerData(clay.ID("SidebarResults"))
-		right := panel.x + panel.w
-		inside := field.x + field.w <= right && clear.x + clear.w <= right
-		check(p, "a long path keeps the field and its clear button in the panel", inside)
-		fits := list.found && list.contentDimensions.width <= list.scrollContainerDimensions.width
-		check(p, "and its row is cut to the panel's width", fits)
-
-		at, _ := element_center(search_row_id(target))
-		g.mouse_pos, g.mouse_pressed, g.mouse_down, g.mouse_clicks = at, true, true, 1
-		next_step(p, &step, frame)
-
-	case 10: // closing: the box shrinks, what it holds keeps its size
-		g.mouse_down = false
-
-		// The frame the press closed it laid it out where it was
-		panel, closing := element_rect(panel_id)
-		if s.shown && panel.h >= area.h && frame < p.mark_frame + 10 {
-			return false
-		}
-		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
-		field, _ := element_rect(clay.ID("SidebarSearch"))
-		_, rows := element_rect(clay.ID("SidebarResults"))
-		shrinking := closing && !s.open && panel.h < area.h && panel.h > slot.h
-		check(p, "closing, the panel shrinks back over frames", shrinking)
-		kept := field.h == PANE_HEADER_HEIGHT - 1 && rows
-		check(p, "and keeps its field and rows as they were open", kept)
-		next_step(p, &step, frame)
-
-	case 11: // opened and focused; the panel shrank back into the field; then
-		// Enter on a query
-		if s.shown do return false
-
-		e := focused_editor()
-		opened := e != nil && same_path(e.path, target)
-		check(p, "a press on a result opens it", opened)
-		check(p, "and closes the panel", !s.open && len(s.field.text) == 0)
-
-		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
-		field, _ := element_rect(clay.ID("SidebarSearch"))
-		_, panel_laid_out := element_rect(panel_id)
-		back := !panel_laid_out && field.x == slot.x && field.y == slot.y
-		check(p, "which shrinks back into the field, in the sidebar again", back)
-
-		if pane := pane_with_file(target); pane != nil {
-			pane_close(pane, ask = false)
-		}
-		sidebar_search_open()
-		perf_type("sidebar_target")
-		next_step(p, &step, frame)
-
-	case 12: // Enter opens the first match
-		if sidebar_search_busy() do return false
-
-		perf_press(sdl.K_RETURN)
-		next_step(p, &step, frame)
-
-	case 13: // opened, and the panel closed; then a query
-		e := focused_editor()
-		opened := e != nil && same_path(e.path, target)
-		check(p, "Enter opens the first match", opened)
-		check(p, "and closes the panel", !s.open && len(s.field.text) == 0)
-
-		// The tree selects the focused file's row, and none while a terminal is focused
-		file_selected := opened && same_path(tree_selected_file(), target)
+	case 5: // the tree selects the focused file's row, none while a terminal is
+		// focused; Find file opens the finder
+		pane := open_loaded(target)
+		file_selected := same_path(tree_selected_file(), target)
 		pane_focus(perf_panes.terminal)
 		none_selected := tree_selected_file() == ""
-		pane_focus(pane_with_file(target))
+		pane_focus(pane)
 		check(p, "the tree selects the focused file", file_selected)
 		check(p, "and nothing while a terminal is focused", none_selected)
 
-		sidebar_search_open()
-		perf_type("sidebar")
-		next_step(p, &step, frame)
-
-	case 14: // open: Escape
-		perf_press(sdl.K_ESCAPE)
-		next_step(p, &step, frame)
-
-	case 15: // closing, the panel covers the field: a press on its place
-		check(p, "Escape starts closing the panel", s.shown && !s.open)
-
-		slot, _ := element_rect(clay.ID("SidebarSearchSlot"))
-		g.mouse_pos = {slot.x + slot.w / 2, slot.y + slot.h / 2}
-		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
-		next_step(p, &step, frame)
-
-	case 16:
-		g.mouse_down = false
-		check(p, "a press on the field while the panel closes opens it again", s.open)
-
-		perf_press(sdl.K_ESCAPE)
-		next_step(p, &step, frame)
-
-	case 17:
-		if s.shown do return false
-
-		_, panel := element_rect(panel_id)
-		closed := !panel && !s.open && len(s.field.text) == 0
-		check(p, "Escape empties the field and closes the panel", closed)
-
-		// Find file opens the panel; a press outside closes it, keeping the query
 		run_command(.Find_File)
-		check(p, "Find file opens the panel", s.open && !g.finder.open)
-		perf_type("kept")
-		g.mouse_pos = {area.x + area.w / 2, area.y + area.h / 2}
-		g.mouse_pressed, g.mouse_down, g.mouse_clicks = true, true, 1
-		next_step(p, &step, frame)
-
-	case 18:
-		g.mouse_down = false
-		if s.shown do return false
-
-		kept := !s.open && line_edit_string(&s.field) == "kept"
-		check(p, "a press outside closes it, keeping the query", kept)
-		_, clear_shown := element_rect(clay.ID("SidebarSearchClear"))
-		check(p, "which the sidebar's field shows, with its clear button", clear_shown)
-		sidebar_search_close()
-
-		// With the sidebar hidden, Find file opens the finder
-		g.sidebar_visible = false
-		run_command(.Find_File)
-		check(p, "hidden, Find file opens the finder", g.finder.open)
+		check(p, "Find file opens the finder", g.finder.open)
 		finder_close()
-		g.sidebar_visible = true
 
 		// Back as it was
 		for path in ([]string{target, below}) {
-			if pane := pane_with_file(path); pane != nil {
-				pane_close(pane, ask = false)
+			if open := pane_with_file(path); open != nil {
+				pane_close(open, ask = false)
 			}
 		}
-		for i in 0 ..< SIDEBAR_PAGE_FILES {
-			_ = os.remove(sidebar_page_file(p, i))
-		}
-		workspace_refresh(&g.workspace)
-		finder_invalidate()
 		g.mouse_pos = mouse
 		if before != "" do open_loaded(before)
 		delete(before)
@@ -3621,22 +3473,11 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// Files enough for the search's panel to page through, whatever the window's
-// height
-@(private = "file")
-SIDEBAR_PAGE_FILES :: 60
-
-
-@(private = "file")
-sidebar_page_file :: proc(p: ^Perf, i: int) -> string {
-	return path_in_dir(p, fmt.tprintf("sidebar_dir%csidebar_page_%02d.txt", os.Path_Separator, i))
-}
-
-
 // Opens a file in a pane under the focused one, the two parting across the
-// sidebar's search field (as last laid out), so its edge shows between them
+// shelf's heading (its new terminal button, as last laid out), so the
+// sidebar's edge shows between them
 @(private = "file")
-split_across_search :: proc(path: string) {
+split_across_shelf :: proc(path: string) {
 	above := g.panes.focused
 	pane := pane_loaded(path)
 	if above == nil || above == pane {
@@ -3644,8 +3485,8 @@ split_across_search :: proc(path: string) {
 	}
 
 	work := work_rect()
-	field, _ := element_rect(clay.ID("SidebarSearch"))
-	gap_top := field.y + field.h / 2 - PANE_GAP / 2
+	heading, _ := element_rect(clay.ID("NewTerminal"))
+	gap_top := heading.y + heading.h / 2 - PANE_GAP / 2
 	share := 1 - (gap_top - work.y) / (work.h - PANE_GAP)
 	pane_move(pane, {kind = .Split, target = above, side = .Bottom, share = share})
 }
@@ -5742,6 +5583,15 @@ perf_lsp_client: ^langs.Client
 PERF_FAKE_SERVER :: "build/fake_lsp.exe" when ODIN_OS == .Windows else "build/fake_lsp"
 
 
+// The fake server's full path, in the checkout the suite was started from
+// (typo leaves that folder: launch_folder.odin); "" if it isn't built
+@(private = "file")
+perf_fake_server :: proc() -> string {
+	path, _ := os.join_path({launch_folder, PERF_FAKE_SERVER}, context.temp_allocator)
+	return process.find_executable(path, context.temp_allocator)
+}
+
+
 // The fake server (src/lsp/fake_server) set up in settings.toml for Odin files:
 // it starts when code.odin opens and follows typing (each keystroke a
 // didChange of a 400 KB document)
@@ -5753,7 +5603,7 @@ phase_lsp_typing :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == 0 {
 		step = 0
 		client^ = nil
-		fake := process.find_executable(PERF_FAKE_SERVER, context.temp_allocator)
+		fake := perf_fake_server()
 		check(p, "the fake server is built", fake != "")
 		if fake == "" do return true
 
@@ -6637,10 +6487,9 @@ phase_lsp_settings :: proc(p: ^Perf, frame: int) -> bool {
 	w := &g.settings_window
 
 	if frame == 0 {
-		fake := process.find_executable(PERF_FAKE_SERVER, context.temp_allocator)
+		fake := perf_fake_server()
 		check(p, "the fake server is built", fake != "")
 		if fake == "" do return true
-		fake, _ = os.get_absolute_path(fake, context.temp_allocator)
 
 		// Install puts a copy in a folder on PATH
 		bin := path_in_dir(p, "bin")
@@ -6652,7 +6501,8 @@ phase_lsp_settings :: proc(p: ^Perf, frame: int) -> bool {
 		// Two servers for Odin: one runs, one isn't installed yet
 		langs.state.active = true
 		perf_server("fake", fake)
-		perf_server("fake-install", "fake-install", fmt.tprintf("%s --copy-to %s", fake, target))
+		install := fmt.tprintf(`"%s" --copy-to "%s"`, fake, target) // paths with spaces too
+		perf_server("fake-install", "fake-install", install)
 
 		// And one whose program is a path too long to show whole
 		perf_server("fake-far", "fake-far")

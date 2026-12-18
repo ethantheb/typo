@@ -79,7 +79,7 @@ recent_section :: proc(max_height: f32) {
 		if clay.UI()({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFixed(26)},
-				padding = {left = 12, right = 6},
+				padding = {left = sidebar_heading_left(), right = 6},
 				childAlignment = {y = .Center},
 			},
 		}) {
@@ -114,10 +114,11 @@ recent_row :: proc(row: Recent_Row, selected: bool) {
 	id := recent_row_id(row.path)
 	rel := project_rel(row.path)
 
-	if list_row(id, selected, SHELF_ROW_HEIGHT, 8, 7) {
+	insets := sidebar_row_insets()
+	if list_row(id, selected, SHELF_ROW_HEIGHT, SIDEBAR_ROW_LEFT, SIDEBAR_ICON_GAP, insets) {
 		badge: Maybe(gfx.Icon_Badge)
 		if row.pinned do badge = gfx.Icon_Badge{.Pin, gfx.theme.accent_text}
-		icon(file_icon(row.path), row_icon_color(selected), 14, badge)
+		icon(file_icon(row.path), row_icon_color(selected), PANE_ICON_SIZE, badge)
 
 		// Clipped, so a long name cuts off instead of widening the sidebar
 		if clay.UI()({

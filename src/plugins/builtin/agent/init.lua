@@ -1176,7 +1176,9 @@ end
 -- A permission prompt's options, on as many lines as a narrow pane needs.
 -- On the newest prompt (several can wait), Enter allows once and Esc
 -- rejects, the first option of each kind. One without options can be
--- dismissed, which answers it cancelled
+-- dismissed, which answers it cancelled. They are decisions: only the
+-- user's own pointer and keys press them, never typo ctl's (the agent has
+-- typo ctl), and typo ctl's requests wait while one shows
 local function permission_buttons(view, entry)
   local row = {}
   local keyed = newest_prompt(view.state) == entry
@@ -1187,6 +1189,7 @@ local function permission_buttons(view, entry)
       id = format("perm%d.dismiss", entry.uid),
       label = "Dismiss",
       key = reject_key,
+      decision = true,
       on_click = function() answer_permission(view, entry, nil) end,
     })
   end
@@ -1203,6 +1206,7 @@ local function permission_buttons(view, entry)
       label = option.name or option.optionId,
       primary = k == 1 and kind:match("^allow") ~= nil,
       key = key,
+      decision = true,
       on_click = function() answer_permission(view, entry, option.optionId) end,
     })
   end
@@ -1484,7 +1488,8 @@ local function status_line(s)
   return table.concat(parts, " · ")
 end
 
--- The session's modes, as a select
+-- The session's modes, as a select: how the agent asks before acting is the
+-- user's decision, so only their own pointer and keys change it
 local function mode_select(view)
   local s = view.state
   if not s.modes or #s.modes == 0 then
@@ -1502,6 +1507,7 @@ local function mode_select(view)
     value = s.mode,
     options = options,
     tooltip = "How the agent asks before acting",
+    decision = true,
     on_change = function(value)
       if s.conn and s.ready then
         set_mode(view, value)
@@ -2085,29 +2091,9 @@ local CONTROL = {
     run = function(view) return status_of(view) end,
   },
   wait = {
-    doc = "Answers once the agent stops working (idle, or a permission prompt waits)",
+    doc = "Answers once the agent stops working (idle, or a permission prompt waits " ..
+      "for the user, who answers it in the pane)",
     run = function(view, _, request) hold(view, request, nil) end,
-  },
-  permit = {
-    doc = "Answers the waiting permission prompt: allow, deny or an option's id",
-    run = function(view, args)
-      local entry = waiting_permission(view.state)
-      if not entry then
-        return nil, "no permission prompt waits"
-      end
-      local want = args[1] or ""
-      for _, option in ipairs(entry.permission.options) do
-        local kind = tostring(option.kind)
-        local fits = option.optionId == want
-          or (want == "allow" and kind == "allow_once")
-          or (want == "deny" and kind == "reject_once")
-        if fits then
-          answer_permission(view, entry, option.optionId)
-          return status_of(view)
-        end
-      end
-      return nil, "permit takes allow, deny or one of the prompt's option ids"
-    end,
   },
   cancel = {
     doc = "Stops the turn under way and drops the queued messages",

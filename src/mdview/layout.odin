@@ -156,6 +156,10 @@ Line_Layout :: struct {
 	code_block: int,
 	scroll:     f32,
 	last_used:  u64,
+
+	// A wikilink's or embed's file was being looked up: shown as found until
+	// it lands, so the view isn't ready (media_loading)
+	waiting:    bool,
 }
 
 @(private)
@@ -203,6 +207,7 @@ Params :: struct {
 	cells:      [][2]i32, // a table row's: where a caret can be in each cell
 	no_wrap:    bool,    // a code block line: one row, scrolled sideways with its block
 	code_block: int,      // ... the block's first line
+	waiting:    bool,     // a wikilink's or embed's file is being looked up
 }
 
 // A table's columns, shared by the layouts of its rows
@@ -709,7 +714,8 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 			touched := touches(e, span_lo, span_hi)
 			apply_span(&ib, s, line_off, seg.lo, seg_hi, touched, text)
 			if s.kind == .Wikilink && !s.embed && !touched {
-				wikilink_look(e, &ib, b.bt.text, s, line_off, seg.lo, seg_hi)
+				state := wikilink_look(e, &ib, b.bt.text, s, line_off, seg.lo, seg_hi)
+				if state == .Pending do p.waiting = true
 			}
 
 			// An image starting on this line: shown below it, its syntax hidden
@@ -719,11 +725,15 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 				if s.reference do dest, _ = markdown.reference_destination(doc, &e.buf, dest)
 				path := image_path(e, markdown.unescape(dest))
 				if s.embed {
-					found: bool
-					path, found = wiki_path(e, dest)
-					if !found do path = image_path(e, dest)
+					found, state := wiki_path(e, dest)
+					switch state {
+					case .Found:   path = found
+					case .Missing: path = image_path(e, dest)
+					case .Pending: path = LOOKING_UP
+					}
+					if state == .Pending do p.waiting = true
 				}
-				img := get_image(path)
+				img := get_image(path, doc_folder(e))
 
 				lo := int(s.lo) + line_off
 				hi := min(int(s.hi), seg_hi) + line_off
@@ -769,8 +779,9 @@ lines_touched :: proc(e: ^View, first, last: int) -> bool {
 }
 
 
-// A wikilink to a note that doesn't exist is dimmed, and without an alias
-// "Note#Heading" shows as "Note > Heading"
+// A wikilink to a note that doesn't exist is dimmed (one still being looked up
+// isn't), and without an alias "Note#Heading" shows as "Note > Heading".
+// Returns what the note was found to be
 @(private = "file")
 wikilink_look :: proc(
 	e: ^View,
@@ -778,7 +789,7 @@ wikilink_look :: proc(
 	bt_text: string,
 	s: markdown.Span,
 	line_off, seg_lo, seg_hi: int,
-) {
+) -> Lookup {
 	target := bt_text[s.url[0]:s.url[1]]
 	note := target
 	if hash := strings.index_byte(target, '#'); hash >= 0 {
@@ -792,14 +803,15 @@ wikilink_look :: proc(
 		}
 	}
 
-	if note == "" do return
-	if _, found := wiki_path(e, note); found {
-		return
-	}
+	if note == "" do return .Found
+
+	_, state := wiki_path(e, note)
+	if state != .Missing do return state
 
 	lo := max(int(s.open_hi), seg_lo)
 	hi := min(int(s.close_lo), seg_hi)
 	for k in lo ..< hi do ib.color[k + line_off] = .Dim
+	return state
 }
 
 
@@ -974,6 +986,7 @@ md_layout :: proc(L: ^Line_Layout, text: string, items: []Item, p: Params) {
 	L.code_block = p.no_wrap ? p.code_block : -1
 	L.header = false
 	L.table_end = p.table_end
+	L.waiting = p.waiting
 	clear(&L.edges)
 	clear(&L.cells)
 	clear(&L.images)
@@ -1869,6 +1882,7 @@ layout_key :: proc(text: string, items: []Item, p: Params, col_w: f32) -> u64 {
 	h = hash_value(h, p.table_end)
 	h = hash_value(h, p.no_wrap)
 	h = hash_value(h, p.code_block)
+	h = hash_value(h, p.waiting)
 	if p.table != nil {
 		h = hash_value(h, p.table.x)
 		for x in p.table.edges do h = hash_value(h, x)

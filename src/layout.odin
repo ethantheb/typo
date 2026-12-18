@@ -40,9 +40,9 @@ build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
 		if clay.UI(clay.ID("Main"))({layout = main}) {
 			sidebar()
 			panes_ui()
+			empty_window_ui()
 		}
 		status_bar()
-		sidebar_search_panel()
 		project_picker_ui()
 		finder_ui()
 		settings_window_ui()
@@ -96,10 +96,13 @@ status_bar :: proc() {
 }
 
 
-// The sidebar, terminal and settings buttons
+// The sidebar, terminal and settings buttons, after the File menu's where the
+// system draws the window's frame (else it is in typo's caption strip)
 @(private = "file")
 status_buttons :: proc() {
 	if clay.UI()({layout = {childGap = 2}}) {
+		if !window_frame.on do file_menu_button({20, 20}, 15)
+
 		if icon_button(
 			clay.ID("SidebarToggle"),
 			.Sidebar,
@@ -113,7 +116,7 @@ status_buttons :: proc() {
 
 		// With a pin while new terminals are pinned; right-click picks which
 		// (context_menu.odin)
-		pinned := persist_wanted()
+		pinned := persist_new()
 		badge: Maybe(gfx.Icon_Badge)
 		if pinned do badge = gfx.Icon_Badge{.Pin, gfx.theme.accent_text}
 		if icon_button(
@@ -237,7 +240,6 @@ update_mouse_cursor :: proc() {
 	case g.over_text_field:
 		want = .TEXT
 	case lsp_rename_covers_pointer(),
-	     search_panel_covers_pointer(),
 	     project_picker_covers_pointer(),
 	     g.finder.open,
 	     g.find.open && pointer_in(clay.ID("FindBar")),
@@ -277,13 +279,14 @@ editor_cursor :: proc() -> sdl.SystemCursor {
 		}
 	}
 
-	// The view under the pointer
+	// The view under the pointer, in the pane drawn on top there
 	for p in g.panes.open {
 		e, ok := p.content.(^Editor)
 		if !ok || !pane_live(p) || e.status != .Text {
 			continue
 		}
 		if !gfx.rect_contains(e.view, g.mouse_pos) do continue
+		if !pointer_over_pane(p) do continue
 
 		over_text := editor_text_hit(e, g.mouse_pos)
 		look := textedit.Pointer.Text

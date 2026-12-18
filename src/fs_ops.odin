@@ -5,6 +5,8 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+import "longpath"
+
 // Creating, renaming and deleting files and folders from the tree, keeping open
 // files, the tree and the finder's index in step
 
@@ -119,9 +121,9 @@ rename_path :: proc(path, name: string) -> (problem: string) {
 	to, _ := filepath.join({filepath.dir(path), name}, context.temp_allocator)
 
 	// Only the case differs: the same file on Windows, so no clash. (The
-	// writer checks again before renaming)
+	// writer's rename refuses a file this misses, one that can't be looked at)
 	same_file := ODIN_OS == .Windows && strings.equal_fold(to, path)
-	if os.exists(to) && !same_file {
+	if os.exists(longpath.utf8(to)) && !same_file {
 		return fmt.tprintf("%s already exists.", name)
 	}
 
@@ -231,21 +233,26 @@ create_path :: proc(dir, name: string, folder: bool) -> (problem: string) {
 	}
 
 	path, _ := filepath.join({dir, name}, context.temp_allocator)
-	if os.exists(path) {
+	if os.exists(longpath.utf8(path)) {
 		return fmt.tprintf("%s already exists.", name)
 	}
 
+	// A file is created only if none is there, so one the check missed (a
+	// network error) is never emptied
 	err: os.Error
 	if folder {
-		err = os.make_directory_all(path)
+		err = os.make_directory_all(longpath.utf8(path))
 	} else {
 		parent := filepath.dir(path)
 		if parent != dir {
-			err = os.make_directory_all(parent)
+			err = os.make_directory_all(longpath.utf8(parent))
 		}
 		if err == nil {
-			err = os.write_entire_file(path, []u8{})
+			err = create_empty(path)
 		}
+	}
+	if err == .Exist {
+		return fmt.tprintf("%s already exists.", name)
 	}
 	if err != nil {
 		return fmt.tprintf("Couldn't create it: %v", err)
@@ -257,6 +264,15 @@ create_path :: proc(dir, name: string, folder: bool) -> (problem: string) {
 
 	if !folder do panes_open_file(path)
 	return ""
+}
+
+
+// Creates an empty file; .Exist if one is there
+@(private = "file")
+create_empty :: proc(path: string) -> os.Error {
+	flags := os.File_Flags{.Write, .Create, .Excl}
+	f := os.open(longpath.utf8(path), flags, os.Permissions_Default_File) or_return
+	return os.close(f)
 }
 
 

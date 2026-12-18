@@ -44,6 +44,7 @@ Editor :: struct {
 	char_w:         f32,                  // monospace advance of the editor font
 	gutter_w:       f32,
 	widest:         Widest_Line,          // the text view's, for sideways scrolling
+	col_table:      textedit.Col_Table,   // the text view's long lines' columns
 	glide:          [2]f64,               // a touchpad's scrolling still to go (glide_take)
 
 	// Set once laid out at its real size with nothing in view still loading
@@ -229,6 +230,7 @@ editor_close :: proc(e: ^Editor) {
 		free(e.md)
 	}
 	mdview.destroy(&e.md_view.mdv)
+	textedit.col_table_destroy(&e.col_table)
 	delete(e.path)
 	delete(e.real)
 	e.real = ""
@@ -275,6 +277,10 @@ caret_line_col :: proc(e: ^Editor) -> (line, col: int) {
 // A key in the editor's view (see textedit.key). Returns true if it was handled
 editor_handle_key :: proc(e: ^Editor, key: sdl.KeyboardEvent) -> bool {
 	if e.status != .Text do return false
+
+	// Keys that edit (Backspace, Enter, Tab) type
+	version := e.buf.version
+	defer if e.buf.version != version do caret_typed()
 	return textedit.key(e, key)
 }
 
@@ -283,6 +289,10 @@ editor_handle_key :: proc(e: ^Editor, key: sdl.KeyboardEvent) -> bool {
 // apply, e.g. no text file is open
 editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 	if e.status != .Text do return false
+
+	// An edit it makes moves the caret as a key's move does (caret_input)
+	version := e.buf.version
+	defer if e.buf.version != version do caret_commanded()
 
 	// Markdown commands edit as typing does, so they show a hidden caret
 	if cmd in MARKDOWN_COMMANDS {
@@ -479,6 +489,7 @@ editor_text_input :: proc(e: ^Editor, text: string) {
 
 	textedit.show_caret(e, true)
 	e.kind.text_input(e, text)
+	caret_typed()
 	lsp_typed(e, text)
 }
 

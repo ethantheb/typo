@@ -11,6 +11,7 @@ package editor
 // pull and fetch run the git command line on its command thread
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 
 import clay "../vendor/clay-odin"
@@ -18,6 +19,7 @@ import sdl "../vendor/sdl3"
 import "git"
 import "gfx"
 import "owned"
+import "term"
 import "uitime"
 
 
@@ -33,6 +35,10 @@ Git_State :: struct {
 	ticker:  sdl.TimerID,   // wakes the loop each second while it runs, for its time
 	note:    Git_Note,      // how the last command went, shown in the pane
 
+	// Why the status can't be read, "" while it can (owned). The worker keeps
+	// trying; `status` is the last one read
+	status_problem: string,
+
 	// History (the Git pane's HISTORY section)
 	log:       git.Log,           // the branch's commits, as of `log_head`
 	log_head:  string,            // owned; HEAD and the upstream when last asked for
@@ -44,9 +50,10 @@ Git_State :: struct {
 // A line the Git pane shows under its buttons; one saying a command went
 // through goes after GIT_NOTE_SHOW
 Git_Note :: struct {
-	text:  string, // owned
-	error: bool,
-	at:    u64,    // when it was set (SDL ticks, ns)
+	text:    string, // owned
+	error:   bool,
+	running: bool,   // the command under way's, which counts its seconds
+	at:      u64,    // when it was set (SDL ticks, ns)
 }
 
 // How long a note that a command went through shows
@@ -77,6 +84,7 @@ git_destroy :: proc() {
 	history_forget()
 	delete(gs.problem)
 	delete(gs.note.text)
+	delete(gs.status_problem)
 	gs^ = {}
 }
 
@@ -104,6 +112,7 @@ git_open_folder :: proc(folder: string) {
 	history_forget()
 	gs.loaded = false
 	git_set_note("", false)
+	set_string(&gs.status_problem, "")
 	git.worker_set_folder(&gs.worker, folder)
 
 	// A command under way is the old repository's: its result is dropped
@@ -160,18 +169,27 @@ git_frame :: proc() {
 			git.status_destroy(&gs.status)
 			gs.loaded = false
 			set_string(&gs.problem, x.problem)
+			set_string(&gs.status_problem, "")
 
 		case git.Status_Ready:
 			git.status_destroy(&gs.status)
 			gs.status = x.status
 			gs.loaded = true
 			x.status = {}
+			set_string(&gs.status_problem, "")
 			diff_views_follow_status()
 			git_marks_follow_status()
 
+		case git.Status_Failed:
+			// It failed through the worker's quick retries, and the worker goes on
+			// trying. Apart from the note, which says how a command went
+			set_string(&gs.status_problem, x.message)
+
 		case git.Op_Failed:
-			// Asked from outside the Git pane: its note alone could go unseen
-			git_set_note(x.message, true)
+			// Asked from outside the Git pane: its note alone could go unseen.
+			// The note is one line; the dialog shows a line per reason
+			note, _ := strings.replace_all(x.message, "\n", "; ", context.temp_allocator)
+			git_set_note(note, true)
 			if x.title != "" && !g.dialog.open {
 				show_notice(x.title, x.message)
 			}
@@ -214,6 +232,7 @@ git_frame :: proc() {
 git_set_note :: proc(text: string, error: bool) {
 	set_string(&g.git.note.text, text)
 	g.git.note.error = error
+	g.git.note.running = false
 	g.git.note.at = sdl.GetTicksNS()
 	if text != "" && !error {
 		wake_after(GIT_NOTE_SHOW / 1_000_000 + 50)
@@ -221,13 +240,18 @@ git_set_note :: proc(text: string, error: bool) {
 }
 
 
-// The note to show under the buttons, or "" once a success's has had its time
-// (a command's stays while it runs)
+// The note to show under the buttons (temp), or "" once a success's has had its
+// time; a command's stays while it runs, its own note counting its seconds
 git_note_shown :: proc() -> string {
 	n := &g.git.note
-	finished := !n.error && g.git.remote == nil
-	if finished && sdl.GetTicksNS() - n.at > GIT_NOTE_SHOW {
+	running := g.git.remote != nil
+	if !n.error && !running && sdl.GetTicksNS() - n.at > GIT_NOTE_SHOW {
 		return ""
+	}
+
+	seconds := git_remote_seconds()
+	if n.running && running && seconds > 0 {
+		return fmt.tprintf("%s %d s", n.text, seconds)
 	}
 	return n.text
 }
@@ -329,6 +353,7 @@ git_unstage :: proc(entries: []git.Entry, notice := false) {
 // in the work tree is left, as git clean leaves it
 git_discard_ask :: proc(entries: []git.Entry, notice := false) {
 	tracked := make([dynamic]string, context.temp_allocator)
+	seen := make([dynamic]git.Seen, context.temp_allocator)
 	untracked := make([dynamic]string, context.temp_allocator)
 	nested := ""
 	for e in entries {
@@ -339,6 +364,7 @@ git_discard_ask :: proc(entries: []git.Entry, notice := false) {
 			append(&untracked, e.path)
 		case e.area == .Changes:
 			append(&tracked, e.path)
+			append(&seen, e.seen)
 		}
 	}
 
@@ -377,8 +403,11 @@ git_discard_ask :: proc(entries: []git.Entry, notice := false) {
 		)
 	}
 
+	// What the files are now goes with the answer: any staged, unstaged or
+	// changed on disk elsewhere while it asks are kept
 	purpose := Git_Discarding{
 		tracked   = owned.clone_all(tracked[:]),
+		seen      = slice.clone(seen[:]),
 		untracked = owned.clone_all(untracked[:]),
 		notice    = notice,
 	}
@@ -394,7 +423,11 @@ git_discard_answer :: proc(d: Git_Discarding, confirmed: bool) {
 
 	w := &g.git.worker
 	if len(d.tracked) > 0 {
-		request := git.Discard{paths = owned.clone_all(d.tracked), notice = d.notice}
+		request := git.Discard{
+			paths  = owned.clone_all(d.tracked),
+			seen   = slice.clone(d.seen),
+			notice = d.notice,
+		}
 		git.worker_post(w, request)
 	}
 	if len(d.untracked) > 0 {
@@ -500,6 +533,7 @@ remote_started :: proc(op: git.Remote_Op) {
 	gs.since = sdl.GetTicksNS()
 	gs.ticker = sdl.AddTimer(1000, remote_tick, nil)
 	git_set_note(remote_doing(op), false)
+	gs.note.running = true
 }
 
 
@@ -550,20 +584,34 @@ remote_done :: proc(d: ^git.Remote_Done) {
 		return
 	}
 
+	// Run again in a terminal only if the shell can take its words as they are
+	rerun := term.Shell_Command{program = d.program, args = d.args}
+	shell := term.shell_resolved(g.settings.terminal_shell)
+	_, writable := term.shell_command_text(shell, rerun)
+	if d.program == "" || !writable {
+		show_notice(title, output)
+		return
+	}
+
 	message := output
 	if d.auth {
 		hint := "It needs credentials typo can't ask for. Run it in a terminal to give them."
 		message = fmt.tprintf("%s\n\n%s", output, hint)
 	}
-	purpose := Git_Remote_Failed{line = strings.clone(d.line)}
+	purpose := Git_Remote_Failed {
+		line = strings.clone(d.line),
+		run  = {program = strings.clone(d.program), args = owned.clone_all(d.args)},
+		cwd  = strings.clone(d.cwd),
+	}
 	buttons := []Dialog_Button{{"Run in terminal", .Primary}, {"Close", .Normal}}
 	dialog_show(title, message, .Alert, buttons, 0, 1, purpose)
 }
 
 
-// The failed command dialog's answer: the command in a new terminal
+// The failed command dialog's answer: the command in a new terminal, in the
+// folder it ran in, git by its full path and its words quoted for the shell
 git_remote_failed_answer :: proc(d: Git_Remote_Failed, run: bool) {
-	if run do panes_run_in_terminal(d.line)
+	if run do panes_run_program(d.line, d.run, d.cwd)
 }
 
 

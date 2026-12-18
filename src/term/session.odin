@@ -40,6 +40,10 @@ MAX_PENDING :: 8 * 1024 * 1024
 @(private = "file")
 SCROLLBACK_BYTES :: 16 * 1024 * 1024
 
+// The largest size a terminal let go of is attached at again: more than a
+// pane holds on an 8K display at the smallest zoom
+REMOTE_SIZE_MAX :: herdr.Size{2048, 1024}
+
 Session :: struct {
 	vt:         Terminal,
 	render:     Render_State,
@@ -261,15 +265,16 @@ session_start_remote :: proc(
 }
 
 
-// Shows the herdr-core terminal at `address` (on the core `core_id`, if
-// given), with `history` lines of its scrollback. `size` is the size it was
-// let go at, if known: attached at that size, its repaint is what its ConPTY
-// has (herdr-core's own terminal resizes otherwise), and the grid takes its
-// own size once it is parsed
+// Shows the herdr-core terminal at `address`, with `history` lines of its
+// scrollback, if it is what `expect` says (herdr.stream_attach). `size` is
+// the size it was let go at, if known (and at most REMOTE_SIZE_MAX): attached
+// at that size, its repaint is what its ConPTY has (herdr-core's own terminal
+// resizes otherwise), and the grid takes its own size once it is parsed
 session_attach_remote :: proc(
 	s: ^Session,
 	client: ^herdr.Client,
-	address, core_id: string,
+	address: string,
+	expect: herdr.Expect,
 	display: herdr.Display,
 	history: int,
 	size := herdr.Size{},
@@ -277,7 +282,7 @@ session_attach_remote :: proc(
 	session_detach(s)
 	pty_semantics(s)
 
-	if size.cols > 0 && size.rows > 0 && size != {s.cols, s.rows} {
+	if remote_size_valid(size) && size != {s.cols, s.rows} {
 		s.wanted = Grid_Size{s.cols, s.rows, s.cell_w, s.cell_h}
 		s.cols, s.rows = size.cols, size.rows
 		terminal_resize(s.vt, s.cols, s.rows, s.cell_w, s.cell_h)
@@ -285,9 +290,19 @@ session_attach_remote :: proc(
 
 	cell := with_cell(s, display)
 	at := herdr.Size{s.cols, s.rows}
-	stream := herdr.stream_attach(client, address, core_id, at, cell, history)
+	stream := herdr.stream_attach(client, address, expect, at, cell, history)
 	s.backend = Remote{client = client, stream = stream, state = .Starting}
 	s.running = true
+}
+
+
+// Whether a size a terminal was let go at (from a saved session) is one a
+// grid can take: not empty, at most REMOTE_SIZE_MAX
+remote_size_valid :: proc(size: herdr.Size) -> bool {
+	if size.cols == 0 || size.rows == 0 {
+		return false
+	}
+	return size.cols <= REMOTE_SIZE_MAX.cols && size.rows <= REMOTE_SIZE_MAX.rows
 }
 
 
@@ -304,6 +319,18 @@ session_remote_address :: proc(s: ^Session) -> string {
 	r, is_remote := s.backend.(Remote)
 	if !is_remote do return ""
 	return herdr.stream_info(r.stream, r.client).address
+}
+
+
+// The herdr-core terminal's address and the core it is on, "" for a local
+// one (temp). One refused keeps the ids it was named by: refused again each
+// time, it is still kept, as it may be the project's own named another way
+session_remote_ids :: proc(s: ^Session) -> (address, core: string) {
+	r, is_remote := s.backend.(Remote)
+	if !is_remote do return "", ""
+
+	info := herdr.stream_info(r.stream, r.client)
+	return info.address, info.core
 }
 
 
@@ -677,6 +704,9 @@ remote_notice :: proc(info: herdr.Stream_Info) -> Pump {
 		return {notice = "Lost herdr-core; showing this terminal again once it is back…"}
 	case .Gone:
 		return {notice = "This terminal is no longer in herdr-core.", ended = true}
+	case .Refused:
+		notice := "That herdr-core terminal isn't one typo started for this project: not shown."
+		return {notice = notice, ended = true}
 	case .Failed:
 		return {notice = fmt.tprintf("%s.", info.failure), ended = true}
 	case .Ended:

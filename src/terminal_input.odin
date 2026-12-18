@@ -2,6 +2,7 @@ package editor
 
 import "core:math"
 import "core:strings"
+import "core:time"
 
 import clay "../vendor/clay-odin"
 import "term"
@@ -15,9 +16,9 @@ import "gfx"
 // Keyboard and text input while the terminal has focus. Returns true if used
 terminal_handle_event :: proc(t: ^Terminal, event: ^sdl.Event) -> bool {
 	s := &t.session
-
 	if event.type == .TEXT_INPUT {
 		term.session_input(s, transmute([]u8)string(event.text.text))
+		t.typed_at = time.tick_now() // the cursor follows the echo (cursor_snaps)
 		return true
 	}
 
@@ -49,6 +50,7 @@ terminal_handle_event :: proc(t: ^Terminal, event: ^sdl.Event) -> bool {
 		if clip == nil do return true
 		defer sdl.free(clip)
 		term.session_paste(s, string(cstring(clip)))
+		t.typed_at = time.tick_now()
 		return true
 
 	case ctrl && shift && base == sdl.K_C:
@@ -76,6 +78,7 @@ terminal_handle_event :: proc(t: ^Terminal, event: ^sdl.Event) -> bool {
 	unshifted := sdl.GetKeyFromScancode(key.scancode, {}, false)
 	base_rune := unshifted < 0x110000 ? rune(unshifted) : 0
 	term.session_send_key(s, k, mods, key.repeat, base_rune)
+	t.typed_at = time.tick_now()
 	return true
 }
 

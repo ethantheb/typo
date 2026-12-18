@@ -10,7 +10,9 @@ package editor
 // Persistent shells (terminal_persist.odin) outlive their typo, so they get
 // the project's name instead (ipc/projects.odin): each window lists its
 // endpoint under the project it shows, written by the registry thread here,
-// and `typo <file>` there reaches whichever window shows the project
+// and `typo <file>` there reaches whichever window shows the project. Another
+// typo about to open that project in a new window asks this one to come to
+// the front instead (answer_raise, launch_window)
 
 import "base:runtime"
 import "core:fmt"
@@ -30,6 +32,7 @@ remote: struct {
 	running: bool,
 	mutex:   sync.Mutex,
 	queue:   [dynamic][]string, // owned; each request's files, from the server's thread
+	raise:   bool,              // another typo asked this window to come to the front
 }
 
 // Lists this window's endpoint under its project, off the UI thread
@@ -153,9 +156,11 @@ registry_follow :: proc() {
 
 
 // On the server's thread: queues the files that can open, and says why the
-// others can't
+// others can't (or answers a raise)
 @(private = "file")
 answer_request :: proc(req: ipc.Request, userdata: rawptr) -> ipc.Reply {
+	if req.command == .Raise do return answer_raise(req.paths[0])
+
 	accepted := make([dynamic]string)
 	problems := make([dynamic]string, context.temp_allocator)
 	for path in req.paths {
@@ -180,6 +185,27 @@ answer_request :: proc(req: ipc.Request, userdata: rawptr) -> ipc.Reply {
 }
 
 
+// On the server's thread: comes to the front next frame if this window shows
+// the project at `root`, as listed under it
+@(private = "file")
+answer_raise :: proc(root: string) -> ipc.Reply {
+	sync.lock(&registry.mutex)
+	shows := registry.wanted != "" && registry.wanted == ipc.project_name(root)
+	sync.unlock(&registry.mutex)
+
+	if !shows {
+		messages := make([]string, 1, context.temp_allocator)
+		messages[0] = "this window shows another project"
+		return {ok = false, messages = messages}
+	}
+
+	sync.guard(&remote.mutex)
+	remote.raise = true
+	wake_main_loop(nil)
+	return {ok = true}
+}
+
+
 // Why a path can't open in a pane, or "". A file that doesn't exist opens
 // empty and is created when saved, as on the command line
 open_problem :: proc(path: string) -> string {
@@ -190,13 +216,18 @@ open_problem :: proc(path: string) -> string {
 
 
 // Hands the next queued request to apply_pending_action, when no other action
-// waits
+// waits: a raise, or files to open
 ipc_frame :: proc() {
 	registry_follow()
 	control_frame()
 	if g.pending != nil do return
 
 	sync.guard(&remote.mutex)
+	if remote.raise {
+		remote.raise = false
+		defer_action(Open_Files{raise = true})
+		return
+	}
 	if len(remote.queue) == 0 do return
 
 	paths := pop_front(&remote.queue)
@@ -209,7 +240,7 @@ ipc_busy :: proc() -> bool {
 	if control_busy() do return true
 
 	sync.guard(&remote.mutex)
-	return len(remote.queue) > 0
+	return remote.raise || len(remote.queue) > 0
 }
 
 

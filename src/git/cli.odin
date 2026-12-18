@@ -5,7 +5,7 @@ package git
 // without a console window and without prompts in a terminal
 // (GIT_TERMINAL_PROMPT=0): a credential helper's own window still shows, but
 // git never waits for typing. A command that fails for want of credentials can
-// be run in a typo terminal instead (Remote_Done.line)
+// be run in a typo terminal instead (Remote_Done's program, args and cwd)
 
 import "core:strings"
 import "core:sync"
@@ -54,13 +54,6 @@ AUTH_SIGNS := []string{
 	"host key verification failed",
 	"invalid username or password",
 	"logon failed",
-}
-
-
-// The command line for an operation, as typed in a terminal ("git push")
-op_command_line :: proc(op: Remote_Op, s: ^Status) -> string {
-	args := op_args(op, s)
-	return strings.join(args[:], " ", context.temp_allocator)
 }
 
 
@@ -261,17 +254,22 @@ cli_proc :: proc(c: ^Cli) {
 	context.allocator = c.worker.ctx.allocator // the UI thread frees the result
 
 	code, output := run(c.args, c.cwd, c.input, running = &c.running)
+
+	// What runs it again in a terminal: its words each, never joined into a
+	// line for a shell to read (a branch's name can hold & or $(...))
 	done := Remote_Done {
-		op     = c.op,
-		ok     = code == 0,
-		output = output,
-		auth   = code != 0 && auth_failed(output),
-		line   = strings.join(c.args, " "),
+		op      = c.op,
+		ok      = code == 0,
+		output  = output,
+		auth    = code != 0 && auth_failed(output),
+		line    = strings.join(c.args, " "),
+		program = process.find_executable(c.args[0]),
+		args    = owned.clone_all(c.args[1:]),
+		cwd     = c.cwd,
 	}
 
 	owned.delete_all(c.args)
 	delete(c.input)
-	delete(c.cwd)
 
 	// Handed over, unless the folder changed meanwhile
 	w := c.worker

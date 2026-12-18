@@ -137,6 +137,7 @@ set_kind :: proc(e: ^View) {
 
 
 destroy :: proc(mv: ^State) {
+	pending_forget(mv)
 	for _, L in mv.layouts do layout_destroy(L)
 	delete(mv.layouts)
 	delete(mv.code_scroll)
@@ -242,12 +243,13 @@ begin_caches :: proc(e: ^View) {
 		for _, t in mv.tables do fit_table(e, t)
 	}
 
-	// The memo of line layouts, for the selections and widths as well
+	// The memo of line layouts, for the selections, widths and media as well
 	h = hash.fnv64a(mem.slice_to_bytes(reveal_sels(e)), h)
 	view := [?]u64 {
 		u64(mv.caretless),
 		u64(transmute(u32)mv.col_w),
 		u64(transmute(u32)e.view.w),
+		media_generation,
 	}
 	h = hash.fnv64a(mem.slice_to_bytes(view[:]), h)
 	if h == mv.token do return
@@ -468,11 +470,6 @@ shift_line_keys :: proc(m: ^map[int]$T, first, last, delta: int) {
 // heights and parsing
 @(private)
 frame_begin :: proc(e: ^View) {
-	loaded := images_poll()
-	if wiki_poll() || loaded {
-		e.mdv.token = 0
-	}
-
 	column(e)
 	check_heights(e)
 
@@ -549,15 +546,18 @@ anchor_line :: proc(e: ^View) -> textedit.Anchor {
 }
 
 
-// Whether an image in view is still loading (its placeholder has another size)
+// Whether something in view is still loading: an image (its placeholder has
+// another size), or a wikilink's or embed's file being looked up (it may yet
+// show as missing). A target looked up again keeps its answer meanwhile
 @(private)
-images_loading :: proc(e: ^View) -> bool {
+media_loading :: proc(e: ^View) -> bool {
 	hm := &e.mdv.heights
 	if hm.lines == 0 do return false
 
 	line, y := hm_find(hm, e.scroll_y)
 	for ; line < hm.lines && y < e.scroll_y + f64(e.view.h); line += 1 {
 		L := line_layout(e, line)
+		if L.waiting do return true
 		for box in L.images {
 			path := string(L.strings[box.path[0]:box.path[1]])
 			if get_image(path).state == .Loading do return true

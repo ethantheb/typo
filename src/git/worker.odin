@@ -7,7 +7,14 @@ package git
 // closer together than the last one took (REFRESH_GAP at least), so a huge
 // repository doesn't keep a core busy. Between requests the worker looks at the
 // files that describe the repository (watched_files) every POLL, and refreshes
-// when they change: a commit or checkout made in a terminal shows up
+// when they change: a commit or checkout made in a terminal shows up.
+// A status that fails is tried again, after STATUS_RETRY and then twice as long
+// each time up to STATUS_RETRY_MAX, until one succeeds: a file rewritten while it
+// was hashed (a short read) or held open by another program fails one status,
+// not the next, and nothing else would ask again once it is let go. The failure
+// is handed over (Status_Failed) once STATUS_TRIES have failed in a row, and
+// again only if the reason changes; a refresh asked for or polled after that
+// starts the tries over. Requests run meanwhile
 
 import "base:runtime"
 import "core:hash"
@@ -23,8 +30,11 @@ import lg "../../vendor/libgit2"
 import "../owned"
 
 
-POLL        :: 500 * time.Millisecond
-REFRESH_GAP :: 100 * time.Millisecond
+POLL             :: 500 * time.Millisecond
+REFRESH_GAP      :: 100 * time.Millisecond
+STATUS_TRIES     :: 3                      // failed in a row before it is handed over
+STATUS_RETRY     :: 250 * time.Millisecond // the first wait before a failed status's retry
+STATUS_RETRY_MAX :: 30 * time.Second       // the longest
 
 Notify_Proc :: #type proc "contextless" (userdata: rawptr)
 
@@ -44,8 +54,11 @@ Worker :: struct {
 	requests:       [dynamic]Request,
 	refresh_wanted: bool,
 	working:        bool, // requests or a refresh under way
+	retrying:       bool, // a failed status not handed over yet waits for its retry
 	events:         [dynamic]Event,
 	cli:            Cli,
+	fail_statuses:  int,    // tests: how many of the statuses to come fail
+	fail_why:       string, // a literal; why they do
 }
 
 // What the UI thread asks for. Paths are relative to the work tree; every
@@ -60,10 +73,14 @@ Unstage :: struct {
 	paths:  []string,
 	notice: bool,
 }
+// Files checked out from the index, each only if it is still as `seen` (what
+// the status showed when the discard was asked)
 Discard :: struct {
-	paths:  []string, // checked out from the index
+	paths:  []string,
+	seen:   []Seen,
 	notice: bool,
 }
+// Files deleted, each only if it is still untracked
 Delete_Untracked :: struct {
 	paths:    []string,
 	to_trash: bool, // else deleted for good
@@ -105,6 +122,11 @@ Repo_None :: struct {
 Status_Ready :: struct {
 	status: Status,
 }
+// A status that failed STATUS_TRIES times in a row, handed over again only for
+// another reason; the next Status_Ready means it is over
+Status_Failed :: struct {
+	message: string, // owned
+}
 Op_Failed :: struct {
 	message: string, // owned
 	title:   string, // a literal; a dialog's title for it, "" if the Git pane's note is enough
@@ -112,10 +134,13 @@ Op_Failed :: struct {
 Remote_Done :: struct {
 	op:        Remote_Op,
 	ok:        bool,
-	output:    string, // owned
-	auth:      bool,   // failed for want of credentials
-	line:      string, // owned; the command line it ran
-	cancelled: bool,   // ended by worker_cancel
+	output:    string,   // owned
+	auth:      bool,     // failed for want of credentials
+	line:      string,   // owned; the command line it ran, as typed (to show)
+	program:   string,   // owned; git's full path, "" if not found
+	args:      []string, // owned; git's arguments, to run it again
+	cwd:       string,   // owned; the folder it ran in
+	cancelled: bool,     // ended by worker_cancel
 }
 
 Log_Ready :: struct {
@@ -129,6 +154,7 @@ Event :: union {
 	Repo_Opened,
 	Repo_None,
 	Status_Ready,
+	Status_Failed,
 	Op_Failed,
 	Remote_Done,
 	Log_Ready,
@@ -233,10 +259,22 @@ worker_running :: proc(w: ^Worker) -> bool {
 }
 
 
-// Whether anything is asked for or under way (for tests and the perf suite)
+// Whether anything is asked for or under way (for tests and the perf suite). A
+// failed status's quick retries count; the slow ones after it was handed over
+// don't, as they go on until it succeeds
 worker_busy :: proc(w: ^Worker) -> bool {
 	sync.guard(&w.mutex)
-	return w.working || w.refresh_wanted || len(w.requests) > 0 || w.cli.busy
+	asked := w.refresh_wanted || len(w.requests) > 0
+	return w.working || w.retrying || asked || w.cli.busy
+}
+
+
+// For tests: the next `n` statuses fail, as though the work tree changed while
+// they were read, saying `why` (a literal)
+worker_fail_statuses :: proc(w: ^Worker, n: int, why := "the status failed, as a test asked") {
+	sync.guard(&w.mutex)
+	w.fail_statuses = n
+	w.fail_why = why
 }
 
 
@@ -252,15 +290,19 @@ worker_take :: proc(w: ^Worker) -> []Event {
 
 event_destroy :: proc(e: ^Event) {
 	switch &x in e {
-	case Repo_Opened:  repo_info_destroy(&x.info)
-	case Repo_None:    delete(x.problem)
-	case Status_Ready: status_destroy(&x.status)
-	case Op_Failed:    delete(x.message)
+	case Repo_Opened:   repo_info_destroy(&x.info)
+	case Repo_None:     delete(x.problem)
+	case Status_Ready:  status_destroy(&x.status)
+	case Status_Failed: delete(x.message)
+	case Op_Failed:     delete(x.message)
 	case Remote_Done:
 		delete(x.output)
 		delete(x.line)
-	case Log_Ready:    log_destroy(&x.log)
-	case Commit_Ready: commit_detail_destroy(&x.detail)
+		delete(x.program)
+		owned.delete_all(x.args)
+		delete(x.cwd)
+	case Log_Ready:     log_destroy(&x.log)
+	case Commit_Ready:  commit_detail_destroy(&x.detail)
 	}
 	e^ = nil
 }
@@ -270,7 +312,9 @@ request_destroy :: proc(r: ^Request) {
 	switch &x in r {
 	case Stage:            owned.delete_all(x.paths)
 	case Unstage:          owned.delete_all(x.paths)
-	case Discard:          owned.delete_all(x.paths)
+	case Discard:
+		owned.delete_all(x.paths)
+		delete(x.seen)
 	case Delete_Untracked: owned.delete_all(x.paths)
 	case Splice_Index:
 		delete(x.path)
@@ -295,6 +339,11 @@ Work :: struct {
 	watched:      u64,       // the watched files' signature at the last refresh
 	branch:       string,    // owned; the last refresh's branch and upstream, whose
 	upstream:     string,    // refs the poll looks at
+
+	// The status failing
+	failures:     int,              // in a row since the tries started
+	retry_at:     Maybe(time.Tick), // when it is tried again
+	reported:     string,           // owned; the failure handed over since one was read
 }
 
 
@@ -307,6 +356,7 @@ worker_proc :: proc(w: ^Worker) {
 	defer {
 		repo_close(&work.repo)
 		forget_branch(&work)
+		delete(work.reported)
 	}
 
 	for {
@@ -349,9 +399,9 @@ worker_proc :: proc(w: ^Worker) {
 			case !work.opened:
 			case do_read(w, &work, r):
 			case:
-				problem := do_request(&work.repo, r)
+				problem, partly := do_request(&work.repo, r)
 				if problem != "" {
-					failed := Op_Failed{strings.clone(problem), failure_title(r)}
+					failed := Op_Failed{strings.clone(problem), failure_title(r, partly)}
 					hand_over(w, &work, failed)
 				}
 				refresh = true
@@ -366,7 +416,12 @@ worker_proc :: proc(w: ^Worker) {
 			if watched_signature(&work) != work.watched do refresh = true
 		}
 
-		if refresh && work.opened {
+		// A refresh asked for or polled once a failure was handed over starts the
+		// tries over (before, it counts as one)
+		if refresh && work.failures >= STATUS_TRIES {
+			work.failures = 0
+		}
+		if (refresh || retry_due(&work, now)) && work.opened {
 			refresh_status(w, &work)
 		}
 
@@ -387,20 +442,31 @@ has_work :: proc(w: ^Worker, work: ^Work) -> bool {
 	now := time.tick_now()
 	refresh_due := w.refresh_wanted && time.tick_diff(work.next_refresh, now) >= 0
 	poll_due := work.opened && time.tick_diff(work.next_poll, now) >= 0
-	return refresh_due || poll_due
+	return refresh_due || poll_due || retry_due(work, now)
 }
 
 
 // When the next thing falls due without being asked: a refresh waiting for its
-// gap, or the next poll
+// gap, a failed status's retry, or the next poll
 @(private = "file")
 next_due :: proc(w: ^Worker, work: ^Work) -> time.Tick {
 	at := time.tick_add(time.tick_now(), time.Hour)
 	if work.opened do at = work.next_poll
-	if w.refresh_wanted && time.tick_diff(work.next_refresh, at) < 0 {
+	if w.refresh_wanted && time.tick_diff(work.next_refresh, at) > 0 {
 		at = work.next_refresh
 	}
+	if retry, waiting := work.retry_at.?; waiting && time.tick_diff(retry, at) > 0 {
+		at = retry
+	}
 	return at
+}
+
+
+// Whether a failed status's retry is due
+@(private = "file")
+retry_due :: proc(work: ^Work, now: time.Tick) -> bool {
+	retry, waiting := work.retry_at.?
+	return waiting && work.opened && time.tick_diff(retry, now) >= 0
 }
 
 
@@ -410,6 +476,7 @@ open_folder :: proc(w: ^Worker, work: ^Work, folder: string) {
 	repo_close(&work.repo)
 	forget_branch(work)
 	work.opened = false
+	status_succeeded(work)
 
 	found, problem := false, ""
 	if folder != "" {
@@ -419,6 +486,7 @@ open_folder :: proc(w: ^Worker, work: ^Work, folder: string) {
 	if sync.guard(&w.mutex) {
 		delete(w.workdir)
 		w.workdir = found ? strings.clone(work.repo.info.workdir) : ""
+		w.retrying = false
 	}
 
 	if !found {
@@ -430,29 +498,33 @@ open_folder :: proc(w: ^Worker, work: ^Work, folder: string) {
 }
 
 
-// A dialog's title for a failed change asked with `notice`, else ""
+// A dialog's title for a failed change asked with `notice`, else "". `partly`:
+// some files took it
 @(private = "file")
-failure_title :: proc(req: Request) -> string {
+failure_title :: proc(req: Request, partly: bool) -> string {
 	#partial switch x in req {
 	case Stage:            if x.notice do return "Staging failed"
 	case Unstage:          if x.notice do return "Unstaging failed"
-	case Discard:          if x.notice do return "Discarding failed"
+	case Discard:
+		if !x.notice do return ""
+		return partly ? "Some changes were kept" : "Discarding failed"
 	case Delete_Untracked: if x.notice do return "Deleting failed"
 	}
 	return ""
 }
 
 
+// Makes a change; what went wrong, and whether some files took it anyway
 @(private = "file")
-do_request :: proc(r: ^Repo, req: Request) -> string {
+do_request :: proc(r: ^Repo, req: Request) -> (problem: string, partly: bool) {
 	#partial switch x in req {
-	case Stage:            return stage(r, x.paths)
-	case Unstage:          return unstage(r, x.paths)
-	case Discard:          return discard(r, x.paths)
-	case Delete_Untracked: return delete_untracked(r, x.paths, x.to_trash)
-	case Splice_Index:     return splice_index(r, x.path, x.base, x.lo, x.hi, x.text)
+	case Stage:            return stage(r, x.paths), false
+	case Unstage:          return unstage(r, x.paths), false
+	case Discard:          return discard(r, x.paths, x.seen)
+	case Delete_Untracked: return delete_untracked(r, x.paths, x.to_trash), false
+	case Splice_Index:     return splice_index(r, x.path, x.base, x.lo, x.hi, x.text), false
 	}
-	return ""
+	return "", false
 }
 
 
@@ -485,27 +557,88 @@ do_read :: proc(w: ^Worker, work: ^Work, req: Request) -> bool {
 }
 
 
-// Reads the status and hands it over; the next refresh waits at least as long
-// as this one took
+// Reads the status and hands it over, or schedules its retry if it failed; the
+// next refresh waits at least as long as this one took
 @(private = "file")
 refresh_status :: proc(w: ^Worker, work: ^Work) {
 	start := time.tick_now()
 	work.generation += 1
 
-	s, problem := read_status(&work.repo, work.generation)
-	if problem != "" {
-		hand_over(w, work, Op_Failed{message = strings.clone(problem)})
-	} else {
+	s: Status
+	problem := forced_failure(w)
+	if problem == "" {
+		s, problem = read_status(&work.repo, work.generation)
+	}
+	took := time.tick_since(start)
+
+	if problem == "" {
 		// The branch names the poll looks for, then the status
+		status_succeeded(work)
 		forget_branch(work)
 		work.branch = strings.clone(s.branch)
 		work.upstream = strings.clone(s.upstream)
 		hand_over(w, work, Status_Ready{s})
+	} else {
+		status_failed(w, work, problem, took)
 	}
 
-	took := time.tick_since(start)
 	work.next_refresh = time.tick_add(time.tick_now(), max(took, REFRESH_GAP))
 	work.watched = watched_signature(work)
+	if sync.guard(&w.mutex) {
+		w.retrying = work.retry_at != nil && work.failures < STATUS_TRIES
+	}
+}
+
+
+// A status failed, most likely as the work tree changed under it: it is tried
+// again after retry_wait. Once STATUS_TRIES have failed in a row it is handed
+// over, and then again only if it fails for another reason before one succeeds
+@(private = "file")
+status_failed :: proc(w: ^Worker, work: ^Work, problem: string, took: time.Duration) {
+	work.failures += 1
+	wait := max(took, retry_wait(work.failures))
+	work.retry_at = time.tick_add(time.tick_now(), wait)
+
+	if work.failures < STATUS_TRIES || problem == work.reported {
+		return
+	}
+	delete(work.reported)
+	work.reported = strings.clone(problem)
+	hand_over(w, work, Status_Failed{strings.clone(problem)})
+}
+
+
+// A status was read, or there is another repository: no failure is under way
+@(private = "file")
+status_succeeded :: proc(work: ^Work) {
+	work.failures = 0
+	work.retry_at = nil
+	delete(work.reported)
+	work.reported = ""
+}
+
+
+// The wait before the retry of a status that failed `failures` times in a row:
+// STATUS_RETRY, twice as long each time, at most STATUS_RETRY_MAX
+@(private)
+retry_wait :: proc(failures: int) -> time.Duration {
+	wait := STATUS_RETRY
+	for _ in 1 ..< failures {
+		wait *= 2
+		if wait >= STATUS_RETRY_MAX do return STATUS_RETRY_MAX
+	}
+	return wait
+}
+
+
+// A failure a test asked for (worker_fail_statuses), else ""
+@(private = "file")
+forced_failure :: proc(w: ^Worker) -> string {
+	sync.guard(&w.mutex)
+	if w.fail_statuses <= 0 do return ""
+
+	w.fail_statuses -= 1
+	return w.fail_why
 }
 
 

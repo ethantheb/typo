@@ -25,6 +25,10 @@ Spawn_Options :: struct {
 	// (which ends everything in it with typo), and out of typo's job when that
 	// allows it
 	detached:       bool,
+	// Programs it starts by name may come from its current folder, as in the
+	// user's own shells: on Windows its environment doesn't get
+	// NO_CWD_PROGRAMS. For herdr-core, which runs the user's terminals
+	search_cwd:     bool,
 }
 
 

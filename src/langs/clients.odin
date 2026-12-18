@@ -51,7 +51,8 @@ Client :: struct {
 // A command that installs a server, offered because its program is found
 Install :: struct {
 	command: string,
-	builds:  bool, // compiles the server from source
+	builds:  bool,   // compiles the server from source
+	program: string, // the full path of the program it runs (temp)
 }
 
 // How a server can be installed (server_installs)
@@ -239,6 +240,10 @@ server_path :: proc(s: ^Server) -> (path: string, known: bool) {
 program_path :: proc(name: string) -> (path: string, known: bool) {
 	if name == "" do return "", true
 
+	// A relative path is a problem in the settings (load_server_overrides),
+	// never read from typo's current folder
+	if lsp.program_is_relative(name) do return "", true
+
 	if answer, found := state.programs[name]; found {
 		return answer.value, answer.known
 	}
@@ -269,7 +274,8 @@ server_installs :: proc(s: ^Server) -> Installs {
 		if !answered {
 			known = false
 		} else if path != "" {
-			append(&offered, Install{command, installer.builds})
+			program := strings.clone(path, context.temp_allocator)
+			append(&offered, Install{command, installer.builds, program})
 		}
 	}
 

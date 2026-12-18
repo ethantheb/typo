@@ -11,8 +11,10 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import lg "../../vendor/libgit2"
+import "../diff"
 import "../trash"
 
 
@@ -113,6 +115,12 @@ read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 		add_entries(&entries, lg.status_byindex(list, c.size_t(i)))
 	}
 
+	// The changed files as they are now, which a discard goes on
+	for &e in entries {
+		if e.area != .Changes do continue
+		e.seen.size, e.seen.modified = file_stamp(full_path(r.info.workdir, e.path))
+	}
+
 	// By area, keeping libgit2's order (by path) within each
 	slice.stable_sort_by(entries[:], area_before)
 	s.entries = entries[:]
@@ -202,6 +210,7 @@ add_entries :: proc(out: ^[dynamic]Entry, se: ^lg.Status_Entry) {
 	changed := lg.Status_Flags{.Wt_Modified, .Wt_Deleted, .Wt_Typechange, .Wt_Renamed}
 	if flags & changed != {} && work != nil {
 		e := Entry{path = delta_path(work), area = .Changes}
+		e.seen.staged = work.old_file.id
 		switch {
 		case .Wt_Deleted in flags:    e.kind = .Deleted
 		case .Wt_Typechange in flags: e.kind = .Typechange
@@ -387,19 +396,163 @@ blob_text :: proc(
 
 // --- Changing the index and the work tree ------------------------------------------
 
+// Tries at a change of the index when another program's write overtakes it:
+// typo's write is refused (libgit2's patch) and the change made again on what
+// that program wrote
+INDEX_TRIES :: 3
+
+// Runs between a change of the index and its write, on this thread (tests:
+// another program's write in between)
+@(private, thread_local)
+before_index_write: proc(r: ^Repo)
+
+// Lines a problem names files on, one per reason (libgit2's words may name the
+// file, making a reason of each); past them the rest are counted
+KEPT_LINES :: 8
+
+// What a change of the index did to its files
+@(private = "file")
+Index_Change :: struct {
+	tried:   int,
+	failed:  int,
+	kept:    [dynamic]Kept,  // temp; the files that failed, by why
+	notes:   [dynamic]string, // temp; lines on files the change took only in part
+	refused: string,          // temp; why nothing was changed, if so
+}
+
+// Files a change didn't take, for one reason
+@(private = "file")
+Kept :: struct {
+	first: string, // temp
+	count: int,
+	why:   string, // temp; "" when libgit2 gave none
+}
+
+
+// Changes the index with `edit` and writes it, if any file took the change,
+// and says which files couldn't be `done`. Every change of the index goes
+// through here: libgit2 writes the whole index it has in memory, which is as
+// old as the last status, so it is read first if its file changed since (a
+// `git add` or a commit in a terminal is kept; while it didn't, so is the stat
+// a status refreshed in memory). A write by another program after that read is
+// found under the index's lock, and the change is made again on what it wrote.
+// On any failure the index is read again, so what is in memory (which the next
+// status reads) is what is on disk. `took` counts the files the index written
+// has the change of
+@(private = "file")
+change_index :: proc(
+	r: ^Repo,
+	data: $T,
+	edit: proc(r: ^Repo, index: ^lg.Index, data: T) -> Index_Change,
+	done: string,
+) -> (
+	problem: string,
+	took: int,
+) {
+	index: ^lg.Index
+	if lg.repository_index(&index, r.handle) != lg.OK {
+		return last_error("the index can't be read"), 0
+	}
+	defer lg.index_free(index)
+
+	for try in 1 ..= INDEX_TRIES {
+		// From its file if that changed; in full after a write was refused
+		force: c.int = try > 1 ? 1 : 0
+		if lg.index_read(index, force) != lg.OK {
+			problem = last_error("the index can't be read")
+			break
+		}
+
+		change := edit(r, index, data)
+		written: c.int = lg.OK
+		if change.refused == "" && change.failed < change.tried {
+			if before_index_write != nil do before_index_write(r)
+			written = lg.index_write(index)
+		}
+		// Another program wrote it after it was read: again on what it wrote
+		if written == lg.EMODIFIED && try < INDEX_TRIES {
+			continue
+		}
+
+		if written != lg.OK {
+			problem = last_error("the index can't be written")
+		} else {
+			problem = change_problem(change, done)
+			took = change.tried - change.failed
+		}
+		break
+	}
+
+	if problem != "" do lg.index_read(index, 1)
+	return
+}
+
+
+// Counts a file tried, keeping it with libgit2's words if it failed
+@(private = "file")
+change_tried :: proc(change: ^Index_Change, rel: string, code: c.int) {
+	change.tried += 1
+	if code == lg.OK do return
+	change_kept(change, rel, last_error(""))
+}
+
+
+// Counts a file the change didn't take, with the others kept for that reason
+@(private = "file")
+change_kept :: proc(change: ^Index_Change, rel, why: string) {
+	change.failed += 1
+	for &k in change.kept {
+		if k.why == why {
+			k.count += 1
+			return
+		}
+	}
+
+	if change.kept == nil do change.kept = make([dynamic]Kept, context.temp_allocator)
+	append(&change.kept, Kept{first = rel, count = 1, why = why})
+}
+
+
+// What a change that didn't take says: why it was refused, or which files
+// couldn't be `done`, a line for each reason. "" when every file took it
+@(private = "file")
+change_problem :: proc(change: Index_Change, done: string) -> string {
+	if change.refused != "" do return change.refused
+
+	lines := make([dynamic]string, context.temp_allocator)
+	rest := 0
+	for k, i in change.kept {
+		if i >= KEPT_LINES {
+			rest += k.count
+			continue
+		}
+
+		name := k.first
+		if k.count > 1 do name = fmt.tprintf("%s and %d more", k.first, k.count - 1)
+		line := fmt.tprintf("%s can't be %s", name, done)
+		if k.why != "" do line = fmt.tprintf("%s (%s)", line, k.why)
+		append(&lines, line)
+	}
+	if rest > 0 {
+		append(&lines, fmt.tprintf("%d more files can't be %s", rest, done))
+	}
+	append(&lines, ..change.notes[:])
+	return strings.join(lines[:], "\n", context.temp_allocator)
+}
+
+
 // Stages files: their work tree versions go in the index (a file gone from the
 // work tree leaves it). Staging a conflicted file marks it resolved. Files that
 // can't be staged (a repository of its own inside the work tree) are left and
 // named; the rest are staged
 stage :: proc(r: ^Repo, paths: []string) -> string {
-	index: ^lg.Index
-	if lg.repository_index(&index, r.handle) != lg.OK {
-		return last_error("the index can't be read")
-	}
-	defer lg.index_free(index)
-	lg.index_read(index, 0)
+	problem, _ := change_index(r, paths, stage_into, "staged")
+	return problem
+}
 
-	change: Index_Change
+
+@(private = "file")
+stage_into :: proc(r: ^Repo, index: ^lg.Index, paths: []string) -> (change: Index_Change) {
 	for rel in paths {
 		crel := strings.clone_to_cstring(rel, context.temp_allocator)
 		full := full_path(r.info.workdir, rel)
@@ -412,28 +565,26 @@ stage :: proc(r: ^Repo, paths: []string) -> string {
 		}
 		change_tried(&change, rel, code)
 	}
-
-	return index_finish(index, change, "staged")
+	return
 }
 
 
 // Unstages files: the index takes HEAD's version of each again, or drops a
 // file HEAD hasn't. Files that can't be unstaged are left and named
 unstage :: proc(r: ^Repo, paths: []string) -> string {
-	index: ^lg.Index
-	if lg.repository_index(&index, r.handle) != lg.OK {
-		return last_error("the index can't be read")
-	}
-	defer lg.index_free(index)
-	lg.index_read(index, 0)
+	problem, _ := change_index(r, paths, unstage_from, "unstaged")
+	return problem
+}
 
+
+@(private = "file")
+unstage_from :: proc(r: ^Repo, index: ^lg.Index, paths: []string) -> (change: Index_Change) {
 	tree: ^lg.Object
 	if lg.revparse_single(&tree, r.handle, "HEAD^{tree}") != lg.OK {
 		tree = nil // no commit yet: every file leaves the index
 	}
 	defer if tree != nil do lg.object_free(tree)
 
-	change: Index_Change
 	for rel in paths {
 		crel := strings.clone_to_cstring(rel, context.temp_allocator)
 
@@ -453,83 +604,225 @@ unstage :: proc(r: ^Repo, paths: []string) -> string {
 		}
 		change_tried(&change, rel, code)
 	}
-
-	return index_finish(index, change, "unstaged")
+	return
 }
 
 
-// What a change of the index did to its files
-@(private = "file")
-Index_Change :: struct {
-	tried:  int,
-	failed: int,
-	first:  string, // temp; the first file that failed
-	why:    string, // temp; libgit2's words for it
-}
+// Discards files' changes in the work tree: each is checked out from the
+// index, whose entries then have the files' new stat. Only files still as the
+// user was asked about them (`seen`, from a status) are; one staged or removed
+// from the index meanwhile (a checkout of a file gone from the index deletes
+// it), changed on disk meanwhile, a folder now, or under a file or a link where
+// its folder was (a checkout deletes the folder's files or the file, or writes
+// through the link) is kept and named, and so is a submodule. A new file (git
+// add -N: its staged version is empty) goes to the trash first. Nothing is
+// discarded while the index is locked. `discarded`: some file was
+discard :: proc(r: ^Repo, paths: []string, seen: []Seen) -> (problem: string, discarded: bool) {
+	if len(paths) == 0 do return "", false
+	assert(len(seen) == len(paths))
 
-
-// Counts a file tried, naming the first that failed
-@(private = "file")
-change_tried :: proc(change: ^Index_Change, rel: string, code: c.int) {
-	change.tried += 1
-	if code == lg.OK do return
-
-	if change.failed == 0 {
-		change.first = rel
-		change.why = last_error("")
+	// The lock checked before anything is checked out, not at the write
+	if os.exists(in_folder(r.info.gitdir, "index.lock")) {
+		locked := "the index is locked (index.lock: another program is at work in the " +
+			"repository, or one stopped halfway), so nothing was discarded"
+		return locked, false
 	}
-	change.failed += 1
+
+	files := Discarding {
+		paths = paths,
+		seen  = seen,
+		done  = make([]bool, len(paths), context.temp_allocator),
+	}
+	took: int
+	problem, took = change_index(r, files, checkout_from, "discarded")
+	return problem, took > 0
 }
 
 
-// Writes the index after a change, if any file took it, and says which
-// couldn't be `done`. On any failure the index is read again from its file,
-// so what is in memory (which the next status reads) is what is on disk
 @(private = "file")
-index_finish :: proc(index: ^lg.Index, change: Index_Change, done: string) -> string {
-	problem := ""
-	if change.failed < change.tried && lg.index_write(index) != lg.OK {
-		problem = last_error("the index can't be written")
-	} else if change.failed > 0 {
-		name := change.first
-		if change.failed > 1 {
-			name = fmt.tprintf("%s and %d more", change.first, change.failed - 1)
+Discarding :: struct {
+	paths: []string,
+	seen:  []Seen,
+	done:  []bool, // temp; checked out by an earlier try, whose write was refused
+}
+
+
+// Checks out from `index`, as change_index read it, the files still as they
+// were asked about, leaving the write to change_index (libgit2 would write the
+// index it has in memory)
+@(private = "file")
+checkout_from :: proc(r: ^Repo, index: ^lg.Index, files: Discarding) -> (change: Index_Change) {
+	cpaths := make([dynamic]cstring, context.temp_allocator)
+	chosen := make([dynamic]int, context.temp_allocator)
+	for rel, i in files.paths {
+		change.tried += 1
+		crel := strings.clone_to_cstring(rel, context.temp_allocator)
+		entry := lg.index_get_bypath(index, crel, 0)
+		why := staged_refuses(entry, files.seen[i])
+
+		switch {
+		case why != "" && files.done[i]:
+			// Checked out by an earlier try: the work tree has what was asked,
+			// the index what the program that overtook its write staged
+			change.failed += 1
+			if change.notes == nil do change.notes = make([dynamic]string, context.temp_allocator)
+			note := fmt.tprintf(
+				"%s's changes were discarded, but its staged version changed meanwhile, " +
+				"which was kept",
+				rel,
+			)
+			append(&change.notes, note)
+			continue
+
+		case why != "":
+			change_kept(&change, rel, why)
+			continue
+
+		case !files.done[i]:
+			why = work_tree_refuses(r, rel, files.seen[i])
+			if why == "" do why = trash_new_file(r, rel, entry, files.seen[i])
+			if why != "" {
+				change_kept(&change, rel, why)
+				continue
+			}
 		}
-		problem = fmt.tprintf("%s can't be %s", name, done)
-		if change.why != "" do problem = fmt.tprintf("%s (%s)", problem, change.why)
+
+		append(&cpaths, crel)
+		append(&chosen, i)
 	}
-
-	if problem != "" do lg.index_read(index, 1)
-	return problem
-}
-
-
-// Discards files' changes in the work tree: each is checked out from the index
-discard :: proc(r: ^Repo, paths: []string) -> string {
-	if len(paths) == 0 do return ""
-
-	cpaths := make([]cstring, len(paths), context.temp_allocator)
-	for rel, i in paths {
-		cpaths[i] = strings.clone_to_cstring(rel, context.temp_allocator)
-	}
+	if len(cpaths) == 0 do return
 
 	opts: lg.Checkout_Options
 	lg.checkout_options_init(&opts, lg.CHECKOUT_OPTIONS_VERSION)
-	opts.checkout_strategy = lg.CHECKOUT_FORCE | lg.CHECKOUT_DISABLE_PATHSPEC_MATCH
+	opts.checkout_strategy =
+		lg.CHECKOUT_FORCE | lg.CHECKOUT_DISABLE_PATHSPEC_MATCH | lg.CHECKOUT_DONT_WRITE_INDEX
 	opts.paths = {raw_data(cpaths), c.size_t(len(cpaths))}
 
-	if lg.checkout_index(r.handle, nil, &opts) != lg.OK {
-		return last_error("the changes can't be discarded")
+	if lg.checkout_index(r.handle, index, &opts) != lg.OK {
+		change.refused = last_error("the changes can't be discarded")
+		return
+	}
+	for i in chosen do files.done[i] = true
+	return
+}
+
+
+// Why a file's entry in the index stops its discard, or ""
+@(private = "file")
+staged_refuses :: proc(entry: ^lg.Index_Entry, seen: Seen) -> string {
+	switch {
+	case entry == nil:
+		return "it was removed from the index meanwhile"
+	case entry.mode == lg.FILEMODE_COMMIT:
+		return "it is a submodule, which typo doesn't check out"
+	case entry.id != seen.staged:
+		return "its staged version changed meanwhile"
 	}
 	return ""
 }
 
 
+// Why the work tree stops a file's discard, or "": a checkout writes through a
+// link on the file's way, deletes a file where its folder was or a folder
+// where it was, and overwrites what was written after the status
+@(private = "file")
+work_tree_refuses :: proc(r: ^Repo, rel: string, seen: Seen) -> string {
+	// The folders on its way
+	for i in 0 ..< len(rel) {
+		if rel[i] != '/' do continue
+
+		folder := full_path(r.info.workdir, rel[:i])
+		info, err := os.lstat(folder, context.temp_allocator)
+		if err != nil do break // none from here: the checkout makes them
+
+		if is_link(folder) {
+			return "a folder on its way is a link, which discarding would write through"
+		}
+		if info.type != .Directory {
+			return "a file is where its folder was, which discarding would delete"
+		}
+	}
+
+	full := full_path(r.info.workdir, rel)
+	if os.is_directory(full) {
+		return "it is a folder now, which discarding would delete"
+	}
+	size, modified := file_stamp(full)
+	if size != seen.size || !same_time(modified, seen.modified) {
+		return "it changed on disk meanwhile"
+	}
+	return ""
+}
+
+
+// A new file (added with git add -N, its staged version empty) goes to the
+// trash before a checkout empties it; why it can't, or ""
+@(private = "file")
+trash_new_file :: proc(r: ^Repo, rel: string, entry: ^lg.Index_Entry, seen: Seen) -> string {
+	is_new := entry.flags_extended & lg.INDEX_ENTRY_INTENT_TO_ADD != 0
+	if !is_new || seen.size <= 0 {
+		return ""
+	}
+
+	full := full_path(r.info.workdir, rel)
+	moved := trash_for_tests != nil ? trash_for_tests(full) : trash.move(full)
+	if moved != .Done {
+		return "it is new and can't be moved to the trash first"
+	}
+	return ""
+}
+
+
+// Stands in for the system's trash, on this thread (tests)
+@(private, thread_local)
+trash_for_tests: proc(path: string) -> trash.Result
+
+
+// A file's size and modification time (nanoseconds since the epoch), or -1 and
+// 0 without one
+@(private = "file")
+file_stamp :: proc(path: string) -> (size, modified: i64) {
+	info, err := os.stat(path, context.temp_allocator)
+	if err != nil do return -1, 0
+	return info.size, time.to_unix_nanoseconds(info.modification_time)
+}
+
+
+// Whether two modification times are the same at the coarser of their
+// resolutions: a synced drive keeping milliseconds (Google Drive) moves a
+// file's time to its millisecond, as libgit2's patch compares them
+@(private = "file")
+same_time :: proc(a, b: i64) -> bool {
+	MS :: 1_000_000
+	if a % MS == 0 || b % MS == 0 {
+		return a / MS == b / MS
+	}
+	return a == b
+}
+
+
 // Moves untracked files to the trash (or deletes them for good), and removes
 // the folders they leave empty. A file that can't go to the trash stays, and
-// says so
+// says so; so does one staged elsewhere meanwhile
 delete_untracked :: proc(r: ^Repo, paths: []string, to_trash: bool) -> string {
+	index: ^lg.Index
+	if lg.repository_index(&index, r.handle) != lg.OK {
+		return last_error("the index can't be read")
+	}
+	defer lg.index_free(index)
+	if lg.index_read(index, 0) != lg.OK {
+		return last_error("the index can't be read")
+	}
+
+	kept: Index_Change
 	for rel in paths {
+		// Staged elsewhere since the status that listed it
+		kept.tried += 1
+		if in_index(index, rel) {
+			change_kept(&kept, rel, "it was staged meanwhile")
+			continue
+		}
+
 		full := full_path(r.info.workdir, rel)
 		if problem := remove_file(full, rel, to_trash); problem != "" {
 			return problem
@@ -542,7 +835,18 @@ delete_untracked :: proc(r: ^Repo, paths: []string, to_trash: bool) -> string {
 			dir = parent_folder(dir)
 		}
 	}
-	return ""
+	return change_problem(kept, "deleted")
+}
+
+
+// Whether the index has a file, at any stage
+@(private = "file")
+in_index :: proc(index: ^lg.Index, rel: string) -> bool {
+	crel := strings.clone_to_cstring(rel, context.temp_allocator)
+	for stage in 0 ..= 3 {
+		if lg.index_get_bypath(index, crel, c.int(stage)) != nil do return true
+	}
+	return false
 }
 
 
@@ -579,20 +883,26 @@ parent_folder :: proc(path: string) -> string {
 
 // Replaces bytes [lo, hi) of a file's staged text (as checked out) with
 // `text`: staging or unstaging a hunk. Refused if the staged version isn't
-// `base` anymore, as the offsets are in it
+// `base` anymore, as the offsets are in it. The lines put in take the staged
+// text's line endings (diff.with_endings), as the diff doesn't count them
 splice_index :: proc(r: ^Repo, rel: string, base: lg.Oid, lo, hi: int, text: []u8) -> string {
-	index: ^lg.Index
-	if lg.repository_index(&index, r.handle) != lg.OK {
-		return last_error("the index can't be read")
-	}
-	defer lg.index_free(index)
-	lg.index_read(index, 0)
+	splice := Splice_Index{path = rel, base = base, lo = lo, hi = hi, text = text}
+	problem, _ := change_index(r, splice, splice_into, "staged")
+	return problem
+}
+
+
+@(private = "file")
+splice_into :: proc(r: ^Repo, index: ^lg.Index, splice: Splice_Index) -> (change: Index_Change) {
+	rel := splice.path
+	lo, hi := splice.lo, splice.hi
 
 	// The staged version, unchanged since the diff was made
 	crel := strings.clone_to_cstring(rel, context.temp_allocator)
 	found := lg.index_get_bypath(index, crel, 0)
-	if found == nil || found.id != base {
-		return fmt.tprintf("%s changed in the index meanwhile", rel)
+	if found == nil || found.id != splice.base {
+		change.refused = fmt.tprintf("%s changed in the index meanwhile", rel)
+		return
 	}
 
 	// Without the file's stat, as git apply --cached leaves an entry: the old
@@ -604,24 +914,31 @@ splice_index :: proc(r: ^Repo, rel: string, base: lg.Oid, lo, hi: int, text: []u
 	}
 
 	staged, problem := blob_text(r, &entry.id, crel, context.temp_allocator)
-	if problem != "" do return problem
+	if problem != "" {
+		change.refused = problem
+		return
+	}
 	if lo < 0 || hi > len(staged) || lo > hi {
-		return fmt.tprintf("%s changed in the index meanwhile", rel)
+		change.refused = fmt.tprintf("%s changed in the index meanwhile", rel)
+		return
 	}
 
 	// The new text, cleaned as git add would
+	text := diff.with_endings(splice.text, diff.endings(staged), context.temp_allocator)
 	spliced := make([dynamic]u8, 0, len(staged) - (hi - lo) + len(text), context.temp_allocator)
 	append(&spliced, ..staged[:lo])
 	append(&spliced, ..text)
 	append(&spliced, ..staged[hi:])
 
 	clean, clean_problem := cleaned(r, crel, spliced[:])
-	if clean_problem != "" do return clean_problem
+	if clean_problem != "" {
+		change.refused = clean_problem
+		return
+	}
 
-	change: Index_Change
 	code := lg.index_add_from_buffer(index, &entry, raw_data(clean), c.size_t(len(clean)))
 	change_tried(&change, rel, code)
-	return index_finish(index, change, "staged")
+	return
 }
 
 

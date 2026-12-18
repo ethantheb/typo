@@ -294,6 +294,7 @@ goto_line_ui :: proc(p: ^Pane) {
 			height  = 26,
 			size    = FONT_SIZE_SMALL,
 			padding = 8,
+			holder  = .Goto_Line,
 		}
 		if gl.invalid do look.edge = gfx.theme.error
 

@@ -3,6 +3,7 @@ package editor
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 // Several bindings per command: adding one, taking a chord from the command
@@ -105,6 +106,7 @@ test_markdown_bindings_scoped :: proc(t: ^testing.T) {
 // Several bindings are saved as a list and read back the same
 @(test)
 test_bindings_saved :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	tmp := os.temp_directory(context.temp_allocator) or_else "."
 	path := fmt.tprintf("%s/typo-bindings-test-%d.toml", tmp, os.get_pid())
 	defer os.remove(path)
@@ -137,6 +139,7 @@ test_bindings_saved :: proc(t: ^testing.T) {
 // them
 @(test)
 test_terminal_commands_saved :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	tmp := os.temp_directory(context.temp_allocator) or_else "."
 	path := fmt.tprintf("%s/typo-terminal-commands-test-%d.toml", tmp, os.get_pid())
 	defer os.remove(path)

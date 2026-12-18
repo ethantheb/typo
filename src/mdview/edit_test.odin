@@ -26,9 +26,9 @@ import "../textedit"
 @(private)
 mouse_lock: sync.Mutex
 
-// Held by tests that load images or resolve wikilinks, whose caches are global;
-// they free them with images_destroy
-@(private = "file")
+// Held by tests that load images, resolve wikilinks or follow links to files,
+// whose caches and lookups are global; they free them with images_destroy
+@(private)
 media_lock: sync.Mutex
 
 
@@ -557,22 +557,24 @@ test_md_wiki_links :: proc(t: ^testing.T) {
 	defer images_destroy()
 	e.path = strings.clone(path_in(dir, "index.md"))
 
-	path, ok := wiki_path(e, "Note.v2")
-	testing.expect(t, ok && same_path(path, path_in(dir, "Note.v2.md")), path)
-	path, ok = wiki_path(e, "pic.png")
-	testing.expect(t, ok && same_path(path, path_in(dir, "pic.png")), path)
-	_, ok = wiki_path(e, "Deep")
-	testing.expect(t, !ok)
+	path, state := wiki_wait(e, "Note.v2")
+	testing.expect(t, state == .Found && same_path(path, path_in(dir, "Note.v2.md")), path)
+	path, state = wiki_wait(e, "pic.png")
+	testing.expect(t, state == .Found && same_path(path, path_in(dir, "pic.png")), path)
+	_, state = wiki_wait(e, "Deep")
+	testing.expect_value(t, state, Lookup.Missing)
 
 	// Found once the workspace index has it
 	deep := path_in(dir, "sub/Deep.md")
 	append(&test_files, deep)
-	defer clear(&test_files)
-	defer delete(test_files)
-	path, ok = wiki_path(e, "Deep")
-	testing.expect(t, ok && same_path(path, deep), path)
-	path, ok = wiki_path(e, "sub/deep")
-	testing.expect(t, ok && same_path(path, deep), path)
+	defer {
+		delete(test_files)
+		test_files = nil
+	}
+	path, state = wiki_wait(e, "Deep")
+	testing.expect(t, state == .Found && same_path(path, deep), path)
+	path, state = wiki_wait(e, "sub/deep")
+	testing.expect(t, state == .Found && same_path(path, deep), path)
 
 	// Headings in the same document, by text or slug
 	headings := [][2]string {
@@ -598,10 +600,13 @@ test_md_wiki_links :: proc(t: ^testing.T) {
 	testing.expect_value(t, shown(em, 1), " and v2")
 	testing.expect_value(t, len(line_layout(em, 1).images), 1)
 
-	// A link to a missing note is dimmed; a heading in a link shows after ">"
+	// A link to a missing note is dimmed once looked up; a heading in a link
+	// shows after ">"
 	wl := make_view("x\n[[Note.v2#Part]] [[Missing]]")
 	defer destroy_view(wl)
 	wl.path = strings.clone(path_in(dir, "index.md"))
+	testing.expect_value(t, run_color_at(line_layout(wl, 1), 19), Color.Link)
+	media_settle()
 	testing.expect_value(t, shown(wl, 1), "Note.v2 > Part Missing")
 	testing.expect_value(t, run_color_at(line_layout(wl, 1), 2), Color.Link)
 	testing.expect_value(t, run_color_at(line_layout(wl, 1), 19), Color.Dim)
@@ -622,7 +627,7 @@ same_path :: proc(a, b: string) -> bool {
 
 
 // The color of the text run at byte `at` of a line
-@(private = "file")
+@(private)
 run_color_at :: proc(L: ^Line_Layout, at: int) -> Color {
 	for run in L.runs {
 		if run.kind == .Text && int(run.lo) <= at && at < int(run.hi) {

@@ -538,13 +538,10 @@ prepare_open_file :: proc(p: ^plugins.Plugin, args: string) -> (out: string, pro
 		return "", "panes.open takes {path}"
 	}
 
-	// A path relative to the project
+	// A path relative to the project, to a file on this computer
 	root := plugin_api_root()
-	path := a.path
-	if !filepath.is_abs(path) {
-		if root == "" do return "", "a relative path needs a project open"
-		path, _ = filepath.join({root, path}, context.temp_allocator)
-	}
+	path, why := plugin_full_path(root, a.path)
+	if why != "" do return "", why
 	if reason := open_problem(path); reason != "" {
 		return "", fmt.tprintf("%s: %s", a.path, reason)
 	}
@@ -833,7 +830,7 @@ Terminal_Args :: struct {
 
 
 // On the plugin's thread: `cwd` made absolute (relative to the project), a
-// folder that is there
+// folder on this computer (plugin_full_path) that is there
 @(private = "file")
 prepare_terminal_run :: proc(p: ^plugins.Plugin, args: string) -> (out: string, problem: string) {
 	a: Terminal_Args
@@ -844,12 +841,11 @@ prepare_terminal_run :: proc(p: ^plugins.Plugin, args: string) -> (out: string, 
 	if a.cwd == "" do return api_result(a), ""
 	if len(a.cwd) > PATH_ARG_MAX do return "", "terminal.run's cwd is a folder's path"
 
-	root := plugin_api_root()
-	if !filepath.is_abs(a.cwd) {
-		if root == "" do return "", "a relative cwd needs a project open"
-		a.cwd, _ = filepath.join({root, a.cwd}, context.temp_allocator)
-	}
-	if !os.is_dir(a.cwd) do return "", fmt.tprintf("%s isn't a folder", a.cwd)
+	full, why := plugin_full_path(plugin_api_root(), a.cwd)
+	if why != "" do return "", why
+	if !os.is_dir(full) do return "", fmt.tprintf("%s isn't a folder", a.cwd)
+
+	a.cwd = full
 	return api_result(a), ""
 }
 

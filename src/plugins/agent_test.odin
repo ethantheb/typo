@@ -528,7 +528,8 @@ test_agent_tool_cards :: proc(t: ^testing.T) {
 // The box: Up recalls what was typed (its history), a "/" lists the agent's
 // commands that start with what follows it and a click puts one in the box;
 // while the turn runs the status counts its seconds. A permission prompt
-// comes into view, Enter allowing once and Esc rejecting
+// comes into view, Enter allowing once and Esc rejecting; its buttons and the
+// mode select are decisions, and the user's press answers it
 @(test)
 test_agent_box_and_prompt :: proc(t: ^testing.T) {
 	p := start_agent(t)
@@ -572,7 +573,9 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 		tree_destroy(tree)
 	}
 
-	// A permission prompt: in view, Enter allows once, Esc rejects
+	// A permission prompt: in view, Enter allows once, Esc rejects. Its
+	// buttons are decisions (only the user's own input presses them), so the
+	// pane asks the user something; so is the mode select, how the agent asks
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"t1",` +
 		`"title":"Edit a.py","kind":"edit","status":"pending"`)
 	agent_says(p, `"id":0,"method":"session/request_permission","params":{` +
@@ -590,8 +593,36 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 		testing.expect(t, allow != nil && allow.key == .Enter)
 		testing.expect(t, always != nil && always.key == .None)
 		testing.expect(t, reject != nil && reject.key == .Escape)
+		for button in ([]^Node{allow, always, reject}) {
+			testing.expect(t, button != nil && .Decision in button.flags)
+		}
+		testing.expect(t, tree.asks, "the prompt doesn't ask the user")
+
+		mode := node_with(tree, "mode")
+		testing.expect(t, mode != nil && .Decision in mode.flags)
 		tree_destroy(tree)
 	}
+
+	// Answered by the user's press: nothing is asked
+	post_ui(p, 1, "perm2.1", .Click, "")
+	answered := next_acp(t, p, "")
+	outcome := answered.result["outcome"].(json.Object) or_else nil
+	testing.expect_value(t, outcome["optionId"].(json.String) or_else "", "allow")
+	settled := false
+	for _ in 0 ..< 40 {
+		out, got := next_tree(t, p)
+		if !got do break
+
+		prompted := node_with(out.tree, "perm2.1") != nil
+		asks := out.tree.asks
+		tree_destroy(out.tree)
+		if !prompted {
+			testing.expect(t, !asks, "the pane still asks the user")
+			settled = true
+			break
+		}
+	}
+	testing.expect(t, settled, "the prompt stays")
 }
 
 
@@ -787,6 +818,43 @@ test_spawn_control_needs_capability :: proc(t: ^testing.T) {
 	alone, _ := manifest_parse("name = \"y\"\n[capabilities]\ncontrol = true\n")
 	defer manifest_destroy(&alone)
 	testing.expect(t, !alone.caps.control, "control granted without process")
+}
+
+
+// A process's folder is the app's to check (env.folder_path): in one it
+// refuses nothing starts, and spawn says why
+@(test)
+test_spawn_folder_checked :: proc(t: ^testing.T) {
+	env.folder_path = fake_folder_path
+	source := `
+		local p, err = typo.process.spawn({ cmd = { "cmd" }, cwd = "typo-refused" })
+		typo.send("result", { started = p ~= nil, err = tostring(err) })
+	`
+	context.allocator = runtime.heap_allocator()
+	files := make([]runtime.Load_Directory_File, 1)
+	files[0] = {name = "init.lua", data = transmute([]u8)strings.clone(source)}
+	m, problem := manifest_parse("name = \"x\"\n[capabilities]\nprocess = true\n")
+	testing.expect_value(t, problem, "")
+
+	p := new(Plugin)
+	p.name = strings.clone("x")
+	p.manifest = m
+	p.source = {files = files, owned = true}
+	start(p)
+	defer destroy(p)
+
+	result := expect_call(t, p, "result")
+	testing.expect(t, strings.contains(result, `"started":false`), result)
+	testing.expect(t, strings.contains(result, "typo-refused can't be used"), result)
+}
+
+
+// Refuses one folder (the app refuses another machine's); takes the rest as
+// given
+@(private = "file")
+fake_folder_path :: proc(path: string) -> (full: string, problem: string) {
+	if path == "typo-refused" do return "", "typo-refused can't be used"
+	return path, ""
 }
 
 
@@ -1280,16 +1348,25 @@ test_agent_needs_a_project :: proc(t: ^testing.T) {
 }
 
 
-// A typo ctl request for the pane (typo ctl plugin p1 <command> <args>)
+// A typo ctl request for the pane (typo ctl plugin p1 <command> <args>), from
+// another terminal's program
 @(private = "file")
 control :: proc(p: ^Plugin, id: int, command: string, args: ..string) {
+	control_as(p, "p2", id, command, ..args)
+}
+
+
+// One from the pane `caller` ("p1": the pane's own agent)
+@(private = "file")
+control_as :: proc(p: ^Plugin, caller: string, id: int, command: string, args: ..string) {
 	words, _ := json.marshal(args, allocator = context.temp_allocator)
 	if len(args) == 0 do words = transmute([]u8)string("[]")
 	body := fmt.tprintf(
-		`{{"id":%d,"view":1,"command":%q,"args":%s,"caller":"p2"}}`,
+		`{{"id":%d,"view":1,"command":%q,"args":%s,"caller":%q}}`,
 		id,
 		command,
 		string(words),
+		caller,
 	)
 	post_event(p, "control", body)
 }
@@ -1315,20 +1392,22 @@ expect_reply :: proc(t: ^testing.T, p: ^Plugin, loc := #caller_location) -> stri
 
 // Another program talks to the pane's agent through typo ctl: the pane lists
 // its commands, ask answers once the turn ends with what the agent said, wait
-// stops at a permission prompt, permit answers it, read pages the
-// conversation, and a command the pane hasn't is refused
+// stops at a permission prompt, which no request answers (the pane's own
+// agent's included) but the user's press does, read pages the conversation,
+// and a command the pane hasn't is refused
 @(test)
 test_agent_control :: proc(t: ^testing.T) {
 	p := start_agent(t)
 	defer destroy(p)
 	open_agent_pane(t, p)
 
-	// The commands it has
+	// The commands it has, none answering a prompt
 	control(p, 1, "")
 	listed := expect_reply(t, p)
-	for name in ([]string{"ask", "read", "send", "status", "wait", "permit"}) {
+	for name in ([]string{"ask", "read", "send", "status", "wait"}) {
 		testing.expectf(t, strings.contains(listed, fmt.tprintf(`\"%s\"`, name)), "%s", listed)
 	}
+	testing.expectf(t, !strings.contains(listed, `\"permit\"`), "%s", listed)
 
 	// ask: sent as typed, answered when the turn ends
 	control(p, 2, "ask", "hello", "there")
@@ -1352,7 +1431,7 @@ test_agent_control :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(asked, "Hi back"), "%s", asked)
 	testing.expectf(t, strings.contains(asked, `\"state\":\"idle\"`), "%s", asked)
 
-	// wait: answered at a permission prompt, which permit answers
+	// wait: answered at a permission prompt
 	control(p, 4, "send", "edit it")
 	prompt = next_acp(t, p, "session/prompt") // before the answer, which says it went
 	sent := expect_reply(t, p)
@@ -1369,12 +1448,30 @@ test_agent_control :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(waited, `\"state\":\"permission\"`), "%s", waited)
 	testing.expectf(t, strings.contains(waited, "Edit a.py"), "%s", waited)
 
-	control(p, 6, "permit", "allow")
+	// No request answers it, the pane's own agent's (as p1) or another's: it
+	// waits for the user's press
+	control_as(p, "p1", 6, "permit", "allow")
+	refused := expect_reply(t, p)
+	testing.expectf(t, strings.contains(refused, `"ok":false`), "%s", refused)
+	control(p, 61, "permit", "allow")
+	refused = expect_reply(t, p)
+	testing.expectf(t, strings.contains(refused, `"ok":false`), "%s", refused)
+	expect_state(t, p, 62, "permission")
+
+	tree := wait_tree(t, p, "Allow")
+	allow := ""
+	if tree != nil {
+		for n in tree.nodes {
+			if n.kind == .Button && n.text == "Allow" {
+				allow = strings.clone(n.id, context.temp_allocator)
+			}
+		}
+		tree_destroy(tree)
+	}
+	post_ui(p, 1, allow, .Click, "")
 	answered := next_acp(t, p, "")
 	outcome := answered.result["outcome"].(json.Object) or_else nil
 	testing.expect_value(t, outcome["optionId"].(json.String) or_else "", "yes")
-	permitted := expect_reply(t, p)
-	testing.expectf(t, strings.contains(permitted, `"id":6`), "%s", permitted)
 
 	// read: the whole conversation from its first entry
 	control(p, 7, "read", "1")
@@ -1385,7 +1482,7 @@ test_agent_control :: proc(t: ^testing.T) {
 
 	// A command the pane hasn't, and a message that's empty
 	control(p, 8, "dance")
-	refused := expect_reply(t, p)
+	refused = expect_reply(t, p)
 	testing.expectf(t, strings.contains(refused, `"ok":false`), "%s", refused)
 	control(p, 9, "send", "  ")
 	refused = expect_reply(t, p)

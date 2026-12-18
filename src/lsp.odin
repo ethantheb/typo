@@ -9,11 +9,13 @@ package editor
 // list (Go back, Go forward), which every jump to another place records into
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 
 import "buffer"
 import "langs"
 import "lsp"
+import "term"
 import "textedit"
 import "uitime"
 
@@ -258,15 +260,37 @@ lsp_install :: proc(name: string, command := "") {
 	server := langs.server(name)
 	if server == nil do return
 
-	command := command
-	if command == "" {
-		offered := langs.server_installs(server).offered
-		if len(offered) == 0 do return
-		command = offered[0].command
+	// The command offered, with its program's full path
+	install: Maybe(langs.Install)
+	for x in langs.server_installs(server).offered {
+		if command == "" || x.command == command {
+			install = x
+			break
+		}
 	}
+	x, offered := install.?
+	if !offered do return
 
-	p := panes_run_in_terminal(command)
+	p := panes_run_program(x.command, install_command(x), install_folder())
 	append(&g.lsp.installs, Lsp_Install{pane = p.id, server = strings.clone(name)})
+}
+
+
+// An install command as the terminal runs it: its program by its full path,
+// then its words as written (temp)
+@(private = "file")
+install_command :: proc(x: langs.Install) -> term.Shell_Command {
+	return {program = x.program, words = lsp.command_args(x.command)}
+}
+
+
+// Where installs run: the user's home folder. They install for the user, and
+// a project's folder could hold a program the shell runs, or rustup's
+// rust-toolchain.toml
+@(private = "file")
+install_folder :: proc() -> string {
+	home, _ := os.user_home_dir(context.temp_allocator)
+	return home
 }
 
 
@@ -503,10 +527,12 @@ open_at :: proc(path: string, target: Open_Target) {
 apply_open_target :: proc(e: ^Editor, target: Open_Target) {
 	if e.status != .Text do return
 
+	// A server's position in a file that wasn't open counts the file's bytes as
+	// the server read them
 	offset: int
 	switch t in target {
 	case int:        offset = t
-	case Lsp_Target: offset = lsp.offset_at(&e.buf, t.position, t.encoding)
+	case Lsp_Target: offset = lsp.offset_at(&e.buf, t.position, t.encoding, .Raw)
 	}
 	offset = clamp(offset, 0, buffer.length(&e.buf))
 

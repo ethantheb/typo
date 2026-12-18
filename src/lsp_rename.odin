@@ -213,6 +213,7 @@ lsp_rename_ui :: proc() {
 			padding = 4,
 			radius  = 4,
 			fit     = true,
+			holder  = .Lsp_Rename,
 		}
 		text_field(clay.ID("SymbolRenameField"), &sr.field, "", true, look)
 

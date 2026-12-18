@@ -90,7 +90,37 @@ Facts :: struct {
 	address: string,
 	state:   string, // "live" or "finished"
 	ended:   Ended,
+	labels:  json.Value, // an object of "key": "value"
 }
+
+// What a terminal must be before a stream attaches to it, types into it or
+// ends it, checked on the core's own facts: on the core `core` (its id, never
+// empty) and carrying each of `labels` ("k=v"). With `fold`, values compare
+// without case, as Windows compares paths (strings.equal_fold's simple
+// Unicode folding, not NTFS's upcase table: a few letters fold differently).
+// The label `folder` names also matches a value leading to the same folder
+Expect :: struct {
+	core:   string,
+	labels: []string,
+	fold:   bool,
+	folder: Folder,
+}
+
+// A label naming a folder, which other spellings of it match too (an 8.3
+// name, a subst or mapped drive, a junction, a link): its value matches if
+// `resolve` says it leads where `real` does
+Folder :: struct {
+	key:     string, // the label's key; "" for none
+	real:    string, // where the expected folder leads, as `resolve` says
+	resolve: Resolve,
+}
+
+// Where a path leads (temp), "" if it can't say; called on the client's
+// reader thread, and only for a value whose text differs
+Resolve :: #type proc(path: string) -> string
+
+// The longest address taken from outside (a saved session)
+ADDRESS_MAX :: 64
 
 Event :: struct {
 	type:     string, // created, lost, restarted, finished, removed, size, ...
@@ -146,7 +176,65 @@ decode_facts :: proc(v: json.Value) -> Facts {
 		address = get_string(v, "address"),
 		state = get_string(v, "state"),
 		ended = decode_ended(v),
+		labels = get(v, "labels"),
 	}
+}
+
+
+// Whether a terminal's facts carry every label `expect` names, with its value
+// (or, for its folder label, another spelling of that folder)
+labels_match :: proc(facts: Facts, expect: Expect) -> bool {
+	for pair in expect.labels {
+		eq := strings.index_byte(pair, '=')
+		if eq <= 0 do return false
+
+		key := pair[:eq]
+		have, is_string := get(facts.labels, key).(json.String)
+		if !is_string do return false
+
+		if same_text(have, pair[eq + 1:], expect.fold) do continue
+		if !same_folder(key, have, expect) do return false
+	}
+	return true
+}
+
+
+@(private = "file")
+same_text :: proc(a, b: string, fold: bool) -> bool {
+	return fold ? strings.equal_fold(a, b) : a == b
+}
+
+
+// Whether a label's value is another spelling of the folder `expect` names
+// under that key: both lead to the same place
+@(private = "file")
+same_folder :: proc(key, value: string, expect: Expect) -> bool {
+	f := expect.folder
+	if f.key == "" || key != f.key || f.real == "" || f.resolve == nil {
+		return false
+	}
+
+	real := f.resolve(value)
+	return real != "" && same_text(real, f.real, expect.fold)
+}
+
+
+// Whether an address names a terminal on this machine's core ("t7"): another
+// machine's ("machine/t7") never is one typo started. Letters, digits, '-',
+// '_' and '.', at most ADDRESS_MAX
+local_address :: proc(address: string) -> bool {
+	if address == "" || len(address) > ADDRESS_MAX {
+		return false
+	}
+
+	for c in transmute([]u8)address {
+		switch c {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '_', '.':
+		case:
+			return false
+		}
+	}
+	return true
 }
 
 

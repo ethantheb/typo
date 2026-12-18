@@ -1,6 +1,9 @@
 package ipc
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 
@@ -49,4 +52,64 @@ test_project_registry :: proc(t: ^testing.T) {
 	// Only names project_name makes reach the file system
 	testing.expect(t, !project_register(`project:..\..\x`, endpoint))
 	testing.expect(t, !project_register("other:0123456789abcdef", endpoint))
+}
+
+
+@(private = "file")
+Raises :: struct {
+	mutex: sync.Mutex,
+	roots: [dynamic]string, // owned; the projects asked for
+}
+
+
+// Answers a raise for the project the window shows, refusing others
+@(private = "file")
+raise_handler :: proc(req: Request, userdata: rawptr) -> Reply {
+	seen := (^Raises)(userdata)
+	sync.guard(&seen.mutex)
+	append(&seen.roots, strings.clone(req.paths[0]))
+
+	shown := req.command == .Raise && strings.has_suffix(req.paths[0], "shown")
+	return {ok = shown}
+}
+
+
+// A typo about to open a project in a new window asks the window listed under
+// it to come to the front: true if one did. An entry nobody serves any more
+// is forgotten
+@(test)
+test_raise_project_window :: proc(t: ^testing.T) {
+	seen: Raises
+	defer {
+		for r in seen.roots do delete(r)
+		delete(seen.roots)
+	}
+
+	s: Server
+	testing.expect(t, server_start(&s, raise_handler, &seen))
+	defer server_stop(&s)
+
+	// A window showing the project
+	root := `C:\work\` when ODIN_OS == .Windows else "/work/"
+	shown := fmt.tprintf("%stypo-raise-test-%d-shown", root, os.get_pid())
+	name := project_name(shown)
+	if !project_register(name, s.endpoint) {
+		testing.fail_now(t, "the registry can't be written")
+	}
+	defer project_unregister(name)
+	testing.expect(t, raise_project_window(shown))
+
+	sync.lock(&seen.mutex)
+	testing.expect_value(t, len(seen.roots), 1)
+	if len(seen.roots) == 1 do testing.expect_value(t, seen.roots[0], shown)
+	sync.unlock(&seen.mutex)
+
+	// None for another project; a window that exited is forgotten
+	other := fmt.tprintf("%stypo-raise-test-%d-other", root, os.get_pid())
+	testing.expect(t, !raise_project_window(other))
+	gone := `\\.\pipe\typo-1-0000000000000000` when ODIN_OS == .Windows else "/none/ipc.sock"
+	testing.expect(t, project_register(project_name(other), gone))
+	defer project_unregister(project_name(other))
+	testing.expect(t, !raise_project_window(other))
+	testing.expect_value(t, len(project_endpoints(project_name(other))), 0)
 }

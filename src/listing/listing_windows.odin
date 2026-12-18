@@ -4,6 +4,8 @@ package listing
 import "core:strings"
 import win32 "core:sys/windows"
 
+import "../longpath"
+
 // FindFirstFileW-based directory listing (see listing.odin)
 
 
@@ -11,7 +13,7 @@ import win32 "core:sys/windows"
 list_directory_windows :: proc(dir: string) -> (entries: []Dir_Entry, ok: bool) {
 	trimmed := strings.trim_right(dir, "/\\")
 	glob := strings.concatenate({trimmed, `\*`}, context.temp_allocator)
-	pattern := win32.utf8_to_wstring(glob)
+	pattern := longpath.wide(glob)
 
 	data: win32.WIN32_FIND_DATAW
 	h := win32.FindFirstFileW(pattern, &data)

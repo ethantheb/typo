@@ -723,6 +723,7 @@ page_title :: proc(row: Server_Row, index: int) {
 	if clay.UI()({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingFixed(HEADER_HEIGHT)},
+			padding = {right = HEADER_RIGHT},
 			childGap = HEADER_GAP,
 			childAlignment = {y = .Center},
 		},
@@ -745,7 +746,6 @@ page_title :: proc(row: Server_Row, index: int) {
 		if changed {
 			queue_server_op(choice == 1 ? .Turn_On : .Turn_Off, row.name)
 		}
-		close_button()
 	}
 }
 
@@ -826,6 +826,7 @@ field_row :: proc(row: Server_Row, field: langs.Server_Field, list: clay.Element
 			size = CONTROL_FONT_SIZE,
 			radius = CONTROL_RADIUS,
 			within = list,
+			holder = .Settings,
 		}
 		edit := editing ? &w.edit : nil
 		text_field(id, edit, field_placeholder(row, field), editing, look, text)

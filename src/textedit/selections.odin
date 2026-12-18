@@ -142,7 +142,6 @@ select_words :: proc(v: ^View) -> bool {
 
 // The text a selection searches for, and whether as a whole word (it is one,
 // with no word character just outside it)
-@(private = "file")
 selection_needle :: proc(v: ^View, s: Selection) -> (needle: string, whole: bool) {
 	lo, hi := sel_lo(s), sel_hi(s)
 	if lo == hi || hi - lo > SEARCH_CHUNK {

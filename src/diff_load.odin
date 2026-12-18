@@ -61,9 +61,10 @@ Word_Span :: struct {
 
 // One side of a diff
 Diff_Side :: struct {
-	buf:    buffer.Buffer,      // owned
-	hl:     syntax.Highlighter, // owned
-	exists: bool,               // the version has the file
+	buf:     buffer.Buffer,      // owned
+	hl:      syntax.Highlighter, // owned
+	exists:  bool,               // the version has the file
+	endings: diff.Endings,       // its text's, which lines reverted into it take
 }
 
 Diff_Job :: struct {
@@ -419,6 +420,8 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 	// Each side's document and highlighting (the buffers take the texts)
 	r.left.exists = r.signature.left_found
 	r.right.exists = r.signature.right_found
+	r.left.endings = diff.endings(old_text)
+	r.right.endings = diff.endings(new_text)
 	buffer.buffer_init(&r.left.buf, old_text)
 	buffer.buffer_init(&r.right.buf, new_text)
 	syntax.highlighter_open(&r.left.hl, &r.left.buf, job.path)
@@ -468,7 +471,8 @@ signature :: proc(repo: ^git.Repo, job: ^Diff_Job, left, right: Diff_Source) -> 
 	case .Index:
 		s.right_id, s.right_found = git.version_id(repo, job.rel, .Index)
 	case .Work_Tree:
-		s.right_stamp, s.right_found = file_stamp(job.path)
+		stamp, err := file_stamp(job.path)
+		s.right_stamp, s.right_found = stamp, err != .Missing
 	case .Editor:
 		s.right_version = job.editor.?.version
 		s.right_found = true

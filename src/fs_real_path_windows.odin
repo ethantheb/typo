@@ -1,9 +1,10 @@
 #+build windows
 package editor
 
-import "core:path/filepath"
 import "core:strings"
 import win "core:sys/windows"
+
+import "longpath"
 
 
 // The path the system has for an existing file or folder, links followed
@@ -33,18 +34,9 @@ system_path :: proc(path: string) -> (real: string, exists: bool) {
 // its data and sharing everything, so nothing waits on it
 @(private)
 open_unheld :: proc(path: string) -> win.HANDLE {
-	// A path near MAX_PATH or past it opens in its long form
-	native := path
-	long := len(path) >= win.MAX_PATH - 12
-	if long && filepath.is_abs(path) && !strings.has_prefix(path, `\\`) {
-		cleaned, _ := filepath.clean(path, context.temp_allocator)
-		native = strings.concatenate({`\\?\`, cleaned}, context.temp_allocator)
-	}
-
-	wide := win.utf8_to_wstring(native, context.temp_allocator)
 	share := win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE
 	flags := win.FILE_FLAG_BACKUP_SEMANTICS // folders open too
-	return win.CreateFileW(wide, 0, share, nil, win.OPEN_EXISTING, flags, nil)
+	return win.CreateFileW(longpath.wide(path), 0, share, nil, win.OPEN_EXISTING, flags, nil)
 }
 
 

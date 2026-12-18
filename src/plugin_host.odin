@@ -66,13 +66,15 @@ plugin_host: struct {
 // settings.toml, then those shipped with typo
 plugins_init :: proc() {
 	plugins.env = {
-		wake       = plugin_wake,
-		log        = plugin_log,
-		prepare    = api_prepare,
-		file_text  = plugin_file_text,
-		file_edits = plugin_file_edits,
-		file_write = plugin_file_write,
-		control_env = plugin_control_env,
+		wake         = plugin_wake,
+		log          = plugin_log,
+		prepare      = api_prepare,
+		file_text    = plugin_file_text,
+		file_edits   = plugin_file_edits,
+		file_write   = plugin_file_write,
+		control_env  = plugin_control_env,
+		folder_path  = plugin_process_folder,
+		project_root = plugin_api_root,
 	}
 	plugin_host.started = true
 

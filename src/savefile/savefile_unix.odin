@@ -8,11 +8,20 @@ import "core:sys/posix"
 
 
 // Puts `tmp` in place of `target`, then flushes the folder, so the rename
-// itself survives a crash
+// itself survives a crash. A rename that fails leaves the original as it was,
+// so it is written in place (a folder the file can't be renamed in, a file
+// mounted on its own as in a container, which is busy). A new file never
+// replaces one that came meanwhile
 @(private)
-replace :: proc(tmp, target: string, exists: bool) -> string {
-	if err := os.rename(tmp, target); err != nil {
-		return fmt.tprintf("it can't be replaced (%s)", os.error_string(err))
+replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) {
+	if exists {
+		if err := os.rename(tmp, target); err != nil {
+			return .Held, fmt.tprintf("it can't be replaced (%s)", os.error_string(err))
+		}
+	} else {
+		moved, problem := move(tmp, target)
+		if moved == .Exists do return .Failed, "another program made it meanwhile"
+		if moved != .None do return .Failed, fmt.tprintf("it can't be put in place (%s)", problem)
 	}
 
 	dir := strings.clone_to_cstring(os.dir(target), context.temp_allocator)
@@ -21,7 +30,15 @@ replace :: proc(tmp, target: string, exists: bool) -> string {
 		_ = posix.fsync(fd)
 		posix.close(fd)
 	}
-	return ""
+	return .Replaced, ""
+}
+
+
+// Whether the file can't be written
+@(private)
+read_only :: proc(path: string) -> bool {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	return posix.access(cpath, {.W_OK}) != .OK
 }
 
 

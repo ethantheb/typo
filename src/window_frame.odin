@@ -51,7 +51,7 @@ Window_Frame :: struct {
 	handle:   rawptr,                   // the native window it is set up on
 	strip:    gfx.Rect,                 // as last laid out
 	buttons:  [Caption_Button]gfx.Rect, // as last laid out
-	controls: [1]gfx.Rect,              // other controls in the strip, as last laid out
+	controls: [2]gfx.Rect,              // other controls in the strip, as last laid out
 
 	// The maximize button is a non-client area on Windows: its pointer arrives
 	// as system messages (window_frame_windows.odin), not SDL events
@@ -197,10 +197,17 @@ window_frame_frame :: proc() {
 	case .Maximize:
 		window_toggle_maximized()
 	case .Close:
-		event: sdl.Event
-		event.type = .QUIT
-		_ = sdl.PushEvent(&event)
+		request_quit()
 	}
+}
+
+
+// Asks typo to quit, as closing the window does: unsaved changes and running
+// programs are asked about first (app_event)
+request_quit :: proc() {
+	event: sdl.Event
+	event.type = .QUIT
+	_ = sdl.PushEvent(&event)
 }
 
 
@@ -215,9 +222,10 @@ window_toggle_maximized :: proc() {
 
 // --- The strip ---------------------------------------------------------------------
 
-// The caption strip across the window's top: the sidebar's header (the folder's
-// name, which shows the recent projects) over the sidebar's column, and the
-// minimize, maximize and close buttons at the right. The rest drags the window
+// The caption strip across the window's top: the File menu's button at the
+// left, the sidebar's header (the folder's name, which shows the recent
+// projects) over the sidebar's column, and the minimize, maximize and close
+// buttons at the right. The rest drags the window
 window_frame_ui :: proc() {
 	if !window_frame.on do return
 
@@ -226,6 +234,7 @@ window_frame_ui :: proc() {
 
 	// Controls in the strip take the pointer rather than dragging the window
 	window_frame.controls[0], _ = element_rect(clay.ID("FolderName"))
+	window_frame.controls[1], _ = element_rect(file_menu_id())
 
 	if clay.UI(id)({
 		layout = {
@@ -233,6 +242,17 @@ window_frame_ui :: proc() {
 			childAlignment = {y = .Center},
 		},
 	}) {
+		// Level with the folder's name, in the space above the panes
+		if clay.UI()({
+			layout = {
+				sizing = {height = clay.SizingGrow()},
+				padding = {left = PANE_GAP, top = PANE_GAP},
+				childAlignment = {y = .Center},
+			},
+		}) {
+			file_menu_button({FILE_MENU_W, FILE_MENU_H}, FILE_MENU_ICON)
+		}
+
 		if sidebar_on_right() {
 			push_right()
 			strip_header()
@@ -247,26 +267,24 @@ window_frame_ui :: proc() {
 }
 
 
-// The header over the sidebar's column, from where its content starts. On the
-// right it ends at the caption buttons, reaching left past the column when that
-// leaves the name too little room
+// The header over the sidebar's column, after the File menu's button on the
+// left. On the right it ends at the caption buttons, reaching left past the
+// column when that leaves the name too little room
 @(private = "file")
 strip_header :: proc() {
 	NAME_ROOM_MIN :: 96
 
-	width := sidebar_width()
-	margin: u16 = PANE_GAP
+	width := sidebar_width() - FILE_MENU_W
 	if sidebar_on_right() {
-		width = max(width + PANE_GAP - 3 * CAPTION_BUTTON_W, NAME_ROOM_MIN)
-		margin = 0
+		width = max(sidebar_width() + PANE_GAP - 3 * CAPTION_BUTTON_W, NAME_ROOM_MIN)
 	}
 
 	// The strip looks as tall as the space above the panes, which takes the
 	// gap below it too: the header is centered there
 	if clay.UI()({
 		layout = {
-			sizing = {clay.SizingFixed(f32(margin) + width), clay.SizingGrow()},
-			padding = {left = margin, top = PANE_GAP},
+			sizing = {clay.SizingFixed(width), clay.SizingGrow()},
+			padding = {top = PANE_GAP},
 		},
 	}) {
 		sidebar_header(width, TITLE_BAR_HEIGHT - PANE_GAP)
@@ -424,6 +442,9 @@ window_frame_hit :: proc(p: [2]f32, size: [2]f32, maximized: bool) -> Frame_Hit 
 		}
 	}
 
+	// A popup reaching over the strip (a menu in a short window) is typo's
+	if on_popup(p) do return .Client
+
 	// The strip, its controls and its buttons
 	for r in window_frame.controls {
 		if gfx.rect_contains(r, p) do return .Client
@@ -444,6 +465,36 @@ window_frame_hit :: proc(p: [2]f32, size: [2]f32, maximized: bool) -> Frame_Hit 
 }
 
 
+// The panels of popups, as last laid out (only while open)
+@(private = "file")
+POPUP_PANELS := [?]string {
+	"ContextMenu",
+	"Dialog",
+	"ZoomPopup",
+	"LspPopup",
+	"LspHover",
+	"Completion",
+	"Signature",
+	"SymbolRename",
+	"ProjectPicker",
+	"Finder",
+	"Settings",
+}
+
+
+// Whether the point is on an open popup's panel
+@(private = "file")
+on_popup :: proc(p: [2]f32) -> bool {
+	for name in POPUP_PANELS {
+		r, shown := element_rect(clay.ID(name))
+		if shown && gfx.rect_contains(r, p) {
+			return true
+		}
+	}
+	return false
+}
+
+
 // Something is open that a press anywhere outside it closes or ends (a
 // dialog isn't: a press outside it does nothing)
 @(private = "file")
@@ -453,7 +504,6 @@ closes_on_press_outside :: proc() -> bool {
 	       g.zoom_popup.open ||
 	       g.lsp.completion.open ||
 	       g.lsp.rename.open ||
-	       g.sidebar_search.open ||
 	       g.project_picker.open ||
 	       g.finder.open ||
 	       g.settings_window.open ||

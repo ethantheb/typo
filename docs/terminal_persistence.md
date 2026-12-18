@@ -107,9 +107,14 @@ removed, status, turn, title, labels, size, doc, plus `heartbeat` and `missed`.
 ### Finding terminals again
 
 `terminal.run` returns an `address` (`t7`), stable for the life of the terminal
-on that core. The core's identity (`core.id` in `hello`) is stable across
-restarts. Labels are free-form `key=value` and filter `terminal.list` and
-`events.subscribe`.
+on that core. The core's identity (`core.id` in `hello`, 32 hex digits) is
+stable across restarts. Verified with hc 0.1.22 in a private session: after
+`hc server restart` and after `hc server stop` and a new start (kept terminals
+get a new shell), the terminals keep their addresses and labels, new ones are
+numbered on (`t3` after `t1` and `t2`), and the core keeps its id; a new state
+folder is a new core id. Labels are free-form `key=value`, filter
+`terminal.list` and `events.subscribe`, and are among a terminal's facts
+(`terminal.get`'s `labels`, an object).
 
 ## Design in typo
 
@@ -183,12 +188,36 @@ Replies typo's terminal makes to queries go back as AUTOMATIC_INPUT.
 - A herdr terminal is started with `outlive_parent`, `no_parent`, `no_notify`,
   `keep`, labels `typo=1`, `typo.project=<root>`, the shell and folder local
   terminals get, typo's shell environment, and `size`/`display` from the pane.
-- Quitting typo detaches (the shells go on). Closing the pane kills and
-  removes its herdr terminal, without a question, as closing a local terminal
-  ends its shell. Restart kills it and starts another.
+- Quitting typo or leaving the project detaches (the shells go on), a
+  terminal restored from the session but not shown yet included. Closing the
+  pane kills and removes its herdr terminal, without a question, as closing a
+  local terminal ends its shell, one never shown too. Restart kills it and
+  starts another. A kill of a terminal started or checked on the connection
+  goes out at once, and stopping the client waits (at most `STOP_FLUSH`) for
+  kills under way, so a pane closed just before quitting still ends its
+  terminal.
 - The session's terminal entries keep the herdr address, core id and size;
   opening the project again attaches each at that size with its history
   (`HISTORY_LINES`).
+- The session is `.typo/session.json`, which a repository can commit, so it
+  only names terminals; herdr-core says what they are. Before a terminal named
+  there is attached, typed into or killed, typo checks the core's own facts
+  (`herdr.Expect`): the session's core id must be the connected core's (an
+  empty one is refused) and the terminal must carry `typo=1` and
+  `typo.project=<this project's folder>`, compared without case on Windows,
+  or leading to the same folder (`herdr.Folder`: both resolved to their
+  final paths, the project's on the config thread as it opens, the label's
+  on the client's thread), so the project opened by an 8.3 name, a subst or
+  mapped drive, a junction or a link still has its terminals. The attach's
+  `terminal.get` does it; a kill gets its own `terminal.get` first. Otherwise
+  the pane says the terminal isn't one typo started for this project, nothing
+  typed there goes out, and closing it ends nothing; the session keeps naming
+  it, refused again each time. Only addresses on this machine's core are
+  taken (`machine/t7` isn't), a terminal is named by one pane, and a size
+  past `term.REMOTE_SIZE_MAX` is ignored.
+  The core's id is a random value kept in herdr's state, so a session from
+  elsewhere doesn't know it; the labels limit even one that does to this
+  project's own terminals.
 - A terminal that ended while typo was closed shows its last screen and
   history (plain text, from `terminal.read`) under an "ended" note with its
   exit code, and Enter starts a new shell, as when a local shell exits; the
@@ -229,6 +258,15 @@ scratch XDG paths) when `hc` is installed and skip, saying why, when it isn't:
 a terminal is started, its output drawn, typo's side detached, the terminal
 attached again, and the screen and history checked, then read back from a
 real frame. They stop their session's core and remove its folder at the end.
+`test_attach_and_kill_check_the_terminal` (the client) and
+`test_session_names_only_the_projects_terminals` (a session file through the
+app) start terminals outside typo and check that one a session names wrongly
+is never attached, typed into or ended, while typo's own still comes back;
+`test_project_terminals_by_another_spelling` opens the project through a
+junction and its 8.3 name. `test_unshown_terminals_go_on` and
+`test_closed_just_before_quitting_ends` check that leaving, quitting and
+restarting keep a terminal not shown, and that a pane closed just before
+quitting ends its terminal.
 
 ## What herdr-core doesn't give us (yet)
 

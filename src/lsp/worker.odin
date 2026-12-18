@@ -14,6 +14,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import "core:unicode/utf8"
 
 import "../buffer"
 import "../owned"
@@ -49,6 +50,7 @@ Doc :: struct {
 	path:    string, // owned; for URIs the server spells differently
 	version: u64,
 	text:    buffer.Buffer,
+	valid:   bool, // its text is valid UTF-8 (once an edit may have made it not, until set whole)
 }
 
 // A request of the UI thread's, waiting for its answer
@@ -478,6 +480,7 @@ open_doc :: proc(c: ^Client, x: ^Open_Command) {
 	data := buffer.snapshot_read_alloc(&x.text, 0, x.text.length, context.allocator)
 	text := string(data)
 	buffer.buffer_init(&doc.text, data)
+	doc.valid = utf8.valid_string(text)
 	append(&w.docs, doc)
 
 	item := Text_Document_Item{doc.uri, x.language, int(doc.version), text}
@@ -497,22 +500,7 @@ change_doc :: proc(c: ^Client, x: Change_Command) {
 	// Changes the text it was opened with already holds
 	if x.version <= doc.version do return
 
-	changes := make([dynamic]Content_Change, 0, len(x.edits), context.temp_allocator)
-	for edit in x.edits {
-		if edit.old_len < 0 {
-			set_doc_text(doc, edit.text)
-			append(&changes, Content_Change{text = edit.text})
-			continue
-		}
-
-		length := buffer.length(&doc.text)
-		lo := clamp(edit.offset, 0, length)
-		hi := clamp(edit.offset + edit.old_len, lo, length)
-		start := position_at(&doc.text, lo, w.encoding)
-		end := position_at(&doc.text, hi, w.encoding)
-		buffer.replace_untracked(&doc.text, lo, hi - lo, edit.text)
-		append(&changes, Content_Change{range = Range{start, end}, text = edit.text})
-	}
+	changes := doc_changes(w, doc, x.edits)
 	doc.version = x.version
 
 	switch w.caps.sync {
@@ -525,6 +513,44 @@ change_doc :: proc(c: ^Client, x: Change_Command) {
 	}
 	params := Did_Change_Params{{doc.uri, int(doc.version)}, changes[:]}
 	notify(c, "textDocument/didChange", to_json(params))
+}
+
+
+// Applies edits to a document's text, each against the text the ones before
+// left, and returns them as the server takes them (temp): for a server that
+// takes ranges, each a range in its encoding, widened where it joins bytes
+// into a character or splits one; the whole text as it is
+@(private)
+doc_changes :: proc(w: ^Worker, doc: ^Doc, edits: []Edit) -> [dynamic]Content_Change {
+	changes := make([dynamic]Content_Change, 0, len(edits), context.temp_allocator)
+
+	// Each position counts on from points the ones before it counted
+	mark := line_mark()
+	for edit in edits {
+		if edit.old_len < 0 {
+			set_doc_text(doc, edit.text)
+			append(&changes, Content_Change{text = edit.text})
+			mark_edited(&mark, 0)
+			continue
+		}
+
+		length := buffer.length(&doc.text)
+		lo := clamp(edit.offset, 0, length)
+		hi := clamp(edit.offset + edit.old_len, lo, length)
+
+		if w.caps.sync == .Incremental {
+			reading := doc_reading(doc)
+			from, to, text := server_edit(&doc.text, lo, hi, edit.text)
+			start := position_at(&doc.text, from, w.encoding, reading, &mark)
+			end := position_at(&doc.text, to, w.encoding, reading, &mark)
+			append(&changes, Content_Change{range = Range{start, end}, text = text})
+		}
+
+		doc.valid = doc.valid && keeps_valid(&doc.text, lo, hi, edit.text)
+		buffer.replace_untracked(&doc.text, lo, hi - lo, edit.text)
+		mark_edited(&mark, lo)
+	}
+	return changes
 }
 
 
@@ -574,7 +600,7 @@ send_request :: proc(c: ^Client, x: ^Request_Command) {
 			return
 		}
 
-		position := position_at(&doc.text, x.offset, w.encoding)
+		position := position_at(&doc.text, x.offset, w.encoding, doc_reading(doc))
 		switch x.method {
 		case "textDocument/documentSymbol":
 			params = to_json(Document_Params{{doc.uri}})
@@ -657,6 +683,39 @@ same_file :: proc(a, b: string) -> bool {
 set_doc_text :: proc(doc: ^Doc, text: string) {
 	buffer.buffer_destroy(&doc.text)
 	buffer.buffer_init(&doc.text, transmute([]u8)strings.clone(text))
+	doc.valid = utf8.valid_string(text)
+}
+
+
+// How the server counts the document's columns: over the text as typo sent it,
+// which valid UTF-8 reads the same as raw bytes, the quicker count
+@(private)
+doc_reading :: proc(doc: ^Doc) -> Reading {
+	return doc.valid ? .Raw : .Decoded
+}
+
+
+// A server's range in a document as offsets, never backwards
+@(private)
+doc_range :: proc(w: ^Worker, doc: ^Doc, r: Range) -> (lo, hi: int) {
+	reading := doc_reading(doc)
+	lo = offset_at(&doc.text, r.start, w.encoding, reading)
+	hi = max(offset_at(&doc.text, r.end, w.encoding, reading), lo)
+	return
+}
+
+
+// A server's edit of a document as an edit of its text (its text owned): in
+// text that isn't valid UTF-8 only what changes, keeping the bytes the server
+// had as U+FFFD where the edit keeps those
+@(private)
+doc_edit :: proc(w: ^Worker, doc: ^Doc, r: Range, text: string) -> Edit {
+	lo, hi := doc_range(w, doc, r)
+	with := text
+	if !doc.valid {
+		lo, hi, with = kept_edit(&doc.text, lo, hi, text)
+	}
+	return {lo, hi - lo, strings.clone(with)}
 }
 
 
@@ -810,8 +869,7 @@ read_hover :: proc(w: ^Worker, doc: ^Doc, result: json.Value) -> Hover {
 	h := Hover{markdown = strings.clone(hover_markdown(result)), lo = -1, hi = -1}
 	range, has_range := hover_range(result)
 	if has_range && doc != nil {
-		h.lo = offset_at(&doc.text, range.start, w.encoding)
-		h.hi = max(offset_at(&doc.text, range.end, w.encoding), h.lo)
+		h.lo, h.hi = doc_range(w, doc, range)
 	}
 	return h
 }
@@ -896,26 +954,27 @@ read_completion :: proc(
 	}
 
 	// Its text, a snippet reduced to plain text with what to select
+	text := info.text
+	select := [2]int{len(text), len(text)}
 	if info.snippet {
-		text, sel := snippet_text(info.text)
-		item.text = strings.clone(text)
-		item.select = sel
-	} else {
-		item.text = strings.clone(info.text)
-		item.select = {len(info.text), len(info.text)}
+		text, select = snippet_text(info.text)
 	}
 
-	// Where it goes, and its other edits
+	// Where it goes, and its other edits; in text that isn't valid UTF-8 they
+	// keep the bytes the server had as U+FFFD where they keep those
 	if range, has_range := info.range.?; has_range && doc != nil {
-		item.lo = offset_at(&doc.text, range.start, w.encoding)
-		item.hi = max(offset_at(&doc.text, range.end, w.encoding), item.lo)
+		item.lo, item.hi = doc_range(w, doc, range)
 	}
+	if doc != nil && !doc.valid {
+		text, select = kept_completion(doc, item.lo, item.hi, text, select)
+	}
+	item.text = strings.clone(text)
+	item.select = select
+
 	if doc != nil {
 		item.more = make([]Edit, len(info.more))
 		for edit, i in info.more {
-			lo := offset_at(&doc.text, edit.range.start, w.encoding)
-			hi := max(offset_at(&doc.text, edit.range.end, w.encoding), lo)
-			item.more[i] = {lo, hi - lo, strings.clone(edit.text)}
+			item.more[i] = doc_edit(w, doc, edit.range, edit.text)
 		}
 	}
 
@@ -924,6 +983,46 @@ read_completion :: proc(
 		item.resolve = strings.clone(to_json(info.raw))
 	}
 	return item
+}
+
+
+// A completion's text over [lo, hi) of a document that isn't valid UTF-8,
+// keeping the bytes the server had as U+FFFD where it keeps those, with its
+// selection moved along (temp)
+@(private = "file")
+kept_completion :: proc(
+	doc: ^Doc,
+	lo, hi: int,
+	text: string,
+	select: [2]int,
+) -> (
+	kept: string,
+	moved: [2]int,
+) {
+	from, to, with := kept_edit(&doc.text, lo, hi, text)
+	before := string(buffer.read_alloc(&doc.text, lo, from))
+	after := string(buffer.read_alloc(&doc.text, to, hi))
+	kept = strings.concatenate({before, with, after}, context.temp_allocator)
+
+	// Each end after as many characters as before
+	moved = {same_char(text, kept, select[0]), same_char(text, kept, select[1])}
+	return
+}
+
+
+// The offset in `b` after as many characters as `a` has before `offset`
+@(private = "file")
+same_char :: proc(a, b: string, offset: int) -> int {
+	n := utf8.rune_count_in_string(a[:clamp(offset, 0, len(a))])
+
+	i := 0
+	for _ in 0 ..< n {
+		if i >= len(b) do break
+
+		_, size := utf8.decode_rune_in_string(b[i:])
+		i += size
+	}
+	return i
 }
 
 
@@ -965,9 +1064,11 @@ read_signature :: proc(w: ^Worker, result: json.Value) -> Signature_Help {
 		param_hi      = -1,
 	}
 
+	// Columns of the label, which came as JSON: valid UTF-8, read either way
 	if columns, by_columns := info.param.?; by_columns {
-		help.param_lo = from_column(info.label, columns[0], w.encoding)
-		help.param_hi = max(from_column(info.label, columns[1], w.encoding), help.param_lo)
+		help.param_lo = from_column(info.label, columns[0], w.encoding, .Raw)
+		hi := from_column(info.label, columns[1], w.encoding, .Raw)
+		help.param_hi = max(hi, help.param_lo)
 	} else if info.param_label != "" {
 		// Its text in the label, after the name (a parameter may share it)
 		paren := max(strings.index_byte(info.label, '('), 0)
@@ -1014,8 +1115,7 @@ read_prepare_rename :: proc(w: ^Worker, doc: ^Doc, result: json.Value) -> Prepar
 	}
 
 	if range, has_range := info.range.?; has_range && doc != nil {
-		p.lo = offset_at(&doc.text, range.start, w.encoding)
-		p.hi = max(offset_at(&doc.text, range.end, w.encoding), p.lo)
+		p.lo, p.hi = doc_range(w, doc, range)
 	}
 	return p
 }
@@ -1068,7 +1168,7 @@ place_at :: proc(w: ^Worker, uri: string, position: Position) -> Place {
 	p := Place{position = position, offset = -1}
 	p.path, _ = path_from_uri(uri)
 	if doc := find_doc(w, uri); doc != nil {
-		p.offset = offset_at(&doc.text, position, w.encoding)
+		p.offset = offset_at(&doc.text, position, w.encoding, doc_reading(doc))
 		p.version = doc.version
 	}
 	return p
@@ -1261,8 +1361,7 @@ read_diagnostics :: proc(c: ^Client, params: json.Value) {
 	list := parse_diagnostics(params)
 	problems := make([]Problem, len(list))
 	for d, i in list {
-		lo := offset_at(&doc.text, d.range.start, w.encoding)
-		hi := max(offset_at(&doc.text, d.range.end, w.encoding), lo)
+		lo, hi := doc_range(w, doc, d.range)
 		problems[i] = {
 			lo       = lo,
 			hi       = hi,

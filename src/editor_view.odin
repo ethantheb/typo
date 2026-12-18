@@ -120,6 +120,8 @@ editor_runs :: proc(
 	line_hl: []syntax.Highlight,
 	line_style: []markdown.Text_Styles,
 	first_col, count: int,
+	from := 0,
+	from_col := 0,
 ) -> []textedit.Run {
 	spaced := g.settings.letter_spacing != 0
 	return textedit.visible_runs(
@@ -130,6 +132,8 @@ editor_runs :: proc(
 		count,
 		spaced,
 		editor_has_glyph,
+		from,
+		from_col,
 	)
 }
 
@@ -495,7 +499,14 @@ draw_editor :: proc(e: ^Editor, b: clay.BoundingBox, scale: f32) {
 		return
 	}
 
-	e.kind.draw(e, {b.x, b.y, b.width, b.height}, scale, editor_caret_on(e))
+	// The carets go through the caret motion: drawn by the kind in place, or
+	// over the text while they move. Not while the keys are in a field over
+	// the panes, where the one cursor is then
+	caret_on := editor_caret_on(e) && !caret_away()
+	gfx.carets_begin(editor_carets(e, b, scale, caret_on))
+	e.kind.draw(e, {b.x, b.y, b.width, b.height}, scale, caret_on)
+	gfx.carets_end()
+
 	draw_scrollbars(e, scale)
 }
 

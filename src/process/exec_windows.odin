@@ -8,7 +8,8 @@ import "core:strings"
 
 // The full path of the program `name` would run, or "" if there is none. A name
 // without a folder is looked up on PATH, trying each PATHEXT extension when it
-// has none of its own (npm installs servers as .cmd files)
+// has none of its own (npm installs servers as .cmd files), never in the
+// current folder: PATH's folders that aren't absolute are left out
 find_executable :: proc(name: string, allocator := context.allocator) -> string {
 	if name == "" do return ""
 
@@ -23,10 +24,11 @@ find_executable :: proc(name: string, allocator := context.allocator) -> string 
 
 	// Each folder on PATH
 	path := os.get_env("PATH", context.temp_allocator)
-	for dir in strings.split_iterator(&path, ";") {
-		if dir == "" do continue
+	for entry in strings.split_iterator(&path, ";") {
+		dir := strings.trim(entry, `"`)
+		if !filepath.is_abs(dir) do continue
 
-		full, _ := filepath.join({strings.trim(dir, `"`), name}, context.temp_allocator)
+		full, _ := filepath.join({dir, name}, context.temp_allocator)
 		found := try_extensions(full)
 		if found != "" do return strings.clone(found, allocator)
 	}

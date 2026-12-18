@@ -84,6 +84,8 @@ test_request_rejects_malformed :: proc(t: ^testing.T) {
 		{fields_payload(PROTOCOL, "open", good, abs_path(long)), .Bad_Path},
 		{fields_payload(PROTOCOL, "open", abs_path("\xff\xfe")), .Bad_Path},
 		{fields_payload(..many), .Too_Many},
+		{fields_payload(PROTOCOL, "raise"), .No_Paths},
+		{fields_payload(PROTOCOL, "raise", good, good), .Too_Many}, // one project
 	}
 
 	for c, i in cases {

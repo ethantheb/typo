@@ -39,6 +39,10 @@ PANE_COMMANDS :: bit_set[Command]{
 	.Reset_Zoom,
 }
 
+// Commands that need a project (a window opened empty has none)
+@(private = "file")
+PROJECT_COMMANDS :: bit_set[Command]{.New_File}
+
 
 // Opens the palette, or closes it
 command_palette_toggle :: proc() {
@@ -149,6 +153,7 @@ command_applies :: proc(cmd: Command) -> bool {
 	case cmd in MARKDOWN_COMMANDS:     return e != nil && e.md != nil && e.status == .Text
 	case cmd in EDITOR_COMMANDS:       return e != nil && e.status == .Text
 	case cmd in PANE_COMMANDS:         return p != nil
+	case cmd in PROJECT_COMMANDS:      return g.workspace.root != ""
 	}
 	return true
 }

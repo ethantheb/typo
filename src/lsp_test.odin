@@ -1,5 +1,6 @@
 package editor
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math/rand"
@@ -24,6 +25,14 @@ import sdl "../vendor/sdl3"
 
 @(private = "file")
 FAKE_SERVER :: "build/fake_lsp.exe" when ODIN_OS == .Windows else "build/fake_lsp"
+
+// FAKE_SERVER by its absolute path (the tests run in the repository's
+// folder), as the settings take a server's program
+@(private = "file")
+fake_server_path: string
+
+@(private = "file")
+fake_server_once: sync.Once
 
 
 // How the fake server answers completion requests
@@ -78,12 +87,27 @@ use_fake_server :: proc(
 			languages = languages,
 			enabled   = true,
 		},
-		path = FAKE_SERVER,
+		path = fake_server(),
 	}
 	append(&langs.state.servers, server)
 	append(&langs.state.languages, lsp.Language{id = "fake", extensions = exts})
 	langs.state.active = true
 	g.settings.lsp_enabled = true
+}
+
+
+@(private = "file")
+fake_server :: proc() -> string {
+	sync.once_do(&fake_server_once, find_fake_server)
+	return fake_server_path
+}
+
+
+// Kept for the process: the heap allocator, which the tests don't track
+@(private = "file")
+find_fake_server :: proc() {
+	heap := runtime.heap_allocator()
+	fake_server_path = os.get_absolute_path(FAKE_SERVER, heap) or_else FAKE_SERVER
 }
 
 
@@ -249,6 +273,7 @@ test_problems_follow_edits :: proc(t: ^testing.T) {
 // [lsp.<name>] tables load, change the server list, and survive a save
 @(test)
 test_lsp_settings_round_trip :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	dir := os.temp_directory(context.temp_allocator) or_else "."
 	path := fmt.tprintf("%s/typo-lsp-settings-%d.toml", dir, os.get_pid())
 	defer os.remove(path)
@@ -277,6 +302,7 @@ root_markers = ["build.zig"]
 
 [lsp.ols]
 colour = "red"
+path = 5
 `)
 
 	// Load
@@ -288,7 +314,7 @@ colour = "red"
 
 	testing.expect(t, s.lsp_enabled)
 	testing.expect_value(t, len(s.servers), 5)
-	testing.expect(t, strings.contains(s.error, "lsp.ols.colour"))
+	testing.expect_value(t, s.error, "lsp.ols.path is not valid") // colour is no problem
 
 	// The server list
 	servers: [dynamic]langs.Server
@@ -326,7 +352,10 @@ colour = "red"
 	}
 	testing.expect_value(t, lsp.language_for_path("x.zigx", languages[:]), "zigx")
 
-	// Save, and load again
+	// A server changed and saved, and loaded again: the key typo doesn't know
+	// stays as written, and so does the invalid one with its problem
+	o := langs.server_override(&s.servers, "pyright")
+	o.enabled = true
 	settings_save(&s)
 	again: Settings
 	settings_reset_all(&again)
@@ -334,7 +363,9 @@ colour = "red"
 	defer settings_destroy(&again)
 	settings_load(&again)
 
-	testing.expect_value(t, again.error, "")
+	testing.expect_value(t, again.error, "lsp.ols.path is not valid")
+	written, _ := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, strings.contains(string(written), "colour = \"red\""))
 	saved := langs.servers_fingerprint(s.lsp_enabled, s.servers[:])
 	loaded := langs.servers_fingerprint(again.lsp_enabled, again.servers[:])
 	testing.expect_value(t, loaded, saved)
@@ -365,6 +396,7 @@ test_short_path :: proc(t: ^testing.T) {
 // (at once here: tests don't start the config thread)
 @(test)
 test_settings_saved_later :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	dir := os.temp_directory(context.temp_allocator) or_else "."
 	path := fmt.tprintf("%s/typo-save-later-%d.toml", dir, os.get_pid())
 	defer os.remove(path)
@@ -373,9 +405,9 @@ test_settings_saved_later :: proc(t: ^testing.T) {
 	settings_reset_all(&s)
 	s.path = strings.clone(path)
 	set_string(&s.user.theme, "one-light")
-	settings_save_later(&s)
+	settings_save(&s)
 	set_string(&s.user.theme, "one-dark")
-	settings_save_later(&s)
+	settings_save(&s)
 	settings_destroy(&s)
 
 	again: Settings
@@ -582,6 +614,9 @@ WORDS_TEXT ::
 
 @(private = "file")
 use_words :: proc(mode: string) {
+	// Nothing due from an earlier test's typing, which g keeps
+	lsp_completion_close()
+
 	g.settings.words = mode
 	g.settings.words_min_length = 3
 	g.settings.lsp_fetch_timeout = 100
@@ -1154,4 +1189,92 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 		testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(&e.buf))
 		testing.expect_value(t, c.encoding, utf16 ? lsp.Encoding.UTF16 : lsp.Encoding.UTF8)
 	}
+}
+
+
+// A Latin-1 file edited through keys beside its bytes that start no character:
+// Backspace joining a cut "€" into one, typing splitting it, Delete, undo and
+// redo. After each key the server's copy is the document as decoded (each such
+// byte a U+FFFD), in both encodings, and the server keeps running
+@(test)
+test_lsp_sync_invalid_utf8 :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	bindings := g.settings.bindings
+	defer g.settings.bindings = bindings
+	for cmd in Command do g.settings.bindings[cmd] = default_bindings(cmd)
+
+	for utf16 in ([]bool{false, true}) {
+		use_fake_server(t, utf16)
+		defer stop_fake_server()
+
+		// "café" in Latin-1, then a "€" with an "A" in it
+		text := "caf\xe9 = 1\n\xe2A\x82\xac done\n"
+		e, path := open_focused_file("latin1", "fake", text)
+		defer close_focused_file(e, path)
+		editor_wait_loaded(e)
+		testing.expect(t, attach_when_found(e))
+		if len(e.lsp.clients) != 1 do return
+		c := e.lsp.clients[0].client
+
+		// Two carets after the "é" and below it, typing on both lines in one edit,
+		// then undone; after the "A", then after the "é"; keys and text typed at
+		// each
+		a := strings.index_byte(text, 'A')
+		e_acute := strings.index_byte(text, 0xe9)
+		places := []int{e_acute + 1, a + 1, e_acute + 1}
+		keys := [][]string {
+			{
+				"Ctrl+Alt+Down", "=xy", "Return", "Tab", "=z", "Backspace", "Backspace",
+				"Delete", "Ctrl+Z", "Ctrl+Z", "Ctrl+Z", "Ctrl+Z", "Ctrl+Z", "Ctrl+Z",
+				"Ctrl+Z", "Ctrl+Z",
+			},
+			{"Backspace", "=B", "Return", "Tab", "Backspace", "=Ü", "Delete", "Ctrl+Z"},
+			{"Backspace", "=é", "Tab", "Return", "Delete", "Ctrl+Z", "Ctrl+Z", "Ctrl+Y"},
+		}
+		for at, i in places {
+			textedit.set_single_selection(e, {at, at, -1})
+			for key in keys[i] {
+				sync_key(t, key)
+				textedit.take_changes(e)
+
+				want := decoded(buffer.text(&e.buf))
+				testing.expectf(t, fake_server_text(t, c, e) == want, "after %s", key)
+			}
+
+			// The carets' round leaves the text as it was, for the places after it
+			if i == 0 {
+				testing.expect(t, buffer.text(&e.buf) == text, "undone")
+				testing.expect_value(t, len(e.sels), 2)
+			}
+		}
+		testing.expect_value(t, c.state, lsp.State.Running)
+	}
+}
+
+
+// A chord pressed, or "=text" typed, through the app's key handling
+@(private = "file")
+sync_key :: proc(t: ^testing.T, key: string) {
+	if strings.has_prefix(key, "=") {
+		event := text_event(key[1:])
+		handle_key_event(&event)
+		return
+	}
+
+	pressed, parsed := parse_chord(key)
+	testing.expectf(t, parsed, "%s doesn't parse", key)
+	event := chord_event(pressed)
+	handle_key_event(&event)
+}
+
+
+// Text as a decoder reads it, as the app's string loops do: each byte that
+// starts no character as U+FFFD (temp)
+@(private = "file")
+decoded :: proc(text: string) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	for r in text {
+		strings.write_rune(&sb, r)
+	}
+	return strings.to_string(sb)
 }

@@ -242,6 +242,7 @@ rename_field :: proc(size: u16) {
 		padding = 4,
 		radius  = 4,
 		edge    = r.error != "" ? gfx.theme.error : gfx.theme.accent,
+		holder  = .Rename,
 	}
 	text_field(id, &r.edit, "", true, look)
 

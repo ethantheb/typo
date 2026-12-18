@@ -205,6 +205,32 @@ test_move_lines_crlf :: proc(t: ^testing.T) {
 }
 
 
+// Deleting lines with several carets on them: each block's caret goes to the
+// primary's column if the primary is on it, else to its last caret's
+@(test)
+test_delete_lines_caret_column :: proc(t: ^testing.T) {
+	v := make_view("one two three\nfour five six\nseven\neight nine ten\nlast line here")
+	defer destroy_view(&v)
+
+	// Columns 1 (the primary), 5 and 9 on the first line; 2 and 7 on the fourth
+	fourth := len("one two three\nfour five six\nseven\n")
+	clear(&v.sels)
+	for at in ([]int{1, 5, 9, fourth + 2, fourth + 7}) {
+		append(&v.sels, Selection{at, at, -1})
+	}
+	v.primary = 0
+
+	delete_lines(&v)
+	testing.expect_value(t, buffer.text(&v.buf), "four five six\nseven\nlast line here")
+	after := len("four five six\nseven\n")
+	testing.expect_value(t, len(v.sels), 2)
+	if len(v.sels) == 2 {
+		testing.expect_value(t, v.sels[0].head, 1)
+		testing.expect_value(t, v.sels[1].head, after + 7)
+	}
+}
+
+
 // A file indents by tabs when more lines start with one, else by the commonest
 // step between lines' indentation; nothing indented says nothing
 @(test)

@@ -10,6 +10,7 @@ import "core:sync"
 import "core:testing"
 
 import "gfx"
+import "localpath"
 import "plugins"
 
 // Plugins in the app, with plugins that have no thread (what they hand over
@@ -68,6 +69,8 @@ test_plugin_api_gates :: proc(t: ^testing.T) {
 		{"copy", "clipboard capability"},
 		{"find_file", "person at the keys"},
 		{"restart_typo", "person at the keys"},
+		{"quit", "person at the keys"},
+		{"new_window", "person at the keys"},
 		{"command_palette", "person at the keys"},
 	}
 	for c in cases {
@@ -142,6 +145,118 @@ test_plugin_open_file_reach :: proc(t: ^testing.T) {
 	out, problem = api_prepare(p, "panes.open", fmt.tprintf(`{{"path":%q}}`, outside))
 	testing.expect_value(t, problem, "")
 	testing.expectf(t, strings.contains(out, "outside.txt"), "%s", out)
+}
+
+
+// A path a plugin gives files.open or panes.open (an agent's request, a link
+// in what it shows) that names another machine's share or a device is refused
+// before anything looks at it, whatever the plugin's fs; a link to one in a
+// plugin's text asks first. The hosts are this computer's own, so nothing
+// would leave it even if one were looked at
+@(test)
+test_plugin_paths_stay_local :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	sync.guard(&app_state_lock)
+	root := temp_project("plugin-local-paths")
+	defer os.remove_all(root)
+	defer {
+		close_test_project()
+		api_destroy()
+	}
+	open_project(root)
+	api_follow_project()
+
+	p := fake_plugin("local", {fs = .Project})
+	defer plugins.destroy(p)
+	defer plugin_files_forget(nil)
+
+	refused := []string {
+		`\\127.0.0.1\typo-no-share\a.txt`,
+		`//localhost/typo-no-share/a.txt`,
+		`/\127.0.0.1\typo-no-share\a.txt`,
+		`\\?\UNC\127.0.0.1\typo-no-share\a.txt`,
+		`\??\UNC\127.0.0.1\typo-no-share\a.txt`,
+		`\\.\pipe\typo-no-pipe`,
+		`CON`,
+		`sub\nul.txt`,
+		`C:a.txt`,
+		`a.txt:stream`,
+	}
+	for fs in ([]plugins.Fs_Access{.Project, .Any}) {
+		p.manifest.caps.fs = fs
+		for path in refused {
+			for call in ([]string{"files.open", "panes.open"}) {
+				_, problem := api_prepare(p, call, fmt.tprintf(`{{"path":%q}}`, path))
+				local := strings.contains(problem, "isn't a path to a file on this computer")
+				testing.expectf(t, local, "%s %s (%v): %q", call, path, fs, problem)
+			}
+		}
+	}
+
+	// A process's folder too
+	p.manifest.caps.process = true
+	for path in refused[:5] {
+		args := fmt.tprintf(`{{"command":"x","cwd":%q}}`, path)
+		_, problem := api_prepare(p, "terminal.run", args)
+		local := strings.contains(problem, "isn't a path to a file on this computer")
+		testing.expectf(t, local, "terminal.run in %s: %q", path, problem)
+	}
+
+	// Through a link in the project to another machine (a junction, which
+	// needs no privilege to make)
+	remote := in_dir(root, "remote")
+	_ = os.make_directory(remote)
+	if !localpath.make_junction(remote, `\??\UNC\typo-test.invalid\s\`) {
+		testing.fail_now(t, "no junction to a share could be made here")
+	}
+	through := []string{`remote\a.txt`, in_dir(remote, "a.txt"), `remote`}
+	calls := []string{"files.open", "panes.open", "terminal.run"}
+	for path in through {
+		for call in calls {
+			if call == "terminal.run" && path != `remote` do continue
+
+			args := fmt.tprintf(`{{"command":"x","path":%q,"cwd":%q}}`, path, path)
+			_, problem := api_prepare(p, call, args)
+			linked := strings.contains(problem, "leads through a link to another computer")
+			testing.expectf(t, linked, "%s %s: %q", call, path, problem)
+		}
+	}
+
+	// From the root of a drive without a project: no project to take it from
+	_, problem := plugin_full_path("", `\x.txt`)
+	testing.expect_value(t, problem, "a relative path needs a project open")
+
+	// A link in a plugin's text to another machine asks first, one that names
+	// no file does nothing; a file in the project opens
+	defer {
+		dialog_close()
+		action_destroy(g.pending)
+		g.pending = nil
+	}
+	Link :: struct {
+		url:   string,
+		asked: bool,
+	}
+	links := []Link {
+		{`\\host\s\a.md`, true},
+		{`//host/s/a.md`, true},
+		{`CON`, false},
+		{`C:a.md`, false},
+		{`%5C%3F%3F%5CUNC%5Chost%5Cs%5Ca.md`, false},
+	}
+	for link in links {
+		dialog_close()
+		open_plugin_link(link.url)
+		_, asked := g.dialog.purpose.(Opening_Link)
+		was_asked := g.dialog.open && asked
+		testing.expectf(t, was_asked == link.asked, "%s: asked %v", link.url, was_asked)
+		testing.expectf(t, g.pending == nil, "%s: %v", link.url, g.pending)
+	}
+	dialog_close()
+	open_plugin_link("docs/a.md")
+	opened, is_open := g.pending.(Open_File)
+	testing.expectf(t, is_open && path_within(string(opened), root), "%v", g.pending)
 }
 
 

@@ -2,6 +2,7 @@ package toml
 
 import "core:math"
 import "core:mem/virtual"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
@@ -14,7 +15,9 @@ import "core:unicode/utf8"
 //   tables ([[...]], as plugin.toml's commands).
 // Not supported (reported as errors): multi-line strings and dates/times.
 //
-// Everything a Document holds lives in one arena, freed by destroy
+// Everything a Document holds lives in one arena, freed by destroy. It also
+// says where each key/value line and table header is in the text (`spans`),
+// so a file can be edited in place (edit.odin)
 
 
 Table :: map[string]Value
@@ -30,7 +33,27 @@ Value :: union {
 
 Document :: struct {
 	root:  ^Table,
+	spans: [dynamic]Span, // in the text's order
 	arena: virtual.Arena,
+}
+
+// Where a key/value line or a table header is in the text (byte offsets).
+// Keys inside inline tables have none: their line's key has the whole value
+Span :: struct {
+	kind:       Span_Kind,
+	path:       []string, // from the root: the header's table, or the key's
+	table_len:  int,      // a key's: how much of its path its table's header gives
+	line_start: int,      // where its line starts (its indentation)
+	start:      int,      // the key, or the header's '['
+	equals:     int,      // a key's '='
+	value:      [2]int,   // a key's value: its first byte, and past its last
+	end:        int,      // past its line: its comment and line break included
+}
+
+Span_Kind :: enum u8 {
+	Pair,        // key = value
+	Table,       // [table]
+	Array_Table, // [[array]]
 }
 
 Error :: struct {
@@ -50,7 +73,8 @@ parse :: proc(src: string, allocator := context.allocator) -> (doc: ^Document, e
 	p := Parser{src = src, line = 1}
 	// Windows editors often save UTF-8 with a byte-order mark (EF BB BF); skip it
 	if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
-		p.src = src[3:]
+		p.pos = 3
+		p.begin = 3
 	}
 
 	// Parse into the arena
@@ -58,7 +82,9 @@ parse :: proc(src: string, allocator := context.allocator) -> (doc: ^Document, e
 	{
 		context.allocator = virtual.arena_allocator(&doc.arena)
 		doc.root = new(Table)
+		doc.spans = make([dynamic]Span)
 		p.root, p.current = doc.root, doc.root
+		p.spans = &doc.spans
 		ok = parse_document(&p)
 	}
 
@@ -127,13 +153,16 @@ quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 
 @(private)
 Parser :: struct {
-	src:     string,
-	pos:     int,
-	line:    int,
-	root:    ^Table,
-	current: ^Table, // table that key/value lines go into
-	err:     Error,
-	arrays:  map[rawptr]bool, // the arrays of tables [[...]] made, by their data
+	src:        string,
+	pos:        int,
+	line:       int,
+	root:       ^Table,
+	current:    ^Table,   // table that key/value lines go into
+	table_path: []string, // its path, as its header names it
+	err:        Error,
+	arrays:     map[rawptr]bool, // the arrays of tables [[...]] made, by their data
+	spans:      ^[dynamic]Span,
+	begin:      int, // where the text starts, past a byte-order mark
 }
 
 
@@ -212,25 +241,38 @@ parse_document :: proc(p: ^Parser) -> bool {
 		skip_space(p)
 		if at_end(p) do return true
 
+		// Each line's place in the text, for edits in place
+		span := Span{start = p.pos}
+		span.line_start = span.start
+		for span.line_start > p.begin && p.src[span.line_start - 1] != '\n' {
+			span.line_start -= 1
+		}
+
 		if peek(p) == '[' {
-			parse_table_header(p) or_return
+			parse_table_header(p, &span) or_return
 		} else {
-			parse_key_value(p, p.current) or_return
+			parse_key_value(p, p.current, &span) or_return
 		}
 		expect_line_end(p) or_return
+
+		span.end = p.pos
+		append(p.spans, span)
 	}
 }
 
 
 // [table], or [[array]]: a new table at the end of the array of tables
 @(private)
-parse_table_header :: proc(p: ^Parser) -> bool {
+parse_table_header :: proc(p: ^Parser, span: ^Span) -> bool {
 	p.pos += 1
 	is_array := peek(p) == '['
 	if is_array do p.pos += 1
 
 	// The name, then the closing brackets
 	keys := parse_key(p) or_return
+	span.kind = is_array ? .Array_Table : .Table
+	span.path = keys
+	p.table_path = keys
 	skip_inline_space(p)
 	closing := is_array ? "]]" : "]"
 	if !strings.has_prefix(p.src[p.pos:], closing) {
@@ -269,19 +311,31 @@ parse_table_header :: proc(p: ^Parser) -> bool {
 }
 
 
+// key = value, into a table; a line of its own fills in its span (keys
+// inside inline tables have none)
 @(private)
-parse_key_value :: proc(p: ^Parser, into: ^Table) -> bool {
+parse_key_value :: proc(p: ^Parser, into: ^Table, span: ^Span = nil) -> bool {
 	keys := parse_key(p) or_return
 	skip_inline_space(p)
 	if peek(p) != '=' do return fail(p, "expected '=' after key")
+	equals := p.pos
 	p.pos += 1
 	skip_inline_space(p)
+	value_start := p.pos
 	value := parse_value(p) or_return
 
 	t := descend(p, into, keys[:len(keys) - 1]) or_return
 	last := keys[len(keys) - 1]
 	if last in t do return fail(p, strings.concatenate({"duplicate key '", last, "'"}))
 	t[last] = value
+
+	if span != nil {
+		span.kind = .Pair
+		span.path = slice.concatenate([][]string{p.table_path, keys})
+		span.table_len = len(p.table_path)
+		span.equals = equals
+		span.value = {value_start, p.pos}
+	}
 	return true
 }
 
@@ -361,13 +415,13 @@ parse_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 	switch {
 	case c == '"':
 		if peek(p, 1) == '"' && peek(p, 2) == '"' {
-			return nil, fail(p, "multi-line strings are not supported")
+			return nil, fail(p, "typo can't read multi-line strings yet")
 		}
 		return parse_basic_string(p)
 
 	case c == '\'':
 		if peek(p, 1) == '\'' && peek(p, 2) == '\'' {
-			return nil, fail(p, "multi-line strings are not supported")
+			return nil, fail(p, "typo can't read multi-line strings yet")
 		}
 		return parse_literal_string(p)
 
@@ -421,7 +475,7 @@ parse_number :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 	}
 
 	if strings.contains_any(text, ":-") && len(text) >= 8 {
-		return nil, fail(p, "dates and times are not supported")
+		return nil, fail(p, "typo can't read dates and times yet")
 	}
 	return nil, fail(p, strings.concatenate({"invalid number '", p.src[start:p.pos], "'"}))
 }

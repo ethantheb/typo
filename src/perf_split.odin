@@ -55,6 +55,8 @@ sp: struct {
 	mouse:    [2]f32,
 	widened:  bool,  // the code was made wide enough for the buttons
 	last:     ^Pane, // the editor files opened beside before the phase
+	overlap:  bool,  // the opened pane overlapped the code as they eased
+	on_top:   bool,  // and a pointer there was over the opened one only
 }
 
 
@@ -103,6 +105,7 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == sp.mark + 1 do g.mouse_down = false
 	if g.animating {
 		sp.animated = true
+		if sp.step == .Opened do probe_overlap()
 		return false
 	}
 	if frame < sp.mark + 3 || g.pending != nil || f.indexing {
@@ -148,6 +151,9 @@ phase_split_and_palette :: proc(p: ^Perf, frame: int) -> bool {
 		at_right := beside && o.rect.x > sp.code.rect.x && o.rect.y == sp.code.rect.y
 		check(p, "the file opens at the code's right", at_right && !f.open)
 		check(p, "the split animates", sp.animated)
+		if sp.overlap {
+			check(p, "where easing panes overlap, the one on top has the pointer", sp.on_top)
+		}
 
 		// The code wider than a header's least, narrower than the buttons need
 		set_width(sp.code, (PANE_HEADER_MIN + PANE_SPLIT_MIN) / 2)
@@ -262,6 +268,39 @@ next_step :: proc(step: Split_Step, frame: int) {
 	sp.step = step
 	sp.mark = frame
 	sp.animated = false
+}
+
+
+// While the opened pane and the code ease to their places, where they overlap:
+// the pointer there is over the one drawn on top (opened after) only
+@(private = "file")
+probe_overlap :: proc() {
+	if sp.opened == nil || sp.opened == sp.code {
+		return
+	}
+	a, has_a := element_rect(pane_id(sp.code))
+	b, has_b := element_rect(pane_id(sp.opened))
+	if !has_a || !has_b {
+		return
+	}
+
+	// Their overlap, if any
+	x0 := max(a.x, b.x)
+	x1 := min(a.x + a.w, b.x + b.w)
+	y0 := max(a.y, b.y)
+	y1 := min(a.y + a.h, b.y + b.h)
+	if x1 - x0 < 2 || y1 - y0 < 2 {
+		return
+	}
+
+	saved := g.mouse_pos
+	defer g.mouse_pos = saved
+	g.mouse_pos = {(x0 + x1) / 2, (y0 + y1) / 2}
+
+	on_top := pane_under_pointer() == sp.opened
+	on_top &&= pointer_over_pane(sp.opened) && !pointer_over_pane(sp.code)
+	sp.on_top = on_top && (sp.on_top || !sp.overlap)
+	sp.overlap = true
 }
 
 

@@ -102,6 +102,16 @@ open_repo_editor :: proc(pane: ^Pane, path, text: string) -> ^Editor {
 // Closes the editors and diff panes a test opened, and the Git worker
 @(private)
 close_repo_panes :: proc() {
+	close_test_panes()
+	delete(g.panes.open)
+	g.panes = {}
+	git_destroy()
+}
+
+
+// Closes the editors and diff panes a test opened, leaving the Git worker
+@(private)
+close_test_panes :: proc() {
 	for p in g.panes.open {
 		#partial switch c in p.content {
 		case ^Diff_View:
@@ -113,7 +123,4 @@ close_repo_panes :: proc() {
 		}
 	}
 	clear(&g.panes.open)
-	delete(g.panes.open)
-	g.panes = {}
-	git_destroy()
 }

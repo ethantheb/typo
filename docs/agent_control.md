@@ -3,8 +3,9 @@
 Programs running in typo's terminals (agents, scripts, the user) control the window
 they run in with `typo ctl <command>`: list and arrange panes, start terminals, open
 files and diffs, run commands, write commit messages, restart typo, and drive and
-look at the UI for testing. The user's decisions (unsaved changes, running programs)
-stay the user's. Committing and pushing aren't offered: an agent runs git itself.
+look at the UI for testing. The user's decisions (unsaved changes, running programs,
+a plugin pane's prompts) stay the user's. Committing and pushing aren't offered: an
+agent runs git itself.
 
 ## Rules
 
@@ -19,7 +20,17 @@ stay the user's. Committing and pushing aren't offered: an agent runs git itself
   relaunches the window it came from.
 - **The user decides.** Closing a file with unsaved changes or a terminal running a
   program, and restarting, go through the user's own flow. `restart` waits for it
-  (cancelling replies `declined`); `close` replies that it is asking.
+  (cancelling replies `declined`); `close` replies that it is asking. A plugin
+  pane's decision (the Agent pane's permission prompts and its permission mode:
+  buttons and selects marked `decision`, docs/plugins.md) is pressed by the user
+  only: no control command answers one, and input that `keys`, `type`, `click`,
+  `drag` or `hover` feeds never reaches it. While one is shown (or a decision
+  select's menu is open), requests that move input, the focus or the layout are
+  turned away; `ls`, `ui`, `screenshot`, `wait`, `log` and `plugin` go on.
+- **Not a sandbox.** Decisions stop only the direct approval of a prompt. An agent
+  allowed to run `typo ctl` (or a shell, Bash) runs any program it likes: `typo ctl
+  terminal -- <command>`, `keys` or `type` into a terminal it focused, or `restart
+  --exe` from a pinned terminal. Allowing `typo ctl` in an agent gives it that.
 - **Hands off the user's focus.** Agent actions never focus a pane or raise the
   window unless asked (`focus`, `--focus`), so the user's typing stays where it was.
 - **One action layer.** A request runs the code the UI runs (`run_command`,
@@ -86,8 +97,10 @@ reply says it's asking, without waiting).
 
 `do` takes only commands that make sense without a person at the keys
 (`DO_REFUSED`): not Copy, Paste or Cut (Paste into `self` would type the clipboard
-into the agent), and not those that open something waiting for typing (Find,
-Rename, Go_To_Line, Find_File, Open_Project, the symbol finders, Find_References).
+into the agent), not those that open something waiting for typing (Find,
+Rename, Go_To_Line, Find_File, Open_Project, New_File, the symbol finders,
+Find_References) or the system's folder dialog (Open_Folder), not New_Window (a
+window in front of the user's) and not Restart_App or Quit.
 `keys` isn't held to that list: it is for testing. With `--pane` the pane is
 focused for it (with `pane_focus`'s side effects), and the focus put back unless
 the command moved it or a pane is maximized. `focus` and `maximize` move the focus.
@@ -163,12 +176,27 @@ parents from `/proc` or `sysctl`.
   or an action is pending; while the user is asked something (`user_asked`: a
   dialog or the unsaved-changes flow) queued ones are turned away at once
   (`turn_away_queued`), so none answers it for them and no client holds a
-  connection waiting (`MAX_CLIENTS` is shared with `typo <file>`). `keys` stops
-  pressing once one opens such a question. `click`, `wait` and `screenshot` take
-  frames (`jobs.active`) and hold up the rest; `wait --timeout` counts from when the
-  request arrived.
+  connection waiting (`MAX_CLIENTS` is shared with `typo <file>`). While a plugin
+  pane shows a decision (`decision_shown`: a decision's button, `Tree.asks`, or a
+  decision select's menu open) only those that would move input, the focus or the
+  layout are (`passes_decision` lets `ls`, `ui`, `screenshot`, `wait`, `log` and
+  `plugin` through), as they could put the decision under the user's pointer or
+  Enter; a prompt left waiting for hours doesn't stop the user's other agents
+  looking. `keys` stops pressing once either shows (`user_decides`). `click`,
+  `wait` and `screenshot` take frames (`jobs.active`) and hold up the rest; `wait
+  --timeout` counts from when the request arrived.
+- Input fed by `keys`, `type`, `click`, `drag` and `hover` is marked
+  (`g.control_input`: the key being handled, or the frame's pointer and press),
+  and a plugin's decision button, its key, a decision select and the menu one
+  opened (its highlight, by key or pointer, and its choice) don't take marked
+  input (`user_input_reaches`, `menu_takes_input`). A click begun before a prompt
+  showed presses nothing there either.
 - `restart` carries its job in the unsaved-changes flow (`Restarting`); the flow's
-  end answers it, and `unsaved_reset` declines it when dropped.
+  end hands the plan (executable, project) to the connection's thread as the slot's
+  data (`Restart_Plan`, as the Restart typo command hands it to its own thread),
+  and `unsaved_reset` declines it when dropped. Which reply launches is decided by
+  the request (`cmd == "restart"`), never by the reply's text, so a plugin's reply
+  can't start a program.
 - `server_stop` ends waiting connections (their slots are abandoned) before joining.
 - The UI thread only gathers what a reply needs (`control_ui` times its share,
   `control_limit` in the perf suite); a slot hands it over (`slot_data`: `ls`'s
@@ -222,8 +250,13 @@ to see the result.
 None of them change settings: a test that needs other settings starts a test
 instance on a scratch `TYPO_SETTINGS`. The perf phase "typo ctl in the terminal"
 (perf_control.odin) checks a terminal's request is answered as `self` and one from
-outside is refused; `TYPO_PERF_PHASES=<text>` runs only the phases whose names
-contain it.
+outside is refused; "decisions only the user makes" (perf_decisions.odin) that
+control input never presses or highlights a plugin's decision, even let past the
+queue, and that while one shows the requests that move input, the focus or the
+layout are turned away and those that look go on; `TYPO_PERF_PHASES=<text>` runs
+only the phases whose names contain it.
+plugin_control_test.odin holds a plugin's reply to never restart
+(`test_plugin_answer_is_not_a_restart`).
 
 ## Agents finding it
 

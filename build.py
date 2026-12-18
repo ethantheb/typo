@@ -127,6 +127,9 @@ TEST_PACKAGES = [
     "src/process",
     "src/trash",
     "src/savefile",
+    "src/listing",
+    "src/longpath",
+    "src/localpath",
 ]
 
 # Tree-sitter: the runtime and grammars, compiled into one static library
@@ -856,7 +859,7 @@ def odin_command(release, exe, console=False):
     if release and IS_WINDOWS and not console:
         flags.append("-subsystem:windows")
     if IS_WINDOWS:
-        flags.append("-resource:assets/icon/typo.rc")  # the executable's icon
+        flags.append("-resource:assets/icon/typo.rc")  # the icon and the manifest
 
     return ["odin", "build", "src", f"-out:{exe}", *flags, *ghostty_flags()]
 

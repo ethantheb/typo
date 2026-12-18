@@ -7,6 +7,8 @@ import "core:strings"
 
 import clay "../vendor/clay-odin"
 import "gfx"
+import "owned"
+import "term"
 
 // Panes: the open files and terminals (g.panes.open). The ones shown are the
 // leaves of a split tree (Tile) that fills the work area, beside the sidebar
@@ -534,6 +536,23 @@ panes_run_in_terminal :: proc(command: string, cwd := "") -> ^Pane {
 
 	pane_show(p)
 	pane_focus(p)
+	return p
+}
+
+
+// Starts a terminal running a command typo wrote, `run` (shown as `display`),
+// in `cwd` as panes_run_in_terminal does. Its program goes by its full path,
+// its arguments quoted for the shell, and the shell finds nothing it runs by
+// name in its folder (NoDefaultCurrentDirectoryInExePath)
+panes_run_program :: proc(display: string, run: term.Shell_Command, cwd: string) -> ^Pane {
+	p := panes_run_in_terminal(display, cwd)
+	t := p.content.(^Terminal)
+	t.run = {
+		program = strings.clone(run.program),
+		args    = owned.clone_all(run.args),
+		words   = strings.clone(run.words),
+	}
+	t.own_command = true
 	return p
 }
 
@@ -1214,9 +1233,11 @@ update_focus :: proc() {
 }
 
 
-// The pane in view under the pointer, if any
+// The pane in view under the pointer, if any: the one drawn on top, as panes
+// easing to their places may overlap for a moment (later panes are drawn over
+// earlier ones on their layer)
 pane_under_pointer :: proc() -> ^Pane {
-	for p in g.panes.open {
+	#reverse for p in g.panes.open {
 		if pane_live(p) && pointer_in(pane_id(p)) {
 			return p
 		}
@@ -1549,9 +1570,7 @@ pane_element :: proc(p: ^Pane) {
 	r := p.rect
 	dragged := ps.drag.active && ps.drag.pane == p
 
-	// It doesn't look focused while the sidebar search's panel, drawn as a
-	// pane, has the keys
-	focused := p == ps.focused && !g.sidebar_search.open
+	focused := p == ps.focused
 
 	// The focused pane's outline is a lighter grey, unless it is the only one in view
 	border := gfx.theme.border
@@ -1648,13 +1667,26 @@ pane_body :: proc(p: ^Pane) {
 }
 
 
-// Whether the pointer is over the pane where it shows: in its rect and not
-// under the maximized pane
+// Whether the pointer is over the pane where it shows: in its rect, not under
+// the maximized pane, nor under a pane drawn over it (panes easing to their
+// places may overlap for a moment; later panes are drawn over earlier ones)
 pointer_over_pane :: proc(p: ^Pane) -> bool {
 	if !pointer_in(pane_id(p)) do return false
 
 	top := g.panes.maximized
-	return top == nil || top == p || !pointer_in(pane_id(top))
+	if top == p do return true
+	if top != nil && pointer_in(pane_id(top)) {
+		return false
+	}
+
+	// Panes drawn after it, on its layer
+	#reverse for q in g.panes.open {
+		if q == p do return true
+
+		over := q.visible && q != top && pointer_in(pane_id(q))
+		if over do return false
+	}
+	return true
 }
 
 
@@ -1903,7 +1935,7 @@ shelf :: proc(max_height: f32) {
 		if clay.UI()({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingFixed(26)},
-				padding = {left = 12, right = 6},
+				padding = {left = sidebar_heading_left(), right = 6},
 				childAlignment = {y = .Center},
 			},
 		}) {
@@ -1912,7 +1944,7 @@ shelf :: proc(max_height: f32) {
 
 			// Right-click: what new terminals are (context_menu.odin)
 			chord := first_chord_label(.New_Terminal)
-			tip := persist_wanted() ? "New pinned terminal" : "New terminal"
+			tip := persist_new() ? "New pinned terminal" : "New terminal"
 			if icon_button(clay.ID("NewTerminal"), .Plus, 20, 14, tip, chord) {
 				defer_action(Run_Command(.New_Terminal))
 			}
@@ -1939,7 +1971,7 @@ shelf :: proc(max_height: f32) {
 				if clay.UI()({
 					layout = {
 						sizing = {width = clay.SizingGrow()},
-						padding = {left = 12, right = 12, top = 2, bottom = 6},
+						padding = {left = sidebar_heading_left(), right = 12, top = 2, bottom = 6},
 					},
 				}) {
 					paragraph("No terminals open", gfx.theme.text_faint)
@@ -1956,7 +1988,9 @@ shelf_row :: proc(p: ^Pane, list: clay.ElementId) {
 	id := clay.ID("ShelfRow", p.id)
 	shown := pane_shown(p)
 
-	if list_row(id, p == g.panes.focused, SHELF_ROW_HEIGHT, 8, 7) {
+	focused := p == g.panes.focused
+	insets := sidebar_row_insets()
+	if list_row(id, focused, SHELF_ROW_HEIGHT, SIDEBAR_ROW_LEFT, SIDEBAR_ICON_GAP, insets) {
 		hovered := clay.Hovered()
 		pane_icon_ui(p, shown ? gfx.theme.accent_text : gfx.theme.text_faint, .Shelf)
 

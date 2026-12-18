@@ -1,6 +1,7 @@
 package editor
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
@@ -13,19 +14,30 @@ import sdl "../vendor/sdl3"
 
 // The settings files and the projects' state are read and written on one
 // thread, the config thread, in the order asked, so a read after a write sees
-// it; a write still waiting is replaced by a newer one to the same file.
+// it; a write still waiting is replaced by a newer one to the same file, and
+// a settings file's edits still waiting are joined by newer ones.
 // Finished results wait for the UI thread (config_frame). A timer on SDL's
 // timer thread looks at the watched files' write times (the user's
 // settings.toml, the project's .typo/settings.toml) and has a file read again
 // when it changed, but not after the thread's own writes, so an idle editor
 // isn't woken just to look. A read that typo's own write to the file overtook
-// is dropped: that write replaces what was read.
+// is dropped, and the file read again once that write is done: what was read
+// may hold another program's change that typo doesn't have.
+//
+// A settings file that couldn't be read is read again, each time after a
+// longer wait (`retry_wait`). An edit that couldn't read or write its file
+// (another program holds it) is kept and tried again the same way, holding
+// the file meanwhile, and at once when another change joins it.
 //
 // Without the thread (unit tests that don't start it) a job runs at once on
-// the calling thread, which applies its result
+// the calling thread, which applies its result; a kept edit isn't tried again
 
 
 CONFIG_POLL_MS :: 500
+
+// The longest wait before a file that couldn't be read, or an edit that
+// couldn't read or write its file, is tried again
+CONFIG_RETRY_MAX :: 16 * time.Second
 
 // The files whose changes on disk are read again
 Watched_File :: enum {
@@ -40,6 +52,18 @@ Config_Write :: struct {
 	watched:  Maybe(Watched_File), // its new write time isn't a change
 	typo_dir: bool,   // in a project's .typo folder: made, with its .gitignore, if missing
 	open:     bool,   // opened in an editor once written
+}
+
+// Edits a settings file in place: the keys a change in typo set or removed,
+// made in the file's text as it is when the job runs (settings_file.odin)
+Config_Edit :: struct {
+	path:    string,              // owned
+	edits:   [dynamic]File_Entry, // owned
+	scope:   Settings_Scope,      // the user's file, or a project's (in its .typo folder)
+	writes:  u64,                 // the file's Watch.writes once asked
+	open:    bool,                // opened in an editor once written (made if there is none)
+	tries:   int,                 // tries that couldn't read or write the file
+	counted: bool,                // in its Watch.writing: not while kept for a file not watched
 }
 
 // Reads a watched settings file
@@ -57,6 +81,7 @@ Config_Read_Project :: struct {
 
 Config_Job :: union {
 	Config_Write,
+	Config_Edit,
 	Config_Read,
 	Config_Read_Project,
 }
@@ -71,6 +96,7 @@ Settings_Read :: struct {
 // A project's files, read
 Project_Read :: struct {
 	root:           string,         // owned
+	real_root:      string,         // owned; where it leads (resolved_path)
 	serial:         u64,
 	settings:       Loaded_Settings,
 	settings_mtime: time.Time,      // its settings file's write time as read
@@ -86,18 +112,39 @@ Config_Written :: struct {
 	open:     bool,
 }
 
+// A settings file edited, or not (ok false)
+Config_Edited :: struct {
+	using written: Config_Written,
+	scope:         Settings_Scope,
+	writes:        u64,
+	unreadable:    bool,   // it doesn't parse: it wasn't edited, and the edit was dropped
+	pending:       bool,   // it couldn't be read or written: the edit is tried again
+	refused:       string, // owned: edits that couldn't be made in it, and why
+	problems:      string, // owned: its settings' problems as edited, or why it wasn't
+}
+
 Config_Result :: union {
 	Settings_Read,
 	Project_Read,
 	Config_Written,
+	Config_Edited,
 }
 
 @(private = "file")
 Watch :: struct {
 	path:    string,    // owned; "" while not watched
 	mtime:   time.Time, // as last read, written or seen
-	writing: int,       // writes to it waiting or under way: its time isn't looked at
+	writing: int,       // writes to it waiting, under way or kept: its time isn't looked at
 	writes:  u64,       // writes to it asked for, ever
+	fails:   int,       // reads of it that failed in a row
+	read_at: time.Tick, // after a failed read: not read again before
+}
+
+// An edit kept to be tried again, and when
+@(private = "file")
+Retry :: struct {
+	edit: Config_Edit,
+	at:   time.Tick,
 }
 
 @(private = "file")
@@ -108,12 +155,13 @@ config: struct {
 	allocator: runtime.Allocator, // the app's: the timer's jobs are freed with it
 
 	// Shared, under the mutex
-	mutex:   sync.Mutex,
-	cond:    sync.Cond,
-	stop:    bool,
-	jobs:    [dynamic]Config_Job,
-	results: [dynamic]Config_Result,
-	watched: [Watched_File]Watch,
+	mutex:    sync.Mutex,
+	cond:     sync.Cond,
+	stop:     bool,
+	jobs:     [dynamic]Config_Job,
+	results:  [dynamic]Config_Result,
+	watched:  [Watched_File]Watch,
+	retrying: [dynamic]Retry, // at most one per file, as edits join it
 }
 
 
@@ -132,11 +180,14 @@ config_init :: proc() {
 }
 
 
-// Stops the timer and the thread, once every job asked for is done
+// Stops the timer and the thread, once every job asked for is done; edits
+// kept to be tried again get a last try
 config_destroy :: proc() {
 	if config.running {
 		_ = sdl.RemoveTimer(config.timer)
 		if sync.guard(&config.mutex) {
+			for r in config.retrying do append(&config.jobs, r.edit)
+			clear(&config.retrying)
 			config.stop = true
 		}
 		sync.cond_signal(&config.cond)
@@ -146,6 +197,11 @@ config_destroy :: proc() {
 
 	for &job in config.jobs do job_destroy(&job)
 	delete(config.jobs)
+	for &r in config.retrying {
+		job := Config_Job(r.edit)
+		job_destroy(&job)
+	}
+	delete(config.retrying)
 	for &r in config.results do config_result_destroy(&r)
 	delete(config.results)
 	for w in config.watched do delete(w.path)
@@ -154,11 +210,18 @@ config_destroy :: proc() {
 
 
 // Queues a job (taking it); without the thread it runs at once and its result
-// applies. A write replaces one to the same file still waiting
+// applies. A write replaces one to the same file still waiting; an edit joins
+// one waiting
 config_post :: proc(job: Config_Job) {
 	job := job
-	write, is_write := job.(Config_Write)
-	if is_write do note_write(write.watched)
+	switch &x in job {
+	case Config_Write:
+		note_write(x.watched)
+	case Config_Edit:
+		x.writes = note_write(scope_file(x.scope))
+		x.counted = true
+	case Config_Read, Config_Read_Project:
+	}
 
 	if !config.running {
 		result := run_job(&job)
@@ -167,11 +230,26 @@ config_post :: proc(job: Config_Job) {
 	}
 
 	if sync.guard(&config.mutex) {
-		replaced := is_write && replace_waiting_write(write)
+		replaced := false
+		#partial switch x in job {
+		case Config_Write: replaced = replace_waiting_write(x)
+		case Config_Edit:  replaced = join_waiting_edit(x)
+		}
 		if !replaced do append(&config.jobs, job)
 	}
 	sync.cond_signal(&config.cond)
 }
+
+
+// The watched file a layer's settings file is
+scope_file :: proc(scope: Settings_Scope) -> Watched_File {
+	return scope == .User ? .User_Settings : .Project_Settings
+}
+
+
+// A write time no file has (one missing has none): a watched file with it is
+// read again at the timer's next look, whatever is there
+CONFIG_READ_AGAIN :: time.Time{_nsec = 1}
 
 
 // Watches a settings file for changes made by others, from its write time as
@@ -182,6 +260,41 @@ config_watch :: proc(file: Watched_File, path: string, mtime: time.Time) {
 	delete(w.path)
 	w.path = strings.clone(path)
 	w.mtime = mtime
+	w.fails = 0
+
+	// An edit kept to be tried again holds the file while it is watched
+	for &r in config.retrying {
+		e := &r.edit
+		if scope_file(e.scope) != file do continue
+
+		mine := e.path == path
+		if mine != e.counted {
+			w.writing += mine ? 1 : -1
+			e.counted = mine
+		}
+	}
+}
+
+
+// A watched file's write time as last read or written; CONFIG_READ_AGAIN for
+// one the timer reads again at its next look
+config_watched_time :: proc(file: Watched_File) -> time.Time {
+	sync.guard(&config.mutex)
+	return config.watched[file].mtime
+}
+
+
+// Writes to a watched file waiting, under way or kept to be tried again
+config_writing :: proc(file: Watched_File) -> int {
+	sync.guard(&config.mutex)
+	return config.watched[file].writing
+}
+
+
+// Reads of a watched file that failed in a row
+config_read_failures :: proc(file: Watched_File) -> int {
+	sync.guard(&config.mutex)
+	return config.watched[file].fails
 }
 
 
@@ -210,11 +323,20 @@ config_apply :: proc(r: ^Config_Result) {
 	case Settings_Read:
 		if current(x.file, x.path, x.writes) {
 			settings_file_read(x.file, &x.loaded)
+		} else {
+			read_again(x.file, x.path)
 		}
 	case Project_Read:
-		project_read(&x)
+		if !project_read(&x) {
+			read_again(.Project_Settings, project_file(x.root, PROJECT_SETTINGS))
+		}
 	case Config_Written:
 		project_written(x)
+	case Config_Edited:
+		project_written(x.written)
+		if current(scope_file(x.scope), x.path, x.writes) {
+			settings_file_edited(&x)
+		}
 	}
 	config_result_destroy(r)
 }
@@ -227,6 +349,7 @@ config_result_destroy :: proc(r: ^Config_Result) {
 		loaded_settings_destroy(&x.loaded)
 	case Project_Read:
 		delete(x.root)
+		delete(x.real_root)
 		loaded_settings_destroy(&x.settings)
 		if x.arena != nil {
 			virtual.arena_destroy(x.arena)
@@ -234,6 +357,10 @@ config_result_destroy :: proc(r: ^Config_Result) {
 		}
 	case Config_Written:
 		delete(x.path)
+	case Config_Edited:
+		delete(x.path)
+		delete(x.refused)
+		delete(x.problems)
 	}
 	r^ = nil
 }
@@ -250,15 +377,27 @@ current :: proc(file: Watched_File, path: string, writes: u64) -> bool {
 }
 
 
-// A write to a watched file was asked for
+// A read of a watched file was dropped, as typo asked to write it since: it is
+// read again once that write is done, as what was read may hold another
+// program's change that typo doesn't have
 @(private = "file")
-note_write :: proc(file: Maybe(Watched_File)) {
+read_again :: proc(file: Watched_File, path: string) {
+	sync.guard(&config.mutex)
+	w := &config.watched[file]
+	if w.path == path do w.mtime = CONFIG_READ_AGAIN
+}
+
+
+// A write to a watched file was asked for: the writes to it asked for, ever
+@(private = "file")
+note_write :: proc(file: Maybe(Watched_File)) -> u64 {
 	f, ok := file.?
-	if !ok do return
+	if !ok do return 0
 
 	sync.guard(&config.mutex)
 	config.watched[f].writing += 1
 	config.watched[f].writes += 1
+	return config.watched[f].writes
 }
 
 
@@ -287,12 +426,65 @@ replace_waiting_write :: proc(new_write: Config_Write) -> bool {
 }
 
 
+// Adds an edit's changes to a waiting edit of the same file, after its own
+// (taking the new edit); false if none waits. One kept to be tried again is
+// tried at once, the new changes with it. Under the mutex
+@(private = "file")
+join_waiting_edit :: proc(new_edit: Config_Edit) -> bool {
+	for &waiting in config.jobs {
+		w, is_edit := &waiting.(Config_Edit)
+		if is_edit && same_file(w^, new_edit) {
+			join_edit(w, new_edit)
+			return true
+		}
+	}
+
+	for r, i in config.retrying {
+		if !same_file(r.edit, new_edit) do continue
+
+		kept := r.edit
+		ordered_remove(&config.retrying, i)
+		join_edit(&kept, new_edit)
+		append(&config.jobs, kept)
+		return true
+	}
+	return false
+}
+
+
+// Adds a newer edit's changes to an edit's, after its own (taking the newer).
+// Under the mutex
+@(private = "file")
+join_edit :: proc(e: ^Config_Edit, newer: Config_Edit) {
+	append(&e.edits, ..newer.edits[:])
+	delete(newer.edits)
+	delete(newer.path)
+	e.writes = newer.writes
+	e.open ||= newer.open
+
+	// Counted once, for the one that stays
+	if e.counted && newer.counted {
+		config.watched[scope_file(e.scope)].writing -= 1
+	}
+	e.counted ||= newer.counted
+}
+
+
+@(private = "file")
+same_file :: proc(a, b: Config_Edit) -> bool {
+	return a.path == b.path && a.scope == b.scope
+}
+
+
 @(private = "file")
 job_destroy :: proc(job: ^Config_Job) {
 	switch &x in job {
 	case Config_Write:
 		delete(x.path)
 		delete(x.text)
+	case Config_Edit:
+		delete(x.path)
+		file_entries_delete(x.edits)
 	case Config_Read:
 		delete(x.path)
 	case Config_Read_Project:
@@ -340,15 +532,20 @@ next_job :: proc() -> (job: Config_Job, ok: bool) {
 run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 	defer job_destroy(job)
 
-	switch x in job {
+	switch &x in job {
 	case Config_Write:
 		result = write_config(x)
+
+	case Config_Edit:
+		edited, outcome := edit_config(x)
+		result = edited
+		if edit_done(&x, outcome) do job^ = nil // kept to be tried again
 
 	case Config_Read:
 		mtime, err := os.last_write_time_by_name(x.path)
 		if err != nil do mtime = {}
 		loaded := settings_read_file(x.path, x.file == .User_Settings ? .User : .Project)
-		seen(x.file, x.path, mtime)
+		read_done(x.file, x.path, mtime, loaded.unread)
 		result = Settings_Read{x.file, strings.clone(x.path), x.writes, loaded}
 
 	case Config_Read_Project:
@@ -362,15 +559,7 @@ run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 // there is none, with a .gitignore keeping the personal state out of git
 @(private = "file")
 write_config :: proc(job: Config_Write) -> Config_Written {
-	if job.typo_dir {
-		dir := filepath.dir(job.path)
-		if !os.is_dir(dir) {
-			_ = os.make_directory_all(dir)
-			ignore := filepath.join({dir, ".gitignore"}, context.temp_allocator) or_else ""
-			_ = os.write_entire_file(ignore, transmute([]u8)string(TYPO_GITIGNORE))
-		}
-	}
-
+	if job.typo_dir do make_typo_dir(job.path)
 	mtime, ok := write_file_atomic(job.path, job.text)
 
 	// Its own write isn't a change for the watcher to report
@@ -387,15 +576,196 @@ write_config :: proc(job: Config_Write) -> Config_Written {
 }
 
 
+// A project's .typo folder, for a file in it: made if missing, with a
+// .gitignore keeping the personal state out of git
+@(private = "file")
+make_typo_dir :: proc(path: string) {
+	dir := filepath.dir(path)
+	if os.is_dir(dir) do return
+
+	_ = os.make_directory_all(dir)
+	ignore := filepath.join({dir, ".gitignore"}, context.temp_allocator) or_else ""
+	_ = os.write_entire_file(ignore, transmute([]u8)string(TYPO_GITIGNORE))
+}
+
+
 // What a new .typo folder's .gitignore says: the personal state stays out,
 // the settings are shared
 TYPO_GITIGNORE :: "session.json\n"
 
 
-// Reads a project's .typo/settings.toml and .typo/session.json
+// Tries at reading a settings file another program holds locked, and the wait
+// between them
+@(private = "file")
+EDIT_READ_TRIES :: 5
+@(private = "file")
+EDIT_READ_WAIT :: 50 * time.Millisecond
+
+
+// What an edit of a settings file did, for its watch
+@(private = "file")
+Edit_Outcome :: struct {
+	before:  time.Time, // the file's write time before
+	mtime:   time.Time, // as written
+	written: bool,
+	failed:  bool, // it couldn't be read or written: the edit is tried again
+	refused: bool, // edits that couldn't be made in it were left out
+}
+
+
+// Edits a settings file in place (settings_file.odin): its text as it is now,
+// with the edits made, written if that changed it. One that doesn't parse
+// isn't touched and the edit is dropped; one that couldn't be read or written
+// keeps the edit to be tried again (edit_done). Edits that can't be made in
+// it are left out, the others made.
+//
+// Two outside writes can still be lost: one landing between this read and the
+// rename of the new text into place (this write replaces it), and one between
+// that rename and the look at the file's time after it (taken for this write,
+// so it isn't read in). Both are a few milliseconds wide
+@(private = "file")
+edit_config :: proc(job: Config_Edit) -> (r: Config_Edited, o: Edit_Outcome) {
+	r.path = strings.clone(job.path)
+	r.typo_dir = job.scope == .Project
+	r.open = job.open
+	r.scope = job.scope
+	r.writes = job.writes
+
+	before, stat_err := os.last_write_time_by_name(job.path)
+	if stat_err == nil do o.before = before
+
+	// Its text now: another program may hold it a moment
+	data: []u8
+	read_err: Read_Error
+	for _ in 0 ..< EDIT_READ_TRIES {
+		data, read_err = read_file_shared(job.path, context.temp_allocator)
+		if read_err != .Busy do break
+		time.sleep(EDIT_READ_WAIT)
+	}
+	missing := read_err == .Missing
+	if read_err != .None && !missing {
+		o.failed = true
+		r.pending = true
+		r.problems = fmt.aprintf("could not read %s: changes are saved once it can be", job.path)
+		return
+	}
+
+	text := string(data)
+	edited := settings_edit_text(text, job.edits[:], job.scope)
+	r.problems = edited.problems
+	r.refused = edited.refused
+	o.refused = edited.refused != ""
+	if !edited.ok {
+		r.unreadable = true
+		return
+	}
+
+	// Written if that changed it, or to be opened (as it is, when it is there)
+	out := edited.text
+	if out == text && !(missing && job.open) {
+		r.ok = !missing
+		return
+	}
+	if r.typo_dir do make_typo_dir(job.path)
+	o.mtime, r.ok = write_file_atomic(job.path, out)
+	o.written = r.ok
+	if !r.ok {
+		o.failed = true
+		r.pending = true
+		delete(r.problems)
+		r.problems = fmt.aprintf("could not write %s: changes are saved once it can be", job.path)
+	}
+	return
+}
+
+
+// After an edit of a settings file: its own write isn't a change for the
+// watcher to report, unless the file changed since typo last saw it. One
+// with edits left out, or that needed more than one try, has the file read
+// again, so what typo has is what it says. One that couldn't read or write
+// the file is kept to be tried again (true), unless typo is stopping
+@(private = "file")
+edit_done :: proc(job: ^Config_Edit, o: Edit_Outcome) -> (kept: bool) {
+	sync.guard(&config.mutex)
+	w := &config.watched[scope_file(job.scope)]
+	watched := w.path == job.path
+
+	// Kept, holding the file only while it is watched
+	if o.failed && !config.stop {
+		if job.counted && !watched {
+			w.writing -= 1
+			job.counted = false
+		}
+		job.tries += 1
+		keep_edit(job^)
+		return true
+	}
+
+	if watched {
+		ours_only := o.written && w.mtime == o.before
+		if ours_only do w.mtime = o.mtime
+
+		read_again := o.refused || job.tries > 0
+		if read_again do w.mtime = CONFIG_READ_AGAIN
+	}
+	if job.counted do w.writing -= 1
+	return false
+}
+
+
+// Keeps an edit that couldn't read or write its file, to be tried again
+// (taking it). An edit of the same file asked for meanwhile takes its
+// changes first, so they land in the order made, and is tried next. Under
+// the mutex
+@(private = "file")
+keep_edit :: proc(job: Config_Edit) {
+	for &waiting in config.jobs {
+		w, is_edit := &waiting.(Config_Edit)
+		if !is_edit || !same_file(w^, job) {
+			continue
+		}
+
+		edits := job.edits
+		append(&edits, ..w.edits[:])
+		delete(w.edits)
+		w.edits = edits
+		w.tries = job.tries
+		w.open ||= job.open
+
+		// Counted once, for the one that stays
+		if w.counted && job.counted {
+			config.watched[scope_file(job.scope)].writing -= 1
+		}
+		w.counted ||= job.counted
+		delete(job.path)
+		return
+	}
+
+	at := time.tick_add(time.tick_now(), retry_wait(job.tries))
+	append(&config.retrying, Retry{job, at})
+}
+
+
+// The wait before a file that couldn't be read, or an edit that couldn't read
+// or write its file, is tried again: from the timer's period, doubling with
+// each failure in a row, up to CONFIG_RETRY_MAX
+@(private)
+retry_wait :: proc(failures: int) -> time.Duration {
+	wait := CONFIG_POLL_MS * time.Millisecond
+	for _ in 1 ..< failures {
+		if wait >= CONFIG_RETRY_MAX do break
+		wait *= 2
+	}
+	return min(wait, CONFIG_RETRY_MAX)
+}
+
+
+// Reads a project's .typo/settings.toml and .typo/session.json, and finds
+// where its folder leads (its terminals' labels may name it another way)
 @(private = "file")
 read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
 	r.root = strings.clone(root)
+	r.real_root = strings.clone(resolved_path(root))
 	r.serial = serial
 	r.has_dir = os.is_dir(project_file(root, ""))
 
@@ -403,11 +773,11 @@ read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
 	mtime, err := os.last_write_time_by_name(settings_path)
 	if err == nil do r.settings_mtime = mtime
 	r.settings = settings_read_file(settings_path, .Project)
+	if r.settings.unread do r.settings_mtime = CONFIG_READ_AGAIN // once watched
 
 	// The session, in an arena of its own that goes with the result
-	session_path := project_file(root, PROJECT_SESSION)
-	data, read_err := os.read_entire_file(session_path, context.temp_allocator)
-	if read_err != nil do return
+	data, read := session_read(project_file(root, PROJECT_SESSION))
+	if !read do return
 
 	r.arena = new(virtual.Arena)
 	if virtual.arena_init_growing(r.arena) != nil {
@@ -423,33 +793,47 @@ read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
 }
 
 
-// A watched file was read at `mtime`: that isn't a change
+// A watched file was read at `mtime`: that isn't a change. One that couldn't
+// be read is read again, each time after a longer wait
 @(private = "file")
-seen :: proc(file: Watched_File, path: string, mtime: time.Time) {
+read_done :: proc(file: Watched_File, path: string, mtime: time.Time, failed: bool) {
 	sync.guard(&config.mutex)
 	w := &config.watched[file]
-	if w.path == path do w.mtime = mtime
+	if w.path != path do return
+
+	if !failed {
+		w.mtime = mtime
+		w.fails = 0
+		return
+	}
+	w.mtime = CONFIG_READ_AGAIN
+	w.fails += 1
+	w.read_at = time.tick_add(time.tick_now(), retry_wait(w.fails))
 }
 
 
 // --- Watch timer -------------------------------------------------------------------
 
 // On SDL's timer thread: has each watched file whose write time changed read
-// again, unless typo is writing it. A file deleted, or made, changes too. The
-// times are looked up without the lock, which the UI thread takes every frame:
-// a slow disk (a network drive) must not hold it up
+// again, unless typo is writing it, and the kept edits whose wait is over
+// tried again. A file deleted, or made, changes too. The times are looked up
+// without the lock, which the UI thread takes every frame: a slow disk (a
+// network drive) must not hold it up
 @(private = "file")
 watch_callback :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) -> u32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 
-	// What to look at
+	// What to look at: not a file whose last read failed, until its wait is over
+	now := time.tick_now()
 	paths: [Watched_File]string
 	if sync.guard(&config.mutex) {
 		if config.stop do return 0
+		retry_due(now)
 
 		for w, file in config.watched {
-			if w.path != "" && w.writing == 0 {
+			waiting := w.fails > 0 && time.tick_diff(now, w.read_at) > 0
+			if w.path != "" && w.writing == 0 && !waiting {
 				paths[file] = strings.clone(w.path, context.temp_allocator)
 			}
 		}
@@ -477,4 +861,23 @@ watch_callback :: proc "c" (userdata: rawptr, id: sdl.TimerID, interval: u32) ->
 		sync.cond_signal(&config.cond)
 	}
 	return interval
+}
+
+
+// Queues the kept edits whose wait is over. Under the mutex
+@(private = "file")
+retry_due :: proc(now: time.Tick) {
+	due := false
+	for i := 0; i < len(config.retrying); {
+		r := config.retrying[i]
+		if time.tick_diff(now, r.at) > 0 {
+			i += 1
+			continue
+		}
+
+		append(&config.jobs, r.edit)
+		ordered_remove(&config.retrying, i)
+		due = true
+	}
+	if due do sync.cond_signal(&config.cond)
 }

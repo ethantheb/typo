@@ -8,7 +8,6 @@ package process
 
 import "core:fmt"
 import "core:os"
-import "core:path/filepath"
 import "core:strings"
 import win "core:sys/windows"
 
@@ -109,8 +108,11 @@ foreign kernel32 {
 
 
 // Starts `command` (program and arguments) in `cwd`. The program is looked up
-// on PATH; a .cmd or .bat (how npm installs servers) runs through cmd.exe.
-// Returns a reason on failure
+// on PATH and started by its full path; a .cmd or .bat (how npm installs
+// servers) runs through the system folder's cmd.exe. Unless
+// `options.search_cwd`, what it starts by name never comes from its folder
+// (NO_CWD_PROGRAMS): npm's .cmd shims run node by name, which cmd.exe would
+// look for in the project first. Returns a reason on failure
 process_spawn :: proc(
 	p: ^Process,
 	command: []string,
@@ -127,6 +129,8 @@ process_spawn :: proc(
 	if exe == "" {
 		return false, fmt.tprintf("%s not found on PATH", command[0])
 	}
+	application, line := launch(exe, arguments(command[1:]))
+	if application == "" do return false, "the system folder isn't known"
 
 	// The pipes: the child's ends are inheritable, ours are not. A discarded
 	// stderr goes to NUL
@@ -170,14 +174,16 @@ process_spawn :: proc(
 
 	// The process: suspended until it is in its job, or a detached one out of
 	// typo's job when that allows it
-	line := command_line(exe, command[1:])
+	app := win.utf8_to_wstring(application, context.temp_allocator)
 	cmd := win.utf8_to_wstring(line, context.temp_allocator)
 	dir := cwd != "" ? win.utf8_to_wstring(cwd, context.temp_allocator) : nil
 	flags := win.DWORD(win.EXTENDED_STARTUPINFO_PRESENT | win.CREATE_NO_WINDOW)
 	if !options.detached do flags |= win.CREATE_SUSPENDED
+	vars := options.env
+	if !options.search_cwd do vars = with_no_cwd_programs(vars)
 	env: rawptr
-	if len(options.env) > 0 {
-		env = raw_data(environment_block(options.env))
+	if len(vars) > 0 {
+		env = raw_data(environment_block(vars))
 		flags |= win.CREATE_UNICODE_ENVIRONMENT
 	}
 	tries := []win.DWORD{flags}
@@ -188,7 +194,7 @@ process_spawn :: proc(
 	started := false
 	for try in tries {
 		started = bool(
-			win.CreateProcessW(nil, cmd, nil, nil, true, try, env, dir, &si.StartupInfo, &pi),
+			win.CreateProcessW(app, cmd, nil, nil, true, try, env, dir, &si.StartupInfo, &pi),
 		)
 		if started do break
 	}
@@ -339,28 +345,21 @@ close_handles :: proc(handles: ..win.HANDLE) {
 }
 
 
-// The command line for CreateProcessW. A batch file runs through cmd.exe, whose
-// /s takes everything between the first and last quote as the command
+// The arguments as they follow the program on a command line, each after a
+// space (temp)
 @(private = "file")
-command_line :: proc(exe: string, args: []string) -> string {
+arguments :: proc(args: []string) -> string {
 	sb := strings.builder_make(context.temp_allocator)
-	quote_arg(&sb, exe)
 	for arg in args {
 		strings.write_byte(&sb, ' ')
 		quote_arg(&sb, arg)
 	}
-	line := strings.to_string(sb)
-
-	ext := strings.to_lower(filepath.ext(exe), context.temp_allocator)
-	if ext == ".cmd" || ext == ".bat" {
-		return fmt.tprintf(`cmd.exe /d /s /c "%s"`, line)
-	}
-	return line
+	return strings.to_string(sb)
 }
 
 
 // Quotes an argument the way the C runtime's parser reads it back
-@(private = "file")
+@(private)
 quote_arg :: proc(sb: ^strings.Builder, arg: string) {
 	needs_quotes := arg == "" || strings.contains_any(arg, " \t\"")
 	if !needs_quotes {

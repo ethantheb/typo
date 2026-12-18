@@ -26,6 +26,7 @@ import "core:unicode/utf8"
 
 import "buffer"
 import "diff"
+import "localpath"
 import "plugins"
 import "savefile"
 import "textedit"
@@ -112,11 +113,8 @@ prepare_files_open :: proc(p: ^plugins.Plugin, args: string) -> (out: string, pr
 // Reads the disk: on the plugin's thread
 plugin_real_path :: proc(p: ^plugins.Plugin, path: string) -> (real: string, problem: string) {
 	root := plugin_api_root()
-	full := path
-	if !filepath.is_abs(full) {
-		if root == "" do return "", "a relative path needs a project open"
-		full, _ = filepath.join({root, full}, context.temp_allocator)
-	}
+	full, why := plugin_full_path(root, path)
+	if why != "" do return "", why
 
 	real = resolved_path(full)
 	if p.manifest.caps.fs == .Any do return real, ""
@@ -124,6 +122,37 @@ plugin_real_path :: proc(p: ^plugins.Plugin, path: string) -> (real: string, pro
 	inside := root != "" && path_within(real, resolved_path(root))
 	if !inside do return "", fmt.tprintf(`%s is outside the project (fs = "project")`, path)
 	return real, ""
+}
+
+
+// A path a plugin gave as a full path, relative to the project's folder
+// `root` (temp), or why it can't be used, before anything else looks at it:
+// only this computer's files and those on the project's own share, whatever
+// the plugin's `fs`, and nothing through a link to another machine below the
+// project's folder. A path often comes from what the plugin shows (an agent's
+// request, a document), and looking at another machine's path signs in there
+// with the user's credentials (localpath). Reads the disk (the links on the
+// path's way): on the plugin's thread
+plugin_full_path :: proc(root, path: string) -> (full: string, problem: string) {
+	if root == "" && localpath.needs_base(path) {
+		return "", "a relative path needs a project open"
+	}
+
+	local: bool
+	full, local = localpath.resolve(root, path)
+	if !local do return "", fmt.tprintf("%s isn't a path to a file on this computer", path)
+
+	if !localpath.links_stay_local(root, full) {
+		return "", fmt.tprintf("%s leads through a link to another computer", path)
+	}
+	return full, ""
+}
+
+
+// From a plugin's thread (plugins.env): the folder a process the plugin
+// starts runs in, as plugin_full_path takes a path
+plugin_process_folder :: proc(path: string) -> (full: string, problem: string) {
+	return plugin_full_path(plugin_api_root(), path)
 }
 
 

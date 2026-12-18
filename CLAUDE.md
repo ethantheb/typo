@@ -83,7 +83,9 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
 - `build.py` builds the dependencies as static libraries, all at once
   (`build_dependencies`), and fetches the ConPTY files `src/term/pty_windows.odin`
   embeds. Fonts and the icon (`assets/`) are embedded: the executable is the only
-  runtime file.
+  runtime file. Its manifest (assets/icon/typo.manifest, through typo.rc) declares
+  `longPathAware`: where the machine's LongPathsEnabled policy is set, every call
+  takes paths past MAX_PATH, core:os's and the libraries' included.
   - tree-sitter: `zig cc` with an explicit baseline target (the MSVC ABI on Windows),
     using the pinned Zig that also builds libghostty-vt. It is rebuilt when the sources'
     contents, the flags or `TS_SOURCES` change (`build/obj/tree_sitter.txt`).
@@ -145,7 +147,8 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     of entries of files it hashed and found unchanged, in the index in memory, never
     writing it (a program in the background shouldn't take the index's lock, as
     git's --no-optional-locks advises), so only the first status after the index is
-    read hashes them; typo's next index write keeps it. Only for files whose time is
+    read hashes them; typo's next index write keeps it (the index is read before
+    every change only if its file changed). Only for files whose time is
     in a second before the index's: a racy entry is hashed anyway, and one written
     unsmudged would hide a change in its second from git, which compares whole
     seconds. On a synced work tree whose times drifted (Google Drive also changes
@@ -155,7 +158,13 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
     status, so the refresh doesn't last there (`test_status_times_at_coarser_*`,
     `..._racy_at_the_unit_compared`, `test_index_write_smudges_*`,
     `test_status_leaves_racy_entries`, `test_refresh_keeps_the_entry`,
-    `test_status_refreshes_the_index_in_memory`).
+    `test_status_refreshes_the_index_in_memory`). And `git_index_write` refuses
+    (`GIT_EMODIFIED`) to write over an index file that changed since the index was
+    read or written, checked once it holds the index's lock, as git takes the lock
+    before it reads: by the file's checksum, or its stamp when git wrote none
+    (`index.skipHash`). Another program's change (git add in a terminal) between
+    typo's read and write is otherwise lost (`git.change_index` reads again and
+    redoes its change; `test_index_write_refuses_a_changed_file`).
 - libghostty-vt is a pinned release (`GHOSTTY_VERSION`, Zig `ZIG_VERSION`) built from
   source with the patch. `GHOSTTY_PATCH = False` uses the release as it is (on Windows
   x64 its prebuilt library, linked with `-linker:lld` as MSVC's link.exe rejects its
@@ -192,13 +201,32 @@ servers, `editor` -> `langs` -> `lsp`: `lsp` imports only core, `buffer`, `proce
 `savefile` and `owned`; `langs` (the app's servers, documents, problems and requests,
 no UI) imports `lsp`, `textedit`, `buffer`, `toml`, `owned` and `uitime`, and reaches
 the app only through `langs.env` (lsp.odin). `git` imports `process`, `trash`,
-`owned` and vendor/libgit2; `herdr` imports `process`, `owned` and `uitime`; `term`
-imports `herdr` and `process` (a shell's startup info and environment); `words`
-imports `buffer` and `textedit`; `plugins` imports `process`, `toml`, `uitime`,
-`syntax`, `diff`, `markdown`, `owned` and vendor/luajit, reaching the app only
+`owned`, `diff` (line endings) and vendor/libgit2; `herdr` imports `process`, `owned`
+and `uitime`; `term` imports `herdr` and `process` (a shell's startup info and
+environment); `words` imports `buffer` and `textedit`; `plugins` imports `process`,
+`toml`, `uitime`, `syntax`, `diff`, `markdown`, `owned` and vendor/luajit, reaching the app only
 through `plugins.env` (plugin_host.odin); `cli` (the command line, before SDL
-starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
-`listing`, `owned` and `uitime` stand alone.
+starts) imports `ipc`; `savefile` and `listing` import `longpath`. `process`,
+`fuzzy`, `ipc`, `diff`, `trash`, `longpath`, `localpath`, `owned` and `uitime`
+stand alone.
+
+- **Paths from content** (localpath/): a path a document or a plugin names (an
+  image, an embed, a wikilink, a link, `files.open`, `panes.open`) goes through
+  `localpath.resolve` before anything looks at it, against the document's folder or
+  the project's. Only this computer's files, or those on the share the base is on:
+  a network path to another share (`\\host\share`, `//host`, mixed, WebDAV's
+  `@SSL`), a device path (`\\.\`, `\\?\`, `\??\`), a device's name (`NUL`,
+  `com1.txt`), a drive-relative path (`C:x`) and characters no file name has are
+  refused, as Windows sends the user's NTLM hash to any host a path names and the
+  redirector can wait tens of seconds. A path from the root (`\x`) is on the base's
+  drive or share. `resolve` reads the string only; then, before the file is read or
+  looked at and off the UI thread, `localpath.links_stay_local` (links_windows.odin)
+  walks the path's folders below what it has in common with the base: a symbolic
+  link or junction (any name-surrogate reparse point) is opened itself
+  (`FILE_FLAG_OPEN_REPARSE_POINT`), its target read (`FSCTL_GET_REPARSE_POINT`) and
+  walked in turn, and one leading to another machine or a device, or that can't be
+  read, refuses the path (a relative target that stays local is fine; other
+  reparse points, such as cloud files, are files). Elsewhere it allows all.
 
 - **Views and kinds.** The editor shows its document through a `textedit.View`
   (buffer, selections, scroll, bounds) whose `kind` (`textedit.Kind`, a table of procs)
@@ -211,8 +239,26 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
 - **Scrolling sideways.** A kind's `sideways` gives how far its view scrolls and which
   part does; the editor clamps to it and draws a bar there (every scroll bar shares
   gfx/scrollbar.odin). TEXT_KIND scrolls as far as the widest line it has shown
-  (`Widest_Line`), so a huge file costs no more than a small one. Rendered Markdown
-  fits the pane; its code blocks scroll on their own (mdview/code.odin).
+  (`Widest_Line`), so a huge file costs no more than a small one. Drawing a line
+  works out columns only in a window around those in view (`textedit.Line_Cols`,
+  `COLUMNS_REACH` past each side, far enough that nothing beyond draws inside):
+  its text, find's matches, selections, problems and carets are walked from the
+  window's start with one cursor, and what lies outside it is skipped (a caret
+  there isn't fed to the animated caret: it is out of view). A line of
+  `COL_LONG_LINE` bytes or more has marks (a byte and its column) every
+  `COL_MARK_STRIDE` bytes, made once for each version of the text and only as far
+  along it as asked, kept in the editor's `textedit.Col_Table`; the window is found
+  from the mark before it, and a problem starting before the window counted from
+  the mark before its start. So a frame costs, for each line in view, up to a
+  stride and the columns in view, and the first after an edit the walk to the
+  view once. Up, Down, Page Up/Down and Home use the table too: a long line's
+  text is read once while its carets and the line they move to are handled (the
+  last `COL_KEY_TEXTS` lines read), and its columns counted on from one caret to
+  the next, so many carets on a long line cost a pass over it, not one each.
+  `text_exact_columns` counts every column from its line's start (the window the
+  whole line, no marks, waves counted from their start), for the perf suite to
+  check both draw alike. Rendered Markdown fits the pane; its code blocks scroll
+  on their own (mdview/code.odin).
 - **Wheel and touchpad** (`wheel_event`, scrollbar.odin): `g.wheel` is in notches. A
   touchpad sends fractions of a notch about every 16 ms, the system's momentum
   included, so input with fractions (`g.wheel_precise`, held `WHEEL_PRECISE_HOLD`)
@@ -252,7 +298,11 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   the UI thread. `editor_open` leaves the editor `.Loading` and queues a `Load_Job` for
   `LOAD_THREADS` loader threads, which read (`read_file_shared`), check for binary,
   hash, and build the buffer and highlighter (`syntax.highlighter_open` runs on any
-  thread). `file_load_frame` takes the results (tagged with `Load_State.id`; stale ones
+  thread). Only a path that isn't there (`file_stamp`'s `.Missing`: the file, or a
+  folder on its way on a drive that is there, not found) opens as a new file; one the
+  system won't describe (a network error, access denied, a drive not mounted) is
+  `.Error`, so a save never writes over a file that was there. `file_load_frame` takes
+  the results (tagged with `Load_State.id`; stale ones
   are freed) and `load_landed` wires them up, then applies the editor's `When_Ready`
   (a jump's target, a heading, the session's caret and scroll): whatever needs a
   file's text goes through `editor_when_ready`. A loading pane is drawn empty, then
@@ -265,18 +315,35 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   `trim_landed` trims as an undo step, searching again if the text changed; deleting the
   file meanwhile writes it untrimmed first, `saves_write_trimming`), written by
   `savefile.save` (a unique temp file, flushed, put in place with ReplaceFileW or
-  rename; symlinks followed, permissions and attributes kept, files with hard links or
-  held open by another program written in place), hashing what it wrote and telling
+  rename; symlinks followed, permissions and attributes kept, files with hard links
+  written in place, and so is an original still there that can't be replaced, held
+  open by another program, denied or on a file system that can't replace
+  (`Replace_Outcome.Held`), the temp file kept until the text is in place. ReplaceFileW
+  moves the original to a backup name of save's own, deleted after, so a replace that
+  fails half way is finished or the problem says where both texts are; a new file
+  never replaces one made meanwhile, an original that can't be looked at is left
+  alone, and a read-only one says so), hashing what it wrote and telling
   the watcher (`watch_file_synced`, which skips save's temp files); `save_landed`
   marks that text saved (`buffer.end_save`: edits since keep it modified). The writer
   also patches a file no editor has open (`Patch_Job`, only if unchanged), deletes
-  (`Delete_Job`: to the trash, or permanently once confirmed) and renames
-  (`Rename_Job`, after the saves asked before it; open files take the new path when
-  it is asked, the rest follows in `rename_landed`). Every file typo writes (settings,
+  (`Delete_Job`: to the trash, or permanently once confirmed, `remove_tree`) and
+  renames (`Rename_Job`, after the saves asked before it, with `savefile.move`, which
+  never replaces what has the new name; open files take the new path when it is
+  asked, the rest follows in `rename_landed`). Every file typo writes (settings,
   a server's edits) goes through `savefile.save`. The unsaved-changes flow
   waits for writes (`unsaved_frame`); `io_destroy` finishes queued writes. Without the
   threads (unit tests), or from a thread other than the one that started them (another
   test's), a job runs at once on the calling thread.
+- **Long paths** (longpath/): Win32 fails on a path of MAX_PATH or more unless it is
+  in the long form (`\\?\C:\...`, `\\?\UNC\...`) or the process is long-path aware
+  (the manifest and the machine's policy), and core:os leaves paths as they are
+  wherever the policy is set. So typo's Win32 calls take their paths from
+  `longpath.wide`, and core:os calls on paths that can be long (savefile, the
+  writer's jobs, creating and renaming) from `longpath.utf8`: as they are, or from
+  `LONG_FROM` characters made absolute by the system (`GetFullPathNameW`) and
+  prefixed, as Rust's and Go's file calls do. The shell's calls (the trash, Open in
+  Explorer) keep plain paths: `SHCreateItemFromParsingName` takes a long one as it
+  is and rejects the long form.
 - **Panes** (panes.odin): each open file (`^Editor`), terminal (`^Terminal`), the Git
   pane (`^Git_View`) or a diff (`^Diff_View`) is a `Pane` in `g.panes.open`. Shown panes
   are the leaves of a split tree (`Tile`) filling `work_rect()`; terminals not shown
@@ -288,8 +355,12 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   body are laid out at least their minimum width (`PANE_HEADER_MIN`, `pane_body_min`)
   and at most the pane's. Splits keep each side its least size (`tile_min`: a pane's
   `pane_min_width`, the Git and diff panes' controls more than `PANE_MIN_SIZE`), for
-  dividers too, so only a window too narrow for them all cuts a pane off; while they are built (`g.in_pane`) `ui_interactive` refuses
-  the pointer outside the pane or under the maximized one. Keys go to
+  dividers too, so only a window too narrow for them all cuts a pane off. While
+  they are built (`g.in_pane`) `ui_interactive` refuses the pointer outside the
+  pane, under the maximized one or under a pane drawn over it: panes easing to
+  their places overlap for a moment, and a later pane is drawn over an earlier
+  one (`pointer_over_pane`; a press focuses the one on top, `pane_under_pointer`).
+  Keys go to
   `g.panes.focused`, always a pane in view (`pane_focus` restores a maximized pane
   covering it); `pane_fill` says whether a pane is beside others, maximized or alone
   (the only pane shown is never maximized). Files from the tree or the finder open in
@@ -306,13 +377,17 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
 - **Window frame** (window_frame*.odin, `CUSTOM_FRAME`, on for Windows): SDL's
   borderless window, which on Windows keeps the caption and sizing styles, so snapping,
   animations, rounded corners and the system menu stay native. typo draws a caption
-  strip (`TITLE_BAR_HEIGHT`, "TitleBar") above "Main": the sidebar's header over the
-  sidebar's column (`strip_header`; on the right it ends at the caption buttons, the
-  folder's name cut with "…"), and minimize, maximize and close (`Caption_Glyph`, drawn
-  as shapes) at the top right; `work_rect` starts below it (`frame_top`). A subclass of
-  SDL's window procedure answers the hit test (`window_frame_hit`: edges resize; the
-  strip and the window's background drag, `BACKGROUND_IDS` naming the elements whose
-  empty space counts, not pane dividers or the sidebar's edge; the maximize button is
+  strip (`TITLE_BAR_HEIGHT`, "TitleBar") above "Main": the File menu's button at the
+  top left whichever side the sidebar is on (file_menu.odin), the sidebar's header
+  over the sidebar's column (`strip_header`, after the button; on the right it ends at
+  the caption buttons, the folder's name cut with "…"), and minimize, maximize and
+  close (`Caption_Glyph`, drawn as shapes) at the top right; `work_rect` starts below
+  it (`frame_top`). A subclass of SDL's window procedure answers the hit test
+  (`window_frame_hit`: edges resize; the strip and the window's background drag,
+  `BACKGROUND_IDS` naming the elements whose empty space counts, not pane dividers or
+  the sidebar's edge; the folder's name and the File menu's button are typo's,
+  `window_frame.controls`, and so is a popup reaching over the strip, `on_popup`
+  with `POPUP_PANELS`; the maximize button is
   the system's, for Snap Layouts, so its pointer comes
   as system messages), draws each new size during the system's size loop, sets DWM's
   border to the theme's and keeps an auto-hide taskbar reachable when maximized (the
@@ -324,13 +399,20 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   renderer made or tried, `window_frame_follow` sets the frame up on a new one (the
   subclass removes itself on `WM_NCDESTROY`). Caption buttons act next frame
   (`window_frame_frame`). Elsewhere, or if the platform side can't set up, the
-  system's frame stays.
+  system's frame stays, and the File menu's button is the status bar's first item.
 - **Sidebar** (sidebar.odin): the window's background at its left edge (or right: the
   `sidebar_side` setting), flat on the window's color and always laid out; the panes
   are the only raised elements. Top to bottom: the folder's name (in the caption strip
-  with typo's frame; a press shows the recent projects), the search field, the tree
-  (names cut with "…" to the width, `tree_name`), RECENT and the shelf. The three
-  lists scroll on their own, each with its scroll bar (`list_scrollbar` faded with the
+  with typo's frame; a press shows the recent projects), the tree (no chevrons: a
+  folder's icon shows it open or closed; names cut with "…" to the width,
+  `tree_name`), RECENT and the shelf. The three lists line up: icons on one center,
+  names at one place (`SIDEBAR_ROW_LEFT`, `SIDEBAR_ICON_GAP`), headings where
+  the icons start (`sidebar_heading_left`), the folder's name too except in
+  typo's caption strip on the left, where it follows the File menu's button
+  (`STRIP_NAME_GAP`). On the left the rows start at the column's edge
+  (`sidebar_row_insets`), as the File menu's button does, so their icons center
+  under its icon (the File menu phase checks it); the tree starts
+  `SIDEBAR_TOP_GAP` below the caption strip. They scroll on their own, each with its scroll bar (`list_scrollbar` faded with the
   sidebar, `g.sidebar_lists`; rows leave the bar room only while their list scrolls,
   `sidebar_list_gutter`): RECENT and the shelf are as tall as their rows up to a share
   of the column, the tree takes the rest. When another editor is focused its file's
@@ -342,7 +424,7 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   picks them; an icon theme could replace it with `file_icons_set`; `file_icon`,
   `folder_icon`), in `text_dim` or `accent_text` on the selected row
   (`row_icon_color`), in the tree (a renamed file's following the name typed), RECENT
-  (pinned files with a pin badge), the search, the finder and panes' headers. Its
+  (pinned files with a pin badge), the finder and panes' headers. Its
   width (sidebar_size.odin, `g.sidebar_size`, `sidebar_width()`: everything in it
   follows) is dragged by its edge, the gap beside the panes reaching a little into
   both (`sidebar_edge_rect`, `sidebar_edge_frame` before the panes' drags; a resize
@@ -352,9 +434,9 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   keeps it (`App_State.sidebar_width`, the user's, not per project). Toggle sidebar
   only moves `work_rect`'s near edge: the panes ease over the sidebar while it fades
   into the window (`sidebar_fade`, an overlay transitioned with the panes; its floating
-  parts, the search field's clear button, the search panel and the lists' scroll bar
-  thumbs, take it too), and hiding it drops a rename in it. "WorkArea" (`work_area`:
-  floating under the panes, easing as they do) marks what covers it: the sidebar's own
+  parts, the lists' scroll bar thumbs, take it too), and hiding it drops a rename in
+  it. "WorkArea" (`work_area`: floating under the panes, easing as they do) marks
+  what covers it: the sidebar's own
   pointer checks go through `pointer_on_sidebar`, and `ui_interactive` refuses while
   building it (`g.in_sidebar`) elsewhere. RECENT (sidebar_recent.odin, `recent_rows`):
   the project's pinned files, then its recent ones up to the `recent_files` setting;
@@ -365,31 +447,6 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   project root) have Open in Explorer (fs_reveal*.odin, `reveal_path`: on a thread, a
   file selected in its folder with `SHOpenFolderAndSelectItems`, a folder opened;
   `open -R` or `xdg-open` elsewhere; `reveal_hook` stands in for it in the perf suite).
-- **Sidebar search** (sidebar.odin, `g.sidebar_search`): a field above the tree that
-  opens a panel, as if a pane for the moment. Find file (Ctrl+E) or a press on the
-  field opens it (`sidebar_search_open`) while the sidebar shows, else Find file opens
-  the finder. The panel (`sidebar_search_panel`, "SidebarSearchPanel", floating on the
-  root at layer 1, under the panes) grows out of the field (`transition`, entering
-  from "SidebarSearchSlot") to the sidebar's column level with the panes
-  (`search_panel_rect`: `work_rect`'s top and height, a `PANE_GAP` from the window's
-  edge, `sidebar_width()` wide, either side), drawn as a pane is, over the tree, which
-  stays laid out. While it has the keys its edge is a focused pane's
-  (`pane_focused_border`) and the focused pane doesn't look focused. Its content is
-  laid out at its open size whatever the box's (`panel_content`): the field as its
-  header (an accent line under it while open), the results below it, two lines a row
-  (the name cut in its middle keeping the extension, the folder cut from its start:
-  `highlighted_fit`'s `Text_Cut`), scrolled with a scroll bar: the finder's index
-  scored by its own `Search` (stepped in `sidebar_frame` within `SEARCH_BUDGET`; a new
-  query selects and reveals the first row), open and recent files first, as the
-  finder does. Closing, it shrinks back into the field, its content fading, the rows
-  kept and drawn with the query they had (`emptied`; `shown` until it is there; a
-  press on the field's place meanwhile opens it again), then the sidebar's field
-  shows again; dragging the sidebar's edge leaves it open and it follows at once
-  (`panel_ease`). It covers what is under it (`search_panel_covers_pointer`,
-  `g.in_search_panel`). Enter or a click opens through `Open_File`; opening or Escape
-  empties and closes it (`sidebar_search_close`); a press outside, hiding the
-  sidebar, another shortcut or the finder opening closes it and keeps the query.
-  Either path separator matches the other in it and the finder (`fuzzy`).
 - **Zoom** (zoom.odin): each pane's text has its own size, a step of
   `textedit.ZOOM_LEVELS` (`textedit.View.zoom`, `Terminal.zoom`); the interface doesn't
   zoom. The metrics take it: `editor_font_size(zoom)`, `editor_char_width(zoom)`,
@@ -425,6 +482,45 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   works on rows); text set from outside (`text_area_set`) shows from its start.
 - **Carets** and the terminal cursor don't blink. A press shows the caret at once; it
   hides only while a selection drag has moved (`Editor.drag_moved`).
+- **Animated caret** (gfx/caret_motion.odin, caret_motion.odin; the `animated_caret`
+  and `caret_trail` settings, off by default): after Neovide's cursor, each of a
+  caret's four corners chases its place on a critically damped spring (exact for any
+  frame time, never past its place, settled within `CARET_SETTLED`), the corners
+  leading a move on shorter springs than those trailing. No move gets quicker or
+  less stretched as the trail rises (`corner_lengths`): a move of a few cells on its
+  line slides in `CARET_SLIDE` at any strength, a longer one takes from that to
+  `CARET_TRAIL` and stretches more, typing leaves a smear (the corners facing the
+  move there at once at any strength, so the caret's front is never behind the
+  text typed, the others trailing as a long move's; drawn see-through,
+  `CARET_SMEAR`, the caret whole in its place over it, so the text typed shows at
+  once), and the keys going to another owner go from not animated to a long
+  move's. Every caret drawer goes through it: per frame `carets_frame_begin`/`_end`
+  (render.odin), per owner (an editor, a text field, a text area, a terminal)
+  `gfx.carets_begin` with a `Caret_Owner` (`editor_carets`, `field_carets`,
+  `area_carets`, `terminal_carets`), per caret `gfx.draw_text_caret` or
+  `caret_moves` (false: the owner draws it as always, so a caret at rest is drawn
+  exactly as without the setting), then `carets_end` draws those on their way as
+  antialiased shapes, one batch per clip (`gfx.Hull_Batch`), each in the clip it
+  was fed in (a code block's). Only the carets that have the keys move (`keys_holder`,
+  its `KEYS_ORDER` held to `handle_key_event`'s by a test; a focused field names what
+  it takes them for, `Field_Look.holder`), and they are one cursor: a caret whose
+  owner lost the keys to a field isn't drawn meanwhile (`caret_away`), and when the
+  keys go to another owner its caret travels there from where the last one was
+  drawn (within `CARET_TRAVEL_GAP`), drawn in the new owner's layer, clip and fade.
+  A caret keeps its place in the text (`Caret.at`) as the view scrolls, and a move
+  under way its place in the owner's box as the box moves or resizes
+  (`Caret_Owner.origin`); a reflow (`layout`: zoom, font, a wrap or Markdown width)
+  puts a caret at rest in its new place and one on its way goes on there. It jumps
+  when its caret count changes, while hidden, when it moved out of view
+  (`Caret_Owner.at`; in a text view also scrolled sideways past the columns
+  drawn, which aren't fed it) or after `CARET_UNSEEN` out of view. An edit moves
+  it as typing when typed, as a move when a command made it (undo, paste:
+  `caret_typed`, `caret_commanded`, `gfx.Caret_Input`); any other (a reload, a
+  server's edit) puts it there. A terminal's cursor follows typing's echo only
+  (`cursor_snaps`: within `TERMINAL_ECHO` of a key it took, at most
+  `TERMINAL_ECHO_ROWS` rebuilt), so output never keeps frames coming. While a
+  caret moves the frame sets `g.animating` and doesn't sleep; at rest it costs a
+  few checks per caret drawn, `gfx.caret_ui` its share.
 - **Changes on disk** (fs_watch*.odin, file_sync.odin): a watcher thread waits on the
   workspace folder (ReadDirectoryChangesW; elsewhere a 2 s walk) and polls open files
   outside it. Events outside `FINDER_IGNORED_DIRS` gather into a burst handed over once
@@ -435,8 +531,14 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   writes aren't changes, and `.typo/session.json` saves are ignored (`watch_ignored`).
   A changed file is read once it holds still (`WATCH_STABLE`): without unsaved edits it
   reloads as one undo step from a diff against a snapshot (`reload_apply`), with them a
-  dialog asks; saving over a version typo hasn't read asks first (`save_or_ask`). A
-  deleted file stays open, unsaved (`Disk_State.missing`). Three things poll where the
+  dialog asks; saving over a version typo hasn't read asks first (`ask_overwrite`,
+  from `save_or_ask` and the unsaved-changes flow's Save, `Overwriting.in_flow`), a
+  file opened as new (or deleted) that is there by now, or can't be looked at then,
+  too. A file opened as new stops being new once its text is on disk as typo has it
+  (saved, kept over with Keep my version, made empty). A deleted file stays open,
+  unsaved (`Disk_State.missing`); one the watcher can't look at (a network error,
+  access denied, its drive gone) isn't deleted: it is looked at again, as one another
+  program holds (`look_again`). Three things poll where the
   watcher can't: open files outside the workspace, the config thread's settings files
   (`CONFIG_POLL_MS`) and the Git worker's repository files (`git.POLL`).
 - **Terminal** (terminal*.odin, term/): a `term.Session` is libghostty-vt plus a
@@ -471,10 +573,25 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   with `keep`, `outlive_parent`, labels `typo=1` and `typo.project=<root>`, typo's shell
   identity (`term.shell_identity`) and `TYPO_IPC` with the project's name. An attach is
   a full repaint (`herdr.DEFAULT_HISTORY` lines), done again after a reconnect, a
-  `restarted` event or a `size` event. Quitting and leaving the project detach; closing
-  a pane kills its herdr terminal (`terminal_destroy`). The session keeps each one's
-  address, core and size; a restored one attaches when first shown (`persist_restore`),
-  at the size typo let go of it at (herdr-core's own terminal reflows its headless size
+  `restarted` event or a `size` event. Quitting and leaving the project detach
+  (`terminal_detach`: one restored and never shown forgets its address); closing a
+  pane kills its herdr terminal (`terminal_destroy`), one never shown too. The session
+  keeps each one's address, core and size; a restored one attaches when first shown
+  (`persist_restore`). The session file may come with a repository, so a terminal it
+  names is attached, typed into or killed only once the core's own facts show it is
+  typo's for this project (`herdr.Expect`, `persist_expect`: the core's id, never
+  empty, and the labels `typo=1` and `typo.project=<root>`, the folder without case
+  on Windows or by where it leads, `herdr.Folder`: the project's `real_root` from the
+  config thread, the label's through `resolved_path` on the client's thread, so the
+  project opened by an 8.3 name, a subst drive or a junction has its terminals);
+  `terminal.get` comes first (`get_answered`, and a kill's `Check`), else the stream
+  is `Refused` (or `Gone`, on another core) and says so, keeping its ids in the
+  session. A kill of a terminal started or checked on the connection goes out at once
+  (`Stream.checked`), and `client_stop` sees kills through within `STOP_FLUSH`
+  (`flushing`), so a pane closed as typo quits still ends its terminal. Addresses
+  and the core's id survive core restarts (a new state folder is a new id).
+  A restored one comes back at the size typo let go of it at (at most
+  `term.REMOTE_SIZE_MAX`; herdr-core's own terminal reflows its headless size
   otherwise, and its repaint has rows ConPTY doesn't), and one that ended meanwhile
   shows its last screen with an "exited" line. A repaint is parsed at the size it is
   painted at: a resize while an attach is on its way or its repaint comes in waits
@@ -486,6 +603,42 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   (`Unsaved_Flow.programs`). `term.programs_under` (a Toolhelp snapshot of the shell's
   descendants, on a thread per check, `Programs_Check`) finds them from
   `term.session_pid`. Not looked up on Unix yet.
+- **Starting programs** (process/, term/pty_windows.odin, term/shell_resolve.odin,
+  launch_folder.odin): no program is found in a current folder, which can be a cloned
+  repository. On Windows CreateProcessW given only a command line looks in the
+  starting process's current folder before the system folder and PATH, and cmd.exe
+  looks in its own first. So typo leaves the folder it was started in
+  (`launch_folder_leave`, in `main` before SDL: the command line's paths and
+  `TYPO_SETTINGS`-like variables made absolute, then System32 made current;
+  `launch_folder` keeps where it was, which `typo` without paths opens and the perf
+  suite finds build/ in). Children start by full path as `lpApplicationName`
+  (`process.launch`): `process_spawn`'s program from PATH (`find_executable`), a
+  shell's from its command line (`process.command_program`: where CreateProcessW
+  looks, minus the current folder, app execution aliases such as the Store's pwsh.exe
+  included; a name without an extension only as name.exe, as CreateProcessW looks, so
+  an extension-less npm or scoop shim beside it isn't taken); a batch file through
+  the system folder's cmd.exe. The shell setting is resolved to its program's full
+  path on a thread when it changes (`term.shell_prefetch` from `settings_resolve`,
+  read with `term.shell_resolved`), so starting a terminal searches no folders on the
+  UI thread; herdr-core gets that line (a batch file as its own path: herdr-core runs
+  it through cmd). Lookups skip PATH folders that aren't absolute (on Unix too), and
+  a program by a relative path in the settings (`terminal.shell`, `[lsp.<name>]
+  path`, a server's `command`) is a settings problem, never looked for. Commands typo
+  writes for a terminal (`panes_run_program`: Install, a failed git command run
+  again) name their program by full path with each argument quoted for the shell
+  (`term.Shell_Command`, `shell_command_text`; cmd can't quote `"`, `%` or `!`, so a
+  git command holding one isn't offered there), and their shell gets
+  `NoDefaultCurrentDirectoryInExePath`; installs run in the home folder (global, and
+  no project's rust-toolchain.toml), a git command in the repository's.
+  `process_spawn` children (servers, git, plugins' processes) get
+  `NoDefaultCurrentDirectoryInExePath`, so npm's .cmd shims find node on PATH, not in
+  the project; `hc connect` doesn't (`search_cwd`: the core runs the user's
+  terminals), and shells keep their own lookups, as in any terminal. A terminal of an
+  empty window starts in the home folder, a plugin's process without a `cwd` in the
+  project's folder (else home). DLLs aren't restricted with
+  `SetDefaultDllDirectories`, which breaks COM servers registered by bare name (shell
+  extensions in the folder dialog): with System32 current, the current folder step of
+  the DLL search finds nothing a project put there.
 - **Box drawing and blocks** (gfx/box_glyphs.odin): box drawing, block elements,
   Powerline separators and Symbols for Legacy Computing (`gfx.is_box_glyph`) are drawn
   as shapes filling the exact cell, so they join across cells and rows: Windows
@@ -496,7 +649,26 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   protocol types, not editors. Each `lsp.Client` has its own thread (lsp/worker.odin)
   that starts the process, does the handshake, encodes and parses all JSON, writes the
   log, and keeps a copy of each open document (a `buffer.Buffer`) to convert byte
-  offsets to the server's lines and UTF-8/UTF-16 columns. The UI thread queues commands
+  offsets to the server's lines and UTF-8/UTF-16 columns. JSON goes out through lsp's
+  own writer (`to_json`, lsp/json_write.odin; core's marshaller writes a byte that
+  isn't UTF-8 as `\xNN`, which ends Rust servers' read loops): strings as the UTF-8
+  they are, each byte that starts no character (a Latin-1 file's `é`) as U+FFFD, as
+  typo's own string loops read it. What a column counts in such text depends on who
+  read it (`lsp.Reading`): in a document typo sent, such a byte is that U+FFFD (three
+  UTF-8 bytes, one UTF-16 unit); in a file the server read itself (a rename's edits in
+  files not open, a jump into one) columns are its bytes in UTF-8 and, in UTF-16, a
+  character as long as its first byte says, as clangd counts (gopls counts such a
+  byte as one unit: no count suits every server). An edit that joins such bytes into
+  a character or splits one goes out widened over them (`server_edit`), so the
+  server's copy is always the document as decoded; a server's edit over them changes
+  only what it changes, keeping the bytes where it keeps their U+FFFD (`kept_edit`).
+  A UTF-8 column of a document known to be valid UTF-8 (`Doc.valid`, kept through
+  edits that can't break it) is its bytes from the line's start; other columns are
+  counted reading the line a window at a time, each edit of a run counting on from
+  points the ones before it counted (`Line_Mark`), and ranges are worked out only for
+  a server that takes them. The fake server reads messages as strictly as Rust's
+  lsp-server and echoes them (`fake/last`), and counts a closed file's columns as
+  clangd does. The UI thread queues commands
   (`client_open` with a snapshot, `client_change` with byte-offset `lsp.Edit`s,
   `request`) and takes decoded events (`lsp.client_poll`), each tagged with the
   document version its offsets are in. PATH searches and project roots are looked up
@@ -580,7 +752,9 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   Persistent shells outlive their typo, so their `TYPO_IPC` is the project's name
   (`ipc.project_name`): each window lists its endpoint under the project it shows
   (ipc/projects.odin, a file per process in %LOCALAPPDATA%\typo\ipc\<hash> or a private
-  runtime folder), tried newest first.
+  runtime folder), tried newest first. A typo about to open a project in a new
+  window asks the window listed under it to come to the front instead (a `raise`
+  request, `ipc.raise_project_window`, answered by `answer_raise`).
 - **Agent control** (control.odin, cli/control.odin, ipc/control.odin,
   docs/agent_control.md): `typo ctl <command>` from a program in one of the window's
   terminals controls that window: `ls`, pane commands (control_panes.odin: `do`,
@@ -595,25 +769,33 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   window's terminal shells (`term.process_ancestors`, against the pids the UI thread
   publishes); that terminal is `self`. It is then decoded on the connection's thread
   and queued with an `ipc.Slot`, applied in `control_frame` (from `ipc_frame`; while
-  a dialog or the unsaved-changes flow is up queued requests are turned away, so none
-  answers it for the user) and answered through the slot; `slot_wait` notices a
-  client that goes away. `restart` (pinned terminals only)
-  runs the unsaved-changes flow (`Restarting`), saves the session, and the
+  a dialog or the unsaved-changes flow is up, `user_asked`, queued requests are
+  turned away, so none answers it for the user; while a plugin pane shows a
+  decision, `decision_shown`, those that move input, the focus or the layout,
+  `passes_decision`) and answered through the slot; `slot_wait` notices a
+  client that goes away. Input `keys`, `type`, `click`, `drag` and `hover` feed is
+  marked (`g.control_input`), and a plugin's `decision` buttons and selects, and
+  the menu one opened, take only the user's own (`user_input_reaches`,
+  `menu_takes_input`). That stops the direct approval of a prompt only: whatever
+  may run `typo ctl` runs any program. `restart` (pinned terminals
+  only) runs the unsaved-changes flow (`Restarting`), saves the session and hands
+  its plan over as the slot's data (`Restart_Plan`; which reply launches is decided
+  by the request, never a reply's text), and the
   connection's thread starts the new typo (`--after <pid>`: it waits for this one to
   end and restores the session whatever `restore_session` says; `--exe` runs a copy
   from %LOCALAPPDATA%\typo\run so build/typo.exe stays free). The Restart typo
   command (`restart_app`, `Restarting(nil)`) does the same from the UI, its
   launch on a thread of its own; `do` refuses it. `typo ctl --skill` is
   the agents' manual (`CONTROL_SKILL`).
-- **The finder** (finder.odin) lists a `Finder_Source`: the workspace's files (Ctrl+E
-  with the sidebar hidden), or a server's `Finder_Item`s (lsp_symbols.odin): a file's
+- **The finder** (finder.odin) lists a `Finder_Source`: the workspace's files (Find
+  file, Ctrl+E), or a server's `Finder_Item`s (lsp_symbols.odin): a file's
   outline (Ctrl+Shift+O), the project's symbols (Ctrl+T, asked again once the query
   rests `WORKSPACE_SYMBOLS_DELAY`) or places (Shift+F12 references, several
   definitions), decoded and sorted on the client's thread. Every source is filtered
   locally and incrementally (`Search`, `search_step` within `SEARCH_BUDGET`), and only
   rows in view are laid out. Open files and recent ones come first, as in VS Code and
   Zed (`Search.ranked`; with a query `FINDER_BOOST`); with no query the focused file
-  isn't listed, so Enter switches.
+  isn't listed, so Enter switches. Either path separator matches the other (`fuzzy`).
 - **Command palette** (command_palette.odin, Ctrl+Shift+P): the finder's `.Commands`
   source, every command that applies to the focused pane (`command_applies`) by name
   with its key; the ones run from it last first (state.json, `state_command_run`;
@@ -621,13 +803,44 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   focus: Enter closes it and runs the command through `run_command` on the pane it
   opened over. A new command shows up there by itself; one that needs a pane or an
   editor goes in `PANE_COMMANDS` or `EDITOR_COMMANDS`.
+- **File menu** (file_menu.odin): a button at the window's top left in the caption
+  strip (with the system's frame, the status bar's first item) opens a menu from it
+  (`g.menu`, `file_menu`, `Context_Menu.anchor`: `menu_place` drops it below the
+  button, or raises it above one in the window's lower half, its list scrolling in
+  a short window, never over the strip): New file, New terminal, New window; Find
+  file, Open folder…, Recent projects; Save, Close pane; Settings, Restart typo,
+  Quit. Each item is a command (`Menu_Command.App_Command`, run through
+  `run_command` next frame, its key shown), off where `command_applies` says it
+  doesn't apply. Every menu takes Up and Down (`Context_Menu.hot`, the highlight
+  the pointer also moves, skipping separators and items off), Enter and Esc; a
+  shortcut closes it and goes on as without it (`menu_handle_event`). New file
+  (Ctrl+N, `new_file`) names a file in the tree, as the tree's menu does, in the
+  focused file's folder (the folders down to it opened) or the project's, showing
+  the sidebar: typo has no untitled files. New window (Ctrl+Shift+N) opens an
+  empty window, as VS Code and Zed do (`launch_window("")`, `typo --empty`: no
+  project opened or restored; empty_window.odin: the work area offers Open
+  folder… and Recent projects, the folder's name reads Open project, terminals
+  stay local, `persist_possible`, and commands that need a project are off,
+  `PROJECT_COMMANDS`). The launching typo hands the front to the new window
+  once it shows, if the user is still in it (foreground_windows.odin,
+  `front_when_shown` on the launch's thread: the new typo's own leave to come
+  forward ends at the user's next input elsewhere); a typo never raises itself
+  when first shown. A restart, which ends first, lets the new typo take the
+  front (`allow_foreground` in `restart_start`). Opening a project in another window (`launch_window`
+  with a folder: the recent projects' window button, the folder dialog's) brings
+  the window already showing it to the front instead (`ipc.raise_project_window`),
+  as two windows on one project would share its pinned terminals and session.
+  Open folder… is the system's folder dialog, which also makes a folder (a new
+  project); Quit asks as closing the window does (`request_quit`).
 - **Recent projects** (project_picker.odin, `g.project_picker`): state.json keeps the
   projects opened (`state_project_opened`, at most `RECENT_PROJECTS_MAX`). Open project
-  (Ctrl+R) or a press on the folder's name shows them, filtered as typed, under the name
+  (Ctrl+R, the File menu's Recent projects) or a press on the folder's name shows
+  them, filtered as typed, under the name
   while it shows, else at the window's top (`project_picker_covers_pointer`,
   `g.in_project_picker`). Enter or a click opens one here (`Open_Folder`); Ctrl+Enter
-  or a row's window button in another window (`Open_Window`, `launch_window`). Its last
-  row, Open folder…, shows the system's folder dialog.
+  or a row's window button in another window (`Open_Window`, `launch_window`; a
+  window already showing it is raised instead). Its last row, Open folder…, shows
+  the system's folder dialog.
 - **Recent files** (recent.odin, `g.recent`): the project's files whose panes were
   focused, most recent first (`recent_touch` from `pane_focus`, at most
   `RECENT_MAX_FILES`), kept in session.json; files the finder's index lost are dropped
@@ -636,7 +849,9 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   `.typo/` as Zed's `.zed/`: `.typo/settings.toml` (its settings layer and `[project]
   pinned`) and `.typo/session.json` (its last state), made only when there is something
   to write, with a `.gitignore` holding `session.json` so the settings can be shared.
-  `project_open` has the config thread read both; until they land the pending Action
+  `project_open` drops the last project's settings layer (whatever this one's file
+  turns out to be, they never apply to it or reach its file) and has the config
+  thread read both; until they land the pending Action
   waits and the window stays hidden at startup. Then the layer applies and, with
   `restore_session`, the session is restored. Leaving (`project_leave`, after the
   unsaved-changes flow) saves its state and closes every pane (local shells end,
@@ -644,6 +859,15 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   every `SESSION_CHECK`, written if it changed). A folder opened for a lone file isn't
   a project unless it has `.typo/`. Paths in the files go through
   `project_rel`/`project_abs`. state.json (`App_State`) keeps what isn't per project.
+  session.json is read as untrusted (a repository can commit one): `session_read`
+  reads no more than `SESSION_MAX_BYTES` and a byte, `session_parse` refuses one past
+  it, nested past `SESSION_MAX_DEPTH` (the JSON parser recurses) or with more objects
+  or values than typo writes (`json_shape`, before anything is made of them), and
+  `session_sanitize` keeps the rest to what typo could have written (counts and
+  lengths bounded, numbers finite, on Windows no path starting with a separator,
+  which merely looking at may connect to another machine, nor one
+  `localpath.resolve` refuses (a device's name, `C:x`), each herdr terminal named
+  once; what it can't keep is `dropped`), before `session_mark_gone` looks.
 - **Settings layers** (settings.odin): `Settings` holds the values in effect (`using
   values: Setting_Values`, read as `g.settings.x`), the user's (`user`, settings.toml)
   and the project's (`project: Setting_Layer`); `settings_resolve` works out the first.
@@ -655,11 +879,40 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   `settings_changed` saves settings.toml, `project_settings_changed` the project's
   file. The settings window's User/Project switch picks the layer shown and changed
   (`shown_values`, `edit_values`).
+- **Saving settings** (settings_file.odin, toml/edit.odin): a file is edited in place,
+  as Zed and VS Code edit theirs, so comments, formatting, keys typo doesn't know (a
+  newer typo's: the installed typo and a dev build share settings.toml) and another
+  window's changes stay. What a layer writes (`settings_entries`: the user's values
+  that aren't their defaults, keybindings and terminal commands that aren't, servers'
+  and plugins' tables; a project's set values and pins) is compared with what it
+  wrote when its file was last read or written (`Settings_File.written`), and only
+  the difference goes to the config thread as key edits (`Config_Edit`), made in the
+  file's text as it is then (`toml.edit`, from the parser's `Document.spans`; new
+  lines break as the file did before the edits). A value put back to its default
+  is taken out. Reset all takes out every setting, keybinding and `terminal.commands`
+  typo knows, and every `[lsp.<name>]` and `[plugins.<name>]` table whole, unknown
+  keys in them and the tables of plugins not installed too, as a server's or
+  plugin's table is its configuration as a whole (one left with only unknown keys
+  would still be read as configured); other keys typo doesn't know stay
+  (`settings_file_reset_all`). A file deleted while typo runs puts the user's
+  settings back to their defaults. A change that isn't saved is said in a notice,
+  once for changes close together (`settings_not_saved`), and in the settings
+  window. A file that doesn't parse (`Settings_File.unreadable`; a valid value
+  typo's reader can't read yet, a date or a multi-line string, says so), or that
+  couldn't be read since its layer started, isn't written until it reads: the
+  problem shows with `NOT_SAVED`, and pinning says so (`pins_writable`). An edit
+  that couldn't read or write the file (held by another program) is kept and tried
+  again (`Settings_File.pending`). One that can't be made where the file has
+  something else (`general = 5`, then a key under it) is left out, naming the key
+  and the line as read, and the others are made; the file is then read again
+  (`CONFIG_READ_AGAIN`), so what typo has is what the file says.
 - **Settings window** (settings_page.odin the page, settings_ui.odin its state, keys,
   controls and pickers): the categories (`Section`, so settings.toml's tables) on the
   left, each with its icon; the chosen one's rows on the right
   (`Settings_Window.category`, kept while closed); the search sits level with the
-  list's header and the first category with its first row. A search above the
+  list's header and the first category with its first row. The close button floats
+  in the panel's top right corner, `CLOSE_INSET` from both edges, over either page;
+  the headers' controls end where the rows' do (`HEADER_RIGHT`). A search above the
   categories lists what matches in every category, under each one's name, counting
   each category's matches and dimming the rest; a setting also matches its group's
   subheading (`setting_group`), shown over the results from that group. The chosen
@@ -674,15 +927,24 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   `CONTROL_HEIGHT`, `CONTROL_WIDTH`, ..., the pickers' pages too): a row's control
   sits at its right in a column of one width, so controls line up and descriptions
   wrap alike (plugin settings' too); a setting's `heading` starts a group under a
-  subheading. A keybinding's row puts its controls under its name when they don't
+  subheading. Number settings have a stepper, or with `Setting_Info.slider` a
+  slider shown as a percentage (`slider`, drawn by `draw_slider`): a press on its
+  track holds it, outside the row too, its value following the pointer in effect
+  (`slider_frame`, before the layout; that setting alone, `preview_setting`), then
+  applied in full and saved when let go; Left/Right step it, Home/End go to its
+  ends. Neither writes a value that didn't change (`step_setting`), so a project
+  doesn't come to set it.
+  A keybinding's row puts its controls under its name when they don't
   fit beside it (`binding_stacked`, from their measured widths), wrapping them onto
   more lines (`binding_lines`); only the keybindings in view are laid out
   (`binding_rows`, each row's height from that, between spacers), placed from where
   they started last frame. Keys go to a zone (`Settings_Zone`): the search field,
   the categories (Up/Down, Right or Enter to the rows) or the rows; Tab cycles them,
-  Ctrl+PgUp/PgDn switches categories anywhere, Esc clears a search, then closes. A
-  focus ring shows only for focus from the keys (`nav_ring`, `row_ring`). The
-  footer's key hints (`key_hints`) drop whole groups that don't fit. Narrower than
+  Ctrl+Up/Down (or Ctrl+PgUp/PgDn) switches categories anywhere, Esc clears a search,
+  then closes. A focus ring shows only for focus from the keys (`nav_ring`,
+  `row_ring`). The footer's key hints (`key_hints`: "keys words", the keys in a pill
+  drawn as a binding chip is, the words beside it) drop whole hints that don't fit,
+  measured as Clay lays them out (`clay_text_width`). Narrower than
   `NAV_RAIL_BELOW`, the categories are icons and the search moves over the
   settings; rows narrower than `TEXT_MIN_WIDTH` beside their control put it under
   their text (`stacked`). In Project scope a category with nothing a project sets
@@ -691,7 +953,15 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
 - **Config thread** (config_io.odin): settings files, projects' files and state.json are
   read and written on one thread, in order; results land in `config_frame`. A timer on
   SDL's timer thread polls the watched files and queues a read when one changed, not
-  after typo's own writes. Without the thread (unit tests) a job runs at once.
+  after typo's own writes (unless the file had changed before one: another window's
+  change is then read in). A read that a write typo asked for since overtook is
+  dropped, and the file read again once the write is done (`read_again`). A
+  settings edit waiting is joined by later ones. A file that couldn't be read, and
+  an edit that couldn't read or write its file (`config.retrying`, holding the file
+  meanwhile; a change joining it is tried at once), are tried again after a wait
+  that doubles up to `CONFIG_RETRY_MAX` (`retry_wait`); a kept edit gets a last try
+  when typo quits. Without the thread (unit tests) a job runs at once;
+  `config_init` starts it in tests too (config_io_test.odin).
 - **Keybindings in the settings** (settings_ui.odin): a command's bindings (up to
   `MAX_CHORDS`) are chips; Add records one (a key or a side button), taking it from the
   command that had it (`bindings_add`, `bind_note`), and the text that key types is
@@ -721,21 +991,44 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   from before a folder change are dropped (they carry the folder generation). The
   status follows the watcher's bursts (`git_workspace_changed`) and the worker's poll of
   the repository's files (`git.POLL`), so a commit in a terminal shows up; refreshes
-  are never closer together than the last one took. A failed push, pull or fetch shows
-  git's words in a dialog that can rerun it in a terminal. `git_ui` is the UI thread's
-  share (`git_limit`). Staging or unstaging stages what it can and names the rest; a
-  change of the index that fails reads the index again, so the status never shows
-  what isn't on disk. The sidebar's right-click menus have Git items for what the
-  status lists (git_menu.odin, `git_menu_items`, `Git_Menu_Place`): a file's Open
-  changes (its diff: a conflict, else changes, an untracked file, else staged), Mark
-  resolved, Stage, Unstage and Discard changes (an untracked file in the tree has
-  Delete instead, one under RECENT Discard changes); a folder's, and the project's
-  under the files, Stage all, Unstage all and Discard all changes, on the files under
-  it (a rename where it came from too). A repository inside the work tree (libgit2
-  lists it as its folder with a '/') is left out, and discarding leaves it as git
-  clean does. Only items that apply show; they post what the Git pane's buttons post
-  with `notice`, so a failure shows in a dialog (`Op_Failed.title`), discarding
-  asking first.
+  are never closer together than the last one took. A status that fails (a file
+  rewritten or held open while it was hashed) is tried again until one succeeds
+  (`STATUS_RETRY`, the wait doubling up to `STATUS_RETRY_MAX`) and handed over
+  (`Status_Failed`) once `STATUS_TRIES` failed in a row, again only for another reason
+  (a refresh asked for or polled after that starts the tries over). The Git pane
+  shows it on a line of its own until a status is read (`Git_State.status_problem`;
+  before the first, in place of "Reading the repository…"), apart from the note of
+  how a command went (`worker_fail_statuses` forces failures for tests). A failed
+  push, pull or fetch shows git's words in a dialog that can rerun it in a terminal.
+  `git_ui` is the UI thread's share (`git_limit`). Every change of the index (stage,
+  unstage, a hunk's splice, discard) goes through `git.change_index`: libgit2 writes
+  the whole index it has in memory, as old as the last status, so it is read first
+  when its file changed (a git add or commit in a terminal is kept), and a write
+  another program made after that read is refused under the lock (the libgit2 patch)
+  and the change made again on it (`INDEX_TRIES`). Discard checks out from that index
+  (`CHECKOUT_DONT_WRITE_INDEX`, change_index writes it), and only files still as the
+  dialog asked about them (`Entry.seen`: the staged blob, and the work tree file's
+  size and time, compared at the coarser resolution; carried by `Git_Discarding` and
+  `git.Discard`). A forced checkout deletes a file gone from the index (git rm
+  --cached in a terminal meanwhile), a folder's files where a tracked file was, or a
+  file where its folder was, and writes through a link (`is_link`: a junction too)
+  on the way, so those, files staged or written again meanwhile, and submodules are
+  kept, each reason a line naming its first file ("Some changes were kept" when
+  others were discarded). A file added with git add -N goes to the trash before its
+  empty staged version is checked out; nothing is checked out while index.lock is
+  there. Deleting untracked files keeps one staged meanwhile. Staging or unstaging
+  stages what it can and names the rest; a change of the index that fails reads the
+  index again, so the status never shows what isn't on disk. The sidebar's
+  right-click menus have Git items for what the status lists (git_menu.odin, `git_menu_items`,
+  `Git_Menu_Place`): a file's Open changes (its diff: a conflict, else changes, an
+  untracked file, else staged), Mark resolved, Stage, Unstage and Discard changes (an
+  untracked file in the tree has Delete instead, one under RECENT Discard changes); a
+  folder's, and the project's under the files, Stage all, Unstage all and Discard all
+  changes, on the files under it (a rename where it came from too). A repository
+  inside the work tree (libgit2 lists it as its folder with a '/') is left out, and
+  discarding leaves it as git clean does. Only items that apply show; they post what
+  the Git pane's buttons post with `notice`, so a failure shows in a dialog
+  (`Op_Failed.title`), discarding asking first.
 - **Git pane** (git_pane.odin, `Git_View`, one at most): the upstream and an operation
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
@@ -764,7 +1057,13 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   builds each side's buffer and highlighter; a job that would change nothing
   (`Diff_Signature`) costs nothing. Rows aren't stored (`diff.row_at`). Each hunk's
   buttons between the sides revert it (in the open editor, one undo step; else a
-  `Patch_Job`), stage it (`git_splice_index`) or, staged, unstage it. A view reloads on
+  `Patch_Job`), stage it (`git_splice_index`) or, staged, unstage it. A hunk's bytes
+  come from `hunk_bytes` only (change marks too): lines reaching a text's end take the
+  line break before them, "\r\n" whole. As the diff doesn't count line endings, lines
+  carried to a side take its line ending when it has one kind (`diff.endings`, found
+  by the loader, `Diff_Side.endings`; `diff.with_endings`) and go as they are into a
+  text with both: a revert in the work tree's, staging and unstaging in the staged
+  text's (`splice_index`). A view reloads on
   every new status and once an open editor's edits rest `DIFF_EDIT_DELAY`; one opened
   at a line (`Diff_View.reveal`) scrolls there once loaded. Git and diff panes close
   when they leave the layout (no shelf); the session keeps both, the Git
@@ -781,8 +1080,9 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   drawn. A press on a mark (`change_at`, from `text_press`) opens the context menu's
   change items (`open_change_menu`): Open diff (the changes diff right of the editor,
   at the change), Stage change (`git_splice_index`) and Revert change (one undo step,
-  left unsaved); each checks the marks are still those it was opened on
-  (`Change_Ref`) and, for staging and reverting, of the text as it is.
+  left unsaved, in the text's line endings, `Change_Marks.endings`); each checks the
+  marks are still those it was opened on (`Change_Ref`) and, for staging and
+  reverting, of the text as it is.
 
 - **Plugins** (src/plugins, plugin_*.odin, docs/plugins.md): Lua plugins, each a
   LuaJIT state on a thread of its own (interpreter only, no `ffi` or `jit`). Limits:
@@ -829,7 +1129,9 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
   (builtin/agent) speaks the Agent Client Protocol to the `command` setting's agent
   (Claude Code's adapter by default), shows its commands' output as it streams
   (display terminals) and starts it with `control` (the capability): it and what it
-  runs use `typo ctl` as the pane (`plugins.control_roots`, `publish_roots`). Code
+  runs use `typo ctl` as the pane (`plugins.control_roots`, `publish_roots`). Its
+  permission prompts and mode select are `decision` nodes (`Node_Flag.Decision`,
+  `Tree.asks`): the user's to press, never a control command's. Code
   and diffs in plugin panes are selectable (`Code_Selection`) with a Copy button.
   `plugins.ui_share` is the UI thread's share
   (`plugin_limit`).
@@ -875,10 +1177,12 @@ starts) imports `ipc`. `process`, `fuzzy`, `ipc`, `diff`, `trash`, `savefile`,
 ```
 src/                 package editor: the app
   main.odin          App state (global `g`), SDL callbacks, frame loop, deferred actions
+  launch_folder.odin Leaving the folder typo was started in, its paths made absolute
   render_device*.odin  The renderer's GPU device reset or lost: rebuilding the GPU side
   keymap.odin        Commands, default bindings, chords (keys or mouse side buttons)
-  settings*.odin     Settings model and files; the settings window (its page, state and
-                     controls, servers, plugins)
+  settings*.odin     Settings model and files (settings_file.odin: saving, in place);
+                     the settings window (its page, state and controls, servers,
+                     plugins)
   config_io.odin     The config thread
   project.odin       The project and its .typo folder; session.odin its saved state
   layout.odin        Window layout: caption strip, "Main" (sidebar, panes), status bar
@@ -886,7 +1190,7 @@ src/                 package editor: the app
   ui.odin            Widgets, hit tests (clicked, pointer_in), transition, tooltips
   render.odin        Clay render commands -> gfx calls; text measurement
   scrollbar.odin     Scroll bars, list_scrollbar, wheel routing
-  sidebar*.odin      The sidebar, its search panel, RECENT, its width and side
+  sidebar*.odin      The sidebar, RECENT, its width and side
   file_icons.odin    Files' icons by name and extension (the table)
   panes.odin         Panes: split tree, shelf, drops, dragging, pane UI, focus
   editor*.odin       Editor state, keys and commands; its per-frame update and drawing
@@ -894,17 +1198,21 @@ src/                 package editor: the app
   md_env.odin        mdview.env
   terminal*.odin     Terminals: session, rows, drawing, input, persistence, programs
   dialog.odin        In-app dialogs, the unsaved-changes flow
-  context_menu.odin  Right-click menus
+  context_menu.odin  Right-click menus; file_menu.odin the File menu and its button
   rename.odin        Renaming in place, naming new files
   line_edit.odin     Single-line text fields; text_area.odin multi-line
+  caret_motion.odin  The animated caret in the app: what has the keys, each owner's
+                     carets (the motion itself is gfx/caret_motion.odin)
   fs_*.odin          File operations (to the trash), the watcher thread, showing a
                      file in the system's file manager, where a path really leads
-                     (`resolved_path`, holding nothing open)
+                     (`resolved_path`, holding nothing open), deleting a folder for
+                     good (`remove_tree`)
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
   command_palette.odin  The command palette (a finder source)
   workspace.odin     Lazy file tree, folder dialog
   recent.odin        Recent files; project_picker.odin recent projects
+  foreground_*.odin  Handing the front to a window this typo started
   ipc_open.odin      `typo <file>` from typo's terminals, the window's side
   control*.odin      `typo ctl`, the window's side
   lsp*.odin          Language servers in the app: responses, symbols, completion,
@@ -918,8 +1226,9 @@ src/                 package editor: the app
   *_test.odin        App tests, named after what they cover
 src/gfx/             Drawing: primitives, clips, overlays, selections, scroll bars, text
                      and fonts (bundled IBM Plex, Instrument Sans, Lucide icons), themes,
-                     icons, box glyphs
-src/textedit/        Editing core: View, Kind, selections, apply, undo, multi-cursor
+                     icons, box glyphs, the animated caret's motion
+src/textedit/        Editing core: View, Kind, selections, apply, undo, multi-cursor,
+                     columns along a line (line_cols.odin)
 src/mdview/          Rendered Markdown: kind, layout, tables, code blocks, drawing,
                      editing keys, links and images, per-line heights
 src/markdown/        Incremental parser, inlines, HTML (spec suite), text view colors
@@ -932,7 +1241,9 @@ src/syntax/          Highlighter: tree-sitter (Odin, TOML; re-parses on a thread
                      lexer states kept for the text (`Exact_Lex`), so a keystroke's
                      carets lex the text between them once
 src/term/            libghostty-vt bindings, Session and backends, programs under a shell,
-                     shell command lines (a shell's name, one running a command)
+                     shell command lines (a shell's name, one running a command, a
+                     program and its arguments quoted for a shell), the shell setting
+                     resolved to its program's path on a thread
 src/herdr/           herdr-core client: framing, protocol, client threads, hc, sandboxes
                      (private sessions for tests; they set HC_SESSION process-wide)
 src/langs/           The app's language servers, no UI
@@ -942,18 +1253,25 @@ src/git/             Repository (libgit2), worker thread, git command line
 src/plugins/         Lua plugins, no UI: discovery, a state and thread each, sandbox and
                      limits, manifests and settings, UI trees (highlighted code,
                      Markdown, diffs), processes; builtin/ (the Agent pane, ACP)
-src/process/         Child processes without a console window, job objects, PATH lookups
+src/process/         Child processes without a console window, job objects, PATH lookups,
+                     programs by full path (never from the current folder)
 src/ipc/             A typo's endpoint: messages, server, named pipe/socket, projects
 src/cli/             The command line before SDL starts: typo's arguments, `typo <file>`
                      and `typo ctl` sent to a window, the console they print to
-src/diff/            Line diffs (Myers), side-by-side rows, changed words
-src/savefile/        Writing a file without losing it (links, permissions, attributes)
+src/diff/            Line diffs (Myers), side-by-side rows, changed words, line endings
+src/savefile/        Writing a file without losing it (links, permissions, attributes);
+                     moving one without replacing another (`move`)
+src/longpath/        Paths past MAX_PATH for Win32 and core:os calls (the long form)
 src/listing/         Listing folders without opening each file (FindFirstFileW on
                      Windows), in the tree's order, and walking a folder's files
-src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader; the
+src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader (with
+                     each key's and header's place) and editing in place; the
                      system's trash from any thread; a feature's UI-thread share
 src/owned/           Owned strings: replacing one (`set_string` in the app), copying
                      and freeing lists of them
+src/localpath/       Paths written in content checked before anything looks at them:
+                     local files, or the base's own share, and no link on the way to
+                     another machine
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
                      static libraries; libgit2 bindings and license; luajit bindings
 ref/clay_docs.md     Clay API reference
@@ -987,10 +1305,9 @@ Use Clay before writing UI machinery; read `ref/clay_docs.md` and
   wheel goes to the topmost list registered with `wheel_scroll_list` (`list_scrollbar`
   does that), not to any clipping element.
 - **Stacking** (floating zIndex): the sidebar and caption strip in the base layout,
-  "WorkArea", leaving panes and the sidebar search's panel 1, panes 2 (maximized 4:
-  `pane_layer`), find bar 5, go to line 6, popups (`modal`, finder, settings, recent
-  projects) 100
-  (`POPUP_LAYER`), hover 115, completion, signature and rename field 116, context menu
+  "WorkArea", leaving panes 1, panes 2 (maximized 4: `pane_layer`), find bar 5, go to
+  line 6, popups (`modal`, finder, settings, recent projects) 100 (`POPUP_LAYER`; the
+  settings' close button 101), hover 115, completion, signature and rename field 116, context menu
   and status bar popups 120, dialog 150, tooltips 300. A list's scroll bar thumb floats
   one above the layer of what holds the list, clipped with it (`clipTo`).
 
@@ -1013,7 +1330,27 @@ Rendered view (`mdview`):
   reading state stays (clicking the side margin hides the caret), links follow on
   Ctrl+click only, and the selection grows on release to cover hidden syntax. Only
   http, https and mailto links go to the system at once; a file: link opens in typo,
-  any other scheme asks first (`env.open_url`, `Opening_Link`).
+  any other scheme, and a path to another machine, asks first (`env.open_url`,
+  `Opening_Link`); a path that names no file (`local_path` refuses it: a device's, a
+  drive's own folder) does nothing.
+- Images, embeds and wikilinks look only at local paths (`local_path`, `image_path`;
+  a refused image is the "" image, Failed), past links that stay local (`may_look`).
+  The media threads (media.odin, a pool of `MEDIA_THREADS`) decode images and look
+  up linked files (`Lookup_Job`): the candidates beside the document, then a
+  wikilink's name in the workspace's index, which they search there while the app
+  holds it (`env.index_hold`/`index_release`; the finder keeps a dropped list until
+  let go). A wikilink's target is Pending until then (drawn as found, an embed as
+  loading, `LOOKING_UP`; its line's layout is `waiting`), and once known keeps its
+  answer while it is looked up again when the index is built whole again (the
+  finder's `generation`, which changes when a walk ends or the index is dropped,
+  never as it grows). Targets no layout asked for in `WIKI_EVICT_FRAMES` are
+  forgotten (`wiki_evict`). A view is ready (`media_loading`) once the lines in
+  view have answers and their images are decoded. A Ctrl+click on a link whose
+  file is being looked up is followed when it lands (`pending_open`), unless
+  another click came first. `mdview.media_frame` (from `app_iterate`, once a frame,
+  `media_ui` its share) takes their results; an answer or image that changes what
+  a layout shows bumps `media_generation`, part of the memo's key
+  (`begin_caches`), so every view lays out again.
 - Syntax is hidden except where a selection touches it (a line's block markers, a
   span's inline markers, a whole fence), and the caret line's whitespace is shown, so
   the caret is never in hidden text and typed text is always drawn. Exception:
@@ -1104,8 +1441,9 @@ path_deleted :: proc(path: string) {
   a blocking native box), `resolve_unsaved` before closing files, `textedit.line_span`,
   `textedit.next_col`, `set_string`, `list_scrollbar` (with `SCROLLBAR_GUTTER` right
   padding and the layer of what holds the list), `list_reveal_row`, `list_row` (sidebar
-  rows), `file_icon` and `folder_icon` (wherever a file is listed), `gfx.draw_caret`,
-  `scroll_ease_step`, `WHEEL_LINES` and `WHEEL_COLUMNS`.
+  rows), `file_icon` and `folder_icon` (wherever a file is listed),
+  `gfx.draw_text_caret` between `gfx.carets_begin` and `carets_end` (any caret, so
+  it animates), `scroll_ease_step`, `WHEEL_LINES` and `WHEEL_COLUMNS`.
 - New setting: a `Setting` value (with its section's others: `Setting`'s order is
   the window's and the file's), a `Setting_Values` field, a `SETTINGS` entry, a
   `setting_value` case; `user_only` if a project can't set it; `heading` on the first
@@ -1133,11 +1471,32 @@ path_deleted :: proc(path: string) {
   menu is open only their own UI (built with `g.in_popup`) reacts.
 - A file or folder name typed by the user goes through `rename_path`/`create_path`,
   which refuse names the OS can't use; deleting goes through `ask_delete_file`.
+- A file's path handed to a Win32 file call goes through `longpath.wide`, not
+  `utf8_to_wstring` (the shell's calls excepted), one handed to core:os that can be
+  long through `longpath.utf8`. Whether a file exists is told by an error that says
+  it isn't there (`file_stamp`'s `.Missing`), never by any failure (`os.exists` is
+  false for a network error too): creating a file that mustn't be there uses `.Excl`,
+  renaming goes through `savefile.move` (never `os.rename`, which replaces), deleting
+  a folder for good through `remove_tree` (not `os.remove_all`).
+- A path content names (a document, a plugin, what a plugin shows, a plugin
+  process's folder) goes through `localpath.resolve` before anything looks at it,
+  then `localpath.links_stay_local` off the UI thread before the file is read
+  (`local_path` and `may_look` in mdview, `plugin_full_path` for plugins).
 - Reading a file the user works on goes through `read_file_shared` (never blocks other
   programs), off the UI thread; opening one in an editor through `editor_open`, then
   `editor_when_ready`; writing one an editor shows through `editor_save`. Perf phases
   and tests that use a file's text at once open it with
   `open_loaded`/`editor_wait_loaded`, and wait for saves with `wait_for_saves`.
+- A program is started through `process.process_spawn` (or a shell through
+  `term.session_spawn`), by its full path; never `CreateProcessW` (or
+  `os.process_start`) with a program named without a path. A relative path from the
+  command line or the environment is made absolute in `launch_folder_leave`, as the
+  current folder is System32 after it. A command typo runs in a terminal goes
+  through `panes_run_program` with a `term.Shell_Command` (its program's full path,
+  its arguments unjoined), never a command line joined from words: a shell would read
+  a branch's or file's name. Tests of finding programs take
+  `NoDefaultCurrentDirectoryInExePath` out of their own environment first (the shell
+  running them may set it, and CreateProcessW honors it).
 - Fonts: three configurable families. The interface uses `.Body`/`.SemiBold`/`.Bold`
   (`ui_font`, default Instrument Sans Medium, `apply_ui_font`); editor and terminal
   `.Editor`/`.Editor_Bold` (`apply_editor_font`); rendered Markdown the `Md_*` ids
@@ -1189,14 +1548,15 @@ The architecture should allow these without rewrites:
     aren't used.
   - Completion closes when any caret leaves the word (multi-caret); a crash isn't
     noticed while a child of the server still holds its stdout.
-  - Still on the UI thread: a file's stat before saving (`changed_since_read`).
+  - Still on the UI thread: a file's stat before saving (`disk_doubt`).
   - A program installed where PATH only reaches in new processes isn't found until
     typo restarts (Locate… covers it). Workspace settings and initialization options
     are only edited in settings.toml.
   - Wire request ids count from 1 and stay in i32: servers on Rust's lsp-server (ty)
     read them as 32-bit (the fake server ignores larger ids to catch this).
 - **Settings mini LSP**: hover help and diagnostics for settings.toml, built on the
-  SETTINGS/COMMANDS tables, are planned; that's why `settings_save` writes no comments.
+  SETTINGS/COMMANDS tables, are planned (positions from `toml.Document.spans`);
+  that's why typo writes no comments of its own (the user's stay).
 - **One file in several panes**: `textedit.View` still holds the document (buf, path)
   with the view state, and `Editor` holds the rest of the document (hl, Markdown doc)
   plus per-view state. TEXT_KIND finds its Editor with `container_of` and `md_view`

@@ -23,6 +23,7 @@ import "core:unicode/utf8"
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "gfx"
+import "localpath"
 import "mdview"
 import "plugins"
 
@@ -672,7 +673,9 @@ strike_line :: proc(pane: ^Pane, x, w: f32, color: clay.Color) {
 
 // Follows a link in a plugin's text as rendered Markdown does: web and mail
 // addresses open at once, files open in typo (a relative path from the
-// project's folder), anything else asks first
+// project's folder), anything else asks first, as does a path to another
+// machine; a path that names no file (a device's, a drive's own folder) does
+// nothing (localpath.resolve)
 @(private)
 open_plugin_link :: proc(url: string) {
 	action, path, heading := mdview.link_action(url)
@@ -687,7 +690,10 @@ open_plugin_link :: proc(url: string) {
 		md_open_url(url)
 	case .File:
 		if path == "" do return
-		if !defer_action(Open_File(strings.clone(project_abs(path)))) do return
+
+		full, local := localpath.resolve(g.project.root, path)
+		if !local do return
+		if !defer_action(Open_File(strings.clone(full))) do return
 
 		delete(g.open_heading)
 		g.open_heading = strings.clone(heading)

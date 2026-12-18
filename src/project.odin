@@ -23,15 +23,16 @@ PROJECT_SETTINGS :: "settings.toml"
 PROJECT_SESSION  :: "session.json"
 
 Project :: struct {
-	root:     string,          // owned; the workspace folder, "" before one opens
-	keeps:    bool,            // its state is restored and saved (see above)
-	has_dir:  bool,            // it has a .typo folder, as last read or written
-	has_file: bool,            // it has a .typo/settings.toml, likewise
-	pinned:   [dynamic]string, // owned full paths, in the order pinned
-	loading:  u64,             // the read under way (Config_Read_Project.serial); 0 once landed
-	serial:   u64,
-	restored: bool,            // a session was restored this run: the window keeps its size
-	restore_forced: bool,      // restored whatever restore_session says (a restart)
+	root:           string,          // owned; the workspace folder, "" before one opens
+	real_root:      string,          // owned; where it leads (resolved_path), once read
+	keeps:          bool,            // its state is restored and saved (see above)
+	has_dir:        bool,            // it has a .typo folder, as last read or written
+	has_file:       bool,            // it has a .typo/settings.toml, likewise
+	pinned:         [dynamic]string, // owned full paths, in the order pinned
+	loading:        u64,             // Config_Read_Project.serial under way; 0 once landed
+	serial:         u64,
+	restored:       bool,            // a session was restored this run: the window keeps its size
+	restore_forced: bool,            // restored whatever restore_session says (a restart)
 }
 
 
@@ -45,17 +46,25 @@ project_file :: proc(root, name: string) -> string {
 // --- Opening and leaving -----------------------------------------------------------
 
 // The workspace opened a folder: its files are read on the config thread, and
-// the recent files and pins start empty until they land. `as_folder` is false
-// for the folder of a file given alone
+// the recent files, pins and its settings start empty until they land (the
+// last project's never apply to it, or are written to its file). `as_folder`
+// is false for the folder of a file given alone
 project_open :: proc(root: string, as_folder: bool) {
 	p := &g.project
 	if as_folder do state_project_opened(root)
 	set_string(&p.root, root)
+	set_string(&p.real_root, "")
 	p.keeps = as_folder
 	p.has_dir = false
 	p.has_file = false
 	pins_clear()
 	recent_clear(&g.recent)
+
+	// The last project's settings go
+	s := &g.settings
+	settings_clear_project(s)
+	set_string(&s.project_error, "")
+	settings_file_destroy(&s.files[.Project])
 
 	// Its settings file is watched once read
 	config_watch(.Project_Settings, "", {})
@@ -73,10 +82,11 @@ project_loading :: proc() -> bool {
 
 // The project's files landed: its settings apply, its pinned files and recent
 // files are listed, and its last state is restored (the window's size only
-// for the first project of the run). An older project's are dropped
-project_read :: proc(r: ^Project_Read) {
+// for the first project of the run). An older project's are dropped (false)
+project_read :: proc(r: ^Project_Read) -> (taken: bool) {
 	p := &g.project
-	if r.serial != p.loading do return
+	if r.serial != p.loading do return false
+	taken = true
 
 	p.loading = 0
 	forced := p.restore_forced
@@ -84,12 +94,15 @@ project_read :: proc(r: ^Project_Read) {
 	p.has_dir = r.has_dir
 	p.has_file = !r.settings.missing
 	p.keeps ||= r.has_dir
+	set_string(&p.real_root, r.real_root)
 
 	// Its settings, watched from here on
 	settings_path := project_file(p.root, PROJECT_SETTINGS)
 	config_watch(.Project_Settings, settings_path, r.settings_mtime)
+	readable := r.settings.read || r.settings.missing
 	project_pins_read(r.settings.pinned[:])
 	settings_take_project(&g.settings, &r.settings)
+	if readable do project_settings_taken()
 	apply_settings()
 
 	// Its last state, or what an older typo kept for it
@@ -104,6 +117,7 @@ project_read :: proc(r: ^Project_Read) {
 		session_restore(s, window = !p.restored)
 		p.restored = true
 	}
+	return
 }
 
 
@@ -149,6 +163,7 @@ project_destroy :: proc() {
 	pins_clear()
 	delete(p.pinned)
 	delete(p.root)
+	delete(p.real_root)
 	p^ = {}
 }
 
@@ -164,30 +179,29 @@ pinned_rel :: proc() -> []string {
 }
 
 
-// Writes the project's settings and pinned files to .typo/settings.toml (on
-// the config thread), unless there is nothing to write and no .typo folder.
-// Never before the file was read: what is in memory then isn't the project's
+// Writes what changed in the project's settings and pinned files to
+// .typo/settings.toml, in place (on the config thread; settings_file.odin).
+// Never before the file was read, or while it can't be: what is in memory
+// then isn't the project's
 project_save_settings :: proc() {
 	p := &g.project
 	if p.root == "" || project_loading() {
 		return
 	}
 
-	text := project_settings_text(&g.settings.project, pinned_rel())
-	if text == "" && !p.has_dir {
-		return
-	}
-
-	config_post(Config_Write{
-		path     = strings.clone(project_file(p.root, PROJECT_SETTINGS)),
-		text     = strings.clone(text),
-		watched  = .Project_Settings,
-		typo_dir = true,
-	})
+	path := project_file(p.root, PROJECT_SETTINGS)
+	settings_file_save(&g.settings, .Project, path, pinned_rel())
 }
 
 
-// Opens the project's settings file in an editor next frame, writing it first
+// The project's settings file was read (or there is none): its settings and
+// pinned files are what it says, so only later changes are written
+project_settings_taken :: proc() {
+	settings_file_taken(&g.settings, .Project, pinned_rel())
+}
+
+
+// Opens the project's settings file in an editor next frame, making it first
 // if there is none (so its folder gets its .gitignore)
 project_edit_settings :: proc() {
 	p := &g.project
@@ -199,13 +213,7 @@ project_edit_settings :: proc() {
 		return
 	}
 
-	config_post(Config_Write{
-		path     = strings.clone(path),
-		text     = strings.clone(project_settings_text(&g.settings.project, pinned_rel())),
-		watched  = .Project_Settings,
-		typo_dir = true,
-		open     = true,
-	})
+	settings_file_save(&g.settings, .Project, path, pinned_rel(), open = true)
 }
 
 
@@ -225,6 +233,7 @@ project_pin :: proc(path: string) {
 	if project_pinned(path) || g.project.root == "" {
 		return
 	}
+	if !pins_writable() do return
 
 	append(&g.project.pinned, strings.clone(path))
 	project_save_settings()
@@ -235,6 +244,7 @@ project_unpin :: proc(path: string) {
 	pins := &g.project.pinned
 	for pin, i in pins {
 		if !same_path(pin, path) do continue
+		if !pins_writable() do return
 
 		delete(pin)
 		ordered_remove(pins, i)
@@ -284,6 +294,17 @@ project_pins_forget :: proc(path: string) {
 		changed = true
 	}
 	if changed do project_save_settings()
+}
+
+
+// Whether pinning or unpinning can be saved: not while the project's settings
+// file can't be read, as the pins in memory then aren't its (says so if not)
+@(private = "file")
+pins_writable :: proc() -> bool {
+	if !g.settings.files[.Project].unreadable do return true
+
+	show_notice("Pins can't be saved", g.settings.project_error)
+	return false
 }
 
 

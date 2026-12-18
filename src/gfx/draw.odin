@@ -18,17 +18,18 @@ CORNER_SEGMENTS :: 8
 // --- Clips and overlays ------------------------------------------------------------
 
 // Clip rectangles nest (a clipped text field inside a scrolling list): each one
-// is intersected with the one around it, and ending it restores the outer one
-@(private = "file")
+// is intersected with the one around it, and ending it restores the outer one.
+// The drawing thread's own (tests draw on several)
+@(private = "file", thread_local)
 clip_stack: [32]sdl.Rect
-@(private = "file")
+@(private = "file", thread_local)
 clip_depth: int
 
 // Clay overlay colors (used to fade elements in): everything drawn inside one
 // is mixed toward the overlay's color by its alpha. They nest
-@(private = "file")
+@(private = "file", thread_local)
 overlay_stack: [16]clay.Color
-@(private = "file")
+@(private = "file", thread_local)
 overlay_depth: int
 
 
@@ -69,6 +70,13 @@ pop_clip :: proc() {
 }
 
 
+// The clip in effect (pixels), if any
+current_clip :: proc() -> (r: sdl.Rect, clipped: bool) {
+	if clip_depth == 0 do return {}, false
+	return clip_stack[min(clip_depth, len(clip_stack)) - 1], true
+}
+
+
 // Clips to a custom element's bounds (pixels), rounded outward
 push_clip_box :: proc(b: clay.BoundingBox) {
 	push_clip({i32(b.x), i32(b.y), i32(math.ceil(b.width)), i32(math.ceil(b.height))})
@@ -86,7 +94,7 @@ pop_overlay :: proc() {
 }
 
 
-@(private = "file")
+@(private)
 apply_overlays :: proc(c: clay.Color) -> clay.Color {
 	c := c
 	for o in overlay_stack[:min(overlay_depth, len(overlay_stack))] {
@@ -444,9 +452,200 @@ fill_fillet :: proc(corner, dir: [2]f32, radius: f32, fc: sdl.FColor) {
 
 // A text caret at (x, y), h tall (pixels): a bar with rounded ends
 draw_caret :: proc(x, y, h, scale: f32, c: clay.Color) {
-	w := max(math.round(2 * scale), 2)
-	inset := math.round(scale)
-	fill_rounded_rect({x, y + inset, w, h - 2 * inset}, {w / 2, w / 2, w / 2, w / 2}, c)
+	b, r := caret_bar(x, y, h, scale)
+	fill_rounded_rect({b.x, b.y, b.w, b.h}, {r, r, r, r}, c)
+}
+
+
+// Round hulls (the moving carets' shapes) drawn together: one draw for all
+// added since the last flush
+Hull_Batch :: struct {
+	verts:   [dynamic]sdl.Vertex,
+	indices: [dynamic]i32,
+}
+
+
+// Adds the convex hull of up to HULL_MAX points, grown by `radius` (at least
+// half a pixel): its corners are arcs of that radius, and its edge fades out
+// over a pixel as fill_rounded_rect's does. One point makes a disc, two a
+// capsule. The color takes the overlays in effect now
+hull_batch_add :: proc(b: ^Hull_Batch, points: [][2]f32, radius: f32, c: clay.Color) {
+	hull, n := convex_hull(points)
+	if n == 0 || radius < 0.5 {
+		return
+	}
+
+	fc := to_fcolor(c)
+	clear := fc
+	clear.a = 0
+
+	// A fan from the hull's centre
+	centre: [2]f32
+	for p in hull[:n] do centre += p / f32(n)
+	base := i32(len(b.verts))
+	append(&b.verts, sdl.Vertex{position = sdl.FPoint(centre), color = fc})
+
+	// Around the hull: at each vertex an arc from the normal of the edge coming
+	// in to that of the edge going out, its inner (solid) and outer (clear)
+	// points, turned a fixed step at a time: about one per 2 pixels of arc, so
+	// a caret's small corners take few
+	segments := clamp(int(math.ceil(radius * math.PI / 4)), 1, CORNER_SEGMENTS)
+	step := math.PI / 2 / f32(segments)
+	turn := ARC_TURNS[segments]
+	k: i32 = 0
+	for i in 0 ..< n {
+		p := hull[i]
+		from := [2]f32{1, 0}
+		to := from
+		sweep: f32 = 2 * math.PI
+		if n > 1 {
+			from = edge_normal(p - hull[(i + n - 1) % n])
+			to = edge_normal(hull[(i + 1) % n] - p)
+			sweep = math.atan2(from.x * to.y - from.y * to.x, from.x * to.x + from.y * to.y)
+			if sweep < 0 do sweep += 2 * math.PI
+		}
+
+		steps := max(int(math.ceil(sweep / step - 1e-3)), 1)
+		dir := from
+		for s in 0 ..= steps {
+			if s == steps do dir = to
+			append(
+				&b.verts,
+				sdl.Vertex{position = sdl.FPoint(p + dir * (radius - 0.5)), color = fc},
+				sdl.Vertex{position = sdl.FPoint(p + dir * (radius + 0.5)), color = clear},
+			)
+			dir = {dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x}
+			k += 1
+		}
+	}
+
+	// A fan triangle and two ring triangles per point
+	for j in 0 ..< k {
+		next := (j + 1) % k
+		inner, outer := base + 1 + 2 * j, base + 2 + 2 * j
+		next_inner, next_outer := base + 1 + 2 * next, base + 2 + 2 * next
+		append(
+			&b.indices,
+			base, inner, next_inner,
+			inner, outer, next_outer,
+			inner, next_outer, next_inner,
+		)
+	}
+}
+
+
+// Draws what the batch holds, in the clip in effect, and empties it
+hull_batch_flush :: proc(b: ^Hull_Batch) {
+	if len(b.indices) == 0 do return
+
+	flush_text()
+	verts, indices := i32(len(b.verts)), i32(len(b.indices))
+	_ = sdl.RenderGeometry(renderer, nil, &b.verts[0], verts, &b.indices[0], indices)
+	clear(&b.verts)
+	clear(&b.indices)
+}
+
+
+hull_batch_destroy :: proc(b: ^Hull_Batch) {
+	delete(b.verts)
+	delete(b.indices)
+	b^ = {}
+}
+
+
+// The cosine and sine of a quarter turn in n steps, by n: a hull's arcs turn
+// by one at a time
+@(private = "file")
+ARC_TURNS := [CORNER_SEGMENTS + 1][2]f32 {
+	{1, 0},
+	{0, 1},
+	{0.70710678118654752440, 0.70710678118654752440},
+	{0.86602540378443864676, 0.5},
+	{0.92387953251128675613, 0.38268343236508977173},
+	{0.95105651629515357212, 0.30901699437494742410},
+	{0.96592582628906828675, 0.25881904510252076235},
+	{0.97492791218182360702, 0.22252093395631440429},
+	{0.98078528040323044912, 0.19509032201612826785},
+}
+
+#assert(CORNER_SEGMENTS == 8) // ARC_TURNS has a turn for each count up to 8
+
+
+// The most points hull_batch_add takes
+HULL_MAX :: 8
+
+
+// An edge's outward normal: hulls go clockwise on screen (y down)
+@(private = "file")
+edge_normal :: proc(edge: [2]f32) -> [2]f32 {
+	n := [2]f32{edge.y, -edge.x}
+	return n / max(math.sqrt(n.x * n.x + n.y * n.y), 1e-6)
+}
+
+
+// The convex hull of up to HULL_MAX points, clockwise on screen, without
+// points on its edges or repeated (Andrew's monotone chain)
+convex_hull :: proc(points: [][2]f32) -> (hull: [HULL_MAX][2]f32, n: int) {
+	// Sorted by x, then y
+	sorted: [HULL_MAX][2]f32
+	count := min(len(points), HULL_MAX)
+	copy(sorted[:], points[:count])
+	for i in 1 ..< count {
+		for j := i; j > 0 && before(sorted[j], sorted[j - 1]); j -= 1 {
+			sorted[j], sorted[j - 1] = sorted[j - 1], sorted[j]
+		}
+	}
+
+	// The lower chain left to right, then the upper one back
+	chain: [2 * HULL_MAX][2]f32
+	m := 0
+	for pass in 0 ..< 2 {
+		floor := m
+		for s in 0 ..< count {
+			p := pass == 0 ? sorted[s] : sorted[count - 1 - s]
+			for m >= floor + 2 && cross(chain[m - 2], chain[m - 1], p) <= 1e-4 {
+				m -= 1
+			}
+			if m > floor && near(chain[m - 1], p) {
+				continue
+			}
+			chain[m] = p
+			m += 1
+		}
+		m -= 1 // each chain's last point starts the other
+	}
+
+	for i in 0 ..< max(m, 0) {
+		if n > 0 && near(hull[n - 1], chain[i]) {
+			continue
+		}
+		hull[n] = chain[i]
+		n += 1
+	}
+	if n == 0 && count > 0 {
+		hull[0] = sorted[0]
+		n = 1
+	}
+	return
+}
+
+
+@(private = "file")
+before :: proc(a, b: [2]f32) -> bool {
+	return a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+
+// Twice the signed area of the triangle o, a, b: positive when it turns clockwise on screen
+@(private = "file")
+cross :: proc(o, a, b: [2]f32) -> f32 {
+	return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+
+@(private = "file")
+near :: proc(a, b: [2]f32) -> bool {
+	return abs(a.x - b.x) < 1e-3 && abs(a.y - b.y) < 1e-3
 }
 
 

@@ -358,7 +358,7 @@ phase_jump_closed :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "go to definition opens the file", ok)
 		if !ok do return true
 
-		at := lsp.offset_at(&e.buf, target, .UTF8)
+		at := lsp.offset_at(&e.buf, target, .UTF8, .Raw)
 		check(p, "and lands on the place once it has loaded", e.sels[0].head == at)
 		caret, shows := e.kind.char_rect(e, at)
 		in_view := shows && caret.y >= e.view.y && caret.y + caret.h <= e.view.y + e.view.h

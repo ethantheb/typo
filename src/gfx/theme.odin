@@ -35,7 +35,7 @@ Theme :: struct {
 	backdrop:     clay.Color, // dims the window behind modal popups
 	find_match:   clay.Color, // search matches, behind the text (derived from yellow)
 	// The text view, derived from the colors above
-	word_match:    clay.Color, // the word at the caret where else it is, behind the text
+	word_match:    clay.Color, // the selected text where else it is, behind the text
 	bracket_match: clay.Color, // behind the bracket beside the caret and its match
 	ruler:         clay.Color, // the rulers setting's column lines
 	// Rendered Markdown, derived from the colors above
@@ -791,9 +791,9 @@ theme_from_spec :: proc "contextless" (s: Theme_Spec) -> (t: Theme) {
 	// enough that the text over it keeps its contrast, on the caret's line too
 	t.find_match = match_tint(t, t.ansi[3], s.dark ? 45 : 70)
 
-	// The word at the caret elsewhere, matching brackets, rulers: quieter than
-	// the selection and the text
-	t.word_match = mix(t.bg, t.selection, 0.7)
+	// The selected text elsewhere, matching brackets, rulers: quieter than the
+	// selection and the text
+	t.word_match = mix(t.bg, t.selection, 0.55)
 	t.bracket_match = mix(t.current_line, t.text, 0.11) // the caret's is on its line
 	t.ruler = mix(t.bg, t.text, 0.12)
 

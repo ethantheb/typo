@@ -3,10 +3,13 @@ package lsp
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:math/rand"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "core:unicode/utf8"
 
 import "../buffer"
 
@@ -59,18 +62,219 @@ test_framing_skips_header_without_length :: proc(t: ^testing.T) {
 test_columns :: proc(t: ^testing.T) {
 	text := "aé😀b" // 1, 2, 4 and 1 bytes; 1, 1, 2 and 1 UTF-16 units
 
-	testing.expect_value(t, utf16_len(text), 5)
+	testing.expect_value(t, to_column(text, len(text), .UTF16), 5)
 	testing.expect_value(t, to_column(text, 3, .UTF16), 2)
 	testing.expect_value(t, to_column(text, 7, .UTF16), 4)
 	testing.expect_value(t, to_column(text, 7, .UTF8), 7)
-	testing.expect_value(t, to_column(text, 99, .UTF16), 5)
 
-	testing.expect_value(t, from_column(text, 2, .UTF16), 3)
-	testing.expect_value(t, from_column(text, 4, .UTF16), 7)
-	testing.expect_value(t, from_column(text, 3, .UTF16), 7) // inside the pair: after it
-	testing.expect_value(t, from_column(text, 99, .UTF16), len(text))
-	testing.expect_value(t, from_column(text, 2, .UTF8), 3) // inside é: after it
-	testing.expect_value(t, from_column(text, -1, .UTF8), 0)
+	// Valid UTF-8 reads the same either way
+	for reading in Reading {
+		testing.expect_value(t, from_column(text, 2, .UTF16, reading), 3)
+		testing.expect_value(t, from_column(text, 4, .UTF16, reading), 7)
+		// Inside the pair: after it
+		testing.expect_value(t, from_column(text, 3, .UTF16, reading), 7)
+		testing.expect_value(t, from_column(text, 99, .UTF16, reading), len(text))
+		testing.expect_value(t, from_column(text, 2, .UTF8, reading), 3) // inside é: after it
+		testing.expect_value(t, from_column(text, 99, .UTF8, reading), len(text))
+		testing.expect_value(t, from_column(text, -1, .UTF8, reading), 0)
+	}
+}
+
+
+// A byte that starts no character went to the server as U+FFFD: one UTF-16
+// unit, three UTF-8 bytes
+@(test)
+test_columns_invalid_utf8 :: proc(t: ^testing.T) {
+	// Latin-1 "é", "t", "€", a cut "€" (two bytes that start no character),
+	// "x", an emoji
+	text := "\xe9t\xe2\x82\xac\xe2\x82x\xf0\x9f\x98\x80"
+	x := strings.index_byte(text, 'x')
+
+	testing.expect_value(t, to_column(text, len(text), .UTF16), 8)
+	testing.expect_value(t, to_column(text, len(text), .UTF8), 18)
+	testing.expect_value(t, to_column(text, x, .UTF16), 5)
+	testing.expect_value(t, to_column(text, x, .UTF8), 13)
+	testing.expect_value(t, to_column(text, 3, .UTF8), 4) // inside "€": its start
+
+	testing.expect_value(t, from_column(text, 5, .UTF16, .Decoded), x)
+	testing.expect_value(t, from_column(text, 13, .UTF8, .Decoded), x)
+	testing.expect_value(t, from_column(text, 2, .UTF8, .Decoded), 1) // inside a U+FFFD: after it
+	testing.expect_value(t, from_column(text, 18, .UTF8, .Decoded), len(text))
+}
+
+
+// A file the server read itself counts its own way: its bytes in UTF-8, and in
+// UTF-16 a character as long as its first byte says (clangd's count)
+@(test)
+test_columns_raw :: proc(t: ^testing.T) {
+	// Latin-1 "é" (to clangd's UTF-16 count, a three-byte character taking
+	// ` %` with it), then "count"; "€" and a lone continuation byte
+	text :: "printf(\"Caf\xe9 %d\", count); \xe2\x82\xac\x80!"
+	count := strings.index(text, "count")
+	testing.expect_value(t, from_column(text, count, .UTF8, .Raw), count)
+	testing.expect_value(t, from_column(text, count - 2, .UTF16, .Raw), count)
+
+	// Read as typo sends it, the same columns are elsewhere
+	testing.expect_value(t, from_column(text, count + 2, .UTF8, .Decoded), count)
+	testing.expect_value(t, from_column(text, count, .UTF16, .Decoded), count)
+
+	// Never inside a valid character; a lone continuation byte is one
+	euro := strings.index(text, "\xe2")
+	testing.expect_value(t, from_column(text, euro + 1, .UTF8, .Raw), euro + 3)
+	testing.expect_value(t, from_column(text, euro + 3, .UTF8, .Raw), euro + 3)
+	testing.expect_value(t, from_column(text, euro + 4, .UTF8, .Raw), euro + 4)
+
+	// In a document: positions both ways
+	b: buffer.Buffer
+	buffer.buffer_init(&b, transmute([]u8)strings.clone("first\n" + text))
+	defer buffer.buffer_destroy(&b)
+
+	at := len("first\n") + count
+	testing.expect_value(t, position_at(&b, at, .UTF8, .Raw), Position{1, count})
+	testing.expect_value(t, position_at(&b, at, .UTF16, .Raw), Position{1, count - 2})
+	testing.expect_value(t, position_at(&b, at, .UTF8, .Decoded), Position{1, count + 2})
+	testing.expect_value(t, offset_at(&b, {1, count}, .UTF8, .Raw), at)
+	testing.expect_value(t, offset_at(&b, {1, count - 2}, .UTF16, .Raw), at)
+
+	// An offset inside "€" is its start
+	inside := len("first\n") + euro + 1
+	testing.expect_value(t, position_at(&b, inside, .UTF8, .Raw), Position{1, euro})
+}
+
+
+// Edits beside bytes that start no character are widened over the bytes they
+// join into a character or split out of one; others go as they are
+@(test)
+test_server_edits :: proc(t: ^testing.T) {
+	Case :: struct {
+		text:     string,
+		lo, hi:   int,
+		insert:   string,
+		from, to: int,
+		with:     string,
+	}
+	cases := []Case {
+		{"aé b", 3, 4, "x", 3, 4, "x"},
+		{"caf\xe9 = 1", 4, 4, "x", 4, 4, "x"},             // beside Latin-1 "é"
+		{"caf\xe9", 3, 3, "é", 3, 3, "é"},
+		{"\xe2A\x82\xac", 1, 2, "", 0, 4, "\xe2\x82\xac"}, // "A" deleted: "€"
+		{"\xe2\x82\xac", 1, 1, "A", 0, 3, "\xe2A\x82\xac"}, // "€" split
+		{"x\xc3", 2, 2, "\xa9", 1, 2, "\xc3\xa9"},          // "é" completed
+		{"\xc3\xa9!", 1, 3, "", 0, 3, "\xc3"},              // "é" cut
+	}
+	for c in cases {
+		b: buffer.Buffer
+		buffer.buffer_init(&b, transmute([]u8)strings.clone(c.text))
+		defer buffer.buffer_destroy(&b)
+
+		from, to, with := server_edit(&b, c.lo, c.hi, c.insert)
+		got := [2]int{from, to}
+		want := [2]int{c.from, c.to}
+		testing.expectf(t, got == want && with == c.with, "%q: got %v %q", c.text, got, with)
+	}
+}
+
+
+// A server's edit over bytes that start no character changes only what it
+// changes, keeping those bytes where it keeps their U+FFFD; over valid text it
+// is as it came
+@(test)
+test_kept_edits :: proc(t: ^testing.T) {
+	Case :: struct {
+		text:     string,
+		lo, hi:   int,
+		insert:   string,
+		from, to: int,
+		with:     string,
+	}
+	cases := []Case {
+		// A formatter's line: only "1" changes
+		{"caf\xe9 = 1;", 0, 9, "caf\uFFFD = 2;", 7, 8, "2"},
+		{"x\xe9  =  1", 0, 8, "x\uFFFD = 1", 3, 6, "="},
+		// Changed around one kept, at either end
+		{"\xe9a\xe9", 0, 3, "\uFFFDb\uFFFD", 1, 2, "b"},
+		{"a\xe9", 0, 2, "b\uFFFD", 0, 1, "b"},
+		// Each U+FFFD in the changed part the next such byte, if as many
+		{"a\xe9b\xff", 0, 4, "x\uFFFDy\uFFFDz", 0, 4, "x\xe9y\xffz"},
+		{"a\xe9b", 0, 3, "x\uFFFD\uFFFDy", 0, 3, "x\uFFFD\uFFFDy"},
+		// The byte itself replaced or deleted
+		{"a\xe9b", 0, 3, "aéb", 1, 2, "é"},
+		{"a\xe9b", 0, 3, "ab", 1, 2, ""},
+		// Valid text as it came, even where it starts or ends the same
+		{"abc", 0, 3, "abd", 0, 3, "abd"},
+		{"\xe9 abc", 2, 5, "abd", 2, 5, "abd"},
+	}
+	for c in cases {
+		b: buffer.Buffer
+		buffer.buffer_init(&b, transmute([]u8)strings.clone(c.text))
+		defer buffer.buffer_destroy(&b)
+
+		from, to, with := kept_edit(&b, c.lo, c.hi, c.insert)
+		got := [2]int{from, to}
+		want := [2]int{c.from, c.to}
+		testing.expectf(t, got == want && with == c.with, "%q: got %v %q", c.text, got, with)
+
+		// What the server holds either way
+		after := applied(c.text, {from, to - from, with})
+		server := decoded_text(applied(c.text, {c.lo, c.hi - c.lo, c.insert}))
+		testing.expectf(t, decoded_text(after) == server, "%q: %q", c.text, after)
+	}
+
+	// Random ones: a piece of the server's copy changed, the edit sent over more
+	// of it (as a formatter's line)
+	pieces := []string{"", "x", "\uFFFD", "é", "\uFFFDx", "\uFFFD\uFFFD"}
+	for _ in 0 ..< RANDOM_ROUNDS / 2 {
+		text := random_bytes(rand.int_max(14))
+		b: buffer.Buffer
+		buffer.buffer_init(&b, transmute([]u8)strings.clone(text))
+		defer buffer.buffer_destroy(&b)
+
+		// The edit's range [a, d), and the change [x, y) in it
+		server := decoded_text(text)
+		a := char_start(server, rand.int_max(len(server) + 1))
+		d := char_start(server, a + rand.int_max(len(server) - a + 1))
+		x := char_start(server, a + rand.int_max(d - a + 1))
+		y := char_start(server, x + rand.int_max(d - x + 1))
+		changed := []string{server[a:x], rand.choice(pieces), server[y:d]}
+		insert := strings.concatenate(changed, context.temp_allocator)
+
+		// What the server has; or, where the bytes beside the edit make a
+		// character whatever it keeps, the edit as it came
+		lo := doc_offset(text, a)
+		hi := doc_offset(text, d)
+		from, to, with := kept_edit(&b, lo, hi, insert)
+		after := applied(text, {from, to - from, with})
+		want := strings.concatenate({server[:a], insert, server[d:]}, context.temp_allocator)
+		as_it_came := from == lo && to == hi && with == insert
+		if decoded_text(after) != want && !as_it_came {
+			testing.expectf(t, false, "%q [%d, %d) to %q: %q", text, lo, hi, insert, after)
+			break
+		}
+		free_all(context.temp_allocator)
+	}
+}
+
+
+// The start of the character of valid UTF-8 `text` that `at` is in
+@(private = "file")
+char_start :: proc(text: string, at: int) -> int {
+	at := at
+	for at > 0 && at < len(text) && text[at] & 0xC0 == 0x80 {
+		at -= 1
+	}
+	return at
+}
+
+
+// The offset in `text` of offset `at` of it decoded
+@(private = "file")
+doc_offset :: proc(text: string, at: int) -> int {
+	n := 0
+	for r, i in text {
+		if n >= at do return i
+		n += utf8.rune_size(r)
+	}
+	return len(text)
 }
 
 
@@ -434,6 +638,129 @@ test_json_params :: proc(t: ^testing.T) {
 }
 
 
+// Strings go as the UTF-8 they are, escaping only what JSON must; a byte that
+// starts no character goes as U+FFFD, so the JSON is valid whatever the text
+@(test)
+test_json_strings :: proc(t: ^testing.T) {
+	Case :: struct {
+		text, json, read: string, // written, as JSON, and as a server reads it
+	}
+	cases := []Case {
+		{"plain", `"plain"`, "plain"},
+		{"q\"b\\s/\n\r\t\b\f\x01\x1f\x7f", `"q\"b\\s/\n\r\t\b\f\u0001\u001f` + "\x7f\"", ""},
+		{"é€😀中文\u00ad\u2028", "\"é€😀中文\u00ad\u2028\"", ""},
+		{"caf\xe9!", "\"caf\uFFFD!\"", "caf\uFFFD!"},                 // Latin-1
+		{"\xe2\x82 \xe2\x82\xac", "\"\uFFFD\uFFFD €\"", "\uFFFD\uFFFD €"}, // a cut "€"
+		{"\xed\xa0\x80", "\"\uFFFD\uFFFD\uFFFD\"", "\uFFFD\uFFFD\uFFFD"}, // a surrogate
+		{"\xc0\xaf\xff", "\"\uFFFD\uFFFD\uFFFD\"", "\uFFFD\uFFFD\uFFFD"}, // overlong, never
+		{"\uFFFD", "\"\uFFFD\"", ""},
+	}
+	for c in cases {
+		got := to_json(c.text)
+		testing.expectf(t, got == c.json, "%q: got %q", c.text, got)
+
+		// Strict JSON (not JSON5, which has "\x" escapes) in UTF-8
+		v, err := json.parse_string(got, .JSON, allocator = context.temp_allocator)
+		testing.expectf(t, err == nil && utf8.valid_string(got), "%q: %v", got, err)
+		read := c.read != "" ? c.read : c.text
+		testing.expect_value(t, v.(json.String) or_else "", read)
+	}
+
+	// Map keys too
+	keys := make(json.Object, context.temp_allocator)
+	keys["k\xe9"] = json.Integer(1)
+	testing.expect_value(t, to_json(keys), "{\"k\uFFFD\":1}")
+}
+
+
+// Everything but strings is written as core:encoding/json writes it
+@(test)
+test_json_values :: proc(t: ^testing.T) {
+	Inner :: struct {
+		n:     int `json:"n,omitempty"`, // numbers are written even when 0
+		s:     string `json:"s,omitempty"`,
+		m:     Maybe(Range) `json:"m,omitempty"`,
+		list:  []int `json:"list,omitempty"`,
+		skip:  int `json:"-"`,
+		plain: f64,
+	}
+	Outer :: struct {
+		inner:  []Inner `json:"inner"`,
+		value:  json.Value `json:"value"`,
+		none:   Maybe(int) `json:"none"`,
+		flag:   bool `json:"flag"`,
+		kind:   Completion_Trigger `json:"kind"`,
+		dynamo: [dynamic]string `json:"dynamo"`,
+	}
+
+	list := make(json.Array, context.temp_allocator)
+	append(&list, json.Integer(-3), json.Float(0.5), json.Boolean(true), json.String("s"))
+	object := make(json.Object, context.temp_allocator)
+	object["null"] = json.Null(nil)
+	object["list"] = list
+	dynamo := make([dynamic]string, context.temp_allocator)
+	append(&dynamo, "a", "b")
+
+	inner := []Inner{{}, {n = 2, s = "x", m = Range{{1, 2}, {3, 4}}, list = {5}, plain = 1.5}}
+	v := Outer{inner, object, nil, true, .Incomplete, dynamo}
+	want, err := json.marshal(v, {}, context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, to_json(v), string(want))
+
+	testing.expect_value(t, to_json(nil), "null")
+}
+
+
+// What core:encoding/json leaves out as empty, and its map keys, enumerated
+// arrays and runes, written as it writes them
+@(test)
+test_json_more_values :: proc(t: ^testing.T) {
+	Color :: enum {
+		Red,
+		Green,
+		Blue,
+	}
+	Empty :: struct {
+		flags: bit_set[Color] `json:"flags,omitempty"`,
+		thing: any `json:"thing,omitempty"`,
+		id:    typeid `json:"id,omitempty"`,
+		many:  [^]int `json:"many,omitempty"`,
+		call:  proc() `json:"call,omitempty"`,
+		name:  cstring `json:"name,omitempty"`,
+		set:   bit_set[Color] `json:"set,omitempty"`, // not empty
+	}
+	Values :: struct {
+		by_id:  map[int]string `json:"by_id"`,
+		by_u8:  map[u8]bool `json:"by_u8"`,
+		colors: [Color]int `json:"colors"`,
+		letter: rune `json:"letter"`,
+	}
+
+	empty := Empty{set = {.Green}}
+	want, err := json.marshal(empty, {}, context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, to_json(empty), string(want))
+	testing.expect_value(t, to_json(empty), `{"set":2}`)
+
+	by_id := make(map[int]string, context.temp_allocator)
+	by_id[-3] = "a"
+	by_u8 := make(map[u8]bool, context.temp_allocator)
+	by_u8[200] = true
+	values := Values{by_id, by_u8, {.Red = 1, .Green = 2, .Blue = 3}, 'x'}
+	want, err = json.marshal(values, {}, context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, to_json(values), string(want))
+
+	// A rune as UTF-8; an enum numbered from 1 (core numbers them from 0)
+	Level :: enum {
+		Low = 1,
+		High,
+	}
+	testing.expect_value(t, to_json(rune('é')), `"é"`)
+	testing.expect_value(t, to_json([Level]int{.Low = 5, .High = 6}), `{"Low":5,"High":6}`)
+}
+
+
 // --- A client and the fake server --------------------------------------------------
 
 @(private = "file")
@@ -571,12 +898,26 @@ test_client_sync :: proc(t: ^testing.T) {
 // The server's copy of a document (fake/text), from the temp allocator
 @(private = "file")
 server_text :: proc(t: ^testing.T, c: ^Client, uri: string) -> string {
-	params := fmt.tprintf(`{{"uri":%s}}`, to_json(uri))
-	id := request_json(c, "fake/text", params)
+	return fake_answer(t, c, "fake/text", fmt.tprintf(`{{"uri":%s}}`, to_json(uri)))
+}
+
+
+// The last message of a method the server got, as it arrived (fake/last), from
+// the temp allocator
+@(private = "file")
+last_message :: proc(t: ^testing.T, c: ^Client, method: string) -> string {
+	return fake_answer(t, c, "fake/last", fmt.tprintf(`{{"method":%s}}`, to_json(method)))
+}
+
+
+// The fake server's answer to one of its own requests, a string (temp)
+@(private = "file")
+fake_answer :: proc(t: ^testing.T, c: ^Client, method, params: string) -> string {
+	id := request_json(c, method, params)
 	got: [dynamic]Event
 	defer free_events(&got)
 	if !poll_until(c, &got, has_response) {
-		testing.fail_now(t, "no answer to fake/text")
+		testing.fail_now(t, fmt.tprintf("no answer to %s (%v: %s)", method, c.state, c.reason))
 	}
 
 	r, _ := find_event(got[:], Response)
@@ -584,6 +925,108 @@ server_text :: proc(t: ^testing.T, c: ^Client, uri: string) -> string {
 	raw, _ := r.result.(Raw_Result)
 	text, _ := parse_json(string(raw)).(json.String)
 	return text
+}
+
+
+// A document that isn't valid UTF-8 (a Latin-1 file) reaches the server as
+// valid JSON, opened, changed and saved: each byte that starts no character as
+// U+FFFD, other text as it is. Positions after such bytes go out and come back
+// as the same offsets, and edits that join such bytes into a character or
+// split one keep the server's copy the document as decoded, in both encodings
+@(test)
+test_client_invalid_utf8 :: proc(t: ^testing.T) {
+	for args in ([][]string{{"--save-text"}, {"--save-text", "--utf16"}}) {
+		c: Client
+		defer client_destroy(&c)
+		if !start_fake(t, &c, ..args) do testing.fail_now(t, "the server never initialized")
+
+		// Latin-1 "é", a cut "€", an emoji, CJK
+		uri := "file:///latin1.txt"
+		text := "caf\xe9 \xe2\x82 😀 中文 name FIXME\nuse name"
+		open_text(&c, uri, text)
+		got: [dynamic]Event
+		defer free_events(&got)
+
+		// Its problem after them, at its offset
+		testing.expect(t, poll_until(&c, &got, has_diagnostics))
+		d, _ := find_event(got[:], Diagnostics)
+		testing.expect_value(t, len(d.problems), 1)
+		if len(d.problems) == 1 {
+			p := d.problems[0]
+			fixme := strings.index(text, "FIXME")
+			testing.expect_value(t, [2]int{p.lo, p.hi}, [2]int{fixme, fixme + 5})
+		}
+
+		// What it got: the emoji and CJK raw, not escaped
+		decoded := "caf\uFFFD \uFFFD\uFFFD 😀 中文 name FIXME\nuse name"
+		testing.expect_value(t, server_text(t, &c, uri), decoded)
+		testing.expect(t, strings.contains(last_message(t, &c, "textDocument/didOpen"), "😀 中文"))
+
+		// Hover on the first "name", after them
+		first := strings.index(text, "name")
+		for &ev in got do event_destroy(&ev)
+		clear(&got)
+		request(&c, "textDocument/hover", uri, first + 1)
+		testing.expect(t, poll_until(&c, &got, has_response))
+		r, _ := find_event(got[:], Response)
+		hover, _ := r.result.(Hover)
+		testing.expect_value(t, hover.markdown, "**name**")
+
+		// From the second, its definition: the first, as the same offset
+		for &ev in got do event_destroy(&ev)
+		clear(&got)
+		request(&c, "textDocument/definition", uri, strings.last_index(text, "name"))
+		testing.expect(t, poll_until(&c, &got, has_response))
+		r, _ = find_event(got[:], Response)
+		places, _ := r.result.([]Place)
+		testing.expect_value(t, len(places), 1)
+		if len(places) == 1 do testing.expect_value(t, places[0].offset, first)
+
+		// The cut "€" completed, split, joined again; then an edit after it (the
+		// first "name", moved by the "€"'s last byte), then all of it
+		cut := strings.index(text, "\xe2\x82") + 2
+		steps := []Edit {
+			{cut, 0, "\xac"},
+			{cut - 1, 0, "A"},
+			{cut - 1, 1, ""},
+			{first + 1, 4, "nome"},
+			{0, -1, "\xe9 whole 😀\xff"},
+		}
+		ours := text
+		for edit, i in steps {
+			client_change(&c, uri, u64(2 + i), {edit})
+			ours = applied(ours, edit)
+			testing.expect_value(t, server_text(t, &c, uri), decoded_text(ours))
+		}
+
+		// Saved, with the text
+		client_save(&c, uri)
+		saved := parse_json(last_message(t, &c, "textDocument/didSave"))
+		testing.expect_value(t, get_string(saved, "params", "text"), "\uFFFD whole 😀\uFFFD")
+		testing.expect_value(t, c.state, State.Running)
+	}
+}
+
+
+// `text` with an edit made (temp)
+@(private = "file")
+applied :: proc(text: string, edit: Edit) -> string {
+	if edit.old_len < 0 do return edit.text
+
+	parts := []string{text[:edit.offset], edit.text, text[edit.offset + edit.old_len:]}
+	return strings.concatenate(parts, context.temp_allocator)
+}
+
+
+// The text as a decoder reads it, as typo's own string loops do: each byte
+// that starts no character as U+FFFD (temp)
+@(private = "file")
+decoded_text :: proc(text: string) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	for r in text {
+		strings.write_rune(&sb, r)
+	}
+	return strings.to_string(sb)
 }
 
 
@@ -868,6 +1311,90 @@ has_apply_edit :: proc(c: ^Client, got: []Event) -> bool {
 }
 
 
+// A rename's edits in a file that isn't open count its columns over its bytes,
+// as the server read it (clangd's count), not as typo would have sent it: a
+// Latin-1 byte before the name leaves the name where the server said
+@(test)
+test_client_rename_in_files_read_raw :: proc(t: ^testing.T) {
+	for args in ([][]string{{}, {"--utf16"}}) {
+		dir, dir_err := os.make_directory_temp("", "typo-rename-*", context.temp_allocator)
+		if dir_err != nil do testing.fail_now(t, "no temp folder")
+		defer os.remove_all(dir)
+
+		// A Latin-1 "é" before "count", and a lone continuation byte; a "€"
+		closed, _ := filepath.join({dir, "closed.fake"}, context.temp_allocator)
+		closed_text := "printf(\"Caf\xe9 %d\", count); \x80 count\n\xe2\x82\xac count\n"
+		_ = os.write_entire_file(closed, transmute([]u8)closed_text)
+
+		c: Client
+		defer client_destroy(&c)
+		if !start_fake_in(t, &c, dir, ..args) {
+			testing.fail_now(t, "the server never initialized")
+		}
+
+		open_path, _ := filepath.join({dir, "open.fake"}, context.temp_allocator)
+		uri := uri_from_path(open_path, context.temp_allocator)
+		open_text(&c, uri, "use count")
+		got: [dynamic]Event
+		defer free_events(&got)
+
+		request_rename(&c, uri, len("use c"), "total")
+		testing.expect(t, poll_until(&c, &got, has_response))
+		r, _ := find_event(got[:], Response)
+		edit, _ := r.result.(Workspace_Edit)
+		testing.expect_value(t, len(edit.files), 2)
+		if len(edit.files) != 2 do continue
+
+		// Each "count" where it is, so the file comes out renamed
+		on_disk := edit.files[0]
+		testing.expect(t, !on_disk.open)
+		testing.expect_value(t, len(on_disk.edits), 3)
+		testing.expect_value(t, write_file_edit(on_disk), "")
+		data, _ := os.read_entire_file(closed, context.temp_allocator)
+		want := "printf(\"Caf\xe9 %d\", total); \x80 total\n\xe2\x82\xac total\n"
+		testing.expectf(t, string(data) == want, "%v: %q", args, string(data))
+	}
+}
+
+
+// A server's edit of whole lines over bytes that start no character (a
+// formatter's) changes only what it changes, keeping those bytes
+@(test)
+test_client_apply_edit_keeps_bytes :: proc(t: ^testing.T) {
+	for args in ([][]string{{}, {"--utf16"}}) {
+		c: Client
+		defer client_destroy(&c)
+		if !start_fake(t, &c, ..args) do testing.fail_now(t, "the server never initialized")
+
+		uri := "file:///latin1.fake"
+		text := "caf\xe9 FIXME \xff\xe2\x82\nok FIXME\n"
+		open_text(&c, uri, text)
+		got: [dynamic]Event
+		defer free_events(&got)
+
+		// Each line's "FIXME" made "FIXED", the bytes around it kept
+		request_json(&c, "fake/apply", fmt.tprintf(`{{"uri":%s,"lines":true}}`, to_json(uri)))
+		testing.expect(t, poll_until(&c, &got, has_apply_edit))
+		apply, _ := find_event(got[:], Apply_Edit)
+		testing.expect_value(t, len(apply.edit.files), 1)
+		if len(apply.edit.files) != 1 do continue
+
+		fe := apply.edit.files[0]
+		testing.expect_value(t, len(fe.edits), 2)
+		if len(fe.edits) != 2 do continue
+
+		fixme := strings.index(text, "FIXME")
+		testing.expect_value(t, fe.edits[0], Edit{fixme + 3, 2, "ED"})
+		second := strings.index_byte(text, '\n') + 1
+		testing.expect_value(t, fe.edits[1], Edit{second, len("ok FIXME"), "ok FIXED"})
+
+		after := applied(applied(text, fe.edits[1]), fe.edits[0])
+		testing.expect_value(t, after, "caf\xe9 FIXED \xff\xe2\x82\nok FIXED\n")
+		reply_apply_edit(&c, apply.id, true)
+	}
+}
+
+
 @(test)
 test_client_crash_and_stop :: proc(t: ^testing.T) {
 	// A crash leaves it Crashed, with a reason
@@ -934,19 +1461,300 @@ test_document_positions :: proc(t: ^testing.T) {
 	buffer.buffer_init(&b, transmute([]u8)strings.clone("first\r\naé😀b"))
 	defer buffer.buffer_destroy(&b)
 
-	at_b := buffer.length(&b) - 1
-	testing.expect_value(t, position_at(&b, at_b, .UTF16), Position{1, 4})
-	testing.expect_value(t, position_at(&b, at_b, .UTF8), Position{1, 7})
-	testing.expect_value(t, offset_at(&b, {1, 4}, .UTF16), at_b)
-	testing.expect_value(t, offset_at(&b, {1, 7}, .UTF8), at_b)
+	// Valid UTF-8 reads the same either way
+	for reading in Reading {
+		at_b := buffer.length(&b) - 1
+		testing.expect_value(t, position_at(&b, at_b, .UTF16, reading), Position{1, 4})
+		testing.expect_value(t, position_at(&b, at_b, .UTF8, reading), Position{1, 7})
+		testing.expect_value(t, offset_at(&b, {1, 4}, .UTF16, reading), at_b)
+		testing.expect_value(t, offset_at(&b, {1, 7}, .UTF8, reading), at_b)
 
-	// Clamped: past a line's end (before its "\r\n"), past the last line
-	testing.expect_value(t, offset_at(&b, {0, 99}, .UTF8), 5)
-	testing.expect_value(t, offset_at(&b, {0, 99}, .UTF16), 5)
-	testing.expect_value(t, offset_at(&b, {9, 0}, .UTF8), buffer.length(&b))
+		// Clamped: past a line's end (before its "\r\n"), past the last line
+		testing.expect_value(t, offset_at(&b, {0, 99}, .UTF8, reading), 5)
+		testing.expect_value(t, offset_at(&b, {0, 99}, .UTF16, reading), 5)
+		testing.expect_value(t, offset_at(&b, {9, 0}, .UTF8, reading), buffer.length(&b))
 
-	// Never inside a character: column 2 is inside "é"
-	testing.expect_value(t, offset_at(&b, {1, 2}, .UTF8), 10)
+		// Never inside a character: column 2 is inside "é", byte 9 too
+		testing.expect_value(t, offset_at(&b, {1, 2}, .UTF8, reading), 10)
+		testing.expect_value(t, position_at(&b, 9, .UTF8, reading), Position{1, 1})
+	}
+}
+
+
+// Positions counted on from a mark through a run of edits, going forward or
+// back, are those counted from the line's start, in long lines with and
+// without bytes that start no character
+@(test)
+test_line_mark :: proc(t: ^testing.T) {
+	// "é€😀", a Latin-1 "é", a cut "€", in lines of about 10 KB
+	pieces := []string{"ab", "é", "€", "😀", "\xe9", "\xe2\x82", " "}
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 1 ..= 20000 {
+		strings.write_string(&sb, pieces[(i * 7 + i / 3) % len(pieces)])
+		if i % 5000 == 0 do strings.write_byte(&sb, '\n')
+	}
+	text := strings.to_string(sb)
+
+	for enc in Encoding {
+		for reading in Reading {
+			for backwards in ([]bool{false, true}) {
+				b: buffer.Buffer
+				buffer.buffer_init(&b, transmute([]u8)strings.clone(text))
+				defer buffer.buffer_destroy(&b)
+
+				// Edits as carets' come: going forward, each after the text the one
+				// before typed; or back, each ending before the one before. Every
+				// third cuts out points the mark counted
+				mark := line_mark()
+				lo := backwards ? buffer.length(&b) : 0
+				for k in 0 ..< 200 {
+					cut := k % 3 == 2 ? 250 : k % 4
+					lo += backwards ? -(97 + cut) : 97
+					if lo < 0 || lo + cut > buffer.length(&b) do break
+
+					for at in ([]int{lo, lo + cut}) {
+						want := position_at(&b, at, enc, reading)
+						got := position_at(&b, at, enc, reading, &mark)
+						if got != want {
+							place := fmt.tprintf("%v %v %v at %d", enc, reading, backwards, at)
+							testing.expectf(t, false, "%s: %v, not %v", place, got, want)
+							return
+						}
+					}
+					buffer.replace_untracked(&b, lo, cut, "x")
+					mark_edited(&mark, lo)
+					if !backwards do lo += 1
+				}
+			}
+		}
+	}
+}
+
+
+// A keystroke at 200 carets on a 1 MB line, and its undo, cost the client's
+// thread little more than reading the line once: in both encodings, in valid
+// UTF-8 and not (a position used to read the line up to it, each time)
+@(test)
+test_doc_changes_on_a_long_line :: proc(t: ^testing.T) {
+	CARETS :: 200
+	LINE :: 1 << 20
+
+	for valid in ([]bool{true, false}) {
+		line := make([]u8, LINE)
+		defer delete(line)
+		pattern := "abcdéf"
+		for i in 0 ..< LINE {
+			line[i] = pattern[i % len(pattern)]
+		}
+		if !valid do line[10] = 0xe9
+
+		for enc in Encoding {
+			w: Worker
+			w.caps.sync = .Incremental
+			w.encoding = enc
+			doc: Doc
+			buffer.buffer_init(&doc.text, slice.clone(line))
+			defer buffer.buffer_destroy(&doc.text)
+			doc.valid = valid
+
+			// "x" typed at each caret, each edit against the text the ones before
+			// left; then undone, last first
+			typed := make([]Edit, CARETS, context.temp_allocator)
+			undone := make([]Edit, CARETS, context.temp_allocator)
+			for k in 0 ..< CARETS {
+				at := caret_at(k, CARETS, LINE, len(pattern))
+				typed[k] = {at + k, 0, "x"}
+				undone[CARETS - 1 - k] = {at + k, 1, ""}
+			}
+
+			start := time.tick_now()
+			changes := doc_changes(&w, &doc, typed)
+			testing.expect_value(t, len(changes), CARETS)
+			doc_changes(&w, &doc, undone)
+			took := time.tick_since(start)
+
+			// Reading the line once takes a few ms; each position reading it took
+			// seconds
+			testing.expectf(t, took < 400 * time.Millisecond, "%v, %v: %v", valid, enc, took)
+			testing.expect(t, buffer.length(&doc.text) == LINE)
+
+			// The last caret's position, counted on from the others': after the
+			// "x"s typed before it
+			last := caret_at(CARETS - 1, CARETS, LINE, len(pattern))
+			want := position_at(&doc.text, last, enc, .Decoded)
+			want.character += CARETS - 1
+			got, _ := changes[CARETS - 1].range.?
+			testing.expect_value(t, got.start, want)
+			free_all(context.temp_allocator)
+		}
+	}
+}
+
+
+// Caret `k` of `n` spread over a line of a pattern repeated, at the start of
+// one
+@(private = "file")
+caret_at :: proc(k, n, length, period: int) -> int {
+	at := (k + 1) * (length / (n + 1))
+	return at - at % period
+}
+
+
+// Random documents of bytes that make characters, cut ones and ones that start
+// none, edited in random batches: the server's copy, which a strict server
+// edits at the ranges it gets, stays the document as decoded; every offset
+// goes out as a position that comes back no later, to the same position
+@(test)
+test_random_edits :: proc(t: ^testing.T) {
+	for round in 0 ..< RANDOM_ROUNDS {
+		enc := round % 2 == 0 ? Encoding.UTF8 : Encoding.UTF16
+		w: Worker
+		w.caps.sync = .Incremental
+		w.encoding = enc
+
+		text := random_bytes(rand.int_max(24))
+		doc: Doc
+		buffer.buffer_init(&doc.text, transmute([]u8)strings.clone(text))
+		defer buffer.buffer_destroy(&doc.text)
+		doc.valid = utf8.valid_string(text)
+		server := server_string(t, text)
+
+		// A batch: carets' edits in order, or any, now and then all of it
+		edits := random_batch(len(text))
+		changes := doc_changes(&w, &doc, edits)
+		for change in changes {
+			r, has_range := change.range.?
+			if !has_range {
+				server = server_string(t, change.text)
+				continue
+			}
+
+			lo := server_offset(server, r.start, enc)
+			hi := max(server_offset(server, r.end, enc), lo)
+			parts := []string{server[:lo], server_string(t, change.text), server[hi:]}
+			server = strings.concatenate(parts, context.temp_allocator)
+		}
+
+		ours := text
+		for edit in edits do ours = applied(ours, edit)
+		if server != decoded_text(ours) || buffer.text(&doc.text) != ours {
+			testing.expectf(t, false, "%v: %q then %v: %q", enc, text, edits, server)
+			return
+		}
+		if doc.valid && !utf8.valid_string(ours) {
+			testing.expectf(t, false, "%q then %v: not valid", text, edits)
+			return
+		}
+
+		// Positions there and back, every fourth round (in either encoding)
+		if round % 8 > 1 {
+			free_all(context.temp_allocator)
+			continue
+		}
+		for reading in Reading {
+			for p in 0 ..= len(ours) {
+				pos := position_at(&doc.text, p, enc, reading)
+				back := offset_at(&doc.text, pos, enc, reading)
+				again := position_at(&doc.text, back, enc, reading)
+				if back > p || again != pos {
+					place := fmt.tprintf("%v %v %q at %d", enc, reading, ours, p)
+					testing.expectf(t, false, "%s: %v, back %d", place, pos, back)
+					return
+				}
+
+				// Where the server has it, as decoded
+				if reading == .Raw do continue
+				if decoded_text(ours[:back]) != server[:server_offset(server, pos, enc)] {
+					testing.expectf(t, false, "%v %q at %d: %v", enc, ours, p, pos)
+					return
+				}
+			}
+		}
+		free_all(context.temp_allocator)
+	}
+}
+
+
+// More with -define:RANDOM_ROUNDS=n
+@(private = "file")
+RANDOM_ROUNDS :: #config(RANDOM_ROUNDS, 8000)
+
+@(private = "file")
+ALPHABET := []u8 {
+	'a', 'b', '\n', 0xE2, 0x82, 0xAC, 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0xED, 0xA0,
+	0xE9, 0xFF, 0xC0, 0xF4, 0x90, 0xE0, 0xBF,
+}
+
+
+// `n` bytes from ALPHABET (temp)
+@(private = "file")
+random_bytes :: proc(n: int) -> string {
+	out := make([]u8, n, context.temp_allocator)
+	for i in 0 ..< n do out[i] = rand.choice(ALPHABET)
+	return string(out)
+}
+
+
+// A few edits of a text `length` bytes long, each against the text the ones
+// before left: going forward as carets' do, or anywhere; one may be all of it
+// (temp)
+@(private = "file")
+random_batch :: proc(length: int) -> []Edit {
+	edits := make([dynamic]Edit, context.temp_allocator)
+	length := length
+	in_order := rand.int_max(2) == 0
+	next := 0
+	for _ in 0 ..< 1 + rand.int_max(5) {
+		if rand.int_max(20) == 0 {
+			text := random_bytes(rand.int_max(12))
+			append(&edits, Edit{0, -1, text})
+			length = len(text)
+			next = 0
+			continue
+		}
+
+		if in_order && next > length do break
+		lo := in_order ? next + rand.int_max(length - next + 1) : rand.int_max(length + 1)
+		hi := lo + rand.int_max(min(4, length - lo) + 1)
+		text := random_bytes(rand.int_max(4))
+		append(&edits, Edit{lo, hi - lo, text})
+		length += len(text) - (hi - lo)
+		next = lo + len(text)
+	}
+	return edits[:]
+}
+
+
+// What a server holds for text typo sends: through the JSON writer and a
+// strict parser (temp)
+@(private = "file")
+server_string :: proc(t: ^testing.T, s: string) -> string {
+	j := to_json(s)
+	v, err := json.parse_string(j, .JSON, allocator = context.temp_allocator)
+	if err != nil {
+		testing.fail_now(t, fmt.tprintf("bad JSON %q for %q", j, s))
+	}
+	return string(v.(json.String))
+}
+
+
+// A position in valid UTF-8 text as a strict server reads it: an offset
+@(private = "file")
+server_offset :: proc(text: string, p: Position, enc: Encoding) -> int {
+	i := 0
+	for _ in 0 ..< p.line {
+		nl := strings.index_byte(text[i:], '\n')
+		if nl < 0 do return len(text)
+		i += nl + 1
+	}
+
+	units := 0
+	for i < len(text) && text[i] != '\n' && units < p.character {
+		_, size := utf8.decode_rune_in_string(text[i:])
+		units += enc == .UTF8 ? size : (size == 4 ? 2 : 1)
+		i += size
+	}
+	return i
 }
 
 

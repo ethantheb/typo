@@ -124,12 +124,15 @@ read_workspace_edit :: proc(w: ^Worker, v: json.Value) -> (edit: Workspace_Edit,
 
 
 // Converts a document's edits to byte ranges, adding them to its file's: in the
-// open document's text, else in the file's text read from disk
+// open document's text as typo sent it, else in the file's text read from disk
+// as the server read it itself
 @(private = "file")
 read_file_edits :: proc(w: ^Worker, fe: ^File_Edit, info: Document_Edit_Info) -> string {
-	text: ^buffer.Buffer
-	file_text: buffer.Buffer
-	defer if text == &file_text do buffer.buffer_destroy(&file_text)
+	// Added to what an earlier mention of the file gave
+	edits := make([dynamic]Edit, 0, len(fe.edits) + len(info.edits))
+	append(&edits, ..fe.edits)
+	delete(fe.edits)
+	defer fe.edits = edits[:]
 
 	if doc := find_doc(w, info.uri); doc != nil {
 		fe.open = true
@@ -138,27 +141,27 @@ read_file_edits :: proc(w: ^Worker, fe: ^File_Edit, info: Document_Edit_Info) ->
 		if has_version && u64(version) != doc.version {
 			fe.stale = true
 		}
-		text = &doc.text
-	} else {
-		data, err := os.read_entire_file(fe.path, context.allocator)
-		if err != nil do return fmt.tprintf("%s couldn't be read", fe.path)
 
-		fe.size = len(data)
-		fe.hash = hash.fnv64a(data)
-		buffer.buffer_init(&file_text, data)
-		text = &file_text
+		for e in info.edits {
+			append(&edits, doc_edit(w, doc, e.range, e.text))
+		}
+		return ""
 	}
 
-	// Added to what an earlier mention of the file gave
-	edits := make([dynamic]Edit, 0, len(fe.edits) + len(info.edits))
-	append(&edits, ..fe.edits)
+	data, err := os.read_entire_file(fe.path, context.allocator)
+	if err != nil do return fmt.tprintf("%s couldn't be read", fe.path)
+
+	fe.size = len(data)
+	fe.hash = hash.fnv64a(data)
+	file_text: buffer.Buffer
+	buffer.buffer_init(&file_text, data)
+	defer buffer.buffer_destroy(&file_text)
+
 	for e in info.edits {
-		lo := offset_at(text, e.range.start, w.encoding)
-		hi := max(offset_at(text, e.range.end, w.encoding), lo)
+		lo := offset_at(&file_text, e.range.start, w.encoding, .Raw)
+		hi := max(offset_at(&file_text, e.range.end, w.encoding, .Raw), lo)
 		append(&edits, Edit{lo, hi - lo, strings.clone(e.text)})
 	}
-	delete(fe.edits)
-	fe.edits = edits[:]
 	return ""
 }
 

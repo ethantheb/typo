@@ -15,8 +15,9 @@ import "lsp"
 
 
 // Commands `do` won't run: they need a person at the keys (a field waiting for
-// typing), touch the clipboard (Paste into `self` would type it into the
-// agent) or restart typo (`restart` checks the agent's terminal outlives it).
+// typing, the system's folder dialog), touch the clipboard (Paste into `self`
+// would type it into the agent), open another window (in front of the user's)
+// or restart or quit typo (`restart` checks the agent's terminal outlives it).
 // Plugins' commands.run refuses them too (plugin_api.odin)
 @(private)
 DO_REFUSED :: bit_set[Command]{
@@ -29,11 +30,15 @@ DO_REFUSED :: bit_set[Command]{
 	.Go_To_Line,
 	.Find_File,
 	.Open_Project,
+	.Open_Folder,
+	.New_File,
+	.New_Window,
 	.Go_To_File_Symbol,
 	.Go_To_Symbol,
 	.Find_References,
 	.Command_Palette,
 	.Restart_App,
+	.Quit,
 }
 
 

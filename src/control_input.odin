@@ -47,7 +47,9 @@ log_ring: struct {
 
 // Presses chords as typed keys, in order; refuses all of them if one isn't a
 // key chord. Stops when one has the user asked something (a dialog, the
-// unsaved-changes flow): the rest would answer it for them
+// unsaved-changes flow, a plugin's decision): the rest would answer it for
+// them. Keys typo ctl presses are its own (`g.control_input`): a decision's
+// button refuses them
 keys_apply :: proc(job: ^Control_Job) {
 	chords := make([dynamic]Chord, context.temp_allocator)
 	for name in job.args.keys {
@@ -61,14 +63,14 @@ keys_apply :: proc(job: ^Control_Job) {
 
 	pressed := 0
 	for c in chords {
-		if user_asked() do break
+		if user_decides() do break
 
 		event := chord_event(c)
-		handle_key_event(&event)
+		control_key(&event)
 		pressed += 1
 	}
 
-	asked := pressed < len(chords) || user_asked()
+	asked := pressed < len(chords) || user_decides()
 	json := fmt.tprintf(`{{"pressed":%d,"user_asked":%v}}`, pressed, asked)
 	job_reply(job, .Ok, json)
 }
@@ -77,12 +79,24 @@ keys_apply :: proc(job: ^Control_Job) {
 // Types text as text input
 type_apply :: proc(job: ^Control_Job) {
 	event := text_event(job.args.text)
-	handle_key_event(&event)
+	control_key(&event)
 	job_reply(job, .Ok, fmt.tprintf(`{{"typed":%d}}`, len(job.args.text)))
 }
 
 
-// Moves the pointer there and leaves it (a tooltip shows after its delay)
+// Handles a key or text typo ctl feeds in, marked as not the user's
+@(private)
+control_key :: proc(event: ^sdl.Event) {
+	was := g.control_input
+	g.control_input = true
+	defer g.control_input = was
+
+	handle_key_event(event)
+}
+
+
+// Moves the pointer there and leaves it (a tooltip shows after its delay); the
+// move is typo ctl's (`g.control_input`)
 hover_apply :: proc(job: ^Control_Job) {
 	pos, ok := click_target(job.args.target)
 	if !ok {
@@ -91,6 +105,7 @@ hover_apply :: proc(job: ^Control_Job) {
 		return
 	}
 	g.mouse_pos = pos
+	g.control_input = true
 	job_reply(job, .Ok, fmt.tprintf(`{{"hovering":[%.1f,%.1f]}}`, pos.x, pos.y))
 }
 
@@ -118,7 +133,8 @@ active_frame :: proc() {
 
 
 // A click over frames: the pointer moves there (so hover state follows), the
-// button goes down, then up; a double click presses twice
+// button goes down, then up; a double click presses twice. Its pointer and
+// presses are typo ctl's (`g.control_input`): a decision refuses them
 @(private = "file")
 click_step :: proc(job: ^Control_Job) {
 	if job.step == 0 {
@@ -132,6 +148,7 @@ click_step :: proc(job: ^Control_Job) {
 	}
 
 	g.mouse_pos = job.pos
+	g.control_input = true
 	presses := job.args.double ? 2 : 1
 	switch {
 	case job.step == 0:
@@ -158,7 +175,8 @@ click_step :: proc(job: ^Control_Job) {
 
 
 // A drag over frames: the pointer moves to the start, the button goes down,
-// the pointer moves to the end in DRAG_STEPS frames, then the button comes up
+// the pointer moves to the end in DRAG_STEPS frames, then the button comes up.
+// Its pointer and press are typo ctl's, as a click's
 @(private = "file")
 drag_step :: proc(job: ^Control_Job) {
 	if job.step == 0 {
@@ -174,6 +192,7 @@ drag_step :: proc(job: ^Control_Job) {
 		job.to = to
 	}
 
+	g.control_input = true
 	switch {
 	case job.step == 0:
 		g.mouse_pos = job.pos

@@ -203,6 +203,47 @@ picker_fixture_end :: proc() {
 }
 
 
+// A slider's keys write only a value that changes: at its end End and Right
+// leave both files alone (in Project scope the project would set it
+// otherwise); Left then steps it, in the project's file only
+@(test)
+test_slider_keys_change_only_what_moves :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("slider-keys")
+	defer os.remove_all(root)
+	picker_fixture(root)
+	defer picker_fixture_end()
+	w := &g.settings_window
+
+	// The user's trail at full strength, the row focused
+	g.settings.user.caret_trail = 1
+	settings_resolve(&g.settings)
+	clear(&w.items)
+	append(&w.items, Setting_Item(Setting.Caret_Trail))
+	focus_row(0)
+
+	// User scope: nothing to write
+	testing.expect(t, settings_keys({sdl.K_END, sdl.K_RIGHT}))
+	testing.expect(t, !os.exists(g.settings.path), "the user's file was written")
+
+	// Project scope: nothing set, nothing written
+	w.scope = .Project
+	testing.expect(t, settings_keys({sdl.K_END, sdl.K_RIGHT}))
+	testing.expect(t, .Caret_Trail not_in g.settings.project.set, "the project set the trail")
+	project_path := project_file(root, PROJECT_SETTINGS)
+	testing.expect(t, !os.exists(project_path), "the project's file was written")
+
+	// A step down: the project sets it
+	testing.expect(t, settings_key(sdl.K_LEFT))
+	testing.expectf(t, abs(g.settings.caret_trail - 0.95) < 1e-9, "%v", g.settings.caret_trail)
+	project := settings_read_file(project_path, .Project)
+	defer loaded_settings_destroy(&project)
+	testing.expect(t, .Caret_Trail in project.set)
+	testing.expect(t, abs(project.values.caret_trail - 0.95) < 1e-9)
+	testing.expect(t, !os.exists(g.settings.path), "the user's file was written")
+}
+
+
 // Enter on a setting's row, its list's only row, as the window lists them.
 // Returns whether its list opened
 @(private = "file")

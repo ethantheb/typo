@@ -259,13 +259,15 @@ draw_line_text :: proc(
 	// Code scrolled sideways stays inside its box; markers hanging left of it
 	// are drawn first
 	clipped := false
+	code: clay.BoundingBox
 	if L.code_bg != {} && L.kind == .Code {
 		x0 := screen_x(left, L.code_bg[0] + CODE_PAD, scale)
 		x1 := screen_x(left, L.code_bg[1] - CODE_PAD, scale)
 		for run in L.runs {
 			if hanging(L, run) do draw_run(L, run, text, hl, left, y, scale)
 		}
-		gfx.push_clip_box({x0 - 2 * scale, math.round(y), x1 - x0 + 4 * scale, math.ceil(h)})
+		code = {x0 - 2 * scale, math.round(y), x1 - x0 + 4 * scale, math.ceil(h)}
+		gfx.push_clip_box(code)
 		clipped = true
 	}
 	defer if clipped do gfx.pop_clip()
@@ -282,7 +284,12 @@ draw_line_text :: proc(
 		draw_run(L, run, text, hl, left, y, scale)
 	}
 
-	// Carets
+	// Carets: in code, inside its box sideways but not cut to the line, so a
+	// caret on its way there keeps its trail (the view clips it)
+	if caret_on && clipped {
+		gfx.pop_clip()
+		gfx.push_clip_box({code.x, -CARET_CLIP_REACH, code.width, 2 * CARET_CLIP_REACH})
+	}
 	if caret_on {
 		for j := textedit.first_selection_at(e, start); j < len(e.sels); j += 1 {
 			head := e.sels[j].head
@@ -292,7 +299,9 @@ draw_line_text :: proc(
 			}
 
 			_, x, top, ch := caret_box(L, text, head - start)
-			gfx.draw_caret(
+			gfx.draw_text_caret(
+				j,
+				head,
 				screen_x(left, x, scale),
 				math.round(y + top * scale),
 				math.ceil(ch * scale),
@@ -492,6 +501,11 @@ draw_code_bar :: proc(e: ^View, v: Visible, scale: f32) {
 // A table's outer corners
 @(private = "file")
 TABLE_RADIUS :: 6
+
+// Above and below a code line, how far its carets' clip reaches (the view's
+// clip ends it)
+@(private = "file")
+CARET_CLIP_REACH :: 1 << 20
 
 
 // Table borders: around each cell, the header on a background, the table's

@@ -260,15 +260,21 @@ text_area_event :: proc(ta: ^Text_Area, event: ^sdl.Event) -> bool {
 	#partial switch event.type {
 	case .TEXT_INPUT:
 		textedit.insert(ta, string(event.text.text))
+		caret_typed()
 		return true
 
 	case .KEY_DOWN:
+		version := ta.buf.version
 		cmd, bound := command_for_key(event.key)
 		if bound && cmd in FIELD_COMMANDS {
 			area_command(ta, cmd)
+			if ta.buf.version != version do caret_commanded()
 			return true
 		}
-		return textedit.key(ta, event.key)
+
+		handled := textedit.key(ta, event.key)
+		if ta.buf.version != version do caret_typed()
+		return handled
 	}
 	return false
 }
@@ -628,7 +634,10 @@ area_text_input :: proc(v: ^textedit.View, text: string) {
 // Draws the lines in view (pixels): selections, the text or the placeholder,
 // and the caret while focused
 draw_text_area :: proc(ta: ^Text_Area, b: clay.BoundingBox, scale: f32) {
-	draw_area(ta, {b.x, b.y, b.width, b.height}, scale, ta.focused)
+	box := gfx.Rect{b.x, b.y, b.width, b.height}
+	gfx.carets_begin(area_carets(ta, box, scale))
+	draw_area(ta, box, scale, ta.focused && !caret_away())
+	gfx.carets_end()
 }
 
 
@@ -651,7 +660,10 @@ draw_area :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: bool) {
 	if buffer.length(&ta.buf) == 0 {
 		text := gfx.text_get(ts, font, ta.placeholder)
 		gfx.draw_text(text, math.round(x0), math.round(b.y + text_dy), gfx.theme.text_faint)
-		if caret_on do gfx.draw_caret(math.round(x0), math.round(b.y), lh, scale, gfx.theme.caret)
+		if caret_on {
+			x, y := math.round(x0), math.round(b.y)
+			gfx.draw_text_caret(ta.primary, 0, x, y, lh, scale, gfx.theme.caret)
+		}
 		return
 	}
 
@@ -696,14 +708,14 @@ draw_area :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: bool) {
 
 		// Carets (one at a wrapped row's end is drawn at the next row's start)
 		if !caret_on do continue
-		for s in ta.sels {
+		for s, j in ta.sels {
 			on_row := s.head < end || (s.head == end && r.last)
 			if s.head < start || !on_row {
 				continue
 			}
 
 			x := math.round(x0 + area_x(text, s.head - start) * scale)
-			gfx.draw_caret(x, y, lh, scale, gfx.theme.caret)
+			gfx.draw_text_caret(j, s.head, x, y, lh, scale, gfx.theme.caret)
 		}
 	}
 }

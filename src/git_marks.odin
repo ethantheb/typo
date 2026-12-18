@@ -16,6 +16,7 @@ package editor
 // the marks of lines in view are drawn. Rendered Markdown doesn't draw them
 
 import "core:math"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -65,6 +66,7 @@ Change_Marks :: struct {
 	hunks:      []Change_Hunk, // owned; by line
 	old:        []u8,          // owned; the staged lines each hunk replaces
 	signature:  Marks_Signature,
+	endings:    diff.Endings,  // the editor's text's (at the signature's version)
 	known:      bool,          // `signature` is a load's
 	generation: u64,           // counts loads taken, so a menu on a change can tell
 
@@ -90,6 +92,7 @@ Marks_Result :: struct {
 	serial:    u64,
 	unchanged: bool, // as the editor shows them
 	signature: Marks_Signature,
+	endings:   diff.Endings,
 	hunks:     []Change_Hunk, // owned
 	old:       []u8,          // owned
 }
@@ -291,6 +294,7 @@ marks_landed :: proc(e: ^Editor, r: ^Marks_Result) {
 	m.hunks, r.hunks = r.hunks, nil
 	m.old, r.old = r.old, nil
 	m.signature = r.signature
+	m.endings = r.endings
 	m.known = true
 	m.generation += 1
 }
@@ -333,13 +337,18 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 		return
 	}
 
-	// Each change, with a copy of the staged lines it replaces
+	// Each change, with a copy of the staged lines it replaces, as hunk_bytes
+	// finds them in the staged text
 	hunks, _, _ := diff.line_hunks(staged, text, temp)
-	starts := line_starts(staged)
+	base: buffer.Buffer
+	buffer.buffer_init(&base, slice.clone(staged))
+	defer buffer.buffer_destroy(&base)
+
+	r.endings = diff.endings(text)
 	old := make([dynamic]u8)
 	r.hunks = make([]Change_Hunk, len(hunks))
 	for h, i in hunks {
-		lo, hi := line_bytes(starts, len(staged), h.old_lo, h.old_hi)
+		lo, hi := hunk_bytes(&base, h.old_lo, h.old_hi)
 		r.hunks[i] = {
 			lines   = h,
 			base_lo = lo,
@@ -350,32 +359,6 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 		append(&old, ..staged[lo:hi])
 	}
 	r.old = old[:]
-	return
-}
-
-
-// Where each line of a text starts, counting lines as an editor does (temp)
-@(private = "file")
-line_starts :: proc(text: []u8) -> []int {
-	starts := make([dynamic]int, 0, len(text) / 32 + 1, context.temp_allocator)
-	append(&starts, 0)
-	for c, i in text {
-		if c == '\n' do append(&starts, i + 1)
-	}
-	return starts[:]
-}
-
-
-// Bytes [lo, hi) of lines [first, last) of a text, as hunk_bytes finds them in
-// a buffer: lines that reach the text's end take the line break before them
-@(private = "file")
-line_bytes :: proc(starts: []int, length, first, last: int) -> (lo, hi: int) {
-	count := len(starts)
-	lo = first < count ? starts[first] : length
-	hi = last < count ? starts[last] : length
-	if last == count && first > 0 && first < count {
-		lo -= 1
-	}
 	return
 }
 
@@ -518,9 +501,11 @@ git_change_revert :: proc(e: ^Editor, ref: Change_Ref) {
 	h, ok := change_of(e, ref, current = true)
 	if !ok do return
 
+	// The staged lines with the text's line endings
 	lo, hi := hunk_bytes(&e.buf, h.new_lo, h.new_hi)
-	old := string(e.changes.old[h.text_lo:h.text_hi])
-	edit := textedit.Text_Edit{lo = lo, hi = hi, text = with_line_endings(old, e.buf.crlf)}
+	old := e.changes.old[h.text_lo:h.text_hi]
+	text := diff.with_endings(old, e.changes.endings, context.temp_allocator)
+	edit := textedit.Text_Edit{lo = lo, hi = hi, text = string(text)}
 	textedit.apply_edits(e, .Other, {edit}, reveal = false)
 }
 

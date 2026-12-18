@@ -52,12 +52,20 @@ TEXT_MARGIN :: 8 // logical pixels between the gutter and the text
 // How far the bracket matching the one at the caret is looked for, to mark it
 BRACKET_SCAN :: 16 << 10
 
-// The UI thread's time marking the word at the caret elsewhere and the
-// matching bracket (perf.odin's marks_limit)
+// The UI thread's time marking the selected text elsewhere and the matching
+// bracket (perf.odin's marks_limit)
 @(thread_local)
 marks_ui: uitime.Share
-// Lines longer than this don't mark the word at the caret
+// Lines longer than this don't mark the selected text
 OCCURRENCE_LINE_MAX :: 16 << 10
+
+// How far past the view, in font sizes, the places marked on a line are
+// worked out: further than anything drawn for a place reaches past it and
+// its neighbours' (a selection's padding and rounded corners, a bracket's box)
+COLUMNS_REACH :: 2
+// Perf suite: every place's column worked out, however far out of view, to
+// check those past COLUMNS_REACH draw what shows alike
+text_exact_columns: bool
 
 Visible_Line :: struct {
 	text:  string, // without the line ending
@@ -409,30 +417,30 @@ text_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, c
 }
 
 
-// Moves `lines` lines up/down keeping the preferred visual column
+// Moves `lines` lines up/down keeping the preferred visual column. A long
+// line's columns come from the editor's table, read once for every caret on
+// it (textedit.Col_Table)
 @(private = "file")
 vertical :: proc(v: ^textedit.View, s: Selection, lines: int) -> (head, col: int) {
+	table := &editor_of(v).col_table
 	line := buffer.offset_to_line(&v.buf, s.head)
 	col = s.col
-	if col < 0 {
-		text, start := textedit.line_text(v, line)
-		col = textedit.visual_col(text, s.head - start)
-	}
+	if col < 0 do col = textedit.col_table_col(table, v, line, s.head)
 
 	target := line + lines
 	if target < 0 do return 0, col
 	if target >= buffer.line_count(&v.buf) do return buffer.length(&v.buf), col
 
-	text, start := textedit.line_text(v, target)
-	return start + textedit.byte_at_col(text, col), col
+	return textedit.col_table_offset(table, v, target, col), col
 }
 
 
 // Home goes to the first non-blank character, or to column 0 if already there
 @(private = "file")
 smart_home :: proc(v: ^textedit.View, offset: int) -> int {
-	text, start := textedit.line_text(v, buffer.offset_to_line(&v.buf, offset))
-	indent := textedit.indent_len(text)
+	line := buffer.offset_to_line(&v.buf, offset)
+	start := buffer.line_start(&v.buf, line)
+	indent := textedit.col_table_indent(&editor_of(v).col_table, v, line)
 	return offset == start + indent ? start : start + indent
 }
 
@@ -526,6 +534,17 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	first_col := int(e.scroll_x / e.char_w)
 	col_count := int((b.w - gutter) / adv) + 2
 
+	// The columns whose places are worked out (textedit.Line_Cols): those in
+	// view and a margin beyond what is drawn for a place reaches, so a place
+	// past them, drawn at their edge, is out of sight as it would be at its own
+	reach := COLUMNS_REACH * f32(editor_font_size(zoom)) * scale
+	drawn_cols := [2]int {
+		min(int(math.floor((b.x - reach - text_x) / adv)), first_col),
+		int(math.ceil((b.x + b.w + reach - text_x) / adv)),
+	}
+	cut := [2]f32{b.x - reach, b.x + b.w + reach}
+	if text_exact_columns do drawn_cols = {-1, max(int)}
+
 	// Syntax highlights for all visible bytes in one call (capped like the
 	// visible text, for enormous lines)
 	hl_start := buffer.line_start(&e.buf, first)
@@ -562,72 +581,99 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	}
 
 	lines := visible_lines(e, first, last, hl_start, hl_end)
-	needle, whole := occurrence_needle(e)
-	bracket_a, bracket_b, brackets := matching_brackets(e)
+	cols := make([]textedit.Line_Cols, len(lines), context.temp_allocator)
+	for l, i in lines {
+		marks := line_marks(e, l)
+		cols[i] = textedit.line_cols(l.text, drawn_cols[0], drawn_cols[1], marks)
+	}
 
-	// Behind the text: the caret line, marks (search matches), the word at the
-	// caret elsewhere and the matching brackets
+	needle, whole, needle_at := occurrence_needle(e)
+	bracket_a, bracket_b, brackets := matching_brackets(e)
+	mark_pad, mark_radius := gfx.selection_look(f32(editor_font_size(zoom)) * scale)
+
+	// Behind the text: the caret line, marks (search matches), the selected
+	// text elsewhere and the matching brackets
 	for l, i in lines {
 		line := first + i
 		y := math.round(y0 + f32(i) * lh)
 		end := l.start + len(l.text)
+		lc := &cols[i]
 
 		if line == primary_line && primary.anchor == primary.head {
 			gfx.fill_rect(b.x + gutter, y, b.w - gutter, lh, gfx.theme.current_line)
 		}
 
-		for j := textedit.first_mark_at(e, l.start); j < len(e.marks); j += 1 {
-			lo, hi := e.marks[j][0], e.marks[j][1]
-			if lo > end do break
+		// The marks in the columns drawn
+		if mark_on_line(e, l) {
+			lo_drawn, hi_drawn := textedit.line_cols_window(lc)
+			from := textedit.first_mark_at(e, l.start + lo_drawn)
+			for j := from; j < len(e.marks); j += 1 {
+				lo, hi := e.marks[j][0], e.marks[j][1]
+				if lo > l.start + hi_drawn do break
 
-			x1 := col_x(l.text, max(lo, l.start) - l.start, text_x, adv)
-			x2 := col_x(l.text, min(hi, end) - l.start, text_x, adv)
-			gfx.fill_rect(x1, y, x2 - x1, lh, gfx.theme.find_match)
+				x1 := cols_x(lc, max(lo, l.start) - l.start, text_x, adv)
+				x2 := cols_x(lc, min(hi, end) - l.start, text_x, adv)
+				gfx.fill_rect(x1, y, x2 - x1, lh, gfx.theme.find_match)
+			}
 		}
 
-		// Columns counted on from one place to the next, as each from the line's
-		// start would take a scan
+		// The selected text elsewhere, shaped as the selection is. Columns
+		// counted on from one place to the next, as each from the line's start
+		// would take a scan
 		if needle != "" && len(l.text) <= OCCURRENCE_LINE_MAX {
 			col, pos := 0, 0
+			bottom := math.round(y0 + f32(i + 1) * lh)
 			for at in occurrences_in(l.text, needle, whole) {
 				col = cols_after(l.text, pos, at, col)
 				end_col := cols_after(l.text, at, at + len(needle), col)
 				pos = at
+				if l.start + at == needle_at do continue
 
 				x1 := math.round(text_x + f32(col) * adv)
 				x2 := math.round(text_x + f32(end_col) * adv)
-				gfx.fill_rect(x1, y, x2 - x1, lh, gfx.theme.word_match)
+				row := [1]gfx.Rect{{x1, y, x2 - x1, bottom - y}}
+				gfx.fill_selection(row[:], mark_pad, mark_radius, gfx.theme.word_match)
 			}
 		}
 
-		// The bracket beside the caret and its match
+		// The bracket beside the caret and its match, in the columns drawn
 		for at in ([2]int{bracket_a, bracket_b}) {
 			if !brackets do break
 			if at < l.start || at >= end {
 				continue
 			}
 
-			x1 := col_x(l.text, at - l.start, text_x, adv)
-			x2 := col_x(l.text, at - l.start + 1, text_x, adv)
+			k := at - l.start
+			lo_drawn, hi_drawn := textedit.line_cols_window(lc)
+			if k < lo_drawn || k >= hi_drawn {
+				continue
+			}
+
+			x1 := cols_x(lc, k, text_x, adv)
+			x2 := cols_x(lc, k + 1, text_x, adv)
 			baseline := y + text_dy + f32(ttf.GetFontAscent(font))
-			draw_bracket_mark(font, l.text[at - l.start], {x1, y, x2 - x1, lh}, baseline)
+			draw_bracket_mark(font, l.text[k], {x1, y, x2 - x1, lh}, baseline)
 		}
 	}
 	draw_rulers(b, gutter, text_x, adv, scale)
 
-	draw_selections(e, lines, first, {text_x, y0, adv, lh}, scale)
+	grid := Text_Grid{text_x, y0, adv, lh, drawn_cols, cut}
+	draw_selections(e, lines, cols, first, grid, scale)
 
 	// The text and what goes over it
 	for l, i in lines {
 		y := math.round(y0 + f32(i) * lh)
 		end := l.start + len(l.text)
-		si := textedit.first_selection_at(e, l.start) // selections are sorted
+		lc := &cols[i]
+		row := Text_Row{lc, l.start, y}
 
-		// The text, run by run, and the characters drawn as shapes filling their cells
+		// The text, run by run, and the characters drawn as shapes filling their
+		// cells, from the columns drawn
 		lo := clamp(l.start - hl_start, 0, len(hl))
 		hi := clamp(end - hl_start, lo, len(hl))
 		line_styles := styles != nil ? styles[lo:hi] : nil
-		runs := editor_runs(l.text, hl[lo:hi], line_styles, first_col, col_count)
+		from, from_col := textedit.line_cols_start(lc)
+		runs := editor_runs(l.text, hl[lo:hi], line_styles, first_col, col_count, from, from_col)
 		for run in runs {
 			x := math.round(text_x + f32(run.col) * adv)
 			color := gfx.theme.syntax[run.hl]
@@ -656,43 +702,17 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 			gfx.fill_rect(x, strike_y, strike_w, max(math.round(scale), 1), color)
 		}
 
-		// Problems, underlined with a wave (an empty one under the character after it)
-		for j := textedit.first_problem_at(e, l.start); j < len(e.problems); j += 1 {
-			pr := e.problems[j]
-			if pr.lo > end do break
-
-			hi := max(pr.hi, pr.lo + 1)
-			if hi <= l.start do continue
-
-			x1 := col_x(l.text, clamp(pr.lo, l.start, end) - l.start, text_x, adv)
-			x2 := col_x(l.text, clamp(hi, l.start, end) - l.start, text_x, adv)
-			if x2 <= x1 do x2 = x1 + math.round(adv)
-			draw_wave(x1, x2, y + lh, scale, pr.severity)
-		}
+		draw_problems(e, row, grid, b, scale)
 
 		// The Ctrl+click link
 		if link_lo < end && link_hi > l.start {
-			x1 := col_x(l.text, max(link_lo, l.start) - l.start, text_x, adv)
-			x2 := col_x(l.text, min(link_hi, end) - l.start, text_x, adv)
+			x1 := cols_x(lc, max(link_lo, l.start) - l.start, text_x, adv)
+			x2 := cols_x(lc, min(link_hi, end) - l.start, text_x, adv)
 			thickness := max(math.round(scale), 1)
 			gfx.fill_rect(x1, y + lh - 2 * thickness, x2 - x1, thickness, gfx.theme.md_link)
 		}
 
-		// Carets
-		if caret_on {
-			for j := si; j < len(e.sels); j += 1 {
-				h := e.sels[j].head
-				if textedit.sel_lo(e.sels[j]) > end do break
-
-				// A caret at a line's end belongs to that line, not the next
-				if h < l.start || h > end {
-					continue
-				}
-
-				x := col_x(l.text, h - l.start, text_x, adv)
-				gfx.draw_caret(x, y, lh, scale, gfx.theme.caret)
-			}
-		}
+		if caret_on do draw_carets(e, row, grid, scale)
 	}
 
 	// Gutter, drawn last so horizontally scrolled text slides under it; the
@@ -723,11 +743,12 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 }
 
 
-// The text marked where else it is in view: the selection when it is one, on
-// one line, else the word at the caret; nothing with several selections or the
-// setting off. `whole`: only as a whole word
-@(private = "file")
-occurrence_needle :: proc(e: ^Editor) -> (needle: string, whole: bool) {
+// The selected text, marked where else it is in view: a selection on one
+// line, not only spaces; nothing for a caret, several selections or the
+// setting off. `whole`: only as a whole word, as Add next occurrence finds it;
+// `at`: where the selection starts, as it isn't marked
+@(private)
+occurrence_needle :: proc(e: ^Editor) -> (needle: string, whole: bool, at: int) {
 	uitime.timed(&marks_ui)
 	if !g.settings.highlight_words || len(e.sels) != 1 {
 		return
@@ -735,17 +756,15 @@ occurrence_needle :: proc(e: ^Editor) -> (needle: string, whole: bool) {
 
 	s := e.sels[0]
 	lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
-	whole = lo == hi
-	if lo == hi do lo, hi = textedit.word_span(e, s.head, 64)
 	if lo == hi || hi - lo > 256 {
-		return "", false
+		return
 	}
 
 	// One line, and not only spaces
-	needle = string(buffer.read_alloc(&e.buf, lo, hi))
-	if strings.index_any(needle, "\r\n") >= 0 do return "", false
-	if len(strings.trim_space(needle)) == 0 do return "", false
-	return
+	text, word := textedit.selection_needle(e, s)
+	if strings.index_any(text, "\r\n") >= 0 do return
+	if len(strings.trim_space(text)) == 0 do return
+	return text, word, lo
 }
 
 
@@ -852,10 +871,22 @@ draw_bracket_mark :: proc(font: ^ttf.Font, char: u8, cell: gfx.Rect, baseline: f
 
 
 // Where the lines in view are drawn, in pixels: the text's left (scrolled),
-// the first line's top, a column's width and a row's height
+// the first line's top, a column's width and a row's height; and the columns
+// whose places are worked out (textedit.Line_Cols)
 @(private = "file")
 Text_Grid :: struct {
 	text_x, y0, adv, lh: f32,
+	drawn:               [2]int,
+	cut:                 [2]f32, // the pixels of the columns usually worked out
+}
+
+// A line in view as it is drawn: its columns, where it starts in the
+// document and its row's top (pixels)
+@(private = "file")
+Text_Row :: struct {
+	cols:  ^textedit.Line_Cols,
+	start: int,
+	y:     f32,
 }
 
 
@@ -866,6 +897,7 @@ Text_Grid :: struct {
 draw_selections :: proc(
 	e: ^Editor,
 	lines: []Visible_Line,
+	cols: []textedit.Line_Cols,
 	first: int,
 	grid: Text_Grid,
 	scale: f32,
@@ -878,21 +910,37 @@ draw_selections :: proc(
 	pad, radius := gfx.selection_look(f32(editor_font_size(textedit.zoom(e))) * scale)
 	rows := make([dynamic]gfx.Rect, context.temp_allocator)
 
+	// The first line the selections from here on reach: they are sorted
+	reached := 0
 	for j := textedit.first_selection_at(e, view_lo); j < len(e.sels); j += 1 {
 		lo, hi := textedit.sel_lo(e.sels[j]), textedit.sel_hi(e.sels[j])
 		if lo > view_hi do break
+
+		for reached + 1 < len(lines) && lo > line_end(lines[reached]) {
+			reached += 1
+		}
+
+		// Those on one line out of the columns drawn draw nothing: on to the
+		// first that may be in them
+		next, skip := next_in_columns(e, lines[reached], &cols[reached], lo, hi)
+		if skip {
+			j = next - 1
+			continue
+		}
 		if lo == hi do continue
 
 		// The line above the view too, which decides the shape's top corners
 		clear(&rows)
 		if lo < view_lo && first > 0 {
 			text, start := textedit.line_text(e, first - 1)
-			add_selection_row(&rows, {text, start}, lo, hi, grid, -1)
+			above_line := Visible_Line{text, start}
+			marks := line_marks(e, above_line)
+			above := textedit.line_cols(text, grid.drawn[0], grid.drawn[1], marks)
+			add_selection_row(&rows, above_line, &above, lo, hi, grid, -1)
 		}
 
-		for l, i in lines {
-			if l.start > hi do break
-			add_selection_row(&rows, l, lo, hi, grid, i)
+		for i := reached; i < len(lines) && lines[i].start <= hi; i += 1 {
+			add_selection_row(&rows, lines[i], &cols[i], lo, hi, grid, i)
 		}
 		gfx.fill_selection(rows[:], pad, radius, gfx.theme.selection)
 	}
@@ -900,28 +948,164 @@ draw_selections :: proc(
 
 
 // Adds the part of line l (row i of the grid) that a selection [lo, hi]
-// covers, if any
+// covers, if any. A part past the columns drawn is drawn at their edge,
+// where it is out of sight; one wholly past them makes no row
 @(private = "file")
 add_selection_row :: proc(
 	rows: ^[dynamic]gfx.Rect,
 	l: Visible_Line,
+	lc: ^textedit.Line_Cols,
 	lo, hi: int,
 	grid: Text_Grid,
 	i: int,
 ) {
-	end := l.start + len(l.text)
+	end := line_end(l)
 	if hi < l.start || lo > end {
 		return
 	}
 
-	x1 := col_x(l.text, max(lo, l.start) - l.start, grid.text_x, grid.adv)
-	x2 := col_x(l.text, min(hi, end) - l.start, grid.text_x, grid.adv)
+	x1 := cols_x(lc, max(lo, l.start) - l.start, grid.text_x, grid.adv)
+	x2 := cols_x(lc, min(hi, end) - l.start, grid.text_x, grid.adv)
 	if hi > end do x2 += math.round(grid.adv * 0.6)
 	if x2 <= x1 do return
+
+	// With every column worked out, a row can reach millions of pixels out of
+	// view, too far for its corners in view to be placed exactly: cut at the
+	// pixels whose columns are usually worked out, as their edge cuts it
+	if text_exact_columns {
+		x1 = clamp(x1, grid.cut[0], grid.cut[1])
+		x2 = clamp(x2, grid.cut[0], grid.cut[1])
+	}
 
 	top := math.round(grid.y0 + f32(i) * grid.lh)
 	bottom := math.round(grid.y0 + f32(i + 1) * grid.lh)
 	append(rows, gfx.Rect{x1, top, x2 - x1, bottom - top})
+}
+
+
+// For a selection [lo, hi] on line l alone and out of the columns drawn
+// there, which draws nothing: the first selection that may be in them or
+// past the line, skipping those beside it
+@(private = "file")
+next_in_columns :: proc(
+	e: ^Editor,
+	l: Visible_Line,
+	lc: ^textedit.Line_Cols,
+	lo, hi: int,
+) -> (
+	next: int,
+	skip: bool,
+) {
+	// While every column is worked out every selection is drawn, for the perf
+	// suite to check that skipping them draws alike
+	if text_exact_columns do return 0, false
+	if lo < l.start || hi > line_end(l) {
+		return 0, false
+	}
+
+	lo_drawn, hi_drawn := textedit.line_cols_window(lc)
+	switch {
+	case hi < l.start + lo_drawn:
+		return textedit.first_selection_at(e, l.start + lo_drawn), true
+	case lo > l.start + hi_drawn:
+		return textedit.first_selection_at(e, line_end(l) + 1), true
+	}
+	return 0, false
+}
+
+
+@(private = "file")
+line_end :: proc(l: Visible_Line) -> int {
+	return l.start + len(l.text)
+}
+
+
+// A line's column marks from the editor's table; none while every column is
+// worked out from the line's start (text_exact_columns)
+@(private = "file")
+line_marks :: proc(e: ^Editor, l: Visible_Line) -> ^textedit.Col_Marks {
+	if text_exact_columns do return nil
+	return textedit.col_table_marks(&e.col_table, e.buf.version, l.start, l.text)
+}
+
+
+// Whether one of find's marks is on line l
+@(private = "file")
+mark_on_line :: proc(e: ^Editor, l: Visible_Line) -> bool {
+	j := textedit.first_mark_at(e, l.start)
+	return j < len(e.marks) && e.marks[j][0] <= line_end(l)
+}
+
+
+// The problems on a line, underlined with a wave (an empty one under the
+// character after it) in the columns drawn. A problem from before them waves
+// from where it starts, so the wave keeps its place in the text; it is drawn
+// where it shows, in the view `b`
+@(private = "file")
+draw_problems :: proc(e: ^Editor, row: Text_Row, grid: Text_Grid, b: gfx.Rect, scale: f32) {
+	lc := row.cols
+	end := row.start + len(lc.text)
+
+	// Waves counted from the view's left edge; from their start while every
+	// column is worked out, to check that counting from the edge changes nothing
+	count_from := text_exact_columns ? math.inf_f32(-1) : b.x
+	shown := [2]f32{b.x, b.x + b.w}
+
+	// From the line's start, not the columns drawn: first_problem_at backs up
+	// only past problems reaching the place one after another, so one from
+	// further back covering the columns drawn would be missed
+	for j := textedit.first_problem_at(e, row.start); j < len(e.problems); j += 1 {
+		pr := e.problems[j]
+		if pr.lo > end do break
+
+		hi := max(pr.hi, pr.lo + 1)
+		if hi <= row.start do continue
+
+		// Its part of the line, if it reaches the columns drawn (problems are
+		// sorted by start)
+		lo_drawn, hi_drawn := textedit.line_cols_window(lc)
+		from := clamp(pr.lo, row.start, end) - row.start
+		to := clamp(hi, row.start, end) - row.start
+		if from > hi_drawn do break
+		if to < lo_drawn do continue
+
+		x1 := math.round(grid.text_x + f32(textedit.line_cols_exact(lc, from)) * grid.adv)
+		x2 := cols_x(lc, to, grid.text_x, grid.adv)
+		if x2 <= x1 do x2 = x1 + math.round(grid.adv)
+		draw_wave(x1, x2, row.y + grid.lh, scale, pr.severity, count_from, shown)
+	}
+}
+
+
+// The carets on a line in the columns drawn. Those past them are out of
+// sight, as are carets on lines out of view, and the caret motion isn't fed
+// them either
+@(private = "file")
+draw_carets :: proc(e: ^Editor, row: Text_Row, grid: Text_Grid, scale: f32) {
+	lc := row.cols
+	end := row.start + len(lc.text)
+
+	// Selections are sorted
+	si := textedit.first_selection_at(e, row.start)
+	if si >= len(e.sels) || textedit.sel_lo(e.sels[si]) > end {
+		return
+	}
+
+	lo_drawn, hi_drawn := textedit.line_cols_window(lc)
+	lo, hi := row.start + lo_drawn, row.start + hi_drawn
+	for j := textedit.first_selection_at(e, lo); j < len(e.sels); j += 1 {
+		h := e.sels[j].head
+		if textedit.sel_lo(e.sels[j]) > hi do break
+
+		// In the columns drawn; a caret at a line's end belongs to that line,
+		// not the next
+		if h < lo || h > hi {
+			continue
+		}
+
+		x := cols_x(lc, h - row.start, grid.text_x, grid.adv)
+		gfx.draw_text_caret(j, h, x, row.y, grid.lh, scale, gfx.theme.caret)
+	}
 }
 
 
@@ -957,25 +1141,37 @@ visible_lines :: proc(e: ^Editor, first, last, lo, hi: int) -> []Visible_Line {
 
 
 // A problem's underline from x1 to x2, ending at `bottom` (the row's bottom): a
-// wave in its severity's color, dots for a hint
+// wave in its severity's color, dots for a hint. Counted from the last whole
+// wave or dot starting at `from` or before it, and drawn only within `shown`
+// (pixels, left and right), so a problem reaching far out of the view costs
+// what shows
 @(private = "file")
-draw_wave :: proc(x1, x2, bottom, scale: f32, severity: textedit.Severity) {
+draw_wave :: proc(
+	x1, x2, bottom, scale: f32,
+	severity: textedit.Severity,
+	from: f32,
+	shown: [2]f32,
+) {
 	s := max(math.round(scale), 1)
 	color := severity_color(severity)
 	top := bottom - 3 * s
 
+	WAVE :: [4]f32{0, 1, 2, 1}
+	wave := WAVE
+	period := severity == .Hint ? 2 * s : 4 * s
+	skipped := max(math.floor((from - x1) / period), 0)
+	end := min(x2, shown[1])
+
 	if severity == .Hint {
-		for x := x1; x < x2; x += 2 * s {
-			gfx.fill_rect(x, top + s, s, s, color)
+		for x := x1 + skipped * period; x < end; x += 2 * s {
+			if x + s > shown[0] do gfx.fill_rect(x, top + s, s, s, color)
 		}
 		return
 	}
 
-	WAVE :: [4]f32{0, 1, 2, 1}
-	wave := WAVE
 	i := 0
-	for x := x1; x < x2; x += s {
-		gfx.fill_rect(x, top + wave[i % 4] * s, s, s, color)
+	for x := x1 + skipped * period; x < end; x += s {
+		if x + s > shown[0] do gfx.fill_rect(x, top + wave[i % 4] * s, s, s, color)
 		i += 1
 	}
 }
@@ -986,4 +1182,12 @@ draw_wave :: proc(x1, x2, bottom, scale: f32, severity: textedit.Severity) {
 @(private)
 col_x :: proc(text: string, i: int, text_x, adv: f32) -> f32 {
 	return math.round(text_x + f32(textedit.visual_col(text, i)) * adv)
+}
+
+
+// Where byte `i` of a line is drawn: its column's left (held to the columns
+// drawn, textedit.line_cols_at), on a grid of `adv` wide cells from `text_x`
+@(private = "file")
+cols_x :: proc(lc: ^textedit.Line_Cols, i: int, text_x, adv: f32) -> f32 {
+	return math.round(text_x + f32(textedit.line_cols_at(lc, i)) * adv)
 }

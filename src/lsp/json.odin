@@ -1,6 +1,6 @@
 package lsp
 
-// Reading parsed JSON (json.Value) by path, and writing values as JSON
+// Reading parsed JSON (json.Value) by path (writing it: json_write.odin)
 
 import "core:encoding/json"
 
@@ -51,14 +51,6 @@ has :: proc(v: json.Value, keys: ..string) -> bool {
 	case json.Object:  return true
 	}
 	return false
-}
-
-
-// `v` as JSON, from the temp allocator
-to_json :: proc(v: any) -> string {
-	data, err := json.marshal(v, {}, context.temp_allocator)
-	if err != nil do return "null"
-	return string(data)
 }
 
 

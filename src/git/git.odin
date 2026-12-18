@@ -46,6 +46,15 @@ Entry :: struct {
 	old_path: string, // where a rename came from, else ""
 	area:     Area,
 	kind:     Kind,
+	seen:     Seen,   // a change's (in Changes), which discarding goes on
+}
+
+// A changed file as a status saw it: a discard asked on it goes on only while
+// the file is still so
+Seen :: struct {
+	staged:   Oid, // its staged version, which discarding goes back to
+	size:     i64, // the work tree file's size, -1 without one
+	modified: i64, // and its modification time, in nanoseconds since the epoch
 }
 
 // What a merge or rebase under way is called, or ""
@@ -306,8 +315,17 @@ ascii_lower :: proc(c: u8) -> u8 {
 @(private)
 last_error :: proc(fallback: string) -> string {
 	e := lg.error_last()
-	if e == nil || e.message == nil {
-		return fallback
-	}
-	return strings.clone(string(e.message), context.temp_allocator)
+	if e == nil do return fallback
+	return error_message(e.message, fallback)
+}
+
+
+// An error's message without the space around it (the system's words in it end
+// with a line break on Windows, which a note would show), or `fallback` if that
+// leaves nothing: an empty problem reads as success (temp)
+@(private)
+error_message :: proc(message: cstring, fallback: string) -> string {
+	trimmed := strings.trim_space(string(message))
+	if trimmed == "" do return fallback
+	return strings.clone(trimmed, context.temp_allocator)
 }

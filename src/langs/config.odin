@@ -281,7 +281,9 @@ split_list :: proc(text: string, lower := false, strip := "", sep := ",") -> []s
 
 // --- Loading -----------------------------------------------------------------------
 
-// Reads the [lsp.<name>] tables, appending what is wrong with them to `problems`
+// Reads the [lsp.<name>] tables, appending what is wrong with them to
+// `problems`. A key typo doesn't know is left alone (a newer typo's: the
+// installed typo and a dev build share settings.toml)
 load_server_overrides :: proc(
 	list: ^[dynamic]Server_Override,
 	doc: ^toml.Document,
@@ -303,12 +305,39 @@ load_server_overrides :: proc(
 	for name in names {
 		o := Server_Override{name = strings.clone(name)}
 		for key, value in tables[name].(^toml.Table) {
-			if !set_override_field(&o, key, value) {
+			known := slice.contains(OVERRIDE_KEYS, key)
+			if known && !set_override_field(&o, key, value) {
 				append(problems, fmt.tprintf("lsp.%s.%s is not valid", name, key))
 			}
 		}
+
+		// A program by a relative path isn't looked for (program_path): kept
+		// as written, so saving the settings doesn't lose it
+		if lsp.program_is_relative(o.path) {
+			append(problems, fmt.tprintf("lsp.%s.path must be an absolute path", name))
+		}
+		by_command := o.path == "" && len(o.command) > 0
+		if by_command && lsp.program_is_relative(o.command[0]) {
+			problem := "lsp.%s.command must name its program on PATH or by an absolute path"
+			append(problems, fmt.tprintf(problem, name))
+		}
 		append(list, o)
 	}
+}
+
+
+// The keys of a server's table typo reads
+@(private = "file")
+OVERRIDE_KEYS := []string {
+	"enabled",
+	"path",
+	"command",
+	"languages",
+	"extensions",
+	"root_markers",
+	"install",
+	"settings",
+	"init_options",
 }
 
 
@@ -370,35 +399,47 @@ toml_strings :: proc(value: toml.Value) -> (out: []string, ok: bool) {
 
 // --- Saving ------------------------------------------------------------------------
 
+// A key of a server's [lsp.<name>] table and its value as TOML text
+Override_Line :: struct {
+	key, value: string,
+}
+
+
+// The keys a server's table sets, as written to settings.toml (temp)
+override_lines :: proc(o: Server_Override) -> []Override_Line {
+	lines := make([dynamic]Override_Line, context.temp_allocator)
+
+	if enabled, ok := o.enabled.?; ok {
+		append(&lines, Override_Line{"enabled", fmt.tprintf("%v", enabled)})
+	}
+	if o.path != "" do append(&lines, Override_Line{"path", toml.quote(o.path)})
+	if o.command != nil do append(&lines, Override_Line{"command", toml_list(o.command)})
+	if o.languages != nil do append(&lines, Override_Line{"languages", toml_list(o.languages)})
+	if o.extensions != nil {
+		append(&lines, Override_Line{"extensions", toml_list(o.extensions)})
+	}
+	if o.root_markers != nil {
+		append(&lines, Override_Line{"root_markers", toml_list(o.root_markers)})
+	}
+	if install, ok := o.install.?; ok {
+		// One command stays a string, as older settings files have it
+		value := len(install) == 1 ? toml.quote(install[0]) : toml_list(install)
+		append(&lines, Override_Line{"install", value})
+	}
+	if o.settings != "" {
+		append(&lines, Override_Line{"settings", toml.from_json(o.settings)})
+	}
+	if o.init_options != "" {
+		append(&lines, Override_Line{"init_options", toml.from_json(o.init_options)})
+	}
+	return lines[:]
+}
+
+
 // The [lsp.<name>] tables, as written to settings.toml
 write_server_overrides :: proc(sb: ^strings.Builder, list: []Server_Override) {
 	for o in list {
-		Line :: struct {
-			key, value: string,
-		}
-		lines := make([dynamic]Line, context.temp_allocator)
-
-		if enabled, ok := o.enabled.?; ok {
-			append(&lines, Line{"enabled", fmt.tprintf("%v", enabled)})
-		}
-		if o.path != "" do append(&lines, Line{"path", toml.quote(o.path)})
-		if o.command != nil do append(&lines, Line{"command", toml_list(o.command)})
-		if o.languages != nil do append(&lines, Line{"languages", toml_list(o.languages)})
-		if o.extensions != nil do append(&lines, Line{"extensions", toml_list(o.extensions)})
-		if o.root_markers != nil {
-			append(&lines, Line{"root_markers", toml_list(o.root_markers)})
-		}
-		if install, ok := o.install.?; ok {
-			// One command stays a string, as older settings files have it
-			value := len(install) == 1 ? toml.quote(install[0]) : toml_list(install)
-			append(&lines, Line{"install", value})
-		}
-		if o.settings != "" {
-			append(&lines, Line{"settings", toml.from_json(o.settings)})
-		}
-		if o.init_options != "" {
-			append(&lines, Line{"init_options", toml.from_json(o.init_options)})
-		}
+		lines := override_lines(o)
 		if len(lines) == 0 do continue
 
 		width := 0

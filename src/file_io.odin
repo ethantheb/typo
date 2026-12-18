@@ -10,6 +10,7 @@ import "core:sync"
 import "core:thread"
 
 import "buffer"
+import "longpath"
 import "savefile"
 import "syntax"
 import "textedit"
@@ -463,13 +464,20 @@ load_file :: proc(job: Load_Job, report: bool) -> (r: Load_Result, done: bool) {
 	r.real = real
 	defer if !done do delete(real) // a cancelled load hands nothing over
 
-	// A path that doesn't exist opens as an empty, new file
-	stamp, exists := file_stamp(job.path)
-	if !exists {
+	// A path that doesn't exist opens as an empty, new file. One that can't be
+	// looked at (a network error, access denied) may well exist: it isn't
+	// opened, or saving would write over it
+	stamp, stamp_err := file_stamp(job.path)
+	switch stamp_err {
+	case .None:
+	case .Missing:
 		r.status = .New_File
 		r.hash = file_hash(nil)
 		buffer.buffer_init(&r.buf, nil)
 		syntax.highlighter_open(&r.hl, &r.buf, job.path)
+		return r, true
+	case .Busy, .Failed:
+		r.status = .Error
 		return r, true
 	}
 
@@ -579,7 +587,7 @@ write_file :: proc(job: ^Write_Job) -> (r: Write_Result) {
 	r.id = job.id
 	r.path = strings.clone(job.path)
 	if job.make_dirs {
-		_ = os.make_directory_all(os.dir(job.path))
+		_ = os.make_directory_all(longpath.utf8(os.dir(job.path)))
 	}
 
 	// The text, hashed as it is written
@@ -682,17 +690,18 @@ patch_file :: proc(job: ^Patch_Job) -> (r: Patch_Result) {
 }
 
 
-// Renames a file or folder, unless something has its new name (only the case
-// differing is the same file on Windows)
+// Renames a file or folder, unless something has its new name. The rename
+// itself refuses, so a file there that can't be looked at isn't replaced
 @(private = "file")
 rename_item :: proc(job: ^Rename_Job) -> Rename_Result {
 	r := Rename_Result{from = strings.clone(job.from), to = strings.clone(job.to)}
 
-	same_file := ODIN_OS == .Windows && strings.equal_fold(job.to, job.from)
-	if os.exists(job.to) && !same_file {
+	switch err, problem := savefile.move(job.from, job.to); err {
+	case .None:
+	case .Exists:
 		r.problem = strings.concatenate({filepath.base(job.to), " already exists."})
-	} else if err := os.rename(job.from, job.to); err != nil {
-		r.problem = strings.concatenate({"Couldn't rename: ", os.error_string(err)})
+	case .Failed:
+		r.problem = strings.concatenate({"Couldn't rename: ", problem})
 	}
 	return r
 }
@@ -705,7 +714,7 @@ delete_item :: proc(job: ^Delete_Job) -> Delete_Result {
 	switch {
 	case !job.permanent:
 		r.outcome = trash.move(job.path)
-	case os.remove_all(job.path) != nil:
+	case !remove_tree(job.path):
 		r.outcome = .Failed
 	case:
 		r.outcome = .Done

@@ -10,6 +10,7 @@ package plugins
 
 import "base:runtime"
 import "core:c"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -94,6 +95,17 @@ fn_spawn :: proc "c" (L: ^lua.State) -> c.int {
 	lua.getfield(L, 1, "cwd")
 	cwd := strings.clone(lua_string(L, -1), context.temp_allocator)
 	lua.pop(L, 1)
+	if cwd == "" {
+		cwd = spawn_folder()
+	} else if env.folder_path != nil {
+		full, why := env.folder_path(cwd)
+		if why != "" {
+			lua.pushnil(L)
+			push_string(L, why)
+			return 2
+		}
+		cwd = full
+	}
 	vars := env_list(L, 1)
 	lua.getfield(L, 1, "stderr")
 	discard_stderr := lua.type(L, -1) == .BOOLEAN && !lua.toboolean(L, -1)
@@ -145,6 +157,20 @@ fn_spawn :: proc "c" (L: ^lua.State) -> c.int {
 
 	lua.pushinteger(L, lua.Integer(child.id))
 	return 1
+}
+
+
+// Where a process starts without a `cwd`, as servers do: the project's folder,
+// else the user's home folder, never typo's own (the system folder) (temp)
+@(private = "file")
+spawn_folder :: proc() -> string {
+	if env.project_root != nil {
+		root := env.project_root()
+		if root != "" do return root
+	}
+
+	home, _ := os.user_home_dir(context.temp_allocator)
+	return home
 }
 
 

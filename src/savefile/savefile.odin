@@ -7,15 +7,22 @@ package savefile
 //  - the file keeps its permissions (on Windows ReplaceFileW keeps its
 //    attributes, ACLs, streams and creation time);
 //  - a file with hard links is written in place, so every link sees the text;
-//  - where the original can't be replaced (another program holds it open
-//    without letting it be deleted), it is written in place too.
+//  - where the original is still there but can't be replaced (another
+//    program holds it open without letting it be deleted, replacing it is
+//    denied, a file system that can't replace), it is written in place too,
+//    the temporary file kept until that is done;
+//  - a new file never replaces one that came meanwhile, and an original that
+//    can't be looked at is left alone.
 // Temporary names are unique (two windows saving one file don't collide).
+// Paths go through longpath, so a file past MAX_PATH saves as any other.
 // Runs on any thread
 
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+
+import "../longpath"
 
 
 // How many links are followed before giving up (a loop)
@@ -26,6 +33,19 @@ MAX_LINKS :: 16
 @(private = "file")
 counter: int
 
+// For tests: runs just before the temporary file is put in place
+@(private, thread_local)
+test_before_replace: proc(target: string)
+
+// What putting the temporary file in place of the original came to
+@(private)
+Replace_Outcome :: enum {
+	Replaced,
+	Held,   // the original is as it was and can't be replaced: written in place
+	Failed, // the original is as it was, or a file that came meanwhile is
+	Lost,   // the original isn't at its name anymore: the new text is in the temporary file
+}
+
 
 // Writes `parts`, one after another, as the file's new contents. Returns why
 // it failed (temp), or ""
@@ -34,38 +54,59 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 
 	// What is there now: its permissions are kept, and hard links get the text
 	// (one that can't be looked at is still there: it is replaced, not moved over)
-	info, stat_err := os.stat(target, context.temp_allocator)
+	info, stat_err := os.stat(longpath.utf8(target), context.temp_allocator)
 	exists := stat_err != .Not_Exist
 	known := stat_err == nil
 	if known && link_count(target) > 1 {
-		return write_in_place(target, parts)
+		problem, _ = write_in_place(target, parts)
+		return
 	}
 
 	// The temporary file, flushed to disk
-	n := sync.atomic_add(&counter, 1)
-	tmp := fmt.tprintf("%s.%d-%d.typo.tmp", target, os.get_pid(), n)
+	tmp := temporary_name(target)
 	mode := known ? info.mode & os.Permissions_All : os.Permissions_Default_File
 	if problem = write_new(tmp, parts, mode, known); problem != "" {
-		_ = os.remove(tmp)
+		_ = os.remove(longpath.utf8(tmp))
 		return
 	}
 
 	// In place of the original
-	replace_problem := replace(tmp, target, exists)
-	if replace_problem == "" do return ""
-
-	// The original gone and the new text only in the temporary file: it stays,
-	// and the problem says where
-	if !os.exists(target) {
-		return fmt.tprintf("%s; the new text is in %s", replace_problem, tmp)
-	}
-
-	// Not replaceable (held open by another program): written in place
-	_ = os.remove(tmp)
-	if exists && write_in_place(target, parts) == "" {
+	if test_before_replace != nil do test_before_replace(target)
+	outcome, replace_problem := replace(tmp, target, exists)
+	switch outcome {
+	case .Replaced:
 		return ""
+
+	case .Failed:
+		_ = os.remove(longpath.utf8(tmp))
+		return replace_problem
+
+	case .Lost:
+		return fmt.tprintf("%s; the new text is in %s", replace_problem, tmp)
+
+	case .Held:
+		// Written where it is; the temporary file goes once that is done, or
+		// stays if the original was cut short
+		in_place, touched := write_in_place(target, parts)
+		if in_place != "" && touched {
+			return fmt.tprintf("%s; the new text is in %s", in_place, tmp)
+		}
+		_ = os.remove(longpath.utf8(tmp))
+
+		if in_place == "" do return ""
+		if read_only(target) do return "it is read-only"
+		return replace_problem
 	}
 	return replace_problem
+}
+
+
+// A unique name beside `target` for a file of save's own (temp), which
+// watchers skip (is_temporary)
+@(private)
+temporary_name :: proc(target: string) -> string {
+	n := sync.atomic_add(&counter, 1)
+	return fmt.tprintf("%s.%d-%d.typo.tmp", target, os.get_pid(), n)
 }
 
 
@@ -74,12 +115,12 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 resolve_links :: proc(path: string) -> string {
 	current := path
 	for _ in 0 ..< MAX_LINKS {
-		info, err := os.lstat(current, context.temp_allocator)
+		info, err := os.lstat(longpath.utf8(current), context.temp_allocator)
 		if err != nil || info.type != .Symlink {
 			return current
 		}
 
-		link, link_err := os.read_link(current, context.temp_allocator)
+		link, link_err := os.read_link(longpath.utf8(current), context.temp_allocator)
 		if link_err != nil || link == "" {
 			return current
 		}
@@ -99,7 +140,7 @@ resolve_links :: proc(path: string) -> string {
 // Creates `path` with `parts`, flushed to disk
 @(private = "file")
 write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: bool) -> string {
-	f, err := os.open(path, {.Write, .Create, .Trunc, .Excl}, mode)
+	f, err := os.open(longpath.utf8(path), {.Write, .Create, .Trunc, .Excl}, mode)
 	if err != nil {
 		return fmt.tprintf("it can't be created (%s)", os.error_string(err))
 	}
@@ -112,20 +153,21 @@ write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: 
 }
 
 
-// Writes the file where it is, truncated to the new contents
+// Writes the file where it is, truncated to the new contents. `touched` once
+// it was truncated: a failure after that leaves it cut short
 @(private = "file")
-write_in_place :: proc(path: string, parts: [][]u8) -> string {
+write_in_place :: proc(path: string, parts: [][]u8) -> (problem: string, touched: bool) {
 	// Truncated once open: opening with .Trunc fails on Windows (core:os asks
 	// for TRUNCATE_EXISTING without the GENERIC_WRITE right it needs)
-	f, err := os.open(path, {.Write})
+	f, err := os.open(longpath.utf8(path), {.Write})
 	if err != nil {
-		return fmt.tprintf("it can't be written (%s)", os.error_string(err))
+		return fmt.tprintf("it can't be written (%s)", os.error_string(err)), false
 	}
 	if terr := os.truncate(f, 0); terr != nil {
 		os.close(f)
-		return fmt.tprintf("it can't be written (%s)", os.error_string(terr))
+		return fmt.tprintf("it can't be written (%s)", os.error_string(terr)), false
 	}
-	return write_parts(f, parts)
+	return write_parts(f, parts), true
 }
 
 

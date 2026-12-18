@@ -89,10 +89,14 @@ Command :: enum {
 	Reset_Zoom,
 	Open_Git,
 	Open_Project,
+	Open_Folder,
+	New_File,
+	New_Window,
 	Split_Right,
 	Split_Down,
 	Command_Palette,
 	Restart_App,
+	Quit,
 	Markdown_Bold,
 	Markdown_Italic,
 	Markdown_Strikethrough,
@@ -216,10 +220,14 @@ COMMANDS := [Command]Command_Info {
 	.Reset_Zoom           = {"reset_zoom", "Reset zoom", {"Ctrl+0", "Ctrl+Keypad 0"}},
 	.Open_Git             = {"open_git", "Open Git pane", {"Ctrl+Shift+G"}},
 	.Open_Project         = {"open_project", "Open project", {"Ctrl+R"}},
+	.Open_Folder          = {"open_folder", "Open folder…", {}},
+	.New_File             = {"new_file", "New file", {"Ctrl+N"}},
+	.New_Window           = {"new_window", "New window", {"Ctrl+Shift+N"}},
 	.Split_Right          = {"split_right", "Split right", {"Ctrl+\\"}},
 	.Split_Down           = {"split_down", "Split down", {"Ctrl+Shift+\\"}},
 	.Command_Palette      = {"command_palette", "Command palette", {"Ctrl+Shift+P"}},
 	.Restart_App          = {"restart_typo", "Restart typo", {}},
+	.Quit                 = {"quit", "Quit", {}},
 
 	// Markdown files only (MARKDOWN_COMMANDS). Keys as in Obsidian, Typora and
 	// Markdown All in One; Ctrl+B and Ctrl+K are another command's elsewhere
@@ -288,6 +296,7 @@ DEFAULT_TERMINAL_COMMANDS :: bit_set[Command]{
 	.Split_Right,
 	.Split_Down,
 	.Command_Palette,
+	.New_Window,
 }
 
 // Commands that act on an editor's text, which a terminal has no use for: their
@@ -358,7 +367,7 @@ Bindings :: [Command][MAX_CHORDS]Chord
 // Runs a command. Returns false if it doesn't apply (e.g. Save with no file open)
 run_command :: proc(cmd: Command) -> bool {
 	#partial switch cmd {
-	case .Find_File:       find_file()
+	case .Find_File:       finder_toggle()
 	case .Go_To_Symbol:    lsp_find_workspace_symbols()
 	case .Toggle_Sidebar:  g.sidebar_visible = !g.sidebar_visible
 	case .Toggle_Terminal: terminal_toggle()
@@ -396,6 +405,18 @@ run_command :: proc(cmd: Command) -> bool {
 
 	case .Open_Project:
 		project_picker_toggle()
+
+	case .Open_Folder:
+		show_open_folder_dialog()
+
+	case .New_File:
+		return new_file()
+
+	case .New_Window:
+		launch_window("") // an empty window, as VS Code and Zed open
+
+	case .Quit:
+		request_quit()
 
 	case .Split_Right:
 		return pane_split(.Right)

@@ -7,6 +7,7 @@ import "core:log"
 import "core:os"
 import "core:reflect"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -314,6 +315,64 @@ test_session_runs_command :: proc(t: ^testing.T) {
 		found ||= strings.contains(line, "hello-from-pty")
 	}
 	testing.expect(t, found, "command output not on screen")
+}
+
+
+// Tests that change the process's current folder, or start a program by name
+// that a current folder could hold, one at a time
+@(private)
+cwd_lock: sync.Mutex
+
+
+// The shell is the one found where Windows looks for programs, never one in
+// typo's current folder (a project typo was started in)
+@(test)
+test_shell_ignores_a_planted_program :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	// A folder holding another program named cmd.exe (a copy of hostname.exe)
+	tmp, _ := os.temp_directory(context.temp_allocator)
+	dir := fmt.tprintf(`%s\typo-planted-shell-%d`, tmp, os.get_pid())
+	_ = os.make_directory_all(dir)
+	defer os.remove_all(dir)
+	system := fmt.tprintf(`%s\System32`, os.get_env("SystemRoot", context.temp_allocator))
+	plant := fmt.tprintf(`%s\cmd.exe`, dir)
+	err := os.copy_file(plant, fmt.tprintf(`%s\hostname.exe`, system))
+	testing.expect(t, err == nil, "can't plant a program")
+
+	s: Session
+	testing.expect(t, session_init(&s, 60, 10, noop, nil))
+	defer session_destroy(&s)
+
+	// Started from that folder. The shell running the tests may have set
+	// NoDefaultCurrentDirectoryInExePath, with which CreateProcessW wouldn't
+	// look in the current folder, fix or not
+	{
+		sync.guard(&cwd_lock)
+		no_cwd := os.get_env("NoDefaultCurrentDirectoryInExePath", context.temp_allocator)
+		_ = os.unset_env("NoDefaultCurrentDirectoryInExePath")
+		old := os.get_working_directory(context.temp_allocator) or_else ""
+		_ = os.set_working_directory(dir)
+
+		testing.expect(t, session_spawn(&s, "cmd.exe /c echo typo-real-shell", system))
+
+		_ = os.set_working_directory(old)
+		if no_cwd != "" do _ = os.set_env("NoDefaultCurrentDirectoryInExePath", no_cwd)
+	}
+
+	exited := false
+	deadline := time.tick_now()
+	for !exited && time.tick_since(deadline) < 10 * time.Second {
+		exited = session_pump(&s, 4 * time.Millisecond).ended
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect(t, exited, "process exit was not reported")
+
+	found := false
+	for line in screen_text(&s) {
+		found ||= strings.contains(line, "typo-real-shell")
+	}
+	testing.expect(t, found, "the planted program ran")
 }
 
 
@@ -666,7 +725,7 @@ test_remote_session_reattach :: proc(t: ^testing.T) {
 	session_init(&again, 60, 10, noop, nil)
 	defer session_destroy(&again)
 	session_resize(&again, 60, 10, 9, 18)
-	session_attach_remote(&again, &client, address, "", display, 1000)
+	session_attach_remote(&again, &client, address, ours(&client), display, 1000)
 	testing.expect(t, pump_until_shown(&again, "row 40"), "the screen didn't come back")
 	testing.expect(t, scrollback_rows(&again) > 30, "the history didn't come back")
 
@@ -681,6 +740,19 @@ test_remote_session_reattach :: proc(t: ^testing.T) {
 	// Closing it ends it in herdr-core
 	session_kill(&again)
 	testing.expect(t, !again.running)
+}
+
+
+// The labels the tests' herdr-core terminals carry
+@(private = "file")
+TEST_LABELS := []string{"typo=1"}
+
+
+// What a test's terminal is, attached again: on the client's core, labeled as
+// the tests label them
+@(private = "file")
+ours :: proc(client: ^herdr.Client) -> herdr.Expect {
+	return {core = herdr.client_status(client).core_id, labels = TEST_LABELS}
 }
 
 
@@ -860,7 +932,8 @@ test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
 		defer session_destroy(&again)
 		session_resize(&again, cols, rows, 9, 18)
 		let_go_at := herdr.Size{c.size.cols, c.size.rows}
-		session_attach_remote(&again, &client, address, "", display, 1000, let_go_at)
+		expect := ours(&client)
+		session_attach_remote(&again, &client, address, expect, display, 1000, let_go_at)
 		if c.then != {} {
 			session_resize(&again, c.then.cols, c.then.rows, 9, 18)
 		}
@@ -962,7 +1035,8 @@ test_remote_resize_while_busy :: proc(t: ^testing.T) {
 	session_init(&again, 80, 30, noop, nil)
 	defer session_destroy(&again)
 	session_resize(&again, 80, 30, 9, 18)
-	session_attach_remote(&again, &client, address, "", display, 1000, herdr.Size{80, 30})
+	let_go_at := herdr.Size{80, 30}
+	session_attach_remote(&again, &client, address, ours(&client), display, 1000, let_go_at)
 	session_resize(&again, 80, 40, 9, 18)
 	testing.expect(t, pump_until_shown(&again, "tick"), "the screen didn't come back")
 

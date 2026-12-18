@@ -74,6 +74,7 @@ ERROR         :: -1
 ENOTFOUND     :: -3
 EUNBORNBRANCH :: -9
 ELOCKED       :: -14
+EMODIFIED     :: -15 // typo's patch: the index file changed since it was read
 EOWNER        :: -36
 
 // git_repository_open_flag_t
@@ -217,6 +218,12 @@ Index_Entry :: struct {
 	path:           cstring,
 }
 
+// git_index_entry_extended_flag_t: added with git add -N, its content not yet
+INDEX_ENTRY_INTENT_TO_ADD :: 1 << 13
+
+// git_filemode_t: a submodule's commit
+FILEMODE_COMMIT :: 0o160000
+
 // A buffer libgit2 fills; freed with buf_dispose
 Buf :: struct {
 	ptr:      [^]u8,
@@ -246,6 +253,7 @@ Filter_Mode :: enum c.int {
 // git_checkout_strategy_t
 CHECKOUT_FORCE                  :: 1 << 1
 CHECKOUT_DISABLE_PATHSPEC_MATCH :: 1 << 13
+CHECKOUT_DONT_WRITE_INDEX       :: 1 << 23
 
 CHECKOUT_OPTIONS_VERSION :: 1
 

@@ -1,6 +1,7 @@
 package editor
 
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 import "buffer"
@@ -71,6 +72,7 @@ text_editor_marked :: proc(text: string) -> ^Editor {
 destroy_text_editor :: proc(e: ^Editor) {
 	syntax.highlighter_close(&e.hl)
 	buffer.buffer_destroy(&e.buf)
+	textedit.col_table_destroy(&e.col_table)
 	delete(e.sels)
 	delete(e.path)
 	free(e)
@@ -427,4 +429,200 @@ test_text_bracket_marks :: proc(t: ^testing.T) {
 	tv_key(e, sdl.K_BACKSPACE)
 	_, _, emptied_marked := matching_brackets(e)
 	testing.expect(t, !emptied_marked)
+}
+
+
+@(private = "file")
+Occurrence_Case :: struct {
+	text:   string, // as text_editor_marked reads it
+	needle: string, // what is marked elsewhere ("": nothing)
+	whole:  bool,
+}
+
+
+// Only a selection on one line is marked elsewhere, never the word at a caret
+// (typed or placed): a selected word as a whole word, other text anywhere
+@(test)
+test_occurrences_marked :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	was := g.settings.highlight_words
+	g.settings.highlight_words = true
+	defer g.settings.highlight_words = was
+
+	cases := []Occurrence_Case {
+		{"if x th|en y then", "", false},
+		{"if x then| y then", "", false},
+		{"if x [then] y then", "then", true},
+		{"if x ]then[ y then", "then", true},
+		{"if x [the]n y then", "the", false},
+		{"if [x th]en y then", "x th", false},
+		{"if x [then\n] y", "", false},
+		{"if x[  ]y", "", false},
+		{"[if] x [then]", "", false},
+	}
+	for c in cases {
+		e := text_editor_marked(c.text)
+		defer destroy_text_editor(e)
+
+		needle, whole, at := occurrence_needle(e)
+		testing.expectf(t, needle == c.needle, "%q: marks %q", c.text, needle)
+		testing.expectf(t, whole == c.whole, "%q: whole word %v", c.text, whole)
+		if needle != "" {
+			testing.expectf(t, at == textedit.sel_lo(e.sels[0]), "%q: at %d", c.text, at)
+		}
+	}
+
+	// Typed: the word being typed isn't marked
+	e := text_editor_at("then x |")
+	defer destroy_text_editor(e)
+
+	tv_type(e, "then")
+	needle, _, _ := occurrence_needle(e)
+	testing.expectf(t, needle == "", "typing marks %q", needle)
+}
+
+
+// Up, Down, Home and End at carets all along long lines (their columns from
+// the editor's table) put each caret where counting from its line's start
+// does: lines of tabs, wide and invalid characters, indented and blank, keys
+// pressed again keeping the column wanted, with Shift too
+@(test)
+test_text_keys_at_many_carets_on_long_lines :: proc(t: ^testing.T) {
+	doc := long_lines_doc()
+	e := text_editor_at(strings.concatenate({"|", doc}, context.temp_allocator))
+	defer destroy_text_editor(e)
+	oracle := text_editor_at(strings.concatenate({"|", doc}, context.temp_allocator))
+	defer destroy_text_editor(oracle)
+	defer free_all(context.temp_allocator)
+
+	Press :: struct {
+		key:   sdl.Keycode,
+		mod:   sdl.Keymod,
+		every: int, // carets that many characters apart along the lines first
+	}
+	presses := [?]Press {
+		{sdl.K_DOWN, {}, 13},
+		{sdl.K_DOWN, {}, 0},
+		{sdl.K_UP, {}, 0},
+		{sdl.K_UP, {}, 0},
+		{sdl.K_UP, {}, 13},
+		{sdl.K_HOME, {}, 13},
+		{sdl.K_HOME, {}, 0},
+		{sdl.K_END, {}, 13},
+		{sdl.K_DOWN, {}, 0},
+		{sdl.K_DOWN, sdl.KMOD_SHIFT, 13},
+		{sdl.K_UP, sdl.KMOD_SHIFT, 0},
+		{sdl.K_HOME, sdl.KMOD_SHIFT, 13},
+
+		// Far apart: counted on from the line's marks
+		{sdl.K_DOWN, {}, 1999},
+		{sdl.K_UP, {}, 0},
+		{sdl.K_UP, {}, 0},
+		{sdl.K_UP, {}, 2999},
+		{sdl.K_DOWN, {}, 0},
+		{sdl.K_END, {}, 2999},
+		{sdl.K_UP, {}, 0},
+		{sdl.K_DOWN, {}, 0},
+	}
+	for press, n in presses {
+		if press.every > 0 do carets_along(e, press.every)
+
+		// Where counting from each line's start puts them
+		want := make([]Selection, len(e.sels), context.temp_allocator)
+		for s, i in e.sels {
+			head, col := counted_move(e, press.key, s)
+			anchor := press.mod == {} ? head : s.anchor
+			want[i] = {anchor, head, col}
+		}
+		clear(&oracle.sels)
+		append(&oracle.sels, ..want)
+		oracle.primary = e.primary
+		textedit.normalize(oracle)
+
+		tv_key(e, press.key, press.mod)
+		same := len(e.sels) == len(oracle.sels) && e.primary == oracle.primary
+		for s, i in e.sels {
+			if !same do break
+			same = s == oracle.sels[i]
+		}
+		testing.expectf(t, same, "press %d (%v): carets not where counted", n, press.key)
+	}
+}
+
+
+// Lines of every kind for the keys, each several marks' strides long but the
+// short ones (temp)
+@(private = "file")
+long_lines_doc :: proc() -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	stride := textedit.COL_MARK_STRIDE
+
+	strings.write_string(&sb, "\t\tshort, indented\n")
+	for len(sb.buf) < 3 * stride {
+		strings.write_string(&sb, "a\tb漢字\t🙂x,é \t\xffz")
+	}
+	strings.write_string(&sb, "\n    ")
+	mark := len(sb.buf)
+	for len(sb.buf) - mark < 2 * stride + 100 {
+		strings.write_string(&sb, "東京\té,")
+	}
+	strings.write_string(&sb, "\n\n\t")
+	mark = len(sb.buf)
+	for len(sb.buf) - mark < 2 * stride {
+		strings.write_string(&sb, "plain text ")
+	}
+	// A blank line of tabs and spaces
+	strings.write_string(&sb, "\n")
+	for k in 0 ..< stride + 10 {
+		strings.write_string(&sb, k % 3 == 0 ? "\t" : " ")
+	}
+	strings.write_string(&sb, "\nend")
+	return strings.to_string(sb)
+}
+
+
+// A caret at every `every`th character of every line, and at each line's end;
+// the primary halfway
+@(private = "file")
+carets_along :: proc(e: ^Editor, every: int) {
+	clear(&e.sels)
+	for line in 0 ..< buffer.line_count(&e.buf) {
+		text, start := textedit.line_text(e, line)
+		k := 0
+		for _, i in text {
+			if k % every == 0 do append(&e.sels, Selection{start + i, start + i, -1})
+			k += 1
+		}
+		append(&e.sels, Selection{start + len(text), start + len(text), -1})
+	}
+	e.primary = len(e.sels) / 2
+	textedit.normalize(e)
+}
+
+
+// Where a key moves a selection's head, and the column it keeps, counted from
+// the start of each line it reads, as the text view did before its table
+@(private = "file")
+counted_move :: proc(e: ^Editor, key: sdl.Keycode, s: Selection) -> (head, col: int) {
+	line := buffer.offset_to_line(&e.buf, s.head)
+	switch key {
+	case sdl.K_HOME:
+		text, start := textedit.line_text(e, line)
+		indent := textedit.indent_len(text)
+		return s.head == start + indent ? start : start + indent, -1
+	case sdl.K_END:
+		return buffer.line_end(&e.buf, line), -1
+	}
+
+	col = s.col
+	if col < 0 {
+		text, start := textedit.line_text(e, line)
+		col = textedit.visual_col(text, s.head - start)
+	}
+	target := line + (key == sdl.K_UP ? -1 : 1)
+	if target < 0 do return 0, col
+	if target >= buffer.line_count(&e.buf) do return buffer.length(&e.buf), col
+
+	text, start := textedit.line_text(e, target)
+	return start + textedit.byte_at_col(text, col), col
 }

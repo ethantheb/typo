@@ -8,6 +8,8 @@ import "core:strings"
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "gfx"
+import "git"
+import "term"
 
 // Dialogs: a panel over the dimmed window with a message and up to three
 // buttons. Enter presses the focused button (arrows and Tab move the focus), Esc
@@ -45,19 +47,23 @@ Reloading :: struct {
 	path: string, // owned; a file changed on disk under unsaved edits (file_sync.odin)
 }
 Overwriting :: struct {
-	path: string, // owned; a file being saved over a version typo hasn't read
+	path:    string, // owned; a file being saved over a version typo hasn't read
+	in_flow: bool,   // asked by the unsaved-changes flow's Save, which the answer goes on with
 }
 Opening_Large :: struct {
 	id: u64, // the load of a file larger than the ask_above_mb setting
 }
 Ending_Programs :: struct {} // the unsaved-changes flow's step for running programs
 Git_Discarding :: struct {
-	tracked:   []string, // owned; files whose changes go back to the staged version
-	untracked: []string, // owned; files deleted
-	notice:    bool,     // asked from outside the Git pane: a failure shows in a dialog
+	tracked:   []string,   // owned; files whose changes go back to the staged version
+	seen:      []git.Seen, // owned; each tracked file as the status showed it
+	untracked: []string,   // owned; files deleted
+	notice:    bool,       // asked from outside the Git pane: a failure shows in a dialog
 }
 Git_Remote_Failed :: struct {
-	line: string, // owned; the git command that failed, to run in a terminal
+	line: string,             // owned; the git command that failed, as typed (shown)
+	run:  term.Shell_Command, // owned; it, to run in a terminal
+	cwd:  string,             // owned; the folder it ran in
 }
 Opening_Link :: struct {
 	url: string, // owned; a link whose scheme isn't one typo opens without asking
@@ -136,10 +142,14 @@ dialog_close :: proc() {
 	case Removing_Server: delete(p.name)
 	case Reloading:       delete(p.path)
 	case Overwriting:     delete(p.path)
-	case Git_Remote_Failed: delete(p.line)
+	case Git_Remote_Failed:
+		delete(p.line)
+		shell_command_destroy(p.run)
+		delete(p.cwd)
 	case Opening_Link:    delete(p.url)
 	case Git_Discarding:
 		delete_paths(p.tracked)
+		delete(p.seen)
 		delete_paths(p.untracked)
 	}
 
@@ -194,6 +204,7 @@ dialog_apply :: proc(choice: int) {
 
 		switch p.scope {
 		case .User:
+			settings_file_reset_all(&g.settings)
 			settings_reset_all(&g.settings)
 			settings_changed()
 		case .Project:
@@ -211,7 +222,11 @@ dialog_apply :: proc(choice: int) {
 		reload_answer(p.path, reload = confirmed)
 
 	case Overwriting:
-		overwrite_answer(p.path, confirmed)
+		if p.in_flow {
+			unsaved_overwrite_answer(p.path, confirmed)
+		} else {
+			overwrite_answer(p.path, confirmed)
+		}
 
 	case Opening_Large:
 		large_file_answer(p.id, open = confirmed)
@@ -675,16 +690,10 @@ unsaved_answer :: proc(p: ^Pane, choice: int) {
 	u := &g.unsaved
 
 	switch choice {
-	case 0: // Save; asked again if edited before the write landed
+	case 0: // Save, asking first if the file on disk isn't what typo read
 		e := p.content.(^Editor)
-		if !editor_save(e) {
-			name := strings.clone(relative_to_root(e.path), context.temp_allocator)
-			unsaved_reset()
-			message := fmt.tprintf("%s could not be saved, so nothing was closed.", name)
-			show_notice("Couldn't save", message)
-			return
-		}
-		unsaved_next()
+		if ask_overwrite(e, in_flow = true) do return
+		unsaved_save(e)
 
 	case 1: // Don't save
 		ordered_remove(&u.asking, 0)
@@ -693,6 +702,42 @@ unsaved_answer :: proc(p: ^Pane, choice: int) {
 	case: // Cancel
 		unsaved_reset()
 	}
+}
+
+
+// Saves a file the flow asked about, then goes on (asking again if it is
+// edited before the write landed)
+@(private = "file")
+unsaved_save :: proc(e: ^Editor) {
+	if !editor_save(e) {
+		name := strings.clone(relative_to_root(e.path), context.temp_allocator)
+		unsaved_reset()
+		message := fmt.tprintf("%s could not be saved, so nothing was closed.", name)
+		show_notice("Couldn't save", message)
+		return
+	}
+	unsaved_next()
+}
+
+
+// Save over the version on disk, or Cancel, which stops the flow
+@(private = "file")
+unsaved_overwrite_answer :: proc(path: string, confirmed: bool) {
+	u := &g.unsaved
+	if !confirmed {
+		unsaved_reset()
+		return
+	}
+
+	// The file asked about, unless it closed meanwhile
+	if len(u.asking) > 0 {
+		e, is_editor := u.asking[0].content.(^Editor)
+		if is_editor && e.disk.path == path {
+			unsaved_save(e)
+			return
+		}
+	}
+	unsaved_next()
 }
 
 
@@ -744,7 +789,8 @@ ask_delete_file :: proc(path: string, permanent := false) {
 
 // Asks before resetting the user's settings, or removing the project's values
 ask_reset_settings :: proc(scope := Settings_Scope.User) {
-	message := "Reset all settings, including keybindings, to their defaults?"
+	message := "Reset all settings to their defaults? Keybindings, language servers' " +
+	           "settings and plugins' settings are reset too."
 	if scope == .Project {
 		message = "Remove every setting this project sets, so yours apply? Its pinned " +
 		          "files stay."

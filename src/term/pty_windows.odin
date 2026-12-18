@@ -19,19 +19,6 @@ HPCON :: distinct win.HANDLE
 @(private = "file")
 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE :: 0x00020016
 
-foreign import kernel32 "system:Kernel32.lib"
-
-@(private = "file", default_calling_convention = "system")
-foreign kernel32 {
-	SearchPathW :: proc(
-		lpPath, lpFileName, lpExtension: win.LPCWSTR,
-		nBufferLength: win.DWORD,
-		lpBuffer: win.LPWSTR,
-		lpFilePart: ^win.LPWSTR,
-	) -> win.DWORD ---
-}
-
-
 // --- ConPTY ------------------------------------------------------------------------
 
 // Pseudo console implementations: the newer conpty.dll and OpenConsole.exe that
@@ -216,8 +203,8 @@ Pty :: struct {
 
 
 // The shell to run when none is configured: PowerShell 7, then Windows
-// PowerShell, then cmd. Looked up on PATH once: the settings window shows it
-// every frame
+// PowerShell, then cmd. Looked up once, where pty_spawn looks (never the
+// current folder): the settings window shows it every frame
 default_shell :: proc() -> string {
 	sync.once_do(&shell_once, find_default_shell)
 	return shell_found
@@ -235,9 +222,7 @@ shell_found: string
 find_default_shell :: proc() {
 	shell_found = "cmd.exe"
 	for name in ([]string{"pwsh.exe", "powershell.exe"}) {
-		buf: [win.MAX_PATH]u16
-		wide := win.utf8_to_wstring(name, context.temp_allocator)
-		if SearchPathW(nil, wide, nil, len(buf), &buf[0], nil) > 0 {
+		if process.find_program(name, context.temp_allocator) != "" {
 			shell_found = name
 			return
 		}
@@ -245,11 +230,26 @@ find_default_shell :: proc() {
 }
 
 
+// A command line with its program named by the full path it runs from, quoted
+// as the line's first argument (temp), so whatever starts it doesn't look for
+// it. A batch file stays its own path: herdr-core runs one through cmd itself,
+// and pty_spawn does. The line as it is when the program isn't found
+@(private)
+line_resolved :: proc(line: string) -> (resolved: string, found: bool) {
+	program, rest := process.command_program(line)
+	if program == "" do return line, false
+
+	return process.program_line(program, rest), true
+}
+
+
 // Starts `command` (a full command line) in `cwd` with a cols x rows console,
 // with typo's environment plus `env` ("NAME=value" each). `on_exit` runs on a
 // thread-pool thread when the process ends. With `bundled_conpty` it tries
 // the bundled ConPTY first; without, it uses the built-in one and deletes any
-// extracted copies
+// extracted copies. The program is started by its full path, found where
+// CreateProcessW looks but never in the current folder
+// (process.command_program); the shell's own lookups are the user's
 pty_spawn :: proc(
 	p: ^Pty,
 	command, cwd: string,
@@ -260,6 +260,12 @@ pty_spawn :: proc(
 	env: []string,
 ) -> bool {
 	p^ = {on_exit = on_exit, userdata = userdata}
+
+	// The program, by its full path
+	program, rest := process.command_program(command)
+	if program == "" do return false
+	application, line := process.launch(program, rest)
+	if application == "" do return false
 
 	// The pseudo console reads from in_read and writes to out_write; we keep
 	// the other ends
@@ -314,14 +320,15 @@ pty_spawn :: proc(
 	// not typo's other child processes
 	pi: win.PROCESS_INFORMATION
 	if ok {
-		cmd := win.utf8_to_wstring(command, context.temp_allocator)
+		app := win.utf8_to_wstring(application, context.temp_allocator)
+		cmd := win.utf8_to_wstring(line, context.temp_allocator)
 		dir := cwd != "" ? win.utf8_to_wstring(cwd, context.temp_allocator) : nil
 		vars := make([dynamic]string, context.temp_allocator)
 		append(&vars, "COLORTERM=truecolor")
 		append(&vars, ..env)
 		block := process.environment_block(vars[:])
 		created := win.CreateProcessW(
-			nil,
+			app,
 			cmd,
 			nil,
 			nil,

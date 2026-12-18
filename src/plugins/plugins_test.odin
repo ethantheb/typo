@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -1127,6 +1128,56 @@ test_processes :: proc(t: ^testing.T) {
 	defer destroy(p)
 
 	testing.expect_value(t, expect_call(t, p, "done"), `[["one","two"],0]`)
+}
+
+
+// A process without a `cwd` starts in the project's folder, else the user's
+// home folder: never typo's own (the system folder, where `cd` would print)
+@(test)
+test_process_folder :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	source := `
+		typo.on("go", function()
+			typo.process.spawn({
+				cmd = { "cmd", "/d", "/c", "cd" },
+				on_stdout = function(line) typo.send("cwd", { line }) end,
+			})
+		end)
+	`
+	p := start_test_plugin(source, {process = true})
+	defer destroy(p)
+
+	// The project's
+	tmp, _ := os.temp_directory(context.temp_allocator)
+	project := fmt.tprintf(`%s\typo-plugin-folder-%d`, tmp, os.get_pid())
+	_ = os.make_directory_all(project)
+	defer os.remove_all(project)
+	test_root = project
+	env.project_root = proc() -> string {return test_root}
+	defer env.project_root = nil
+	post_event(p, "go", "{}")
+	testing.expect_value(t, expect_call(t, p, "cwd"), json_list(project))
+
+	// None: the user's home folder
+	test_root = ""
+	home, _ := os.user_home_dir(context.temp_allocator)
+	post_event(p, "go", "{}")
+	testing.expect_value(t, expect_call(t, p, "cwd"), json_list(home))
+}
+
+
+// The project's folder test_process_folder gives, read on the plugin's thread
+// after the event it posts
+@(private = "file")
+test_root: string
+
+
+// `[text]` as JSON (temp)
+@(private = "file")
+json_list :: proc(text: string) -> string {
+	quoted, _ := json.marshal(text, allocator = context.temp_allocator)
+	return fmt.tprintf("[%s]", string(quoted))
 }
 
 

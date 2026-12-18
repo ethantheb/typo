@@ -5,6 +5,8 @@ import "core:strings"
 import win32 "core:sys/windows"
 import "core:time"
 
+import "longpath"
+
 // The watcher's notifications on Windows: ReadDirectoryChangesW on the root,
 // recursive, overlapped, so the thread waits on it, on a wake event (stop, a
 // new root, a job) and on a timeout at once. Also reading files with full
@@ -56,7 +58,7 @@ platform_destroy :: proc(p: ^Watch_Platform) {
 platform_open :: proc(p: ^Watch_Platform, root: string) -> bool {
 	flags := win32.FILE_FLAG_BACKUP_SEMANTICS | win32.FILE_FLAG_OVERLAPPED
 	h := win32.CreateFileW(
-		win32.utf8_to_wstring(root),
+		longpath.wide(root),
 		win32.FILE_LIST_DIRECTORY,
 		SHARE_ALL,
 		nil,
@@ -185,26 +187,31 @@ parse_notifications :: proc(data: []u8, root: string, events: ^[dynamic]Watch_Ev
 
 // --- Reading files -----------------------------------------------------------------
 
-// A file's size and last write time, without opening it
-file_stamp :: proc(path: string) -> (stamp: File_Stamp, exists: bool) {
+// A file's size and last write time, without opening it. Missing only when
+// the file, or a folder on its way, isn't there; any other failure (a network
+// error, access denied, a drive that isn't there) says nothing about whether
+// it is
+file_stamp :: proc(path: string) -> (stamp: File_Stamp, err: Read_Error) {
 	info: win32.WIN32_FILE_ATTRIBUTE_DATA
-	wpath := win32.utf8_to_wstring(path)
+	wpath := longpath.wide(path)
+	if wpath == nil do return {}, .Failed
 	if !win32.GetFileAttributesExW(wpath, win32.GetFileExInfoStandard, &info) {
-		return {}, false
+		return {}, open_error(win32.GetLastError(), wpath)
 	}
 
 	size := i64(info.nFileSizeHigh) << 32 | i64(info.nFileSizeLow)
 	write := info.ftLastWriteTime
 	mtime := i64(write.dwHighDateTime) << 32 | i64(write.dwLowDateTime)
-	return {size, mtime}, true
+	return {size, mtime}, .None
 }
 
 
 // Reads a whole file, letting other programs read, write, rename and delete it
 // meanwhile. Busy when another program holds it locked
 read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8, Read_Error) {
+	wpath := longpath.wide(path)
 	h := win32.CreateFileW(
-		win32.utf8_to_wstring(path),
+		wpath,
 		win32.GENERIC_READ,
 		SHARE_ALL,
 		nil,
@@ -213,7 +220,7 @@ read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8,
 		nil,
 	)
 	if h == win32.INVALID_HANDLE_VALUE {
-		return nil, open_error(win32.GetLastError())
+		return nil, open_error(win32.GetLastError(), wpath)
 	}
 	defer win32.CloseHandle(h)
 
@@ -230,7 +237,7 @@ read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8,
 		got: win32.DWORD
 		if !win32.ReadFile(h, &data[n], chunk, &got, nil) {
 			delete(data, allocator)
-			return nil, open_error(win32.GetLastError())
+			return nil, open_error(win32.GetLastError(), wpath)
 		}
 		if got == 0 do break
 		n += int(got)
@@ -239,13 +246,43 @@ read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8,
 }
 
 
+// What a failure to open or look at a file says. A folder on the way not
+// found means it isn't there only if its drive is (an unplugged or unmounted
+// one, or a synced drive while its program restarts, gives the same error)
 @(private = "file")
-open_error :: proc(err: win32.DWORD) -> Read_Error {
+open_error :: proc(err: win32.DWORD, wpath: win32.wstring) -> Read_Error {
 	switch err {
-	case win32.ERROR_FILE_NOT_FOUND, win32.ERROR_PATH_NOT_FOUND:
+	case win32.ERROR_FILE_NOT_FOUND:
 		return .Missing
+	case win32.ERROR_PATH_NOT_FOUND:
+		return volume_there(wpath) ? .Missing : .Failed
 	case win32.ERROR_SHARING_VIOLATION, win32.ERROR_LOCK_VIOLATION:
 		return .Busy
 	}
 	return .Failed
+}
+
+
+foreign import kernel32 "system:Kernel32.lib"
+
+@(default_calling_convention = "system", private = "file")
+foreign kernel32 {
+	GetVolumePathNameW :: proc(
+		name: win32.LPCWSTR,
+		root: win32.LPWSTR,
+		size: win32.DWORD,
+	) -> win32.BOOL ---
+}
+
+
+// Whether the root of the volume a path is on is there
+@(private = "file")
+volume_there :: proc(wpath: win32.wstring) -> bool {
+	// The root is a start of the path, with a separator at most added
+	n := len(wpath) + 2
+	root := make([]u16, n, context.temp_allocator)
+	if !GetVolumePathNameW(wpath, raw_data(root), win32.DWORD(n)) do return false
+
+	root_w := win32.wstring(raw_data(root))
+	return win32.GetFileAttributesW(root_w) != win32.INVALID_FILE_ATTRIBUTES
 }

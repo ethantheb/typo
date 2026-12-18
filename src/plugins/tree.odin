@@ -82,6 +82,7 @@ Tree :: struct {
 	title:    string, // the view's title ("" keeps the one shown)
 	elements: int,    // Clay's elements it takes, about (node_cost)
 	words:    int,    // the words of text Clay measures for it
+	asks:     bool,   // it shows a decision's button: the user is asked something
 }
 
 Node_Kind :: enum u8 {
@@ -152,6 +153,7 @@ Node_Flag :: enum u8 {
 	Wrap,       // a row puts its children on more lines when they don't fit on one
 	Has_Value,  // a text area's `value` was given: its text is set when it changes
 	Hears_Change, // it has an on_change (a text area posts its text as typed)
+	Decision,   // a button or select only the user's own input acts on, not typo ctl's
 }
 
 // The key that presses a button (`key`) while no text area has the keys, or
@@ -259,6 +261,11 @@ Builder :: struct {
 @(private = "file")
 STATEFUL :: bit_set[Node_Kind]{.Textarea, .Scroll, .Select}
 
+// The widgets that may be a decision: a button answering what the user is
+// asked, a select choosing what only they may (how an agent asks before acting)
+@(private = "file")
+DECIDES :: bit_set[Node_Kind]{.Button, .Select}
+
 
 // Flattens the node at `idx` (and those under it) for `view`; the view's
 // handlers replace typo._handlers[view]. Returns the tree, what was wrong with
@@ -303,7 +310,22 @@ tree_build :: proc(
 	t.nodes = b.nodes[:]
 	t.title = utf8_cut(clean_text(title_line(title), a), TITLE_MAX)
 	t.elements, t.words = keep_drawable(&b)
+	t.asks = asks_user(t.nodes)
 	return t, tree_problem(&b), b.cut != {}
+}
+
+
+// Whether the nodes show a decision's button the user can press: they are
+// asked something (typo ctl's requests are turned away meanwhile)
+@(private = "file")
+asks_user :: proc(nodes: []Node) -> bool {
+	for n in nodes {
+		pressable := n.kind == .Button && .Disabled not_in n.flags
+		if pressable && .Decision in n.flags {
+			return true
+		}
+	}
+	return false
 }
 
 
@@ -443,6 +465,9 @@ fill_node :: proc(b: ^Builder, idx: c.int, at: int, place: string, depth: int) {
 	if field_bool(L, idx, "follow") do n.flags += {.Follow}
 	if n.kind == .Row && field_bool(L, idx, "wrap") {
 		n.flags += {.Wrap}
+	}
+	if n.kind in DECIDES && field_bool(L, idx, "decision") {
+		n.flags += {.Decision}
 	}
 
 	// Its handlers, by id and event (a text area's typing goes out only to

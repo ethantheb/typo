@@ -49,6 +49,13 @@ default_shell :: proc() -> string {
 }
 
 
+// The command line as it is: /bin/sh looks for a program on PATH only
+@(private)
+line_resolved :: proc(line: string) -> (resolved: string, found: bool) {
+	return line, true
+}
+
+
 // `env` ("NAME=value" each) is added to the shell's environment.
 // `bundled_conpty` only applies on Windows
 pty_spawn :: proc(

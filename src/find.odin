@@ -664,6 +664,7 @@ find_field :: proc() {
 		height  = 24,
 		size    = FONT_SIZE_SMALL,
 		padding = 6,
+		holder  = .Find,
 	}
 	if f.invalid do look.edge = gfx.theme.error
 

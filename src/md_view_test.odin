@@ -1,8 +1,11 @@
 package editor
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 import "buffer"
@@ -484,3 +487,81 @@ test_kinds_complete :: proc(t: ^testing.T) {
 	testing.expect_value(t, textedit.missing_proc(&TEXT_KIND), "")
 	testing.expect_value(t, textedit.missing_proc(&mdview.KIND), "")
 }
+
+
+// While the workspace's index is built, file after file each frame, a
+// document's wikilinks are looked up once and its view is ready once they
+// have answers; the index changes for others only once the walk ends, and the
+// view stays ready while they are looked up again in it
+@(test)
+test_md_wikilinks_while_indexing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("md-wiki-index")
+	defer os.remove_all(root)
+	_ = write_in(root, "Near.md", "x")
+	far := write_in(in_dir(root, "deep"), "Far.md", "x")
+
+	// A walk under way, which the test feeds
+	f := &g.finder
+	f.shared = new(Index_Shared)
+	f.indexing = true
+	f.indexer = thread.create_and_start(idle_indexer)
+	defer {
+		mdview.images_destroy()
+		finder_invalidate()
+		delete(f.files)
+		f.files = nil
+	}
+	first := f.generation
+
+	e := md_editor_at("|[[Near]]\n\n[[Far]]")
+	defer destroy_md_editor(e)
+	e.path = strings.clone(in_dir(root, "index.md"))
+
+	// Ready once the first answers land, and from then on
+	start := time.tick_now()
+	for !index_grows(e) && time.tick_since(start) < 5 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	FRAMES :: 30
+	ready := 0
+	for _ in 0 ..< FRAMES {
+		if index_grows(e) do ready += 1
+		time.sleep(time.Millisecond)
+	}
+	testing.expectf(t, ready == FRAMES, "ready in %d of %d frames", ready, FRAMES)
+	testing.expect_value(t, f.generation, first)
+
+	// The walk ends: a new index, its targets looked up again while the view
+	// shows the answers it had
+	sync.lock(&f.shared.mutex)
+	append(&f.shared.pending, strings.clone(far))
+	f.shared.done = true
+	sync.unlock(&f.shared.mutex)
+	ready_after := index_grows(e)
+	testing.expect_value(t, f.generation, first + 1)
+	testing.expect(t, ready_after, "not ready while looked up again in the new index")
+}
+
+
+// A frame of the app with one more file indexed; whether the editor is ready
+@(private = "file")
+index_grows :: proc(e: ^Editor) -> bool {
+	f := &g.finder
+	if f.indexing {
+		indexed := in_dir(g.workspace.root, fmt.tprintf("file%d.txt", len(f.files)))
+		sync.lock(&f.shared.mutex)
+		append(&f.shared.pending, strings.clone(indexed))
+		sync.unlock(&f.shared.mutex)
+	}
+
+	finder_frame()
+	mdview.media_frame()
+	e.kind.frame_begin(e)
+	defer e.kind.frame_end(e)
+	return e.kind.ready(e)
+}
+
+
+@(private = "file")
+idle_indexer :: proc() {}

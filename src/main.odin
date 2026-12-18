@@ -7,7 +7,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 
 import clay "../vendor/clay-odin"
 import "cli"
@@ -41,6 +40,7 @@ App :: struct {
 	wheel_precise:   bool,   // the wheel is a touchpad's (see wheel_event)
 	wheel_fraction:  u64,    // event time of the last fraction of a notch
 	button_chord:    Maybe(Chord), // a mouse button a binding may name went down
+	control_input:   bool,   // typo ctl's: this frame's pointer and press, the key
 
 	frame:           u64,
 	window_shown:    bool,
@@ -60,10 +60,8 @@ App :: struct {
 	md_modes:        map[string]mdview.Mode, // Markdown files toggled this session, by path
 	sidebar_visible: bool,
 	sidebar_size:    Sidebar_Size, // its width, and dragging its edge
-	sidebar_search:  Sidebar_Search,
 	sidebar_lists:   Sidebar_Lists, // its lists' scroll bars
 	in_sidebar:      bool, // building the sidebar (see ui_interactive)
-	in_search_panel: bool, // building the sidebar search's panel (see ui_interactive)
 	project_picker:  Project_Picker,
 	in_project_picker: bool, // building the recent projects popup (see ui_interactive)
 	row_clips:       int,    // row_clip's taken this frame
@@ -144,6 +142,10 @@ main :: proc() {
 	if code, forwarded := cli.forward_to_window(startup); forwarded {
 		os.exit(code)
 	}
+
+	// Out of the folder typo was started in, before anything is started or
+	// loaded by name (launch_folder.odin)
+	launch_folder_leave(&startup)
 
 	// This window's children never see another window's endpoint
 	os.unset_env(ipc.ENV_NAME)
@@ -244,8 +246,10 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	// Changes other programs make to files (fs_watch.odin)
 	watch_init()
 
-	// The default shell, looked up on PATH before the settings or a terminal need it
-	thread.run(prefetch_default_shell)
+	// The shell setting's program, and the default shell, looked up on PATH
+	// before the settings window or a terminal needs them
+	term.shell_prefetch(g.settings.terminal_shell)
+	term.shell_prefetch("")
 
 	// Reading files to open and writing files to save (file_io.odin)
 	io_init()
@@ -272,11 +276,14 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	clay.Initialize(arena, {f32(g.window_w), f32(g.window_h)}, {handler = clay_error_handler})
 	clay.SetMeasureTextFunction(measure_text, nil)
 
-	// With no arguments the last project, else what the arguments name. Its
-	// state is restored once its files are read (project.odin)
+	// With no arguments the last project, else what the arguments name, or
+	// none for --empty (empty_window.odin). Its state is restored once its
+	// files are read (project.odin)
 	last := state_last_project()
 	reopen := len(os.args) == 1 && g.perf == nil && g.settings.restore_session
-	if reopen && last != "" && os.is_dir(last) {
+	if args.empty {
+		g.sidebar_visible = true
+	} else if reopen && last != "" && os.is_dir(last) {
 		open_folder(last)
 		g.sidebar_visible = true
 	} else {
@@ -289,12 +296,6 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	_ = sdl.StartTextInput(g.window)
 	g.last_ticks = sdl.GetTicksNS()
 	return .CONTINUE
-}
-
-
-@(private = "file")
-prefetch_default_shell :: proc() {
-	_ = term.default_shell()
 }
 
 
@@ -341,10 +342,10 @@ renderer_set_up :: proc() {
 // first path ending in a separator that doesn't exist is created as a folder;
 // any other missing path opens as a new file, created on first save. The
 // files, and with `terminal` a terminal, open once the project's state is
-// restored
+// restored. Without paths, the folder typo was started in
 @(private = "file")
 open_paths :: proc(paths: []string, terminal: bool) {
-	cwd := os.get_working_directory(context.temp_allocator) or_else "."
+	cwd := launch_folder
 	root := len(paths) > 0 ? paths[0] : cwd
 
 	if !os.exists(root) && cli.ends_in_separator(root) {
@@ -442,6 +443,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	file_sync_frame()
 	git_frame()
 	diff_views_frame()
+	mdview.media_frame()
 	plugins_frame()
 	git_marks_frame()
 	context_menu_frame()
@@ -492,6 +494,9 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	if !g.window_shown && !project_loading() && panes_ready() {
 		_ = sdl.ShowWindow(g.window)
 		g.window_shown = true
+
+		// Showing it brings it to the front where Windows allows it; a typo
+		// that started this one hands the front over (front_when_shown)
 		if g.background do send_window_to_back(window_handle())
 	}
 	if g.perf != nil do perf_mark(.Present)
@@ -502,6 +507,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	g.over_text_field = false
 	g.mouse_pressed = false
 	g.right_pressed = false
+	g.control_input = false
 	g.button_chord = nil
 	g.frame += 1
 	gfx.text_end_frame(&gfx.text_system)
@@ -519,7 +525,6 @@ needs_continuous_frames :: proc() -> bool {
 	     loads_busy(),
 	     ipc_busy(),
 	     finder_busy(),
-	     sidebar_search_busy(),
 	     find_busy(),
 	     panes_busy(),
 	     diff_views_busy(),
@@ -752,10 +757,7 @@ handle_key_event :: proc(event: ^sdl.Event) {
 	if dialog_handle_event(event) do return
 	if rename_handle_event(event) do return
 	if lsp_rename_handle_event(event) do return
-	if g.menu.open {
-		if escape do menu_close()
-		return
-	}
+	if menu_handle_event(event) do return
 	if g.lsp.popup.open && escape {
 		lsp_popup_close()
 		return
@@ -773,7 +775,6 @@ handle_key_event :: proc(event: ^sdl.Event) {
 	if settings_window_handle_event(event) do return
 	if finder_handle_event(event) do return
 	if project_picker_handle_event(event) do return
-	if sidebar_search_handle_event(event) do return
 	if goto_line_handle_event(event) do return
 	if find_handle_event(event) do return
 	if lsp_completion_handle_key(event) do return
@@ -828,8 +829,9 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	git_destroy()
 	ipc_destroy()
 	watch_destroy()
+	mdview.images_destroy() // its threads search the finder's index
 	finder_destroy()
-	sidebar_search_destroy()
+	sidebar_destroy()
 	project_picker_destroy()
 	find_destroy()
 	goto_line_destroy()
@@ -849,7 +851,6 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	settings_window_destroy()
 	settings_destroy(&g.settings)
 	gfx.fonts_destroy(&g.fonts)
-	mdview.images_destroy()
 	delete(g.open_heading)
 	destroy_mouse_cursors()
 	for path in g.md_modes do delete(path)
@@ -857,6 +858,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	workspace_destroy(&g.workspace)
 	gfx.text_destroy(&gfx.text_system)
 	gfx.box_glyphs_destroy()
+	gfx.carets_destroy()
 	render_device_destroy()
 	delete(g.clay_memory)
 

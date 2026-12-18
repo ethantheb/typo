@@ -75,7 +75,6 @@ ui_interactive :: proc() -> bool {
 	case lsp_completion_covers_pointer():             return g.in_popup
 	case lsp_rename_covers_pointer():                 return g.in_popup
 	case tooltip_covers_pointer():                    return false
-	case search_panel_covers_pointer():               return g.in_search_panel
 	case project_picker_covers_pointer():             return g.in_project_picker
 	case g.sidebar_size.dragging:                     return false
 	case g.in_sidebar && !pointer_on_sidebar():       return false
@@ -341,9 +340,9 @@ LIST_ROW_INSET :: 6
 LIST_ROW_RIGHT :: 4
 
 
-// A row of a sidebar list, inset from the list's sides, with a rounded
-// highlight while selected, or hovered where the pointer may act (as clicked
-// does). Use as: if list_row(...) { contents }
+// A row of a sidebar list, inset from the list's left and right sides, with a
+// rounded highlight while selected, or hovered where the pointer may act (as
+// clicked does). Use as: if list_row(...) { contents }
 @(deferred_none = close_row)
 list_row :: proc(
 	id: clay.ElementId,
@@ -351,13 +350,14 @@ list_row :: proc(
 	height: f32,
 	left: u16,
 	gap: u16 = 2,
+	insets: [2]u16 = {LIST_ROW_INSET, LIST_ROW_INSET},
 ) -> bool {
 	// The inset
 	clay._OpenElement()
 	clay.ConfigureOpenElement({
 		layout = {
 			sizing = {width = clay.SizingGrow()},
-			padding = {left = LIST_ROW_INSET, right = LIST_ROW_INSET},
+			padding = {left = insets[0], right = insets[1]},
 		},
 	})
 
@@ -403,6 +403,7 @@ Custom_Data :: union {
 	^Text_Area,
 	Diff_Draw,
 	Caption_Glyph,
+	Slider_Draw,
 }
 
 

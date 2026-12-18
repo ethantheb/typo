@@ -34,6 +34,9 @@ make_editor :: proc(text: string) -> (e: Editor) {
 
 @(private = "file")
 destroy_editor :: proc(e: ^Editor) {
+	// Typing in it made a completion due, which g keeps
+	lsp_completion_forget(e)
+
 	buffer.buffer_destroy(&e.buf)
 	delete(e.sels)
 }
@@ -228,9 +231,11 @@ test_workspace_open :: proc(t: ^testing.T) {
 
 
 // Valid values load, invalid ones fall back to their defaults and are
-// reported, and saving then loading gives the same settings
+// reported, and a change saved then loaded gives the same settings; what
+// wasn't changed stays as written, invalid values and all
 @(test)
 test_settings_round_trip :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // saving goes through the config thread's state
 	path := fmt.tprintf("%s.toml", temp_test_path("typo-settings-test"))
 	defer os.remove(path)
 
@@ -266,9 +271,10 @@ go_back = ["Alt+Left", "ctrl+mouse4"]
 	testing.expect(t, strings.contains(s.error, "font.size"))
 	testing.expect(t, strings.contains(s.error, "Nonsense+Q"))
 
-	// Save, and load again
+	// A change saved, and loaded again
+	setting_step(&s.user, .Line_Height, +1)
+	settings_resolve(&s)
 	settings_save(&s)
-	testing.expect_value(t, s.error, "") // the saved file has no problems
 
 	again: Settings
 	settings_reset_all(&again)
@@ -276,7 +282,7 @@ go_back = ["Alt+Left", "ctrl+mouse4"]
 	defer settings_destroy(&again)
 	settings_load(&again)
 
-	testing.expect_value(t, again.error, "")
+	testing.expect_value(t, again.error, s.error)
 	testing.expect_value(t, again.theme, s.theme)
 	testing.expect_value(t, again.line_height, s.line_height)
 	testing.expect_value(t, again.letter_spacing, s.letter_spacing)
@@ -364,21 +370,22 @@ test_chords_with_plus :: proc(t: ^testing.T) {
 }
 
 
-// A fresh install writes the defaults; they must load back without problems
+// The defaults are never written: settings at their defaults have nothing for
+// settings.toml, and an empty file reads as the defaults without problems
 @(test)
 test_default_settings_are_valid :: proc(t: ^testing.T) {
-	sync.guard(&app_state_lock)
-	path := fmt.tprintf("%s.toml", temp_test_path("typo-defaults-test"))
-	defer os.remove(path)
-
 	s: Settings
 	settings_reset_all(&s)
-	s.path = strings.clone(path)
 	defer settings_destroy(&s)
 
-	settings_save(&s)
-	settings_load(&s)
-	testing.expect_value(t, s.error, "")
-	testing.expect_value(t, s.theme, gfx.DEFAULT_THEME)
-	testing.expect_value(t, s.font_family, gfx.BUNDLED_FAMILY)
+	testing.expect_value(t, len(settings_entries(&s, .User)), 0)
+
+	loaded := settings_parse("", .User)
+	defer loaded_settings_destroy(&loaded)
+	testing.expect_value(t, loaded.problems, "")
+	testing.expect_value(t, loaded.values.theme, gfx.DEFAULT_THEME)
+	testing.expect_value(t, loaded.values.font_family, gfx.BUNDLED_FAMILY)
+	for x in Setting {
+		testing.expectf(t, setting_same(&loaded.values, &s.user, x), "%v", x)
+	}
 }

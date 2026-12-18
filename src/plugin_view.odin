@@ -361,7 +361,8 @@ area_arrow :: proc(v: ^Plugin_View, a: ^Plugin_Area, event: ^sdl.Event) -> bool 
 
 
 // Enter or Esc pressing the first enabled button with that `key`, while no
-// text area has the keys or the one that has them is empty
+// text area has the keys or the one that has them is empty (a decision's by
+// the user's own key only)
 @(private = "file")
 key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 	want: plugins.Button_Key
@@ -385,10 +386,21 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 		if n.kind != .Button || n.key != want || .Disabled in n.flags {
 			continue
 		}
-		button_act(v, &n)
+
+		// A decision's takes the key but not from typo ctl
+		if user_input_reaches(&n) do button_act(v, &n)
 		return true
 	}
 	return false
+}
+
+
+// Whether this frame's press, or the key being handled, may act on the node:
+// a decision's button or select takes only the user's own input, not what
+// typo ctl feeds in (keys, type, click, drag)
+@(private = "file")
+user_input_reaches :: proc(n: ^plugins.Node) -> bool {
+	return .Decision not_in n.flags || !g.control_input
 }
 
 
@@ -1950,7 +1962,7 @@ select_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		tooltip(id, plugin_tip(n.tip))
 	}
 
-	if enabled && clicked(id) {
+	if enabled && clicked(id) && user_input_reaches(n) {
 		rect, _ := element_rect(id)
 		listed := menu_select(n)
 		open_plugin_menu(v, &listed, {rect.x, rect.y + rect.h + 2})
@@ -2009,7 +2021,7 @@ button_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	if n.tip != "" || shortcut != "" {
 		tooltip(id, plugin_tip(n.tip != "" ? n.tip : n.text), shortcut)
 	}
-	if enabled && clicked(id) {
+	if enabled && clicked(id) && user_input_reaches(n) {
 		button_act(v, n)
 	}
 }

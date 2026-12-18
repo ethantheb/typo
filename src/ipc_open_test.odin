@@ -3,7 +3,9 @@ package editor
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:time"
 
 import "cli"
 import "ipc"
@@ -11,10 +13,13 @@ import "ipc"
 
 // typo in a terminal sends its files to the window's listener, which queues
 // those that can open (missing ones open empty) and refuses the others;
-// folders, --new and an endpoint nobody serves start a new window instead.
+// folders, --new, --empty and an endpoint nobody serves start a new window
+// instead. Opening the window's project in a new window raises it instead.
 // One test, since the listener and the environment are the process's
 @(test)
 test_forward_to_window :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock) // it sets the workspace's root and the pending action
+
 	// A folder with a file in it
 	tmp, _ := os.temp_directory(context.temp_allocator)
 	dir := fmt.tprintf("%s%ctypo-ipc-test-%d", tmp, os.Path_Separator, os.get_pid())
@@ -50,10 +55,44 @@ test_forward_to_window :: proc(t: ^testing.T) {
 	testing.expect(t, !forwarded, "a folder was sent")
 	_, forwarded = cli.forward_to_window({paths = {file}, new_window = true})
 	testing.expect(t, !forwarded, "--new was sent")
+	_, forwarded = cli.forward_to_window({paths = {file}, empty = true})
+	testing.expect(t, !forwarded, "--empty was sent")
+
+	expect_raised(t, dir)
+
 	os.set_env(ipc.ENV_NAME, `\\.\pipe\typo-1-0` when ODIN_OS == .Windows else "/none/ipc.sock")
 	_, forwarded = cli.forward_to_window({paths = {file}})
 	testing.expect(t, !forwarded, "sent to an endpoint nobody serves")
 	testing.expect(t, !ipc_busy())
+}
+
+
+// The window, showing the project at `dir` once its registry lists it, is
+// asked to come to the front by a typo about to open that project, and
+// queues that; a window showing another project doesn't answer
+@(private = "file")
+expect_raised :: proc(t: ^testing.T, dir: string) {
+	defer g.workspace.root = ""
+
+	// Tried until the registry lists it
+	other := fmt.tprintf("%s-other", dir)
+	raised := false
+	for _ in 0 ..< 100 {
+		g.workspace.root = dir
+		ipc_frame()
+		time.sleep(10 * time.Millisecond)
+
+		raised = ipc.raise_project_window(dir)
+		if raised do break
+	}
+	testing.expect(t, raised, "the window showing the project wasn't raised")
+	testing.expect(t, !ipc.raise_project_window(other), "raised for another project")
+
+	g.pending = nil
+	ipc_frame()
+	a, is_open := g.pending.(Open_Files)
+	testing.expect(t, is_open && a.raise && len(a.paths) == 0, "the raise isn't queued")
+	g.pending = nil
 }
 
 

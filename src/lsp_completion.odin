@@ -776,8 +776,10 @@ accept_completion :: proc(pick: Shown_Completion) {
 	}
 	slice.sort_by(edits[:], edit_less)
 
+	// Part of typing: the caret moves as typing's does
 	textedit.show_caret(e, true)
 	textedit.apply_edits(e, .Other, edits[:])
+	caret_typed()
 	lsp_completion_close()
 }
 

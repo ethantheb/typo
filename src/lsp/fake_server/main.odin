@@ -16,12 +16,17 @@ package fake_server
 // an error, and `--complete-delay <ms>` wait that long before answering.
 // Signature help is for an unclosed "name(" on the line: "name(a, b, c)".
 // Renaming changes the word in the open documents and in its root folder's
-// files of the same kind (up to 1 MB) that aren't open. "fake/apply" makes it
-// ask the client to replace each "FIXME" of a document with "FIXED"
-// (workspace/applyEdit), and answers with the client's answer. `--utf16` makes
+// files of the same kind (up to 1 MB) that aren't open, whose columns it counts
+// as clangd does, over the file's bytes. "fake/apply" makes it ask the client
+// to replace each "FIXME" of a document with "FIXED" (workspace/applyEdit; with
+// `"lines": true` each line holding one replaced whole, as a formatter's edits
+// do), and answers with the client's answer. `--utf16` makes
 // it refuse UTF-8 positions; "fake/crash" makes it exit at once. `--copy-to
 // <path>` copies the program there and exits (an install command for the perf
-// suite)
+// suite). It reads messages as strictly as servers on Rust's lsp-server (ruff,
+// ty, rust-analyzer): one that isn't UTF-8 or JSON ends it (exit code 4).
+// "fake/last" answers the last message of a method as it arrived; `--save-text`
+// asks for the text with didSave
 
 import "core:encoding/json"
 import "core:fmt"
@@ -30,12 +35,15 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 import lsp ".."
 
 
 Server :: struct {
 	encoding:    lsp.Encoding,
+	save_text:   bool,              // didSave carries the text
+	last:        map[string]string, // the last message of each method, as received (owned)
 	incomplete:  bool,              // completion lists a few words starting with the typed one
 	completion:  enum {
 		Words,
@@ -75,6 +83,7 @@ main :: proc() {
 	utf16_only := false
 	for arg, i in os.args[1:] {
 		if arg == "--utf16" do utf16_only = true
+		if arg == "--save-text" do s.save_text = true
 		if arg == "--incomplete" do s.incomplete = true
 		if arg == "--complete-empty" do s.completion = .Empty
 		if arg == "--complete-error" do s.completion = .Error
@@ -109,8 +118,13 @@ main :: proc() {
 
 @(private = "file")
 handle :: proc(s: ^Server, body: string) {
-	v, err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil do return
+	// Like Rust's lsp-server, a message that isn't UTF-8 or JSON (not JSON5:
+	// no "\x" escapes) ends the read loop, and with it the server
+	v, err := json.parse_string(body, .JSON, true, context.temp_allocator)
+	if err != nil || !utf8.valid_string(body) {
+		fmt.eprintfln("invalid message (%v): %q", err, body[:min(len(body), 200)])
+		os.exit(4)
+	}
 
 	// Like servers that read ids as 32-bit integers (Rust's lsp-server), a
 	// message with a larger id can't be read
@@ -120,8 +134,13 @@ handle :: proc(s: ^Server, body: string) {
 		return
 	}
 
+	method := lsp.get_string(v, "method")
+	if method != "" && method != "fake/last" {
+		remember(s, method, body)
+	}
+
 	params := lsp.get(v, "params")
-	switch lsp.get_string(v, "method") {
+	switch method {
 	case "initialize":
 		root, _ := lsp.path_from_uri(lsp.get_string(params, "rootUri"))
 		s.root = root
@@ -140,6 +159,9 @@ handle :: proc(s: ^Server, body: string) {
 
 	case "fake/text":
 		reply(s, id, s.docs[lsp.get_string(params, "uri")])
+
+	case "fake/last":
+		reply(s, id, s.last[lsp.get_string(params, "method")])
 
 	case "textDocument/didOpen":
 		uri := lsp.get_string(params, "textDocument", "uri")
@@ -235,7 +257,8 @@ handle :: proc(s: ^Server, body: string) {
 	case "fake/apply":
 		s.applying = clone_id(id)
 		uri := lsp.get_string(params, "uri")
-		request(s, "fake-apply", "workspace/applyEdit", fixed_edit(s, uri))
+		lines := lsp.get_bool(params, "lines")
+		request(s, "fake-apply", "workspace/applyEdit", fixed_edit(s, uri, lines))
 
 	case "":
 		// The client's answer to workspace/applyEdit, passed on
@@ -266,9 +289,10 @@ handle :: proc(s: ^Server, body: string) {
 @(private = "file")
 initialize_result :: proc(s: ^Server) -> json.Value {
 	encoding := s.encoding == .UTF8 ? "utf-8" : "utf-16"
+	save := s.save_text ? `{"includeText": true}` : "{}"
 	text := fmt.tprintf(
 		`{{"capabilities": {{"positionEncoding": "%s", ` +
-		`"textDocumentSync": {{"openClose": true, "change": 2, "save": {{}}}}, ` +
+		`"textDocumentSync": {{"openClose": true, "change": 2, "save": %s}}, ` +
 		`"hoverProvider": true, "definitionProvider": true, "referencesProvider": true, ` +
 		`"documentSymbolProvider": true, "workspaceSymbolProvider": true, ` +
 		`"completionProvider": {{"triggerCharacters": ["."], "resolveProvider": true}}, ` +
@@ -276,8 +300,21 @@ initialize_result :: proc(s: ^Server) -> json.Value {
 		`"renameProvider": {{"prepareProvider": true}}}}, ` +
 		`"serverInfo": {{"name": "fake"}}}}`,
 		encoding,
+		save,
 	)
 	return lsp.parse_json(text)
+}
+
+
+// Keeps a message as the last of its method
+@(private = "file")
+remember :: proc(s: ^Server, method, body: string) {
+	if old, found := s.last[method]; found {
+		delete(old)
+		s.last[method] = strings.clone(body)
+	} else {
+		s.last[strings.clone(method)] = strings.clone(body)
+	}
 }
 
 
@@ -324,7 +361,7 @@ offset_of :: proc(doc: string, p: lsp.Position, enc: lsp.Encoding) -> int {
 	end := strings.index_byte(doc[start:], '\n')
 	line := end < 0 ? doc[start:] : doc[start:][:end]
 	line = strings.trim_suffix(line, "\r")
-	return start + lsp.from_column(line, p.character, enc)
+	return start + lsp.from_column(line, p.character, enc, .Decoded)
 }
 
 
@@ -438,7 +475,8 @@ document_symbols :: proc(s: ^Server, doc: string) -> []Document_Symbol {
 Line_Cursor :: struct {
 	doc:        string,
 	encoding:   lsp.Encoding,
-	offset:     int, // lines before it are counted
+	raw:        bool, // a file read from disk: its columns counted as clangd counts
+	offset:     int,  // lines before it are counted
 	line:       int,
 	line_start: int,
 }
@@ -457,9 +495,37 @@ name_range :: proc(c: ^Line_Cursor, lo, n: int) -> lsp.Range {
 
 	text := c.doc[c.line_start:]
 	col := lo - c.line_start
+	if c.raw {
+		start := lsp.Position{c.line, raw_column(text, col, c.encoding)}
+		end := lsp.Position{c.line, raw_column(text, col + n, c.encoding)}
+		return {start, end}
+	}
 	start := lsp.Position{c.line, lsp.to_column(text, col, c.encoding)}
 	end := lsp.Position{c.line, lsp.to_column(text, col + n, c.encoding)}
 	return {start, end}
+}
+
+
+// The column of byte `col` of a line of a file read from disk, as clangd counts
+// it whether or not the file is UTF-8: its bytes in UTF-8; in UTF-16 a
+// character as long as its first byte says
+@(private = "file")
+raw_column :: proc(line: string, col: int, enc: lsp.Encoding) -> int {
+	if enc == .UTF8 do return col
+
+	units := 0
+	for i := 0; i < col; {
+		lead := line[i]
+		size := 1
+		switch {
+		case lead & 0xE0 == 0xC0: size = 2
+		case lead & 0xF0 == 0xE0: size = 3
+		case lead & 0xF8 == 0xF0: size = 4
+		}
+		units += size == 4 ? 2 : 1
+		i += size
+	}
+	return units
 }
 
 
@@ -494,13 +560,13 @@ references :: proc(s: ^Server, word: string) -> []lsp.Location {
 }
 
 
-// The places of a whole word in a text
+// The places of a whole word in a text (`raw`: a file read from disk)
 @(private = "file")
-word_ranges :: proc(s: ^Server, doc, word: string) -> []lsp.Range {
+word_ranges :: proc(s: ^Server, doc, word: string, raw := false) -> []lsp.Range {
 	out := make([dynamic]lsp.Range, context.temp_allocator)
 	if word == "" do return out[:]
 
-	lines := Line_Cursor{doc = doc, encoding = s.encoding}
+	lines := Line_Cursor{doc = doc, encoding = s.encoding, raw = raw}
 	from := 0
 	for {
 		at := strings.index(doc[from:], word)
@@ -577,7 +643,7 @@ rename_edit :: proc(s: ^Server, uri, word, new_name: string) -> Document_Changes
 		path, _ := lsp.path_from_uri(doc_uri, context.temp_allocator)
 		open_paths[strings.to_lower(path, context.temp_allocator)] = true
 
-		edits := rename_edits(s, doc, word, new_name)
+		edits := rename_edits(s, doc, word, new_name, raw = false)
 		if len(edits) == 0 do continue
 		append(&out, Document_Edit{{doc_uri, s.versions[doc_uri]}, edits})
 	}
@@ -593,7 +659,7 @@ rename_edit :: proc(s: ^Server, uri, word, new_name: string) -> Document_Changes
 		data, err := os.read_entire_file(f.fullpath, context.temp_allocator)
 		if err != nil do continue
 
-		edits := rename_edits(s, string(data), word, new_name)
+		edits := rename_edits(s, string(data), word, new_name, raw = true)
 		if len(edits) == 0 do continue
 		file_uri := lsp.uri_from_path(f.fullpath, context.temp_allocator)
 		append(&out, Document_Edit{{file_uri, nil}, edits})
@@ -603,22 +669,36 @@ rename_edit :: proc(s: ^Server, uri, word, new_name: string) -> Document_Changes
 
 
 @(private = "file")
-rename_edits :: proc(s: ^Server, doc, word, new_name: string) -> []Text_Edit {
-	ranges := word_ranges(s, doc, word)
+rename_edits :: proc(s: ^Server, doc, word, new_name: string, raw: bool) -> []Text_Edit {
+	ranges := word_ranges(s, doc, word, raw)
 	edits := make([]Text_Edit, len(ranges), context.temp_allocator)
 	for r, i in ranges do edits[i] = {r, new_name}
 	return edits
 }
 
 
-// Each "FIXME" of a document replaced by "FIXED", as a WorkspaceEdit's changes
+// Each "FIXME" of a document replaced by "FIXED", as a WorkspaceEdit's changes:
+// the word, or with `lines` each line holding one replaced whole, as a
+// formatter's edits do
 @(private = "file")
-fixed_edit :: proc(s: ^Server, uri: string) -> Apply_Params {
+fixed_edit :: proc(s: ^Server, uri: string, lines: bool) -> Apply_Params {
+	doc := s.docs[uri]
 	edits := make(json.Array, context.temp_allocator)
-	for r in word_ranges(s, s.docs[uri], "FIXME") {
+	last_line := -1
+	for r in word_ranges(s, doc, "FIXME") {
 		edit := make(json.Object, context.temp_allocator)
 		edit["range"] = lsp.parse_json(lsp.to_json(r))
 		edit["newText"] = json.String("FIXED")
+
+		// Its whole line, once
+		if lines {
+			if r.start.line == last_line do continue
+
+			last_line = r.start.line
+			whole, text := fixed_line(s, doc, r.start.line)
+			edit["range"] = lsp.parse_json(lsp.to_json(whole))
+			edit["newText"] = json.String(text)
+		}
 		append(&edits, edit)
 	}
 
@@ -627,6 +707,20 @@ fixed_edit :: proc(s: ^Server, uri: string) -> Apply_Params {
 	edit := make(json.Object, context.temp_allocator)
 	edit["changes"] = changes
 	return {"fake", edit}
+}
+
+
+// A line of a document as a range, and its text with each "FIXME" made
+// "FIXED" (temp)
+@(private = "file")
+fixed_line :: proc(s: ^Server, doc: string, line: int) -> (lsp.Range, string) {
+	start := offset_of(doc, {line, 0}, s.encoding)
+	end := strings.index_byte(doc[start:], '\n')
+	end = end < 0 ? len(doc) : start + end
+
+	text, _ := strings.replace_all(doc[start:end], "FIXME", "FIXED", context.temp_allocator)
+	whole := lsp.Range{{line, 0}, position_of(doc, end, s.encoding)}
+	return whole, text
 }
 
 
@@ -850,8 +944,7 @@ publish :: proc(s: ^Server, uri: string) {
 		}
 		if !strings.has_prefix(doc[i:], "FIXME") do continue
 
-		text := doc[line_start:i]
-		start := lsp.to_column(text, len(text), s.encoding)
+		start := lsp.to_column(doc[line_start:], i - line_start, s.encoding)
 		r := lsp.Range{{line, start}, {line, start + 5}}
 		append(&found, Diagnostic{r, 2, "fix me"})
 	}

@@ -464,16 +464,17 @@ hunk_actions :: proc(dv: ^Diff_View) -> (revert, stage: bool) {
 }
 
 
-// Bytes [lo, hi) of lines [first, last) of a side, as a hunk replaces them.
-// Lines that reach the text's end take the line break before them, as the
-// last line has none of its own
+// Bytes [lo, hi) of lines [first, last) of a text, as a hunk replaces them:
+// every hunk's bytes, a diff view's sides', an editor's and the staged text's
+// for change marks. Lines that reach the text's end take the line break before
+// them ("\r\n" whole), as the last line has none of its own
 @(private)
 hunk_bytes :: proc(b: ^buffer.Buffer, first, last: int) -> (lo, hi: int) {
 	count := buffer.line_count(b)
 	lo = first < count ? buffer.line_start(b, first) : buffer.length(b)
 	hi = last < count ? buffer.line_start(b, last) : buffer.length(b)
 	if last == count && first > 0 && first < count {
-		lo -= 1
+		lo = buffer.line_end(b, first - 1)
 	}
 	return
 }
@@ -495,27 +496,16 @@ hunk_action :: proc(dv: ^Diff_View, action: Hunk_Action) {
 	left_text := buffer.read_alloc(&dv.left.buf, left_lo, left_hi)
 	right_text := buffer.read_alloc(&dv.right.buf, right_lo, right_hi)
 
+	// The side written to keeps its line endings (the index's, splice_index)
 	switch action.kind {
 	case .Revert:
-		text := with_line_endings(string(left_text), dv.right.buf.crlf)
-		revert_hunk(dv, right_lo, right_hi, text)
+		text := diff.with_endings(left_text, dv.right.endings, context.temp_allocator)
+		revert_hunk(dv, right_lo, right_hi, string(text))
 	case .Stage:
 		git_splice_index(dv.rel, dv.signature.left_id, left_lo, left_hi, right_text)
 	case .Unstage:
 		git_splice_index(dv.rel, dv.signature.right_id, right_lo, right_hi, left_text)
 	}
-}
-
-
-// Text with "\r\n" line endings, or "\n" (temp): the side a revert writes to
-// keeps its own, as the diff doesn't count them
-@(private)
-with_line_endings :: proc(text: string, crlf: bool) -> string {
-	lf, _ := strings.replace_all(text, "\r\n", "\n", context.temp_allocator)
-	if !crlf do return lf
-
-	out, _ := strings.replace_all(lf, "\n", "\r\n", context.temp_allocator)
-	return out
 }
 
 
