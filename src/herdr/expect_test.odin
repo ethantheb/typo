@@ -155,7 +155,7 @@ test_labels_round_trip_and_folder_spellings :: proc(t: ^testing.T) {
 	// Folders as they were labeled, then asked for in capitals
 	long := strings.repeat(`Sub Folder Ünïcödé 日本\`, 20, context.temp_allocator)
 	roots := []string {
-		`G:\Other computers\Main PC\Projects\typo`,
+		`D:\Shared projects\Work PC\Projects\typo`,
 		strings.concatenate({`C:\`, long, `end`}, context.temp_allocator),
 		`C:\a=b\"quoted"\x`,
 	}

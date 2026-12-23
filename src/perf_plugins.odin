@@ -419,7 +419,7 @@ big_stop :: proc() {
 // is where it was. At the first, a click on a link follows it
 @(private = "file")
 CARDS :: `
-local long = "cd \"G:/Other computers/Main PC/Projects/typo\" && grep -n \"MAX_SHOWN\\|" ..
+local long = "cd \"D:/Shared projects/Work PC/Projects/typo\" && grep -n \"MAX_SHOWN\\|" ..
 	"controls_row\\|entry_node\" src/plugins/builtin/agent/init.lua | head -20"
 typo.ui.register_pane("cards", {
 	title = "Cards",
@@ -439,7 +439,7 @@ typo.ui.register_pane("cards", {
 					ui.button({ id = "open" .. i, label = "Open" }),
 					ui.button({ id = "hide" .. i, label = "Hide" }),
 				}),
-				ui.code("Exit code 1\nG:\\Other computers\\Main PC\\Projects\\typo\\build\\" ..
+				ui.code("Exit code 1\nD:\\Shared projects\\Work PC\\Projects\\typo\\build\\" ..
 					"deps\\luajit.exe: unknown command " .. i, { id = "out" .. i }),
 			})
 		end
