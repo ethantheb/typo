@@ -19,7 +19,6 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "core:time"
 
 import "ipc"
@@ -31,6 +30,11 @@ import "uitime"
 
 // How far up from the caller its terminal's shell is looked for
 CONTROL_MAX_ANCESTORS :: 32
+
+// How long a caller started by this window waits to be under one of its
+// terminals, as a shell's process is published a frame after it starts
+@(private = "file")
+ROOTS_WAIT :: 300 * time.Millisecond
 
 // The UI thread's share of control requests (perf)
 control_ui: uitime.Share
@@ -189,8 +193,32 @@ find_caller :: proc(pid: int) -> (caller: Control_Caller, mine: bool) {
 	windows, listed := ipc.window_processes()
 	if !listed do return {}, false
 
-	sync.guard(&roots.mutex)
-	return caller_in_chain(chain, windows, roots.list[:])
+	start := time.tick_now()
+	for {
+		if sync.guard(&roots.mutex) {
+			caller, mine = caller_in_chain(chain, windows, roots.list[:])
+		}
+		if mine || !started_here(chain, windows) || time.tick_since(start) > ROOTS_WAIT {
+			return
+		}
+
+		// Its shell may have started just now: its process is published next frame
+		wake_main_loop(nil)
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+
+// Whether this window is the first above a caller: it runs in something started
+// here, though none of the roots
+@(private)
+started_here :: proc(chain, windows: []int) -> bool {
+	for p, i in chain {
+		if i == 0 do continue
+		if p == os.get_pid() do return true
+		if slice.contains(windows, p) do return false
+	}
+	return false
 }
 
 // herdr-core's program. It is started by whatever needed it first, a program
@@ -489,7 +517,7 @@ job_done :: proc(job: ^Control_Job) {
 
 // The terminals whose shells are alive, by shell process, and the processes
 // plugin panes started with `control` (an agent), when that changed
-@(private = "file")
+@(private)
 publish_roots :: proc() {
 	list := make([dynamic]Control_Root, context.temp_allocator)
 	for p in g.panes.open {
@@ -966,7 +994,7 @@ restart_app :: proc() {
 @(private = "file")
 restart_app_launch :: proc() {
 	plan := restart_plan("")
-	thread.create_and_start_with_poly_data(plan, restart_app_proc, self_cleanup = true)
+	start_detached(plan, restart_app_proc)
 }
 
 

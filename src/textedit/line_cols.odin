@@ -237,8 +237,37 @@ col_after :: proc(text: string, at, col: int) -> (next, size: int) {
 		return next_col(col, rune(b)), 1
 	}
 
-	r, n := utf8.decode_rune_in_string(text[at:])
-	return next_col(col, r), n
+	// Every character but a tab takes a column, whichever it is
+	return col + 1, char_size(text, at)
+}
+
+
+// The bytes the character at `at` takes, as utf8.decode_rune gives them (one
+// for an invalid byte), without decoding it where its lead byte takes any
+// continuation bytes: most of what isn't ASCII
+@(private)
+char_size :: proc(text: string, at: int) -> int {
+	rest := len(text) - at
+	switch text[at] {
+	case 0xC2 ..= 0xDF:
+		if rest >= 2 && continues(text[at + 1]) {
+			return 2
+		}
+	case 0xE1 ..= 0xEC, 0xEE, 0xEF:
+		if rest >= 3 && continues(text[at + 1]) && continues(text[at + 2]) {
+			return 3
+		}
+	}
+
+	_, size := utf8.decode_rune_in_string(text[at:])
+	return size
+}
+
+
+// Whether a byte continues a character
+@(private = "file")
+continues :: #force_inline proc(b: u8) -> bool {
+	return b & 0xC0 == 0x80
 }
 
 

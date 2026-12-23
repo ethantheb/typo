@@ -10,7 +10,8 @@ package editor
 // estimate, then held to the room by the exact widths: a word that doesn't fit
 // goes on to the next line. A code piece's box has the code background; a
 // link's pieces are underlined while the pointer is over one of them, and a
-// click follows it as rendered Markdown does (mdview.link_action). A text
+// click follows it as rendered Markdown does (mdview.link_action); a drag from
+// one selects its text (plugin_select.odin). A text
 // takes at most plugins.rich_rows lines this way (what its elements were
 // counted by); the rest, in a pane too narrow for it, is drawn as plain
 // wrapped text
@@ -498,6 +499,7 @@ rich_text_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) 
 	size, font, line_h := text_style(n.style)
 	lay := rich_layout(n, room, size, font, plugins.rich_rows(n) - 1)
 	color := text_color(n)
+	mark := text_mark(v, n, "")
 
 	// The link under the pointer: all its pieces are underlined
 	hovered := -1
@@ -525,10 +527,12 @@ rich_text_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) 
 			}
 			if clay.UI()(row) {
 				for k in line.first ..< line.first + line.count {
-					piece_ui(pane, v, n, lay.pieces[k], hovered, color)
+					piece_ui(pane, v, n, lay.pieces[k], hovered, color, mark)
 				}
 				if line.ellipsis {
-					clay.TextDynamic("…", rich_text_config(color, font, size, line_h))
+					config := rich_text_config(color, font, size, line_h)
+					config.userData = mark
+					clay.TextDynamic("…", config)
 				}
 			}
 		}
@@ -538,6 +542,7 @@ rich_text_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) 
 			rest := break_long_words(n.text[lay.rest:], room, size, font)
 			config := rich_text_config(color, font, size, line_h)
 			config.wrapMode = .Words
+			config.userData = text_mark(v, n, rest, lay.rest)
 			clay.TextDynamic(rest, config)
 		}
 	}
@@ -578,6 +583,7 @@ piece_ui :: proc(
 	p: Rich_Piece,
 	hovered: int,
 	color: clay.Color,
+	mark: rawptr, // the text's (text_mark)
 ) {
 	base_size, base_font, line_h := text_style(n.style)
 	font, size := piece_font(base_font, base_size, p.style)
@@ -586,8 +592,10 @@ piece_ui :: proc(
 	code := .Code in p.style
 
 	config := rich_text_config(color, font, size, line_h)
+	config.userData = mark
 	box := clay.ElementDeclaration {
-		layout = {sizing = {width = clay.SizingFixed(p.w)}},
+		layout   = {sizing = {width = clay.SizingFixed(p.w)}},
+		userData = mark,
 	}
 	if code {
 		left, right := code_pads(n.text, p)
@@ -624,7 +632,7 @@ piece_ui :: proc(
 
 	if url == "" do return
 	if pointer_in(id) do tooltip(id, plugin_tip(url))
-	if clicked(id) do open_plugin_link(url)
+	if clicked(id) do select_link_press(v, url)
 }
 
 

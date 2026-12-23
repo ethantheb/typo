@@ -196,7 +196,7 @@ test_permission_settings :: proc(t: ^testing.T) {
 		if info.section != .Permissions do continue
 
 		count += 1
-		testing.expectf(t, info.user_only, "a project could set %v", x)
+		testing.expectf(t, project_policy(x) == .Never, "a project could set %v", x)
 		for origin in Control_Origin {
 			for kind in Permission {
 				if setting_path(x) != permission_key(origin, kind) do continue

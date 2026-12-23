@@ -1,5 +1,6 @@
 package gfx
 
+import "base:runtime"
 import "core:math"
 
 import clay "../../vendor/clay-odin"
@@ -19,24 +20,21 @@ CORNER_SEGMENTS :: 8
 
 // Clip rectangles nest (a clipped text field inside a scrolling list): each one
 // is intersected with the one around it, and ending it restores the outer one.
-// The drawing thread's own (tests draw on several)
+// They nest as deep as a plugin's tree does. The drawing thread's own (tests
+// draw on several), from the heap allocator
 @(private = "file", thread_local)
-clip_stack: [32]sdl.Rect
-@(private = "file", thread_local)
-clip_depth: int
+clip_stack: [dynamic]sdl.Rect
 
 // Clay overlay colors (used to fade elements in): everything drawn inside one
-// is mixed toward the overlay's color by its alpha. They nest
+// is mixed toward the overlay's color by its alpha. They nest too
 @(private = "file", thread_local)
-overlay_stack: [16]clay.Color
-@(private = "file", thread_local)
-overlay_depth: int
+overlay_stack: [dynamic]clay.Color
 
 
 // Starts a frame: no clips or overlays
 begin_frame :: proc() {
-	clip_depth = 0
-	overlay_depth = 0
+	clear(&clip_stack)
+	clear(&overlay_stack)
 }
 
 
@@ -44,36 +42,30 @@ push_clip :: proc(r: sdl.Rect) {
 	flush_text()
 
 	r := r
-	if clip_depth > 0 && !sdl.GetRectIntersection(r, clip_stack[clip_depth - 1], &r) {
+	outer, clipped := current_clip()
+	if clipped && !sdl.GetRectIntersection(r, outer, &r) {
 		r = {} // no overlap: clip everything
 	}
 
-	if clip_depth < len(clip_stack) {
-		clip_stack[clip_depth] = r
-	}
-	clip_depth += 1
+	if clip_stack == nil do clip_stack = make([dynamic]sdl.Rect, runtime.heap_allocator())
+	append(&clip_stack, r)
 	_ = sdl.SetRenderClipRect(renderer, &r)
 }
 
 
 pop_clip :: proc() {
 	flush_text()
+	if len(clip_stack) > 0 do pop(&clip_stack)
 
-	clip_depth = max(clip_depth - 1, 0)
-
-	if clip_depth == 0 {
-		_ = sdl.SetRenderClipRect(renderer, nil)
-	} else {
-		outer := &clip_stack[min(clip_depth, len(clip_stack)) - 1]
-		_ = sdl.SetRenderClipRect(renderer, outer)
-	}
+	outer, clipped := current_clip()
+	_ = sdl.SetRenderClipRect(renderer, clipped ? &outer : nil)
 }
 
 
 // The clip in effect (pixels), if any
 current_clip :: proc() -> (r: sdl.Rect, clipped: bool) {
-	if clip_depth == 0 do return {}, false
-	return clip_stack[min(clip_depth, len(clip_stack)) - 1], true
+	if len(clip_stack) == 0 do return {}, false
+	return clip_stack[len(clip_stack) - 1], true
 }
 
 
@@ -84,20 +76,22 @@ push_clip_box :: proc(b: clay.BoundingBox) {
 
 
 push_overlay :: proc(c: clay.Color) {
-	if overlay_depth < len(overlay_stack) do overlay_stack[overlay_depth] = c
-	overlay_depth += 1
+	if overlay_stack == nil {
+		overlay_stack = make([dynamic]clay.Color, runtime.heap_allocator())
+	}
+	append(&overlay_stack, c)
 }
 
 
 pop_overlay :: proc() {
-	overlay_depth = max(overlay_depth - 1, 0)
+	if len(overlay_stack) > 0 do pop(&overlay_stack)
 }
 
 
 @(private)
 apply_overlays :: proc(c: clay.Color) -> clay.Color {
 	c := c
-	for o in overlay_stack[:min(overlay_depth, len(overlay_stack))] {
+	for o in overlay_stack {
 		t := o.a / 255
 		c.rgb += (o.rgb - c.rgb) * t
 	}
@@ -479,19 +473,26 @@ hull_batch_add :: proc(b: ^Hull_Batch, points: [][2]f32, radius: f32, c: clay.Co
 	clear := fc
 	clear.a = 0
 
+	// A fixed step along the arcs
+	segments := arc_segments(radius)
+	step := math.PI / 2 / f32(segments)
+	turn := ARC_TURNS[segments]
+
+	// Room for them all at once: a whole turn at every vertex, the most a
+	// sweep can be
+	base := i32(len(b.verts))
+	most := n * (4 * segments + 2)
+	non_zero_resize(&b.verts, int(base) + 1 + 2 * most)
+	verts := b.verts[base:]
+
 	// A fan from the hull's centre
 	centre: [2]f32
 	for p in hull[:n] do centre += p / f32(n)
-	base := i32(len(b.verts))
-	append(&b.verts, sdl.Vertex{position = sdl.FPoint(centre), color = fc})
+	verts[0] = {position = sdl.FPoint(centre), color = fc}
 
 	// Around the hull: at each vertex an arc from the normal of the edge coming
 	// in to that of the edge going out, its inner (solid) and outer (clear)
-	// points, turned a fixed step at a time: about one per 2 pixels of arc, so
-	// a caret's small corners take few
-	segments := clamp(int(math.ceil(radius * math.PI / 4)), 1, CORNER_SEGMENTS)
-	step := math.PI / 2 / f32(segments)
-	turn := ARC_TURNS[segments]
+	// points, turned a step at a time
 	k: i32 = 0
 	for i in 0 ..< n {
 		p := hull[i]
@@ -509,28 +510,48 @@ hull_batch_add :: proc(b: ^Hull_Batch, points: [][2]f32, radius: f32, c: clay.Co
 		dir := from
 		for s in 0 ..= steps {
 			if s == steps do dir = to
-			append(
-				&b.verts,
-				sdl.Vertex{position = sdl.FPoint(p + dir * (radius - 0.5)), color = fc},
-				sdl.Vertex{position = sdl.FPoint(p + dir * (radius + 0.5)), color = clear},
-			)
+			verts[1 + 2 * k] = {position = sdl.FPoint(p + dir * (radius - 0.5)), color = fc}
+			verts[2 + 2 * k] = {position = sdl.FPoint(p + dir * (radius + 0.5)), color = clear}
 			dir = {dir.x * turn.x - dir.y * turn.y, dir.x * turn.y + dir.y * turn.x}
 			k += 1
 		}
 	}
 
+	non_zero_resize(&b.verts, int(base + 1 + 2 * k))
+
 	// A fan triangle and two ring triangles per point
+	first := len(b.indices)
+	non_zero_resize(&b.indices, first + 9 * int(k))
 	for j in 0 ..< k {
 		next := (j + 1) % k
 		inner, outer := base + 1 + 2 * j, base + 2 + 2 * j
 		next_inner, next_outer := base + 1 + 2 * next, base + 2 + 2 * next
-		append(
-			&b.indices,
+		(^[9]i32)(&b.indices[first + 9 * int(j)])^ = {
 			base, inner, next_inner,
 			inner, outer, next_outer,
 			inner, next_outer, next_inner,
-		)
+		}
 	}
+}
+
+
+// Room for `shapes` more hulls of up to four points, made at once: a batch
+// growing as thousands of points are added copies them over and over. Not
+// zeroed, as each is written before it is drawn
+hull_batch_reserve :: proc(b: ^Hull_Batch, shapes: int, radius: f32) {
+	// Each arc ends besides its steps, and the last hull asks for the most
+	points := 4 * arc_segments(radius) + 2 * 4
+	most := HULL_MAX * (4 * CORNER_SEGMENTS + 2)
+	non_zero_reserve(&b.verts, len(b.verts) + shapes * (1 + 2 * points) + 2 * most)
+	non_zero_reserve(&b.indices, len(b.indices) + shapes * 9 * points)
+}
+
+
+// The steps a quarter turn of an arc is drawn in: about one per 2 pixels of
+// it, so a caret's small corners take few
+@(private = "file")
+arc_segments :: proc(radius: f32) -> int {
+	return clamp(int(math.ceil(radius * math.PI / 4)), 1, CORNER_SEGMENTS)
 }
 
 
@@ -695,18 +716,43 @@ draw_border :: proc(
 
 	// The rounded corners
 	if r.topLeft > 0 {
-		draw_arc(b.x + r.topLeft, b.y + r.topLeft, r.topLeft, top, math.PI, c)
+		center := [2]f32{b.x + r.topLeft, b.y + r.topLeft}
+		draw_arc(center, r.topLeft, top, 2 * QUARTER, QUARTER, c)
 	}
 	if r.topRight > 0 {
-		draw_arc(x_end - r.topRight, b.y + r.topRight, r.topRight, top, -math.PI / 2, c)
+		center := [2]f32{x_end - r.topRight, b.y + r.topRight}
+		draw_arc(center, r.topRight, top, -QUARTER, QUARTER, c)
 	}
 	if r.bottomRight > 0 {
-		draw_arc(x_end - r.bottomRight, y_end - r.bottomRight, r.bottomRight, bottom, 0, c)
+		center := [2]f32{x_end - r.bottomRight, y_end - r.bottomRight}
+		draw_arc(center, r.bottomRight, bottom, 0, QUARTER, c)
 	}
 	if r.bottomLeft > 0 {
-		draw_arc(b.x + r.bottomLeft, y_end - r.bottomLeft, r.bottomLeft, bottom, math.PI / 2, c)
+		center := [2]f32{b.x + r.bottomLeft, y_end - r.bottomLeft}
+		draw_arc(center, r.bottomLeft, bottom, QUARTER, QUARTER, c)
 	}
 }
+
+
+// A ring filling the box: its `amount` (0 to 1), clockwise from the top, in
+// `c` and the rest in `track`. `thickness` is a share of its radius
+draw_ring :: proc(b: clay.BoundingBox, amount, thickness: f32, c, track: clay.Color) {
+	radius := min(b.width, b.height) / 2
+	center := [2]f32{b.x + b.width / 2, b.y + b.height / 2}
+	filled := clamp(amount, 0, 1) * 4
+
+	// A quarter at a time, what is filled of it first
+	for i in 0 ..< 4 {
+		start := f32(i - 1) * QUARTER
+		sweep := clamp(filled - f32(i), 0, 1) * QUARTER
+		draw_arc(center, radius, radius * thickness, start, sweep, c)
+		draw_arc(center, radius, radius * thickness, start + sweep, QUARTER - sweep, track)
+	}
+}
+
+
+@(private = "file")
+QUARTER :: f32(math.PI / 2)
 
 
 // A border's width in pixels: at least one, and whole, unless it has none
@@ -717,11 +763,13 @@ border_pixels :: proc(width: u16, scale: f32) -> f32 {
 }
 
 
-// Quarter-circle ring of the given thickness, starting at angle `start` (radians,
-// clockwise in screen space), its edges fading out over a pixel
+// Part of a ring of the given thickness: `sweep`, a quarter at most, from angle
+// `start` (radians, clockwise in screen space), its edges fading out over a pixel
 @(private = "file")
-draw_arc :: proc(cx, cy, radius, thickness, start: f32, c: clay.Color) {
-	if thickness <= 0 do return
+draw_arc :: proc(center: [2]f32, radius, thickness, start, sweep: f32, c: clay.Color) {
+	if thickness <= 0 || sweep <= 0 {
+		return
+	}
 
 	flush_text()
 
@@ -741,11 +789,11 @@ draw_arc :: proc(cx, cy, radius, thickness, start: f32, c: clay.Color) {
 
 	verts: [4 * (CORNER_SEGMENTS + 1)]sdl.Vertex
 	for s in 0 ..= CORNER_SEGMENTS {
-		a := start + f32(s) / CORNER_SEGMENTS * (math.PI / 2)
+		a := start + f32(s) / CORNER_SEGMENTS * sweep
 		ca, sa := math.cos(a), math.sin(a)
 		for k in 0 ..< 4 {
 			verts[s * 4 + k] = {
-				position = {cx + ca * radii[k], cy + sa * radii[k]},
+				position = {center.x + ca * radii[k], center.y + sa * radii[k]},
 				color    = colors[k],
 			}
 		}

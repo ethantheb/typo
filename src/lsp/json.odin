@@ -28,7 +28,7 @@ get_string :: proc(v: json.Value, keys: ..string) -> string {
 get_int :: proc(v: json.Value, keys: ..string) -> (int, bool) {
 	#partial switch n in get(v, ..keys) {
 	case json.Integer: return int(n), true
-	case json.Float:   return int(n), true
+	case json.Float:   return safejson.whole(n)
 	}
 	return 0, false
 }

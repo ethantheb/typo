@@ -74,11 +74,11 @@ plugin_control_begin :: proc(job: ^Control_Job) {
 	}
 
 	// Its time
-	timeout := PLUGIN_CONTROL_TIMEOUT
-	if job.args.timeout > 0 {
-		asked := time.Duration(job.args.timeout * f64(time.Second))
-		timeout = min(asked, PLUGIN_CONTROL_TIMEOUT_MAX)
-	}
+	timeout := asked_timeout(
+		job.args.timeout,
+		PLUGIN_CONTROL_TIMEOUT,
+		PLUGIN_CONTROL_TIMEOUT_MAX,
+	)
 
 	// To the plugin
 	requests.last += 1

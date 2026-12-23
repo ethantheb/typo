@@ -46,6 +46,8 @@ Blob        :: struct {}
 Revwalk     :: struct {}
 Commit      :: struct {}
 Diff        :: struct {}
+Odb         :: struct {}
+Odb_Stream  :: struct {}
 
 
 // --- Values ------------------------------------------------------------------------
@@ -354,6 +356,20 @@ foreign lib {
 	tree_entry_id       :: proc(entry: ^Tree_Entry) -> ^Oid ---
 	tree_entry_filemode :: proc(entry: ^Tree_Entry) -> c.uint ---
 	tree_entry_free     :: proc(entry: ^Tree_Entry) ---
+
+	repository_odb  :: proc(out: ^^Odb, repo: ^Repository) -> c.int ---
+	odb_read_header :: proc(size: ^c.size_t, type: ^c.int, db: ^Odb, id: ^Oid) -> c.int ---
+	odb_free        :: proc(db: ^Odb) ---
+
+	odb_open_rstream :: proc(
+		out: ^^Odb_Stream,
+		len: ^c.size_t,
+		type: ^c.int,
+		db: ^Odb,
+		id: ^Oid,
+	) -> c.int ---
+	odb_stream_read :: proc(stream: ^Odb_Stream, buffer: [^]u8, len: c.size_t) -> c.int ---
+	odb_stream_free :: proc(stream: ^Odb_Stream) ---
 
 	blob_lookup     :: proc(out: ^^Blob, repo: ^Repository, id: ^Oid) -> c.int ---
 	blob_rawcontent :: proc(blob: ^Blob) -> rawptr ---

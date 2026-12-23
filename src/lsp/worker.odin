@@ -16,6 +16,7 @@ import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
 
+import "../bom"
 import "../buffer"
 import "../owned"
 import "../process"
@@ -857,18 +858,23 @@ answer_ui :: proc(c: ^Client, id: int, result: json.Value, error: string) {
 		case "textDocument/hover":
 			r.result = read_hover(w, doc, result)
 		case "textDocument/definition":
-			r.result = read_places(w, result, previews = false)
+			places, left_out := read_places(w, result, previews = false)
+			say_left_out(c, &r, len(places), left_out)
+			r.result = places
 		case "textDocument/references":
-			places := read_places(w, result, previews = true)
+			places, left_out := read_places(w, result, previews = true)
+			say_left_out(c, &r, len(places), left_out)
 			sort_places(places, doc != nil ? doc.path : "")
 			r.result = places
 		case "textDocument/documentSymbol":
 			// In the document's order (some servers list them in any order)
-			symbols := read_symbols(w, result, doc != nil ? doc.uri : "")
+			symbols, _ := read_symbols(w, result, doc != nil ? doc.uri : "")
 			slice.stable_sort_by(symbols, symbol_less)
 			r.result = symbols
 		case "workspace/symbol":
-			r.result = read_symbols(w, result, "")
+			symbols, left_out := read_symbols(w, result, "")
+			say_left_out(c, &r, len(symbols), left_out)
+			r.result = symbols
 		case "textDocument/completion":
 			r.result = read_completions(w, doc, pending.offset, result)
 		case "completionItem/resolve":
@@ -911,40 +917,79 @@ read_hover :: proc(w: ^Worker, doc: ^Doc, result: json.Value) -> Hover {
 
 
 // The places of a definition or references result. A list of places (asked
-// for with `previews`, or several definitions) gets each one's line
+// for with `previews`, or several definitions) gets each one's line. Those in
+// files typo doesn't open (named_path) are left out, and counted
 @(private = "file")
-read_places :: proc(w: ^Worker, result: json.Value, previews: bool) -> []Place {
+read_places :: proc(
+	w: ^Worker,
+	result: json.Value,
+	previews: bool,
+) -> (
+	places: []Place,
+	left_out: int,
+) {
 	locations := parse_locations(result)
 	with_previews := previews || len(locations) > 1
 
+	named: Named_Files
 	files: Preview_Files
-	places := make([]Place, len(locations))
-	for loc, i in locations {
-		p := place_at(w, loc.uri, loc.range.start)
+	kept := make([dynamic]Place, 0, len(locations))
+	for loc in locations {
+		path := named_path(w, &named, loc.uri)
+		if path == "" do continue
+
+		p := place_at(w, path, loc.uri, loc.range.start)
 		if with_previews do p.preview = preview_line(w, &files, loc.uri, p)
-		places[i] = p
+		append(&kept, p)
 	}
-	return places
+	return kept[:], len(locations) - len(kept)
 }
 
 
 // The symbols of a documentSymbol or workspace/symbol result; `uri` is the
-// document asked about, if any
+// document asked about, if any. Those in files typo doesn't open are left out,
+// and counted
 @(private = "file")
-read_symbols :: proc(w: ^Worker, result: json.Value, uri: string) -> []Symbol {
+read_symbols :: proc(
+	w: ^Worker,
+	result: json.Value,
+	uri: string,
+) -> (
+	symbols: []Symbol,
+	left_out: int,
+) {
 	infos := parse_symbols(result, uri)
-	symbols := make([]Symbol, len(infos))
-	for info, i in infos {
+
+	named: Named_Files
+	kept := make([dynamic]Symbol, 0, len(infos))
+	for info in infos {
+		path := named_path(w, &named, info.uri)
+		if path == "" do continue
+
 		detail := info.detail != "" ? info.detail : info.container
-		symbols[i] = {
+		append(&kept, Symbol {
 			name   = strings.clone(info.name),
 			detail = single_line(detail),
 			kind   = info.kind,
 			depth  = info.depth,
-			place  = place_at(w, info.uri, info.start),
-		}
+			place  = place_at(w, path, info.uri, info.start),
+		})
 	}
-	return symbols
+	return kept[:], len(infos) - len(kept)
+}
+
+
+// Places left out of an answer are logged; with none kept, the answer fails
+// with the reason
+@(private = "file")
+say_left_out :: proc(c: ^Client, r: ^Response, kept, left_out: int) {
+	if left_out == 0 do return
+
+	log_line(c, "    %d left out: %s", left_out, NOT_OPENED)
+	if kept == 0 {
+		delete(r.error)
+		r.error = strings.clone(NOT_OPENED)
+	}
 }
 
 
@@ -1197,11 +1242,11 @@ position_less :: proc(a, b: Position) -> bool {
 }
 
 
-// A place in a file: its path, and its offset if the file is an open document
+// A place in a file, `path` as named_path gave it: with its offset if the file
+// is an open document
 @(private = "file")
-place_at :: proc(w: ^Worker, uri: string, position: Position) -> Place {
-	p := Place{position = position, offset = -1}
-	p.path, _ = path_from_uri(uri)
+place_at :: proc(w: ^Worker, path, uri: string, position: Position) -> Place {
+	p := Place{path = strings.clone(path), position = position, offset = -1}
 	if doc := find_doc(w, uri); doc != nil {
 		p.offset = offset_at(&doc.text, position, w.encoding, doc_reading(doc))
 		p.version = doc.version
@@ -1295,6 +1340,7 @@ preview_file :: proc(files: ^Preview_Files, path: string) -> ^Preview_File {
 	}
 	data, read_err := os.read_entire_file(path, context.temp_allocator)
 	if read_err != nil do return nil
+	data, _ = bom.strip(data)
 
 	// Where its lines start
 	starts := make([dynamic]int, 1, context.temp_allocator)

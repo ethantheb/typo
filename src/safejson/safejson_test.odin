@@ -115,6 +115,24 @@ test_scan_never_counts_less :: proc(t: ^testing.T) {
 }
 
 
+// A float that no int holds isn't a whole number
+@(test)
+test_whole_numbers :: proc(t: ^testing.T) {
+	value, _ := parse("[2.0, -2e3, 1e999, -1e999, 1e30]")
+	list := value.(json.Array)
+	wants := [?]Maybe(int){2, -2000, nil, nil, nil}
+	for want, i in wants {
+		n, ok := whole(list[i].(json.Float))
+		wanted, any := want.?
+		testing.expectf(t, ok == any && n == wanted, "%v: %d %v", list[i], n, ok)
+	}
+
+	nan := transmute(f64)u64(0x7ff8_0000_0000_0000)
+	_, ok := whole(nan)
+	testing.expect(t, !ok)
+}
+
+
 // One field of another type leaves the others read, and keeps its value
 @(test)
 test_unmarshal_fields :: proc(t: ^testing.T) {

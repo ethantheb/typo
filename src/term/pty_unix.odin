@@ -56,6 +56,19 @@ line_resolved :: proc(line: string) -> (resolved: string, found: bool) {
 }
 
 
+@(private = "file")
+ptsname_lock: sync.Mutex
+
+
+// The slave side's path (temp). ptsname's answer is one static buffer, and
+// shells start on threads of their own
+@(private = "file")
+slave_of :: proc(master: posix.FD) -> cstring {
+	sync.guard(&ptsname_lock)
+	return strings.clone_to_cstring(string(posix.ptsname(master)), context.temp_allocator)
+}
+
+
 // `env` ("NAME=value" each) is added to the shell's environment.
 // `bundled_conpty` only applies on Windows
 pty_spawn :: proc(
@@ -76,7 +89,7 @@ pty_spawn :: proc(
 		posix.close(p.master)
 		return false
 	}
-	slave_name := strings.clone_to_cstring(string(posix.ptsname(p.master)), context.temp_allocator)
+	slave_name := slave_of(p.master)
 	ws := Winsize{ws_row = c.ushort(rows), ws_col = c.ushort(cols)}
 	ioctl(c.int(p.master), TIOCSWINSZ, &ws)
 
@@ -148,6 +161,13 @@ pty_read :: proc(p: ^Pty, buf: []u8) -> int {
 		return 0
 	}
 }
+
+
+// A pty asks nothing as it starts (see pty_windows.odin)
+@(private)
+CONSOLE_REPLY: string = ""
+@(private)
+REPLY_START :: "\x1b[?"
 
 
 pty_write :: proc "contextless" (p: ^Pty, data: []u8) {

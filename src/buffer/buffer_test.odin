@@ -365,6 +365,35 @@ test_change_log :: proc(t: ^testing.T) {
 }
 
 
+// point_at looks for a line's start a little before the offset first: right on
+// lines shorter and longer than that, whole and cut into pieces by edits
+@(test)
+test_points_on_long_lines :: proc(t: ^testing.T) {
+	sb := strings.builder_make(context.temp_allocator)
+	for length in ([]int{0, 1, 254, 255, 256, 257, 258, 3000, 0, 5}) {
+		for i in 0 ..< length do strings.write_byte(&sb, 'a' + u8(i % 26))
+		strings.write_byte(&sb, '\n')
+	}
+	b := make_buffer(strings.to_string(sb))
+	defer buffer_destroy(&b)
+
+	for cut in ([]int{-1, 1, 300, 2000, 520, 2001}) {
+		if cut >= 0 {
+			begin(&b, .Other, 0, {})
+			replace(&b, cut, 1, "xy")
+			end(&b, {})
+		}
+
+		whole := text(&b)
+		wrong := 0
+		for offset in 0 ..= len(whole) {
+			if point_at(&b, offset) != ref_point(whole, offset) do wrong += 1
+		}
+		testing.expect_value(t, wrong, 0)
+	}
+}
+
+
 @(test)
 test_chunk_at :: proc(t: ^testing.T) {
 	rand.reset(4242)

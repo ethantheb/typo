@@ -26,6 +26,12 @@ test_shell_resolved :: proc(t: ^testing.T) {
 	testing.expect(t, shell_known("cmd /d"), "the thread didn't look it up")
 	testing.expect(t, strings.has_suffix(shell_resolved("cmd /d"), `\cmd.exe /d`))
 
+	// A shell started here has its line as it is until then: its thread looks
+	testing.expect_value(t, shell_for_spawn("cmd /a"), "cmd /a")
+	testing.expect(t, !shell_known("cmd /a"), "it was looked up")
+	testing.expect(t, strings.has_suffix(shell_for_spawn("cmd /d"), `\cmd.exe /d`))
+	testing.expect(t, !shell_pending("cmd /d"))
+
 	program, _ := process.command_program(shell_resolved(""))
 	testing.expect(t, strings.contains(program, `\`), program)
 }

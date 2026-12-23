@@ -62,13 +62,14 @@ editor_char_width :: proc(zoom: f32) -> f32 {
 
 
 // Per-frame update before layout: syntax, view metrics, mouse, scrolling.
-// `element` is the custom element showing it
-editor_frame :: proc(e: ^Editor, element: clay.ElementId, interactive: bool) {
+// `element` is the custom element showing it; `wheel` tells whether the wheel can
+// reach it (wheel_takes)
+editor_frame :: proc(e: ^Editor, element: clay.ElementId, interactive, wheel: bool) {
 	if e.status != .Text do return
 
 	r, placed := element_rect(element)
 	if placed do e.view = r
-	editor_update(e, interactive)
+	editor_update(e, interactive, wheel)
 
 	if !e.shown {
 		ready := placed && editor_ready(e)
@@ -81,12 +82,13 @@ editor_frame :: proc(e: ^Editor, element: clay.ElementId, interactive: bool) {
 // text in every frame, whether or not the mouse reaches the view: a reload under
 // a dialog or a smaller font in the settings leaves it past the text's end
 @(private)
-editor_update :: proc(e: ^Editor, interactive: bool) {
+editor_update :: proc(e: ^Editor, interactive: bool, wheel := false) {
 	textedit.take_changes(e)
 	e.problems = e.lsp.marks[:] // the document's, which another view's edits move
 	e.char_w = editor_char_width(textedit.zoom(e))
 
 	e.kind.frame_begin(e)
+	editor_wheel(e, wheel)
 	if interactive do editor_mouse(e)
 	clamp_scroll(e)
 	editor_reveal(e)
@@ -170,31 +172,40 @@ editor_text_hit :: proc(e: ^Editor, p: [2]f32) -> bool {
 }
 
 
+// Wheel scrolling eases toward the new position, a touchpad's follows the
+// fingers (editor_animate); Shift or a horizontal wheel scrolls sideways. An
+// editor that is a diff's right side scrolls both, from over either
+@(private = "file")
+editor_wheel :: proc(e: ^Editor, reach: bool) {
+	k := e.kind
+	p := g.mouse_pos
+	on_left := e.diff_side != nil && gfx.rect_contains(e.diff_side.areas[.Left], p)
+	over := on_left || gfx.rect_contains(e.view, p)
+	if !wheel_takes(rawptr(e), reach, over) do return
+
+	wheel := wheel_amount(g.settings.touchpad_speed)
+	dx, dy := wheel.x, wheel.y
+	if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
+
+	step_y := f64(dy) * f64(g.settings.scroll_lines) * k.scroll_step(e)
+	step_x := dx * WHEEL_COLUMNS * e.char_w
+	sideways_taken := k.wheel_x != nil && k.wheel_x(e, p, -step_x)
+
+	if g.wheel_precise {
+		e.glide.y -= step_y
+		if !sideways_taken do e.glide.x -= f64(step_x)
+	} else {
+		e.target_y -= step_y
+		if !sideways_taken do e.target_x -= step_x
+	}
+}
+
+
 @(private = "file")
 editor_mouse :: proc(e: ^Editor) {
 	k := e.kind
 	p := g.mouse_pos
 	inside := gfx.rect_contains(e.view, p)
-
-	// Wheel scrolling eases toward the new position, a touchpad's follows the
-	// fingers (editor_animate); Shift or a horizontal wheel scrolls sideways
-	if inside && g.wheel != {} {
-		wheel := wheel_amount(g.settings.touchpad_speed)
-		dx, dy := wheel.x, wheel.y
-		if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
-
-		step_y := f64(dy) * f64(g.settings.scroll_lines) * k.scroll_step(e)
-		step_x := dx * WHEEL_COLUMNS * e.char_w
-		sideways_taken := k.wheel_x != nil && k.wheel_x(e, p, -step_x)
-
-		if g.wheel_precise {
-			e.glide.y -= step_y
-			if !sideways_taken do e.glide.x -= f64(step_x)
-		} else {
-			e.target_y -= step_y
-			if !sideways_taken do e.target_x -= step_x
-		}
-	}
 
 	if editor_scrollbar_mouse(e) || (k.capture != nil && k.capture(e)) {
 		return

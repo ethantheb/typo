@@ -1,5 +1,6 @@
 package editor
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 
@@ -51,7 +52,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 		reveal_hook = record_reveal
 		g.sidebar_visible = true
 		_ = os.write_entire_file(file, transmute([]u8)string("shown"))
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		return false
 	}
 	waited := frame - p.mark_frame
@@ -263,7 +264,7 @@ phase_more_menus :: proc(p: ^Perf, frame: int) -> bool {
 @(private = "file")
 finish_more_menus :: proc(file: string) -> bool {
 	_ = os.remove(file)
-	workspace_refresh(&g.workspace)
+	perf_refresh_tree()
 
 	w := &g.settings_window
 	line_edit_clear(&w.search)
@@ -298,4 +299,65 @@ click_menu_item :: proc(index: int) {
 right_click_at :: proc(r: gfx.Rect) {
 	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
 	g.right_pressed = true
+}
+
+
+// The dialog asking about a server's edit of many files with long paths, in the
+// window as it is and in small ones: all of it shows, each path on one line
+@(private)
+phase_files_dialog :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) sizes: [3][2]i32
+	@(static) at: int
+	@(static) asked: bool
+
+	if frame == 0 {
+		sizes = {{g.window_w, g.window_h}, {480, 360}, {360, 420}}
+		at, asked = 0, false
+		p.mark_frame = 0
+		return false
+	}
+
+	// Asked once the window has the size
+	if !asked {
+		sized := at == 0 || resized_for_check(p, frame - p.mark_frame)
+		if !sized do return false
+
+		names := make([]string, 50, context.temp_allocator)
+		deep := strings.repeat("a folder/", 30, context.temp_allocator)
+		for &name, i in names do name = fmt.tprintf("C:/%sfile %d.txt", deep, i)
+		room := dialog_message_room()
+		show_notice("Change files?", edit_question("The rename", {names, names}, room))
+		asked = true
+		p.mark_frame = frame
+		return false
+	}
+	if g.animating || frame < p.mark_frame + 3 {
+		return false
+	}
+
+	// Lower than the window: Clay gives a panel that needs more just the
+	// window's height, the message drawn over its buttons. A path's line fits
+	r, shown := element_rect(clay.ID("Dialog"))
+	size := fmt.tprintf("%dx%d", g.window_w, g.window_h)
+	inside := r.x >= 0 && r.x + r.w <= f32(g.window_w) && r.h < f32(g.window_h)
+	check(p, fmt.tprintf("the dialog fits a window of %s (%.0f)", size, r.h), shown && inside)
+	paths, whole := 0, true
+	for line in strings.split_lines(g.dialog.message, context.temp_allocator) {
+		if !strings.has_prefix(line, "C:/") do continue
+		paths += 1
+		whole &&= strings.contains(line, ".txt")
+		whole &&= clay_text_width(line, .Body, FONT_SIZE_SMALL) <= dialog_message_room().width
+	}
+	check(p, fmt.tprintf("each path is on a line of its own (%s)", size), paths >= 2 && whole)
+	dialog_close()
+
+	at += 1
+	asked = false
+	p.mark_frame = frame
+	if at < len(sizes) {
+		resize_for_check(sizes[at])
+		return false
+	}
+	resize_for_check(sizes[0])
+	return true
 }

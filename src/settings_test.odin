@@ -1,7 +1,10 @@
 package editor
 
+import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 // Settings layers: what a project's .typo/settings.toml may set. A project's
 // settings travel with its repository, so nothing in them may run a program
@@ -54,17 +57,167 @@ test_relative_shell_is_a_problem :: proc(t: ^testing.T) {
 
 
 // Every setting a project could use to name something to run is the user's
-// only: free text (a string with no list of choices, not picked from a list)
-// has to say whether a project may set it
+// only: free text (a string with no list of choices, not picked from a list),
+// but for the rulers, which are only read as columns
 @(test)
 test_free_text_settings_are_users_only :: proc(t: ^testing.T) {
 	for info, x in SETTINGS {
 		_, is_string := info.default.(string)
 		free_text := is_string && info.choices == nil && !info.picker
-		if !free_text do continue
+		if !free_text || x == .Rulers {
+			continue
+		}
 
-		testing.expectf(t, info.user_only, "%v is free text a project could set", x)
+		is_users := project_policy(x) == .Never
+		testing.expectf(t, is_users, "%v is free text a project could set", x)
 	}
+}
+
+
+// A project sets its rulers. Only columns are read of them, and only so many,
+// as a file can hold any text there
+@(test)
+test_project_sets_rulers :: proc(t: ^testing.T) {
+	l := project_file_with(.Rulers, `"80, 100"`)
+	defer loaded_settings_destroy(&l)
+	testing.expect_value(t, l.problems, "")
+	testing.expect_value(t, l.values.rulers, "80, 100")
+
+	columns, count := ruler_columns(l.values.rulers)
+	testing.expect_value(t, count, 2)
+	testing.expect_value(t, columns[0], 80)
+	testing.expect_value(t, columns[1], 100)
+
+	columns, count = ruler_columns("x, -3, 0, , 72 ,1e9")
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, columns[0], 72)
+
+	many := strings.repeat("80,", 100_000, context.temp_allocator)
+	_, count = ruler_columns(many)
+	testing.expect_value(t, count, RULERS_MAX)
+	free_all(context.temp_allocator)
+}
+
+
+// Every setting in a project's file is taken or refused as its policy says
+// (which each has: project_policy names them all), a refusal said
+@(test)
+test_project_policy_holds_for_every_setting :: proc(t: ^testing.T) {
+	for info, x in SETTINGS {
+		// Its default, as a file has it
+		value: string
+		switch v in info.default {
+		case bool:   value = v ? "true" : "false"
+		case int:    value = fmt.tprintf("%d", v)
+		case f64:    value = fmt.tprintf("%f", v)
+		case string: value = fmt.tprintf("%q", v)
+		}
+		l := project_file_with(x, value)
+		defer loaded_settings_destroy(&l)
+
+		taken := x in l.set
+		said := strings.contains(l.problems, setting_path(x))
+		switch project_policy(x) {
+		case .Any:
+			testing.expectf(t, taken && !said, "%v wasn't taken: %s", x, l.problems)
+		case .Never:
+			testing.expectf(t, !taken && said, "%v was taken", x)
+		case .Only_Off:
+			on := project_file_with(x, "true")
+			defer loaded_settings_destroy(&on)
+			off := project_file_with(x, "false")
+			defer loaded_settings_destroy(&off)
+			testing.expectf(t, x not_in on.set, "a project turned %v on", x)
+			testing.expect(t, strings.contains(on.problems, setting_path(x)))
+			testing.expectf(t, x in off.set, "a project couldn't turn %v off", x)
+			testing.expect_value(t, off.problems, "")
+		}
+	}
+
+	// What starts programs or outlives the window
+	never := []Setting{.Terminal_Shell, .Terminal_Backend, .Ask_Above_Mb, .Show_Fps, .Agent_Run}
+	for x in never {
+		testing.expect_value(t, project_policy(x), Project_Policy.Never)
+	}
+	testing.expect_value(t, project_policy(.Lsp_Enabled), Project_Policy.Only_Off)
+}
+
+
+@(private = "file")
+project_file_with :: proc(x: Setting, value: string) -> Loaded_Settings {
+	info := SETTINGS[x]
+	text := fmt.tprintf("[%s]\n%s = %s\n", SECTION_KEYS[info.section], info.key, value)
+	return settings_parse(text, .Project)
+}
+
+
+// Language servers: a project turns them off, and turned on again for it they
+// follow the user's switch, so they stay off where the user has them off
+@(test)
+test_project_turns_servers_off_only :: proc(t: ^testing.T) {
+	s: Settings
+	settings_reset_all(&s)
+	defer settings_destroy(&s)
+	testing.expect(t, s.lsp_enabled)
+
+	s.project.set += {.Lsp_Enabled}
+	settings_resolve(&s)
+	testing.expect(t, !s.lsp_enabled, "the project couldn't turn them off")
+
+	// On for the project, as the settings window's switch does it
+	s.project.values.lsp_enabled = true
+	settings_resolve(&s)
+	testing.expect(t, s.lsp_enabled && .Lsp_Enabled not_in s.project.set)
+
+	s.user.lsp_enabled = false
+	s.project.values.lsp_enabled = true
+	s.project.set += {.Lsp_Enabled}
+	settings_resolve(&s)
+	testing.expect(t, !s.lsp_enabled, "a project turned them on over the user's off")
+}
+
+
+// nan and the infinities are out of every number setting's range
+@(test)
+test_numbers_that_are_not_finite :: proc(t: ^testing.T) {
+	for info, x in SETTINGS {
+		_, is_float := info.default.(f64)
+		_, is_int := info.default.(int)
+		is_number := is_float || is_int
+		if !is_number do continue
+
+		for value in ([]string{"nan", "-nan", "inf", "-inf"}) {
+			section := SECTION_KEYS[info.section]
+			text := fmt.tprintf("[%s]\n%s = %s\n", section, info.key, value)
+			l := settings_parse(text, .User)
+			defer loaded_settings_destroy(&l)
+
+			said := strings.contains(l.problems, setting_path(x))
+			testing.expectf(t, said, "%v took %s", x, value)
+			if is_float {
+				got := setting_value(&l.values, x).(^f64)^
+				testing.expect_value(t, got, info.default.(f64))
+			}
+		}
+	}
+}
+
+
+// A control request's time: what isn't one is the default, a huge one the most
+@(test)
+test_control_numbers_that_are_not_finite :: proc(t: ^testing.T) {
+	SECOND :: time.Second
+	testing.expect_value(t, asked_timeout(0, 3 * SECOND, 60 * SECOND), 3 * SECOND)
+	testing.expect_value(t, asked_timeout(2, 3 * SECOND, 60 * SECOND), 2 * SECOND)
+	testing.expect_value(t, asked_timeout(1e300, 3 * SECOND, 60 * SECOND), 60 * SECOND)
+	testing.expect_value(t, asked_timeout(math.nan_f64(), 3 * SECOND, 60 * SECOND), 3 * SECOND)
+
+	for place in ([]string{"nan,5", "5,inf", "-inf,5", "1e30,5"}) {
+		_, ok := click_target(place)
+		testing.expectf(t, !ok, "%s is a place to click", place)
+	}
+	pos, ok := click_target("12.5, 40")
+	testing.expect(t, ok && pos == {12.5, 40})
 }
 
 

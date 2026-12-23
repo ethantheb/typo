@@ -60,7 +60,7 @@ test_create_never_empties_unseen_file :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(path, "b's text")
 
 	deny_looking(t, dir, path)
-	problem := create_path(dir, "b.txt", folder = false)
+	_, problem := create_path(dir, "b.txt", folder = false)
 	allow_looking(dir, path)
 
 	testing.expect_value(t, problem, "b.txt already exists.")

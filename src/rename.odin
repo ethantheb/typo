@@ -1,6 +1,5 @@
 package editor
 
-import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
@@ -36,6 +35,11 @@ Inline_Rename :: struct {
 	shown:  bool,   // the field was in the last layout
 	opened: u64,    // frame
 	reveal: bool,   // scroll a new entry's row into view when next laid out
+
+	// A new entry being made on the writer thread, which the field waits for
+	creating: u64,    // its id (create_path), or 0
+	let_go:   bool,   // the user pressed elsewhere: it has no keys, and goes if refused
+	over:     string, // owned; the file being edited then
 }
 
 
@@ -57,7 +61,7 @@ rename_start_file :: proc(path: string, place: Rename_Place, pane: ^Pane = nil) 
 	name := filepath.base(path)
 	stem := len(name)
 	ext := filepath.ext(name)
-	if !os.is_dir(path) && ext != "" && len(ext) < len(name) {
+	if !workspace_is_folder(&g.workspace, path) && ext != "" && len(ext) < len(name) {
 		stem -= len(ext)
 	}
 	line_edit_set(&r.edit, name, 0, stem)
@@ -126,6 +130,7 @@ rename_end :: proc() {
 	r := &g.rename
 	delete(r.path)
 	delete(r.error)
+	delete(r.over)
 
 	// The field is kept for the next rename
 	edit := r.edit
@@ -145,6 +150,12 @@ rename_destroy :: proc() {
 @(private = "file")
 rename_commit :: proc(keep_if_refused: bool) {
 	r := &g.rename
+	if !keep_if_refused && !r.let_go {
+		r.let_go = true
+		r.over = strings.clone(edited_file())
+	}
+	if r.creating != 0 do return
+
 	name := strings.trim_space(line_edit_string(&r.edit))
 
 	problem: string
@@ -154,7 +165,8 @@ rename_commit :: proc(keep_if_refused: bool) {
 		if name == "" && !keep_if_refused {
 			break
 		}
-		problem = create_path(r.path, name, r.create == .Folder)
+		r.creating, problem = create_path(r.path, name, r.create == .Folder)
+		if r.creating != 0 do return
 
 	case r.path == "":
 		delete(r.pane.name)
@@ -173,6 +185,37 @@ rename_commit :: proc(keep_if_refused: bool) {
 }
 
 
+// A new entry was made, or refused with a problem, which the field then says.
+// Whether the field names it, and whether a file should open: not once the user
+// left the field with Esc, or for another file
+@(private)
+rename_created :: proc(id: u64, problem: string) -> (open, named: bool) {
+	r := &g.rename
+	if !r.active || r.creating != id {
+		return
+	}
+	r.creating = 0
+
+	if problem == "" {
+		return !r.let_go || r.over == edited_file(), true
+	}
+	if r.let_go {
+		rename_end()
+		return
+	}
+	delete(r.error)
+	r.error = strings.clone(problem)
+	return
+}
+
+
+@(private = "file")
+edited_file :: proc() -> string {
+	e := focused_editor()
+	return e != nil ? e.path : ""
+}
+
+
 // Whether the field for `place` and the given file or pane is showing
 renaming :: proc(place: Rename_Place, path: string = "", pane: ^Pane = nil) -> bool {
 	r := &g.rename
@@ -182,6 +225,20 @@ renaming :: proc(place: Rename_Place, path: string = "", pane: ^Pane = nil) -> b
 
 	if pane != nil do return r.pane == pane
 	return r.path == path
+}
+
+
+// A press outside the field: the name is kept, and the keys go elsewhere
+@(private)
+rename_leave :: proc() {
+	rename_commit(keep_if_refused = false)
+}
+
+
+// Whether the field has the keys. One the user left, waiting for its new entry to
+// be made, only shows
+rename_has_keys :: proc() -> bool {
+	return g.rename.active && !g.rename.let_go
 }
 
 
@@ -195,20 +252,24 @@ rename_frame :: proc() {
 	on_popup := g.dialog.open || (g.menu.open && pointer_in(clay.ID("ContextMenu")))
 	pressed_outside := clicked_outside(clay.ID("RenameField"), r.opened) && !on_popup
 
-	if !r.shown && g.frame > r.opened + 1 {
+	// A new entry's row comes with its folder's, and goes once it is made
+	waits := r.create != .None && workspace_listing(&g.workspace)
+	waits ||= r.creating != 0
+
+	if !r.shown && g.frame > r.opened + 1 && !waits {
 		rename_end()
 	} else if pressed_outside {
-		rename_commit(keep_if_refused = false)
+		rename_leave()
 	}
 
 	g.rename.shown = false
 }
 
 
-// Keys while renaming; it takes them all
+// Keys while renaming; it takes them all, until a press elsewhere
 rename_handle_event :: proc(event: ^sdl.Event) -> bool {
 	r := &g.rename
-	if !r.active do return false
+	if !rename_has_keys() do return false
 
 	if event.type == .KEY_DOWN {
 		switch event.key.key {
@@ -220,6 +281,7 @@ rename_handle_event :: proc(event: ^sdl.Event) -> bool {
 			return true
 		}
 	}
+	if r.creating != 0 do return true
 
 	// A changed name clears the reason the last one was refused
 	if _, changed := line_edit_event(&r.edit, event); changed {
@@ -244,7 +306,7 @@ rename_field :: proc(size: u16) {
 		edge    = r.error != "" ? gfx.theme.error : gfx.theme.accent,
 		holder  = .Rename,
 	}
-	text_field(id, &r.edit, "", true, look)
+	text_field(id, &r.edit, "", rename_has_keys(), look)
 
 	if r.error == "" do return
 

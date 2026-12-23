@@ -29,6 +29,7 @@ PANE_ICON_SIZE     :: 14  // a pane's icon in its title and on the shelf
 PANE_MIN_SIZE      :: 100 // the least a pane is laid out, wide (or more: pane_min_width) and tall
 PANE_HEADER_MIN    :: 140 // a narrower pane cuts its header off at its edge
 PANE_SPLIT_MIN     :: 260 // a narrower pane's header leaves out the split buttons
+PANE_TITLE_GAP     :: 6   // between the parts of a pane's title
 DRAG_THRESHOLD     :: 4   // how far a press on a title, shelf row or file moves before it drags
 EDGE_ZONE          :: 32  // a drop this close to the work area's edge takes half of the area
 CENTER_ZONE        :: 0.3 // a drop at least this far into a pane from each edge takes its place
@@ -231,8 +232,20 @@ is_editor :: proc(p: ^Pane) -> bool {
 }
 
 
-// The pane a file is open in, if any (paths compare without case on Windows)
+// The pane a file is open in, if any (paths compare without case on Windows).
+// A file being renamed has both names until that lands
 pane_with_file :: proc(path: string) -> ^Pane {
+	if p := pane_with_path(path); p != nil {
+		return p
+	}
+
+	other := name_while_renaming(path)
+	return other != "" ? pane_with_path(other) : nil
+}
+
+
+@(private = "file")
+pane_with_path :: proc(path: string) -> ^Pane {
 	for p in g.panes.open {
 		e, is_file := p.content.(^Editor)
 		if is_file && same_path(e.path, path) {
@@ -1278,6 +1291,7 @@ work_rect :: proc() -> gfx.Rect {
 panes_frame :: proc() {
 	ps := &g.panes
 	interactive := ui_interactive()
+	wheel_through := ui_interactive(through_cards = true)
 
 	sidebar_edge_frame(interactive)
 	resizing := g.sidebar_size.dragging
@@ -1288,16 +1302,18 @@ panes_frame :: proc() {
 	terminals_frame_begin()
 	for p in ps.open {
 		live := interactive && pane_live(p) && !busy
+		wheel := wheel_through && pane_live(p) && !busy
 		switch c in p.content {
 		case ^Editor:
-			if p.visible do editor_frame(c, body_id(p), live)
+			if p.visible do editor_frame(c, body_id(p), live, wheel)
 		case ^Terminal:
-			terminal_frame(c, body_id(p), p.visible, live)
+			terminal_frame(c, body_id(p), p.visible, live, wheel)
 		case ^Git_View:
 			if p.visible do git_view_frame(p, c)
 		case ^Diff_View:
 			if p.visible {
-				diff_view_frame(c, diff_side_id(p, .Left), diff_side_id(p, .Right), live)
+				left, right := diff_side_id(p, .Left), diff_side_id(p, .Right)
+				diff_view_frame(c, left, right, live, wheel)
 			}
 		case ^Plugin_View:
 			if p.visible do plugin_view_frame(p, c)
@@ -1330,7 +1346,9 @@ panes_busy :: proc() -> bool {
 
 			scrolling := p.visible && c.scroll_to != 0
 			if scrolling do return true
-		case ^Git_View, ^Diff_View, ^Plugin_View:
+		case ^Plugin_View:
+			if plugin_selecting(c) do return true
+		case ^Git_View, ^Diff_View:
 		}
 	}
 	return false
@@ -1742,6 +1760,17 @@ pane_element :: proc(p: ^Pane) {
 }
 
 
+// How far below a pane's top the bars over its text go (find, go to line):
+// below its header, and a diff's toolbar
+@(private)
+pane_bar_top :: proc(p: ^Pane) -> f32 {
+	BAR_GAP :: 6
+	_, is_diff := p.content.(^Diff_View)
+	toolbar: f32 = is_diff ? DIFF_TOOLBAR : 0
+	return PANE_HEADER_HEIGHT + toolbar + BAR_GAP
+}
+
+
 // Whether a pane keeps the pointer from what is under it. Clay's hit test looks
 // at an element's nearest clip only, so the text of a row that clips itself is
 // found where the pane cut the row off too: there the pointer goes on to what
@@ -1838,7 +1867,7 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 		if clay.UI(title)({
 			layout = {
 				sizing = {clay.SizingGrow(), clay.SizingGrow()},
-				childGap = 6,
+				childGap = PANE_TITLE_GAP,
 				childAlignment = {y = .Center},
 			},
 			clip = row_clip(),
@@ -1848,11 +1877,17 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 			if renaming(.Title, pane = p) {
 				rename_field(FONT_SIZE_SMALL)
 			} else {
-				label(pane_title(p), focused ? gfx.theme.text : gfx.theme.text_dim, FONT_SIZE_SMALL)
+				room := pane_title_room(p, title)
+				if pane_modified(p) {
+					room -= clay_text_width("•", .Body, FONT_SIZE_SMALL) + PANE_TITLE_GAP
+				}
+				color := focused ? gfx.theme.text : gfx.theme.text_dim
+				title_label(pane_title(p), color, &room)
 				if pane_modified(p) do label("•", gfx.theme.text_dim, FONT_SIZE_SMALL)
+
 				_, is_git := p.content.(^Git_View)
-				if is_git do git_title_note()
-				persist_title_note(p)
+				if is_git do git_title_note(&room)
+				persist_title_note(p, &room)
 			}
 		}
 		switch c in p.content {
@@ -1862,6 +1897,9 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 		}
 
 		// Buttons
+		if v, ok := p.content.(^Plugin_View); ok {
+			plugin_actions_ui(v)
+		}
 		if t, ok := p.content.(^Terminal); ok {
 			if icon_button(clay.ID("PaneRestart", p.id), .Restart, 22, 14, "Restart shell") {
 				terminal_restart(t)
@@ -1883,6 +1921,28 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 			defer_action(Pane_Op{p, .Close})
 		}
 	}
+}
+
+
+// The room a pane's title has beside its icon, as last laid out (its whole
+// width before that)
+@(private = "file")
+pane_title_room :: proc(p: ^Pane, title: clay.ElementId) -> f32 {
+	r, laid_out := element_rect(title)
+	if !laid_out do return max(f32)
+	return r.w - PANE_ICON_SIZE - PANE_TITLE_GAP
+}
+
+
+// A part of a pane's title, cut ("…") to the room left, which it takes its own
+// from
+@(private)
+title_label :: proc(s: string, color: clay.Color, room: ^f32, font := gfx.Font_Id.Body) {
+	text := fit_label(s, max(room^, 0), FONT_SIZE_SMALL, font)
+	if text == "" do return
+
+	label(text, color, FONT_SIZE_SMALL, font)
+	room^ -= clay_text_width(text, font, FONT_SIZE_SMALL) + PANE_TITLE_GAP
 }
 
 

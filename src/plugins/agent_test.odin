@@ -13,10 +13,11 @@ import "core:log"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 
 // The fake agent, run before the plugin's own code
-@(private = "file")
+@(private)
 FAKE_AGENT :: `
 FAKE = { spawn_fails = false, spawned = 0, procs = {} }
 local json = typo.json
@@ -46,6 +47,7 @@ end
 typo.on("agent", function(msg) FAKE.proc.opts.on_stdout(json.encode(msg)) end)
 typo.on("agent_from", function(b) FAKE.procs[b.proc].opts.on_stdout(json.encode(b.msg)) end)
 typo.on("agent_cut", function(b) FAKE.proc.opts.on_stdout(b.line, "stdout", true) end)
+typo.on("agent_line", function(b) FAKE.proc.opts.on_stdout(b.line, "stdout", false) end)
 typo.on("agent_stderr", function(b) FAKE.proc.opts.on_stderr(b.line) end)
 typo.on("agent_exit", function(b) FAKE.proc.opts.on_exit(b.code) end)
 typo.on("fake", function(b)
@@ -56,30 +58,43 @@ typo.on("count", function() typo.send("count", { FAKE.spawned }) end)
 typo.on("killed", function() typo.send("killed", { FAKE.killed == true }) end)
 `
 
-@(private = "file")
-AGENT_SOURCE :: #load("builtin/agent/init.lua", string)
+@(private)
+AGENT_FILES := #load_directory("builtin/agent")
 
-@(private = "file")
+@(private)
 AGENT_MANIFEST :: #load("builtin/agent/plugin.toml", string)
 
 // What the test's fake files hold, and what was written to them
-@(private = "file")
+@(private)
 fake_files: struct {
 	written: string,
 }
 
 
 // The Agent plugin with its manifest (its capabilities and settings), the
-// fake agent in place of the program
-@(private = "file")
-start_agent :: proc(t: ^testing.T) -> ^Plugin {
+// fake agent in place of the program; `find` in its source replaced (a limit)
+@(private)
+start_agent :: proc(t: ^testing.T, find := "", replace := "") -> ^Plugin {
 	env.file_text = fake_file_text
 	env.file_write = fake_file_write
 
 	context.allocator = runtime.heap_allocator()
-	source := strings.concatenate({FAKE_AGENT, AGENT_SOURCE})
-	files := make([]runtime.Load_Directory_File, 1)
-	files[0] = {name = "init.lua", data = transmute([]u8)source}
+	files := make([dynamic]runtime.Load_Directory_File)
+	replaced := find == ""
+	for file in AGENT_FILES {
+		if !strings.has_suffix(file.name, ".lua") do continue
+
+		before := file.name == "init.lua" ? FAKE_AGENT : ""
+		source := strings.concatenate({before, string(file.data)})
+		if find != "" && strings.contains(source, find) {
+			whole := source
+			source, _ = strings.replace(whole, find, replace, 1)
+			delete(whole)
+			replaced = true
+		}
+		append(&files, runtime.Load_Directory_File{name = file.name, data = transmute([]u8)source})
+	}
+	testing.expectf(t, replaced, "no %q in the plugin", find)
 
 	m, problem := manifest_parse(AGENT_MANIFEST)
 	testing.expect_value(t, problem, "")
@@ -87,20 +102,20 @@ start_agent :: proc(t: ^testing.T) -> ^Plugin {
 	p := new(Plugin)
 	p.name = strings.clone("agent")
 	p.manifest = m
-	p.source = {files = files, owned = true}
+	p.source = {files = files[:], owned = true}
 	start(p)
 	return p
 }
 
 
-@(private = "file")
+@(private)
 fake_file_text :: proc(p: ^Plugin, token: u64) -> (text: string, problem: string) {
 	if token != 5 do return "", "no such file token"
 	return "one\ntwo\nthree", ""
 }
 
 
-@(private = "file")
+@(private)
 fake_file_write :: proc(p: ^Plugin, token: u64, text: string) -> (problem: string) {
 	if token != 6 do return "no such file token"
 	fake_files.written = strings.clone(text, runtime.heap_allocator())
@@ -109,7 +124,7 @@ fake_file_write :: proc(p: ^Plugin, token: u64, text: string) -> (problem: strin
 
 
 // A message the plugin wrote to the agent
-@(private = "file")
+@(private)
 Acp :: struct {
 	id:     Maybe(i64),
 	method: string,
@@ -122,7 +137,7 @@ Acp :: struct {
 
 // Waits for the plugin's next message to the agent, which should be `method`
 // (or a response, method ""), past any other calls it makes (answered null)
-@(private = "file")
+@(private)
 next_acp :: proc(t: ^testing.T, p: ^Plugin, method: string, loc := #caller_location) -> Acp {
 	for _ in 0 ..< 10 {
 		call, ok := next_call(t, p)
@@ -154,7 +169,7 @@ next_acp :: proc(t: ^testing.T, p: ^Plugin, method: string, loc := #caller_locat
 
 
 // Waits for the plugin's next call, which should be `name`, and answers it
-@(private = "file")
+@(private)
 answer_call :: proc(
 	t: ^testing.T,
 	p: ^Plugin,
@@ -172,13 +187,13 @@ answer_call :: proc(
 
 
 // An agent's message (the JSON-RPC envelope added)
-@(private = "file")
+@(private)
 agent_says :: proc(p: ^Plugin, body: string) {
 	post_event(p, "agent", fmt.tprintf(`{{"jsonrpc":"2.0",%s}}`, body))
 }
 
 
-@(private = "file")
+@(private)
 agent_update :: proc(p: ^Plugin, session, update: string) {
 	body := fmt.tprintf(
 		`"method":"session/update","params":{{"sessionId":%q,"update":{{%s}}}}`,
@@ -189,11 +204,18 @@ agent_update :: proc(p: ^Plugin, session, update: string) {
 }
 
 
+// How long a tree is waited for: the pane draws each second while the agent
+// works, so there is always another
+@(private)
+TREE_WAIT :: 10 * time.Second
+
+
 // Waits for a tree showing `want` (each), returning its texts (temp) and
 // whether it came; trees are freed
-@(private = "file")
+@(private)
 wait_texts :: proc(t: ^testing.T, p: ^Plugin, want: ..string) -> (texts: []string, ok: bool) {
-	for _ in 0 ..< 40 {
+	started := time.tick_now()
+	for time.tick_since(started) < TREE_WAIT {
 		tree, got := next_tree(t, p)
 		if !got do break
 
@@ -206,10 +228,11 @@ wait_texts :: proc(t: ^testing.T, p: ^Plugin, want: ..string) -> (texts: []strin
 
 
 // Waits for a tree showing `want`, which the caller destroys
-@(private = "file")
+@(private)
 wait_tree :: proc(t: ^testing.T, p: ^Plugin, want: string) -> ^Tree {
 	texts: []string
-	for _ in 0 ..< 40 {
+	started := time.tick_now()
+	for time.tick_since(started) < TREE_WAIT {
 		tree, got := next_tree(t, p)
 		if !got do break
 
@@ -222,7 +245,7 @@ wait_tree :: proc(t: ^testing.T, p: ^Plugin, want: string) -> ^Tree {
 }
 
 
-@(private = "file")
+@(private)
 has_all :: proc(texts, want: []string) -> bool {
 	for w in want {
 		found := false
@@ -236,7 +259,7 @@ has_all :: proc(texts, want: []string) -> bool {
 
 
 // Opens the pane through its command; `saved` is a restored pane's state
-@(private = "file")
+@(private)
 open_agent_pane :: proc(t: ^testing.T, p: ^Plugin, saved := "null") {
 	post_event(p, "command", `{"id":"open"}`)
 	answer_call(t, p, "panes.open_plugin", `{"pane":"p1","view":1}`)
@@ -247,7 +270,7 @@ open_agent_pane :: proc(t: ^testing.T, p: ^Plugin, saved := "null") {
 
 // The handshake for a new session: initialize, then session/new with its
 // modes and the model option
-@(private = "file")
+@(private)
 start_session :: proc(t: ^testing.T, p: ^Plugin) {
 	init := next_acp(t, p, "initialize")
 	caps := init.params["clientCapabilities"].(json.Object) or_else nil
@@ -262,11 +285,11 @@ start_session :: proc(t: ^testing.T, p: ^Plugin) {
 }
 
 
-@(private = "file")
+@(private)
 INIT_RESULT :: `{"protocolVersion":1,"agentCapabilities":{"loadSession":true},` +
 	`"agentInfo":{"name":"claude-agent-acp","title":"Claude Agent"}}`
 
-@(private = "file")
+@(private)
 SESSION_RESULT :: `{"sessionId":"s1","modes":{"currentModeId":"default",` +
 	`"availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},` +
 	`"configOptions":[{"id":"model","name":"Model","type":"select",` +
@@ -316,10 +339,11 @@ test_agent_turn :: proc(t: ^testing.T) {
 	tree := wait_tree(t, p, "Always allow")
 	if !testing.expect(t, tree != nil) do return
 	texts := tree_texts(tree)
-	for want in ([]string{"hi", "Here is code:", "Edit a.py", "Allow", "Reject", "Open"}) {
+	for want in ([]string{"hi", "Here is code:", "Edit a.py", "Allow", "Reject"}) {
 		testing.expectf(t, has_all(texts, {want}), "%q not shown in %v", want, texts)
 	}
 	testing.expectf(t, !has_all(texts, {"More thinking"}), "the thought shows whole")
+	testing.expect(t, node_with(tree, "open4") != nil, "no button opens the file")
 
 	// The code highlighted, the diff with a line removed and one added
 	code, diff: ^Node
@@ -338,7 +362,7 @@ test_agent_turn :: proc(t: ^testing.T) {
 	tree_destroy(tree)
 
 	// Allow answers the prompt with its option
-	post_ui(p, 1, "perm4.1", .Click, "")
+	post_ui(p, 1, "perm5.1", .Click, "")
 	answered := next_acp(t, p, "")
 	testing.expect_value(t, answered.id.? or_else -1, 0)
 	outcome := answered.result["outcome"].(json.Object) or_else nil
@@ -352,7 +376,7 @@ test_agent_turn :: proc(t: ^testing.T) {
 
 	kept := expect_call(t, p, "panes.set_state")
 	testing.expect(t, strings.contains(kept, `"title":"Greeting"`), kept)
-	shown, ok := wait_texts(t, p, "Claude Agent · 25% context · $0.01")
+	shown, ok := wait_texts(t, p, "50.0k of 200k tokens", "25%", "$0.01 (estimate)")
 	testing.expectf(t, ok, "%v", shown)
 	if !ok do print_log(p)
 }
@@ -394,9 +418,9 @@ test_agent_terminals_and_control :: proc(t: ^testing.T) {
 		`"title":"make","kind":"execute","status":"in_progress",` +
 		`"_meta":{"terminal_info":{"terminal_id":"b1"}}`)
 	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"b1",` +
-		`"_meta":{"terminal_output_delta":{"terminal_id":"b1","data":"compiling a\n"}}}`)
+		`"_meta":{"terminal_output_delta":{"terminal_id":"b1","data":"compiling a\n"}}`)
 	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"b1",` +
-		`"_meta":{"terminal_output_delta":{"terminal_id":"b1","data":"compiling b\n"}}}`)
+		`"_meta":{"terminal_output_delta":{"terminal_id":"b1","data":"compiling b\n"}}`)
 	texts, streamed := wait_texts(t, p, "compiling a\ncompiling b")
 	testing.expectf(t, streamed, "%v", texts)
 
@@ -406,11 +430,16 @@ test_agent_terminals_and_control :: proc(t: ^testing.T) {
 
 	// The result replaces it; the exit code shows as it failed
 	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"b1",` +
-		`"_meta":{"terminal_output":{"terminal_id":"b1","data":"error: b failed\n"}}}`)
+		`"_meta":{"terminal_output":{"terminal_id":"b1","data":"error: b failed\n"}}`)
 	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"b1",` +
 		`"status":"completed","content":[{"type":"terminal","terminalId":"b1"}],` +
 		`"_meta":{"terminal_exit":{"terminal_id":"b1","exit_code":2,"signal":null}}`)
 	ended: bool
+	texts, ended = wait_texts(t, p, "exit 2")
+	testing.expectf(t, ended && !has_all(texts, {"error: b failed"}), "%v", texts)
+
+	// The line opens to the output
+	post_ui(p, 1, "show2", .Click, "")
 	texts, ended = wait_texts(t, p, "error: b failed", "exit 2")
 	testing.expectf(t, ended, "%v", texts)
 	testing.expectf(t, !has_all(texts, {"compiling a"}), "the output wasn't replaced: %v", texts)
@@ -425,7 +454,7 @@ test_agent_terminals_and_control :: proc(t: ^testing.T) {
 
 
 // The node of a tree with id `id`, if there is one
-@(private = "file")
+@(private)
 node_with :: proc(tree: ^Tree, id: string) -> ^Node {
 	for &n in tree.nodes {
 		if n.id == id do return &n
@@ -434,11 +463,11 @@ node_with :: proc(tree: ^Tree, id: string) -> ^Node {
 }
 
 
-// Tool cards: a command's title on one line with the whole command inside,
-// "Running…" until output comes, its output's block and an edit's diff under
-// ids of their own (a selection stays on them), an edit's diff shown without
-// Show, more of a long output behind Show more; a long message typed shows
-// its start until Show all
+// Tool calls: a line each, a click on it opening it. A command's title on one
+// line with the whole command inside, "Running…" until output comes, its
+// output's block and an edit's diff under ids of their own (a selection stays
+// on them), an edit's line counts, more of a long output behind Show more; a
+// long message typed shows its start until Show all
 @(test)
 test_agent_tool_cards :: proc(t: ^testing.T) {
 	p := start_agent(t)
@@ -462,6 +491,9 @@ test_agent_tool_cards :: proc(t: ^testing.T) {
 		`"title":"make all\n  && echo done","kind":"execute","status":"in_progress",` +
 		`"rawInput":{"command":"make all\n  && echo done"},` +
 		`"_meta":{"terminal_info":{"terminal_id":"c1"}}`)
+	texts, collapsed = wait_texts(t, p, "make all…")
+	testing.expectf(t, collapsed && !has_all(texts, {"&& echo done"}), "%v", texts)
+	post_ui(p, 1, "show2", .Click, "")
 	texts, collapsed = wait_texts(t, p, "make all…", "Running…", "&& echo done")
 	testing.expectf(t, collapsed, "%v", texts)
 
@@ -495,18 +527,21 @@ test_agent_tool_cards :: proc(t: ^testing.T) {
 	texts, collapsed = wait_texts(t, p, "… 60 earlier lines")
 	testing.expectf(t, collapsed, "%v", texts)
 
-	// An edit: its diff shown at once, under its own id
+	// An edit: its counts, then its diff under its own id
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"e1",` +
 		`"title":"Edit a.py","kind":"edit","status":"completed",` +
 		`"content":[{"type":"diff","path":"a.py","oldText":"x = 1\n","newText":"x = 2\n"}]`)
-	tree = wait_tree(t, p, "Edit a.py")
+	texts, collapsed = wait_texts(t, p, "Edit a.py", "+1", "−1")
+	testing.expectf(t, collapsed, "%v", texts)
+	post_ui(p, 1, "show3", .Click, "")
+	tree = wait_tree(t, p, "x = 2")
 	if testing.expect(t, tree != nil) {
 		diff := node_with(tree, "diff3.1")
 		testing.expect(t, diff != nil && diff.kind == .Diff, "the edit's diff isn't shown")
 		tree_destroy(tree)
 	}
 
-	// A search's hits, behind Show: line for line, not one paragraph; an
+	// A search's hits, behind its line: line for line, not one paragraph; an
 	// image in a result as a note
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"s1",` +
 		`"title":"grep x","kind":"search","status":"completed","content":[` +
@@ -526,9 +561,9 @@ test_agent_tool_cards :: proc(t: ^testing.T) {
 
 
 // The box: Up recalls what was typed (its history), a "/" lists the agent's
-// commands that start with what follows it and a click puts one in the box;
-// while the turn runs the status counts its seconds. A permission prompt
-// comes into view, Enter allowing once and Esc rejecting; its buttons and the
+// commands (typo matches them with what follows it), and one chosen goes in
+// the box; while the turn runs the status counts its seconds. A permission
+// prompt is over the box, Enter allowing once and Esc rejecting; its buttons and the
 // mode select are decisions, and the user's press answers it
 @(test)
 test_agent_box_and_prompt :: proc(t: ^testing.T) {
@@ -549,31 +584,32 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 		tree_destroy(tree)
 	}
 
-	// "/co" lists the commands starting so, a click puts one in the box
+	// The agent's commands are the box's choices after a "/", each with its
+	// description's first sentence
 	agent_update(p, "s1", `"sessionUpdate":"available_commands_update","availableCommands":[` +
 		`{"name":"compact","description":"Compact the conversation. It keeps a summary."},` +
-		`{"name":"context","description":"Show the context"},{"name":"review"}]`)
-	post_ui(p, 1, "input", .Change, "/co")
-	texts, listed := wait_texts(t, p, "/compact", "/context", "Compact the conversation.")
-	testing.expectf(t, listed && !has_all(texts, {"/review"}), "%v", texts)
-	testing.expectf(t, !has_all(texts, {"It keeps a summary"}), "a description shows whole")
-	post_ui(p, 1, "cmd:compact", .Click, "")
-	tree = wait_tree(t, p, "Queue a message")
-	for tree != nil {
-		box := node_with(tree, "input")
-		if box != nil && box.value == "/compact " && node_with(tree, "cmd:compact") == nil {
-			break
-		}
-		tree_destroy(tree)
+		`{"name":"context","description":"Show the context"},{"name":7},5]`)
+	listed := false
+	for _ in 0 ..< 20 {
 		next, got := next_tree(t, p)
-		tree = got ? next.tree : nil
-	}
-	if testing.expect(t, tree != nil, "the command didn't go in the box") {
-		testing.expect(t, .Has_Value in node_with(tree, "input").flags)
-		tree_destroy(tree)
-	}
+		if !got do break
+		defer tree_destroy(next.tree)
 
-	// A permission prompt: in view, Enter allows once, Esc rejects. Its
+		box := node_with(next.tree, "input")
+		if box == nil || len(box.options) == 0 {
+			continue
+		}
+
+		testing.expect_value(t, box.trigger, "/")
+		testing.expect_value(t, len(box.options), 2)
+		testing.expect_value(t, box.options[0].value, "compact")
+		testing.expect_value(t, box.options[0].tip, "Compact the conversation.")
+		listed = true
+		break
+	}
+	testing.expect(t, listed, "the commands aren't listed")
+
+	// A permission prompt: Enter allows once, Esc rejects. Its
 	// buttons are decisions (only the user's own input presses them), so the
 	// pane asks the user something; so is the mode select, how the agent asks
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"t1",` +
@@ -585,11 +621,9 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 		`{"optionId":"reject","name":"Reject","kind":"reject_once"}]}`)
 	tree = wait_tree(t, p, "Always allow")
 	if testing.expect(t, tree != nil) {
-		log := node_with(tree, "log")
-		testing.expect(t, log != nil && log.value == "tool2", "the prompt isn't revealed")
-		allow := node_with(tree, "perm2.1")
-		always := node_with(tree, "perm2.2")
-		reject := node_with(tree, "perm2.3")
+		allow := node_with(tree, "perm3.1")
+		always := node_with(tree, "perm3.2")
+		reject := node_with(tree, "perm3.3")
 		testing.expect(t, allow != nil && allow.key == .Enter)
 		testing.expect(t, always != nil && always.key == .None)
 		testing.expect(t, reject != nil && reject.key == .Escape)
@@ -604,7 +638,7 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 	}
 
 	// Answered by the user's press: nothing is asked
-	post_ui(p, 1, "perm2.1", .Click, "")
+	post_ui(p, 1, "perm3.1", .Click, "")
 	answered := next_acp(t, p, "")
 	outcome := answered.result["outcome"].(json.Object) or_else nil
 	testing.expect_value(t, outcome["optionId"].(json.String) or_else "", "allow")
@@ -613,7 +647,7 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 		out, got := next_tree(t, p)
 		if !got do break
 
-		prompted := node_with(out.tree, "perm2.1") != nil
+		prompted := node_with(out.tree, "perm3.1") != nil
 		asks := out.tree.asks
 		tree_destroy(out.tree)
 		if !prompted {
@@ -626,9 +660,9 @@ test_agent_box_and_prompt :: proc(t: ^testing.T) {
 }
 
 
-// Prompts and the status: of two prompts waiting only the newest takes Enter
-// and Esc; a prompt brings an older page of the conversation back to the
-// latest; one without options can be dismissed. The status names the newest
+// Prompts and the status: prompts wait one behind the other, the first asked
+// shown and how many wait, over whatever page of the conversation shows; one
+// without options can be dismissed. The status names the newest
 // tool call under way, whatever update came last
 @(test)
 test_agent_prompts_and_status :: proc(t: ^testing.T) {
@@ -650,7 +684,7 @@ test_agent_prompts_and_status :: proc(t: ^testing.T) {
 	texts, named := wait_texts(t, p, "Edit b.py", "Running a command… ")
 	testing.expectf(t, named && !has_all(texts, {"Editing…"}), "%v", texts)
 
-	// Paged back, then two prompts: the latest entries again, the keys on the newest
+	// Paged back, then two prompts
 	for i in 1 ..= 200 {
 		agent_update(p, "s1", fmt.tprintf(
 			`"sessionUpdate":"agent_message_chunk","messageId":"m%d",` +
@@ -683,36 +717,50 @@ test_agent_prompts_and_status :: proc(t: ^testing.T) {
 		))
 	}
 
-	// The second prompt's own button: its tool call shows before it asks
-	tree := wait_tree(t, p, "Allow p2")
-	if testing.expect(t, tree != nil, "the prompts aren't shown") {
-		testing.expect(t, node_with(tree, "latest") == nil, "still an older page")
-		older := 0
-		newer := 0
-		for n in tree.nodes {
-			if n.kind != .Button do continue
+	// The first, with the keys, until it is answered
+	texts, named = wait_texts(t, p, "Allow p1", "1 of 2", "Show latest")
+	testing.expectf(t, named && !has_all(texts, {"Allow p2"}), "%v", texts)
+	first := node_id_with_text(t, p, "Allow p1")
+	post_ui(p, 1, first, .Click, "")
+	answered := next_acp(t, p, "")
+	testing.expect_value(t, answered.id.? or_else -1, 10)
 
-			switch n.text {
-			case "Allow p1":
-				testing.expect(t, n.key == .None, "the older prompt has a key")
-				older += 1
-			case "Allow p2":
-				testing.expect(t, n.key == .Enter, "Enter isn't on the newest")
-				newer += 1
-			}
+	tree := wait_tree(t, p, "Allow p2")
+	if testing.expect(t, tree != nil, "the second prompt isn't shown") {
+		for n in tree.nodes {
+			if n.text == "Allow p2" do testing.expect_value(t, n.key, Button_Key.Enter)
 		}
-		testing.expect_value(t, newer, 1)
-		testing.expect_value(t, older, 1)
+		testing.expect(t, !has_text(tree, "Allow p1"), "an answered prompt stays")
 		tree_destroy(tree)
 	}
+
+	// The agent takes it back
+	agent_says(p, `"method":"$/cancel_request","params":{"requestId":11}`)
 
 	// A prompt without options: Dismiss answers it cancelled
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"p3",` +
 		`"title":"Run p3","kind":"execute","status":"pending"`)
 	agent_says(p, `"id":12,"method":"session/request_permission","params":{` +
 		`"sessionId":"s1","toolCall":{"toolCallId":"p3"},"options":[]}`)
-	_, offered := wait_texts(t, p, "Dismiss")
-	testing.expect(t, offered)
+	texts, named = wait_texts(t, p, "Dismiss")
+	testing.expectf(t, named && !has_all(texts, {"Allow p2"}), "%v", texts)
+}
+
+
+// The id of the button labeled `text` in the pane's next tree (temp)
+@(private)
+node_id_with_text :: proc(t: ^testing.T, p: ^Plugin, text: string) -> string {
+	post_ui(p, 1, "input", .Change, "x") // draws the pane again
+	tree := wait_tree(t, p, text)
+	if tree == nil do return ""
+	defer tree_destroy(tree)
+
+	for n in tree.nodes {
+		if n.kind == .Button && n.text == text {
+			return strings.clone(n.id, context.temp_allocator)
+		}
+	}
+	return ""
 }
 
 
@@ -774,7 +822,7 @@ test_agent_window :: proc(t: ^testing.T) {
 
 
 // Whether a node of the tree has exactly `text`
-@(private = "file")
+@(private)
 has_text :: proc(tree: ^Tree, text: string) -> bool {
 	for n in tree.nodes {
 		if n.text == text do return true
@@ -783,7 +831,7 @@ has_text :: proc(tree: ^Tree, text: string) -> bool {
 }
 
 
-@(private = "file")
+@(private)
 count_replies :: proc(tree: ^Tree) -> int {
 	count := 0
 	for n in tree.nodes {
@@ -855,7 +903,7 @@ test_spawn_folder_checked :: proc(t: ^testing.T) {
 
 // Refuses one folder (the app refuses another machine's); takes the rest as
 // given
-@(private = "file")
+@(private)
 fake_folder_path :: proc(path: string) -> (full: string, problem: string) {
 	if path == "typo-refused" do return "", "typo-refused can't be used"
 	return path, ""
@@ -863,7 +911,7 @@ fake_folder_path :: proc(path: string) -> (full: string, problem: string) {
 
 
 // Messages sent during a turn wait, marked as queued; Stop cancels the turn
-// and drops them; New starts a session on the same agent; the agent ending
+// and holds them for the user; New starts a session on the same agent; the agent ending
 // says why, with its last lines
 @(test)
 test_agent_queue_stop_new :: proc(t: ^testing.T) {
@@ -879,7 +927,7 @@ test_agent_queue_stop_new :: proc(t: ^testing.T) {
 	post_ui(p, 1, "input", .Submit, "two")
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"t1",` +
 		`"title":"Read a.py","kind":"read","status":"in_progress"`)
-	texts, queued := wait_texts(t, p, "two", "Queued: goes when the agent is free", "Read a.py")
+	texts, queued := wait_texts(t, p, "two", "Queued: sent when the agent is free", "Read a.py")
 	testing.expectf(t, queued, "%v", texts)
 
 	// Stop: session/cancel, the turn's tool call marked cancelled, the queued
@@ -888,7 +936,7 @@ test_agent_queue_stop_new :: proc(t: ^testing.T) {
 	cancel := next_acp(t, p, "session/cancel")
 	testing.expect(t, cancel.id == nil, "session/cancel is a notification")
 	agent_says(p, fmt.tprintf(`"id":%d,"result":{{"stopReason":"cancelled"}}`, prompt.id.?))
-	stopped := []string{"Stopped", "Not sent", "✕"}
+	stopped := []string{"Stopped", "stopped", "Not sent yet", "two"}
 	texts, _ = wait_texts(t, p, ..stopped)
 	testing.expectf(t, has_all(texts, stopped), "%v", texts)
 
@@ -920,16 +968,15 @@ test_agent_install_card :: proc(t: ^testing.T) {
 	testing.expectf(t, shown, "%v", texts)
 	testing.expectf(t, !has_all(texts, {"Queued"}), "still queued: %v", texts)
 
-	// Install runs npm in a terminal (the card is the second entry made, after
-	// the message)
-	post_ui(p, 1, "install2", .Click, "")
+	// Install runs npm in a terminal
+	post_ui(p, 1, "install1", .Click, "")
 	run := answer_call(t, p, "terminal.run", `{"pane":"p2"}`)
 	want := `"command":"npm install -g @agentclientprotocol/claude-agent-acp"`
 	testing.expect(t, strings.contains(run, want), run)
 
 	// Try again starts the agent
 	post_event(p, "fake", `{"spawn_fails":false}`)
-	post_ui(p, 1, "retry2", .Click, "")
+	post_ui(p, 1, "retry1", .Click, "")
 	next_acp(t, p, "initialize")
 }
 
@@ -950,7 +997,7 @@ test_agent_retry_with_agent_running :: proc(t: ^testing.T) {
 	post_event(p, "fake", `{"spawn_fails":false}`)
 	post_ui(p, 1, "input", .Submit, "again")
 	next_acp(t, p, "initialize")
-	post_ui(p, 1, "retry2", .Click, "")
+	post_ui(p, 1, "retry1", .Click, "")
 	post_event(p, "count", "{}")
 	testing.expect_value(t, call_named(t, p, "count"), `[1]`)
 }
@@ -1002,7 +1049,7 @@ test_agent_restart_keeps_conversation :: proc(t: ^testing.T) {
 
 // Waits for the plugin's next call named `name`, answering any other with null;
 // its JSON (temp)
-@(private = "file")
+@(private)
 call_named :: proc(t: ^testing.T, p: ^Plugin, name: string, loc := #caller_location) -> string {
 	for _ in 0 ..< 20 {
 		call, ok := next_call(t, p)
@@ -1224,7 +1271,7 @@ test_agent_typed_while_loading :: proc(t: ^testing.T) {
 
 
 // Every request gets an answer: malformed ones an error (no file opened for
-// them), one that fails while answered an error, one too long for typo an
+// them, no prompt shown), one too long for typo an
 // error from what its start says (whichever key comes first); an answer cut
 // short fails its request
 @(test)
@@ -1244,12 +1291,12 @@ test_agent_requests_answered :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad.id.? or_else -1, 21)
 	testing.expect_value(t, bad.error["code"].(json.Float) or_else 0, -32602)
 
-	// A permission request its handler can't read
+	// A permission request for nothing
 	agent_says(p, `"id":22,"method":"session/request_permission","params":{` +
 		`"sessionId":"s1","toolCall":5,"options":[]}`)
 	broken := next_acp(t, p, "")
 	testing.expect_value(t, broken.id.? or_else -1, 22)
-	testing.expect_value(t, broken.error["code"].(json.Float) or_else 0, -32603)
+	testing.expect_value(t, broken.error["code"].(json.Float) or_else 0, -32602)
 
 	// A request too long to take
 	post_event(p, "agent_cut", `{"line":"{\"jsonrpc\":\"2.0\",\"id\":23,` +
@@ -1279,6 +1326,173 @@ test_agent_requests_answered :: proc(t: ^testing.T) {
 	post_event(p, "agent_cut", fmt.tprintf(`{{"line":"%s"}}`, line))
 	texts, failed := wait_texts(t, p, "The agent didn't change its mode")
 	testing.expectf(t, failed, "%v", texts)
+}
+
+
+// A message that can't be decoded isn't passed over: a request gets an error
+// when its id can be read (before or after what can't be), an answer typo
+// waits for fails, and of any other the pane says so, in one entry
+@(test)
+test_agent_unreadable_messages :: proc(t: ^testing.T) {
+	p := start_agent(t)
+	defer destroy(p)
+
+	open_agent_pane(t, p)
+	post_ui(p, 1, "input", .Submit, "hi")
+	start_session(t, p)
+	_ = next_acp(t, p, "session/prompt")
+
+	// Not JSON, and JSON nested past what is decoded, the id at either end
+	agent_line(p, `{"jsonrpc":"2.0","id":41,"method":"fs/read_text_file","params":{"path":}}`)
+	expect_refused(t, p, 41, -32700)
+
+	deep := strings.repeat("[", 300, context.temp_allocator)
+	closed := strings.repeat("]", 300, context.temp_allocator)
+	agent_line(p, fmt.tprintf(`{{"method":"x","params":{{"d":%s%s}},"id":42}}`, deep, closed))
+	expect_refused(t, p, 42, -32700)
+
+	// An answer typo waits for
+	post_ui(p, 1, "mode", .Change, "plan")
+	asked := next_acp(t, p, "session/set_mode")
+	agent_line(p, fmt.tprintf(`{{"id":%d,"result":{{"d":%s%s}}}}`, asked.id.?, deep, closed))
+	texts, failed := wait_texts(t, p, "The agent didn't change its mode")
+	testing.expectf(t, failed, "%v", texts)
+
+	// No id: said in the pane, the next one in the same entry
+	agent_line(p, "warning: something")
+	texts, failed = wait_texts(t, p, "a message typo couldn't read", "warning: something")
+	testing.expectf(t, failed, "%v", texts)
+	agent_line(p, `{"jsonrpc":"2.0","method":"session/update","params":{"x":}}`)
+	texts, failed = wait_texts(t, p, "2 messages typo couldn't read")
+	testing.expectf(t, failed, "%v", texts)
+	testing.expectf(t, !has_all(texts, {"warning: something"}), "%v", texts)
+}
+
+
+// Only an id that is surely the message's own is answered, as it was written;
+// any other message is shown, and leaves what typo waits for waiting
+@(test)
+test_agent_unreadable_ids :: proc(t: ^testing.T) {
+	p := start_agent(t)
+	defer destroy(p)
+	open_agent_pane(t, p)
+	post_ui(p, 1, "input", .Submit, "hi")
+	start_session(t, p)
+	_ = next_acp(t, p, "session/prompt")
+	post_ui(p, 1, "mode", .Change, "plan")
+	asked := next_acp(t, p, "session/set_mode").id.?
+
+	// Answered with the same id
+	answered := [][2]string {
+		{`{"id":"a\"b","method":"x","params":{"p":}}`, `"a\"b"`},
+		{`{"id":"Zoë }","method":"x","params":{"p":}}`, `"Zoë }"`},
+		{`{"id":41.5,"method":"x","params":{"p":}}`, `41.5`},
+		{`{"params":{"p":,"text":"} \"id\":9 ]"},"method":"x","id":44}`, `44`},
+	}
+	for line in answered {
+		agent_line(p, line[0])
+		got := next_acp(t, p, "")
+		want := fmt.tprintf(`"id":%s`, line[1])
+		testing.expectf(t, strings.contains(got.text, want), "%s: %s", line[0], got.text)
+		testing.expect(t, got.error != nil, line[0])
+	}
+
+	// Shown: the id of something else in it, one that isn't kept exactly, or
+	// none that is whole (# stands for the id of the mode asked for)
+	shown := []string {
+		`{"result":null,"params":{"update":{"x":1},"id":#}`,
+		`{"result":{"update":"x":1},"id":#}}`,
+		`{"result":{"text":"},\"id\":#}`,
+		`debug: waiting for "id": #, "result" of set_mode`,
+		`debug {"id": #, "result": of set_mode}`,
+		`{"result":{"x":},"id":#} {"id":1}`,
+		`{"id":#.0,"result":{"x":}}`,
+		`{"id":7,"id":#,"result":{"x":}}`,
+		`{"id":#`,
+	}
+	asked_text := fmt.tprintf("%d", asked)
+	for line, i in shown {
+		text, _ := strings.replace(line, "#", asked_text, 1, context.temp_allocator)
+		agent_line(p, text)
+		count := i == 0 ? "a message typo" : fmt.tprintf("%d messages typo", i + 1)
+		texts, said := wait_texts(t, p, count)
+		testing.expectf(t, said, "%s: %v", text, texts)
+		testing.expectf(t, !has_all(texts, {"The agent didn't change its mode"}), "%s", text)
+	}
+
+	// Its answer still counts, as one that can't be read: text follows it
+	agent_line(p, fmt.tprintf(`{{"id":%d,"error":{{"message":"no"}}}} {{"id":1`, asked))
+	unread := "The agent didn't change its mode: typo couldn't read the agent's answer"
+	texts, failed := wait_texts(t, p, unread)
+	testing.expectf(t, failed, "%v", texts)
+}
+
+
+@(private = "file")
+expect_refused :: proc(t: ^testing.T, p: ^Plugin, id: i64, code: f64, loc := #caller_location) {
+	got := next_acp(t, p, "", loc)
+	testing.expect_value(t, got.id.? or_else -1, id, loc = loc)
+	testing.expect_value(t, got.error["code"].(json.Float) or_else 0, code, loc = loc)
+}
+
+
+// A line of the agent's output as it is
+@(private)
+agent_line :: proc(p: ^Plugin, line: string) {
+	data, _ := json.marshal(line, allocator = context.temp_allocator)
+	event := []string{`{"line":`, string(data), `}`}
+	post_event(p, "agent_line", strings.concatenate(event, context.temp_allocator))
+}
+
+
+// Past what a conversation may hold, its oldest diffs, output and messages
+// are let go, the cards and what was edited staying
+@(test)
+test_agent_lets_go_of_old_text :: proc(t: ^testing.T) {
+	p := start_agent(t, "local BULK_KEEP = 64 * 1024 * 1024", "local BULK_KEEP = 3000")
+	defer destroy(p)
+
+	open_agent_pane(t, p)
+	post_ui(p, 1, "input", .Submit, "hi")
+	start_session(t, p)
+	_ = next_acp(t, p, "session/prompt")
+
+	// Each fits alone, no two together
+	filler := strings.repeat("x", 2000, context.temp_allocator)
+	agent_update(p, "s1", fmt.tprintf(`"sessionUpdate":"tool_call","toolCallId":"t1",` +
+		`"title":"Edit old.py","kind":"edit","status":"completed","content":[{{"type":"diff",` +
+		`"path":"old.py","oldText":"","newText":"first %s"}}]`, filler))
+	wait_texts(t, p, "Edit old.py")
+	post_ui(p, 1, "show2", .Click, "")
+	texts, shown := wait_texts(t, p, "Edit old.py", "first x")
+	testing.expectf(t, shown, "%v", texts)
+
+	agent_update(p, "s1", fmt.tprintf(`"sessionUpdate":"tool_call","toolCallId":"t2",` +
+		`"title":"make","kind":"execute","status":"completed","_meta":{{"terminal_info":` +
+		`{{"terminal_id":"t2"}},"terminal_output":{{"terminal_id":"t2","data":"second %s"}}}}`,
+		filler))
+	wait_texts(t, p, "make")
+	post_ui(p, 1, "show3", .Click, "")
+	texts, shown = wait_texts(t, p, "Edit old.py", "no longer kept", "second x")
+	testing.expectf(t, shown, "%v", texts)
+	testing.expect(t, !has_all(texts, {"first x"}), "the oldest diff is kept")
+
+	control(p, 31, "read", "1")
+	read := expect_reply(t, p)
+	testing.expectf(t, strings.contains(read, "old.py"), "%s", read)
+
+	// Output let go of that goes on says its start is gone
+	agent_update(p, "s1", fmt.tprintf(`"sessionUpdate":"tool_call","toolCallId":"t3",` +
+		`"title":"Edit new.py","kind":"edit","status":"completed","content":[{{"type":"diff",` +
+		`"path":"new.py","oldText":"","newText":"third %s"}}]`, filler))
+	wait_texts(t, p, "Edit new.py")
+	post_ui(p, 1, "show4", .Click, "")
+	texts, shown = wait_texts(t, p, "make", "third x")
+	testing.expectf(t, shown && !has_all(texts, {"second x"}), "%v", texts)
+	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"t2",` +
+		`"_meta":{"terminal_output_delta":{"terminal_id":"t2","data":"the rest"}}`)
+	texts, shown = wait_texts(t, p, "the rest", "earlier output")
+	testing.expectf(t, shown, "%v", texts)
 }
 
 
@@ -1354,14 +1568,14 @@ test_agent_needs_a_project :: proc(t: ^testing.T) {
 
 // A typo ctl request for the pane (typo ctl plugin p1 <command> <args>), from
 // another terminal's program
-@(private = "file")
+@(private)
 control :: proc(p: ^Plugin, id: int, command: string, args: ..string) {
 	control_as(p, "p2", id, command, ..args)
 }
 
 
 // One from the pane `caller` ("p1": the pane's own agent)
-@(private = "file")
+@(private)
 control_as :: proc(p: ^Plugin, caller: string, id: int, command: string, args: ..string) {
 	words, _ := json.marshal(args, allocator = context.temp_allocator)
 	if len(args) == 0 do words = transmute([]u8)string("[]")
@@ -1378,7 +1592,7 @@ control_as :: proc(p: ^Plugin, caller: string, id: int, command: string, args: .
 
 // Waits for the plugin's answer to a typo ctl request, past its other calls
 // (answered null), and returns it (temp)
-@(private = "file")
+@(private)
 expect_reply :: proc(t: ^testing.T, p: ^Plugin, loc := #caller_location) -> string {
 	for _ in 0 ..< 20 {
 		call, ok := next_call(t, p)
@@ -1495,7 +1709,7 @@ test_agent_control :: proc(t: ^testing.T) {
 
 
 // typo ctl's status for the pane, which should be in `state`
-@(private = "file")
+@(private)
 expect_state :: proc(t: ^testing.T, p: ^Plugin, id: int, state: string, loc := #caller_location) {
 	control(p, id, "status")
 	status := expect_reply(t, p, loc)
@@ -1557,8 +1771,12 @@ test_agent_old_session_request :: proc(t: ^testing.T) {
 	start_session(t, p)
 	next_acp(t, p, "session/prompt")
 
-	// New: the turn cancelled, another session on the same agent
+	// New: once the user says so, the turn cancelled and another session on
+	// the same agent
 	post_ui(p, 1, "new", .Click, "")
+	_, asks := wait_texts(t, p, "Stop and start a new conversation?")
+	testing.expect(t, asks, "it doesn't ask before it ends the turn")
+	post_ui(p, 1, "leave", .Click, "")
 	next_acp(t, p, "session/cancel")
 	created := next_acp(t, p, "session/new")
 	agent_says(p, fmt.tprintf(`"id":%d,"result":{{"sessionId":"s2"}}`, created.id.?))

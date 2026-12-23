@@ -38,6 +38,30 @@ plain_stretches :: proc() -> string {
 }
 
 
+// A character's size is the decoder's for every lead and second byte, with
+// what can follow them, whole and cut off
+@(test)
+test_char_size_as_decoded :: proc(t: ^testing.T) {
+	ends := [?]u8{0x00, 0x7F, 0x80, 0xBF, 0xC0}
+	wrong := 0
+	for lead in 0 ..< 256 {
+		for second in 0 ..< 256 {
+			for third in ends {
+				for fourth in ends {
+					bytes := [4]u8{u8(lead), u8(second), third, fourth}
+					for n in 1 ..= 4 {
+						text := string(bytes[:n])
+						_, size := utf8.decode_rune_in_string(text)
+						if char_size(text, 0) != size do wrong += 1
+					}
+				}
+			}
+		}
+	}
+	testing.expect_value(t, wrong, 0)
+}
+
+
 // A cursor's column is visual_col's, asked in order, backwards and out of order
 @(test)
 test_cursor_counts_as_visual_col :: proc(t: ^testing.T) {

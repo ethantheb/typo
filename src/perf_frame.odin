@@ -93,6 +93,11 @@ phase_window_frame :: proc(p: ^Perf, frame: int) -> bool {
 		maximized := hit({w / 2, 1}, true) == .Caption && hit({w - 1, h / 2}, true) != .Right
 		check(p, "maximized, the edges don't resize", maximized)
 
+		// The user's pointer passing over the strip leaves the suite's alone
+		pointer := g.mouse_pos
+		moved := frame_platform_move({w / 2, TITLE_BAR_HEIGHT / 2})
+		check(p, "the user's pointer over it isn't the suite's", moved && g.mouse_pos == pointer)
+
 		run_command(.Open_Project)
 		fs.step = .Popup
 		fs.mark = frame

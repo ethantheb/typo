@@ -21,8 +21,8 @@ import "langs"
 // In Project scope a change is written to the project's .typo/settings.toml,
 // a setting it doesn't set shows the user's value it follows, Delete makes a
 // set one follow the user's again, and what is the user's only (keybindings,
-// language servers, user_only settings) isn't listed. In User scope a
-// setting the project sets says so.
+// language servers, settings whose project_policy is .Never) isn't listed. In
+// User scope a setting the project sets says so.
 //
 // A setting chosen from a list (theme, font) opens the list in the same panel,
 // which moves to the right edge so the editor shows (a Clay transition) while
@@ -242,18 +242,26 @@ set_scope :: proc(scope: Settings_Scope) {
 // Whether a row is listed in the scope shown
 @(private)
 in_scope :: proc(x: Setting) -> bool {
-	return g.settings_window.scope == .User || !SETTINGS[x].user_only
+	return g.settings_window.scope == .User || project_policy(x) != .Never
 }
 
 
 // The line under a setting's name, and its color, that says how the layers
 // stand where the project sets a value: in Project scope, the user's value it
 // replaces (in the accent); in User scope, the project's in its place. A
-// setting it doesn't set has none
+// setting it doesn't set has none, but for one the user has off that a project
+// can't turn on
 @(private)
 scope_note :: proc(x: Setting) -> (note: string, color: clay.Color) {
 	s := &g.settings
-	if x not_in s.project.set do return "", {}
+	if x not_in s.project.set {
+		on, is_bool := setting_value(&s.user, x).(^bool)
+		in_project := g.settings_window.scope == .Project
+		if in_project && is_bool && !on^ && project_policy(x) == .Only_Off {
+			return "Off in your settings · a project can't turn it on", gfx.theme.text_dim
+		}
+		return "", {}
+	}
 
 	switch g.settings_window.scope {
 	case .Project:

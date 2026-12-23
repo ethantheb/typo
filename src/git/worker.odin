@@ -7,7 +7,9 @@ package git
 // closer together than the last one took (REFRESH_GAP at least), so a huge
 // repository doesn't keep a core busy. Between requests the worker looks at the
 // files that describe the repository (watched_files) every POLL, and refreshes
-// when they change: a commit or checkout made in a terminal shows up.
+// when they change: a commit or checkout made in a terminal shows up. What the
+// poll compares them with is noted before a status is read, so a change made
+// while it was read is seen by the next poll.
 // A status that fails is tried again, after STATUS_RETRY and then twice as long
 // each time up to STATUS_RETRY_MAX, until one succeeds: a file rewritten while it
 // was hashed (a short read) or held open by another program fails one status,
@@ -59,6 +61,7 @@ Worker :: struct {
 	cli:            Cli,
 	fail_statuses:  int,    // tests: how many of the statuses to come fail
 	fail_why:       string, // a literal; why they do
+	files_listed:   proc(r: ^Repo), // tests: runs in the next status (status_files_listed)
 }
 
 // What the UI thread asks for. Paths are relative to the work tree; every
@@ -141,6 +144,7 @@ Remote_Done :: struct {
 	args:      []string, // owned; git's arguments, to run it again
 	cwd:       string,   // owned; the folder it ran in
 	cancelled: bool,     // ended by worker_cancel
+	left:      bool,     // the folder changed since: it ran in the repository before
 }
 
 Log_Ready :: struct {
@@ -201,7 +205,8 @@ worker_stop :: proc(w: ^Worker) {
 
 // Follows the repository `folder` is in ("" for none). Requests and events
 // still queued are the old repository's: their paths mean other files in the
-// new one, so they are dropped
+// new one, so they are dropped. A command goes on, and how it ended is handed
+// over still, marked `left`
 worker_set_folder :: proc(w: ^Worker, folder: string) {
 	sync.guard(&w.mutex)
 	delete(w.folder)
@@ -210,8 +215,19 @@ worker_set_folder :: proc(w: ^Worker, folder: string) {
 
 	for &r in w.requests do request_destroy(&r)
 	clear(&w.requests)
-	for &e in w.events do event_destroy(&e)
-	clear(&w.events)
+
+	kept := 0
+	for &e in w.events {
+		done, is_done := e.(Remote_Done)
+		if !is_done {
+			event_destroy(&e)
+			continue
+		}
+		done.left = true
+		w.events[kept] = done
+		kept += 1
+	}
+	resize(&w.events, kept)
 	sync.cond_signal(&w.cond)
 }
 
@@ -564,26 +580,39 @@ refresh_status :: proc(w: ^Worker, work: ^Work) {
 	start := time.tick_now()
 	work.generation += 1
 
+	// What the poll compares with, before anything is read: a change made while
+	// the status is read may not be in it, and the next poll must see it
+	branch, upstream := branch_names(&work.repo)
+	forget_branch(work)
+	work.branch = strings.clone(branch)
+	work.upstream = strings.clone(upstream)
+	work.watched = watched_signature(work)
+
 	s: Status
 	problem := forced_failure(w)
 	if problem == "" {
+		status_files_listed = take_files_listed(w)
 		s, problem = read_status(&work.repo, work.generation)
+		status_files_listed = nil
 	}
 	took := time.tick_since(start)
 
 	if problem == "" {
-		// The branch names the poll looks for, then the status
+		// On another branch or upstream than was asked about before it (a push
+		// -u meanwhile): the poll looks at the new one's ref, and reads again
+		if s.branch != work.branch || s.upstream != work.upstream {
+			forget_branch(work)
+			work.branch = strings.clone(s.branch)
+			work.upstream = strings.clone(s.upstream)
+			work.watched = 0
+		}
 		status_succeeded(work)
-		forget_branch(work)
-		work.branch = strings.clone(s.branch)
-		work.upstream = strings.clone(s.upstream)
 		hand_over(w, work, Status_Ready{s})
 	} else {
 		status_failed(w, work, problem, took)
 	}
 
 	work.next_refresh = time.tick_add(time.tick_now(), max(took, REFRESH_GAP))
-	work.watched = watched_signature(work)
 	if sync.guard(&w.mutex) {
 		w.retrying = work.retry_at != nil && work.failures < STATUS_TRIES
 	}
@@ -639,6 +668,15 @@ forced_failure :: proc(w: ^Worker) -> string {
 
 	w.fail_statuses -= 1
 	return w.fail_why
+}
+
+
+// What a test has run in one status, once it has listed the files, or nil
+@(private = "file")
+take_files_listed :: proc(w: ^Worker) -> proc(r: ^Repo) {
+	sync.guard(&w.mutex)
+	defer w.files_listed = nil
+	return w.files_listed
 }
 
 

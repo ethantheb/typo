@@ -18,6 +18,7 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 	g.frame_clips = 0 // counted for the perf suite (see ROW_CLIP_BUDGET)
 	carets_frame_begin()
 	defer carets_frame_end()
+	plugin_select_gather(commands)
 
 	layer: Maybe(i16)
 	for i in 0 ..< commands.length {
@@ -33,11 +34,14 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 			layer = cmd.zIndex
 		}
 
+		// A plugin pane's text that can be selected
+		if cmd.userData != nil && plugin_select_draw(cmd, scale) {
+			continue
+		}
+
 		#partial switch cmd.commandType {
 		case .Rectangle:
-			data := cmd.renderData.rectangle
-			radius := scale_radius(data.cornerRadius, scale)
-			gfx.fill_rounded_rect(snap_box(b), radius, data.backgroundColor)
+			draw_rectangle(cmd, scale)
 
 		case .Text:
 			data := cmd.renderData.text
@@ -93,6 +97,8 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 				draw_caption_glyph(c, b, scale)
 			case Slider_Draw:
 				draw_slider(c, b, scale)
+			case Ring_Draw:
+				gfx.draw_ring(b, c.amount, RING_THICKNESS, c.color, gfx.theme.border)
 			}
 
 		case .Image:
@@ -104,6 +110,16 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 			_ = sdl.RenderTexture(gfx.renderer, texture, nil, &dst)
 		}
 	}
+}
+
+
+// Draws a rectangle's command: an element's background
+@(private)
+draw_rectangle :: proc(cmd: ^clay.RenderCommand, scale: f32) {
+	data := cmd.renderData.rectangle
+	radius := scale_radius(data.cornerRadius, scale)
+	box := snap_box(scale_box(cmd.boundingBox, scale))
+	gfx.fill_rounded_rect(box, radius, data.backgroundColor)
 }
 
 
@@ -157,14 +173,13 @@ clay_text_width :: proc(s: string, font: gfx.Font_Id, size: u16) -> f32 {
 	gfx.ensure_fallbacks(ts, f, s)
 	space := device_width(f, font, size, " ")
 	for line in strings.split_lines_iterator(&lines) {
-		w: f32
-		words := 0
+		// The spaces are counted apart: the iterator leaves out what follows the
+		// last one when it is empty
+		w := f32(strings.count(line, " ")) * space
 		rest := line
 		for word in strings.split_iterator(&rest, " ") {
 			w += device_width(f, font, size, word)
-			words += 1
 		}
-		w += f32(max(words - 1, 0)) * space
 		widest = max(widest, w)
 	}
 	return widest
@@ -194,9 +209,7 @@ device_width :: proc(f: ^ttf.Font, font: gfx.Font_Id, size: u16, s: string) -> f
 		return gfx.cell_text_width(&gfx.text_system, f, size, s) / gfx.scale
 	}
 
-	w, h: i32
-	_ = ttf.GetStringSize(f, cstring(raw_data(s)), uint(len(s)), &w, &h)
-	return f32(w) / gfx.scale
+	return f32(gfx.string_pixels(&gfx.text_system, f, s).x) / gfx.scale
 }
 
 
@@ -213,18 +226,15 @@ measure_text :: proc "c" (
 	if font == nil || text.length == 0 {
 		return {0, f32(config.fontSize)}
 	}
-	gfx.ensure_fallbacks(ts, font, string(text.chars[:text.length]))
-
-	w, h: i32
-	_ = ttf.GetStringSize(font, cstring(text.chars), uint(text.length), &w, &h)
-	width := f32(w)
+	s := string(text.chars[:text.length])
+	pixels := gfx.string_pixels(ts, font, s)
+	width := f32(pixels.x)
 
 	// A cell font's pieces sit side by side at their advance
 	id := gfx.Font_Id(config.fontId)
 	if id in gfx.CELL_FONTS {
-		s := string(text.chars[:text.length])
 		width = gfx.cell_text_width(ts, font, config.fontSize, s)
 	}
-	return {width / gfx.scale, f32(h) / gfx.scale}
+	return {width / gfx.scale, f32(pixels.y) / gfx.scale}
 }
 

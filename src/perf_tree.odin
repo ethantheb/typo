@@ -5,6 +5,7 @@ import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -44,7 +45,9 @@ Tree_Step :: enum {
 	Away,      // scrolled back to the top
 	Collapsed, // naming a new folder in the folder collapsed
 	Named,     // Enter on a name
-	Root,      // naming a new file in the project
+	Root,      // naming a new folder in the project
+	Leaving,   // left with a press, the writer held back
+	Left,      // made once the writer goes on
 	Done,
 }
 
@@ -66,6 +69,10 @@ ts: struct {
 // The p95 CPU (ms) of a frame while the tree scrolls a notch a frame
 @(private = "file")
 TREE_SCROLL_LIMIT :: 6
+
+// The UI thread's part (ms) of the folder's files landing in the tree
+@(private = "file")
+TREE_LIST_LIMIT :: 5
 
 // A touchpad's input: fractions of a notch, a frame each
 @(private = "file")
@@ -127,6 +134,8 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 		check(p, "the folder's files are listed", listed)
+		ms := time.duration_milliseconds(io_ui_time)
+		result(p, "the folder listed, UI thread", ms, "ms", TREE_LIST_LIMIT)
 
 		_, last_laid_out := element_rect(tree_row_id(last))
 		check(p, "rows out of view aren't laid out", !last_laid_out)
@@ -326,22 +335,46 @@ phase_long_tree :: proc(p: ^Perf, frame: int) -> bool {
 		perf_press(sdl.K_RETURN)
 		tree_next(.Named, frame)
 
-	case .Named:
+	case .Named: // made on the writer thread, the field there meanwhile
+		if g.rename.creating != 0 && frame - ts.mark < 600 {
+			return false
+		}
 		made := os.is_dir(path_in_dir(p, fmt.tprintf("long_tree%cnew_folder", os.Path_Separator)))
 		check(p, "Enter on a name creates it", made && !g.rename.active)
 
 		// A new file in the project, from the tree's top
 		tree_scroll_top()
-		create_start(g.workspace.root, folder = false)
+		create_start(g.workspace.root, folder = true)
 		tree_next(.Root, frame)
 
 	case .Root: // after the whole tree, in view
 		visible := g.workspace.visible
 		bottom := g.workspace.nodes[visible[len(visible) - 1]].path
 		row, below := new_entry_below(bottom)
-		check(p, "a new file in the project goes after the whole tree", below)
+		check(p, "a new folder in the project goes after the whole tree", below)
 		check(p, "in view", in_list(row, area))
-		perf_press(sdl.K_ESCAPE)
+
+		// Named, then a press in the gap above the tree. The writer doesn't make
+		// it yet, as when it is busy
+		io_hold_writes(true)
+		perf_type("left_folder")
+		g.mouse_pos = {area.x + area.w / 2, area.y - SIDEBAR_TOP_GAP / 2}
+		g.mouse_pressed, g.mouse_clicks = true, 1
+		tree_next(.Leaving, frame)
+
+	case .Leaving: // the keys are the pane's before the folder is made
+		check(p, "leaving the field asks for the folder", g.rename.creating != 0)
+		check(p, "leaving the field gives the keys back", !field_has_keys())
+		io_hold_writes(false)
+		tree_next(.Left, frame)
+
+	case .Left: // made
+		if g.rename.creating != 0 && frame - ts.mark < 600 {
+			return false
+		}
+		left := path_in_dir(p, "left_folder")
+		check(p, "leaving it keeps the name", os.is_dir(left) && !g.rename.active)
+		_ = os.remove(left)
 
 		tree_end(folder)
 		check(p, "the folder is deleted at the end", !os.exists(folder))
@@ -371,9 +404,19 @@ tree_begin :: proc(p: ^Perf, folder: string) {
 	}
 
 	g.sidebar_visible = true
-	workspace_refresh(&g.workspace)
-	workspace_expand(&g.workspace, {folder})
+	perf_refresh_tree()
 	finder_invalidate()
+
+	// Read on the lister thread: not shown open before its rows are there
+	io_ui_time = 0
+	workspace_expand(&g.workspace, {folder})
+	waits := folder_expanded(folder) && len(g.workspace.visible) < TREE_FILES
+	for node in g.workspace.nodes {
+		if node.path == folder && node_open(&g.workspace, node) {
+			waits = false
+		}
+	}
+	check(p, "a folder expanded is shown open once its files are listed", waits)
 	tree_scroll_top()
 }
 
@@ -386,7 +429,7 @@ tree_end :: proc(folder: string) {
 
 	// Its files would stay in the project for the phases after
 	_ = os.remove_all(folder)
-	workspace_refresh(&g.workspace)
+	perf_refresh_tree()
 	finder_invalidate()
 
 	tree_scroll_top()
@@ -501,6 +544,7 @@ folder_toggle :: proc(folder: string) {
 	for node, i in g.workspace.nodes {
 		if node.path == folder {
 			workspace_toggle(&g.workspace, i)
+			workspace_wait()
 			return
 		}
 	}

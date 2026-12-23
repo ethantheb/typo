@@ -509,6 +509,104 @@ test_node_ids_short :: proc(t: ^testing.T) {
 }
 
 
+// A question (`whole`): its text is as it was given, what has no look of its own
+// shown as its code, code and Markdown as written, every line of a change there.
+// While something in it is cut, what allows is off and it says so. What is
+// served `first` is there whatever comes before it takes
+@(test)
+test_question_whole :: proc(t: ^testing.T) {
+	source := `
+		local function question(view)
+		  local lines = view.state.huge and 5000 or 900
+		  return ui.column({ whole = true, first = true }, {
+		    ui.text("a\27]0;b\7c\u{202e}d\u{200b}e\r\nf\rg\0h", { id = "text", max_lines = 1 }),
+		    ui.code(string.rep("long ", 50) .. "\n\tend", { id = "code", lang = "lua" }),
+		    ui.markdown("a [link](http://x.y) &#7;\n~~~sh hidden\nls\n~~~", { id = "md" }),
+		    ui.diff({ id = "change", old = "", new = string.rep("x\n", lines) }),
+		    ui.row({ first = true }, {
+		      ui.button({ id = "yes", label = "Yes", decision = true }),
+		      ui.button({ id = "no", label = "No", decision = true, declines = true }),
+		      ui.button({ id = "blank", label = " ", decision = true, declines = true }),
+		    }),
+		    ui.text("cut", { id = "note", when_cut = true }),
+		  })
+		end
+		typo.ui.register_pane("k", { render = function(view)
+		  local log = {}
+		  for i = 1, 3000 do log[i] = ui.text(string.rep("w ", 30)) end
+		  return ui.column({}, { ui.column({ id = "log" }, log), question(view) })
+		end })
+		typo.on("huge", function()
+		  local view = typo.ui.views("k")[1]
+		  view.state.huge = true
+		  view:update()
+		end)
+	`
+	p := start_test_plugin(source)
+	defer destroy(p)
+
+	post_event(p, "view_open", `{"view":1,"kind":"k"}`)
+	out, ok := next_tree(t, p)
+	if !testing.expect(t, ok) do return
+	tree := out.tree
+	text := find_node(tree, .Text, "0;b")
+	want := "a<U+001B>]0;b<U+0007>c<U+202E>d<U+200B>e\nf<U+000D>g<U+0000>h"
+	if testing.expect(t, text != nil) {
+		testing.expect_value(t, text.text, want)
+		testing.expect_value(t, text.max_lines, 0)
+	}
+	testing.expect(t, find_node(tree, .Text, "long \n    end") != nil, "code isn't wrapped text")
+	testing.expect(t, find_node(tree, .Text, "[link](http://x.y) &#7;") != nil)
+	testing.expect(t, find_node(tree, .Text, "~~~sh hidden\nls") != nil)
+	diff := find_kind(tree, .Diff)
+	testing.expect(t, diff != nil && len(diff.lines) >= 900 && diff.more == 0)
+	testing.expect(t, !tree.short && !off(tree, "yes") && !off(tree, "no"))
+	testing.expect(t, off(tree, "blank"), "a decision without a label can be pressed")
+	testing.expect(t, find_node(tree, .Text, "cut") == nil, "it says it is cut")
+	tree_destroy(tree)
+
+	post_event(p, "huge", "{}")
+	out, ok = next_tree(t, p)
+	if !testing.expect(t, ok) do return
+	defer tree_destroy(out.tree)
+	testing.expect(t, out.tree.short && off(out.tree, "yes") && !off(out.tree, "no"))
+	testing.expect(t, find_node(out.tree, .Text, "cut") != nil, "it doesn't say it is cut")
+}
+
+// Whether the button is there, off
+@(private = "file")
+off :: proc(tree: ^Tree, id: string) -> bool {
+	n := node_with(tree, id)
+	return n != nil && .Disabled in n.flags
+}
+
+
+// Every tree that is cut is told to the plugin, the problem the same or not, so
+// it can go on showing less until one fits
+@(test)
+test_every_cut_told :: proc(t: ^testing.T) {
+	p := start_test_plugin(`
+		local rows, cuts = 6000, 0
+		typo.ui.register_pane("k", { render = function(view)
+		  local out = { ui.text("cuts " .. cuts, { first = true }) }
+		  for i = 1, rows do out[#out + 1] = ui.text("row") end
+		  return ui.column({}, out)
+		end })
+		typo.on("tree_cut", function()
+		  cuts, rows = cuts + 1, rows - 1000
+		  typo.ui.views("k")[1]:update()
+		end)
+	`)
+	defer destroy(p)
+
+	post_event(p, "view_open", `{"view":1,"kind":"k"}`)
+	tree := wait_tree(t, p, "cuts 5")
+	if !testing.expect(t, tree != nil, "a cut wasn't told") do return
+	defer tree_destroy(tree)
+	testing.expect(t, len(tree.nodes) < TREE_MAX_NODES)
+}
+
+
 // Every node's id differs, and only the root's (the view's) is ""
 @(private = "file")
 expect_ids_unique :: proc(t: ^testing.T, tree: ^Tree, loc := #caller_location) {
@@ -521,7 +619,7 @@ expect_ids_unique :: proc(t: ^testing.T, tree: ^Tree, loc := #caller_location) {
 }
 
 
-@(private = "file")
+@(private)
 find_kind :: proc(tree: ^Tree, kind: Node_Kind) -> ^Node {
 	for &n in tree.nodes {
 		if n.kind == kind do return &n
@@ -635,4 +733,84 @@ test_markdown_inline_spans :: proc(t: ^testing.T) {
 		testing.expectf(t, same, "%q: spans %v, want %v", c.source, spans, c.spans)
 	}
 	free_all(context.temp_allocator)
+}
+
+
+// The nodes of a composer and its surroundings: icons, a ring, clickable
+// rows, quiet buttons, choices, a header's actions and a popup, wrong values
+// of each left out
+@(test)
+test_widget_nodes :: proc(t: ^testing.T) {
+	source := `
+		typo.ui.register_pane("k", { render = function(view)
+		  return ui.column({ id = "root", outlines = "box" }, {
+		    ui.actions({ ui.button({ id = "hist", icon = "history", quiet = true }) }),
+		    ui.popup({ on_close = function() typo.send("closed", {}) end }, { ui.text("hi") }),
+		    ui.row({ id = "line", on_click = function() typo.send("line", {}) end }, {
+		      ui.icon("terminal"), ui.icon("no such icon"), ui.icon(7),
+		    }),
+		    ui.row({ id = "still" }, {}),
+		    ui.ring({ id = "ring", value = 7, on_show = function() typo.send("shown", {}) end },
+		      { ui.text("tip") }),
+		    ui.ring({ id = "bad", value = "much" }),
+		    ui.textarea({ id = "box", bare = true, rows = 2, trigger = "/", choices = {
+		      { value = "/a", label = "Ay", tooltip = "first", checked = true },
+		      5, { value = "/b" },
+		    } }),
+		    ui.scroll({ id = "fit", max_height = 120 }, {}),
+		  })
+		end })
+		local added, removed = typo.diff_counts("a\nb\nc\n", "a\nB\nc\nd\n")
+		typo.on("counts", function() typo.send("counts", { added, removed }) end)
+	`
+	p := start_test_plugin(source)
+	defer destroy(p)
+
+	post_event(p, "view_open", `{"view":1,"kind":"k"}`)
+	out, ok := next_tree(t, p)
+	if !testing.expect(t, ok) do return
+	tree := out.tree
+	defer tree_destroy(tree)
+
+	icons := make([dynamic]Icon_Name, context.temp_allocator)
+	for &n in tree.nodes {
+		if n.kind == .Icon do append(&icons, n.icon)
+		if n.kind == .Actions || n.kind == .Popup do testing.expect(t, n.count == 1)
+
+		switch n.id {
+		case "root":
+			testing.expect_value(t, n.outlines, "box")
+		case "hist":
+			testing.expect_value(t, n.icon, Icon_Name.History)
+			testing.expect(t, .Quiet in n.flags)
+		case "line":
+			testing.expect(t, .Clicks in n.flags)
+		case "still":
+			testing.expect(t, .Clicks not_in n.flags)
+		case "ring":
+			testing.expect_value(t, n.amount, 1)
+			testing.expect(t, .Hears_Show in n.flags)
+		case "bad":
+			testing.expect_value(t, n.amount, 0)
+		case "fit":
+			testing.expect_value(t, n.max_height, 120)
+		case "box":
+			testing.expect(t, .Bare in n.flags && .Has_Choices in n.flags)
+			testing.expect_value(t, n.trigger, "/")
+			testing.expect_value(t, n.rows, 2)
+			if testing.expect_value(t, len(n.options), 2) {
+				testing.expect(t, n.options[0].checked && n.options[0].tip == "first")
+				testing.expect_value(t, n.options[1].label, "/b")
+			}
+		}
+	}
+	testing.expect(t, slice.equal(icons[:], []Icon_Name{.Terminal, .None, .None}))
+
+	// Their events, and a diff's counts
+	post_ui(p, 1, "line", .Click, "")
+	expect_call(t, p, "line")
+	post_ui(p, 1, "ring", .Show, "")
+	expect_call(t, p, "shown")
+	post_event(p, "counts", "{}")
+	testing.expect_value(t, expect_call(t, p, "counts"), `[2,1]`)
 }

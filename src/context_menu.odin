@@ -17,8 +17,9 @@ import "textedit"
 // editor's change mark (git_marks.odin), on
 // the shelf's + and the status bar's terminal button (what new terminals are),
 // on a keybinding's or a language server's row in the settings window, a
-// plugin's select (its options, plugin_view.odin) or a rendered table's row or
-// column handle (a left press: mdview/table_controls.odin). The File menu
+// plugin's select (its options, plugin_view.odin), a plugin pane's text
+// (plugin_select.odin) or a rendered table's row or column handle (a left press:
+// mdview/table_controls.odin). The File menu
 // (file_menu.odin, a left press on its button) is one too. A
 // chosen item runs at the start of the next frame (context_menu_frame). Up and
 // Down highlight items, Enter chooses one (menu_handle_event). A press
@@ -52,6 +53,9 @@ Menu_Command :: enum {
 	Unstage_Change,
 	Revert_Change,
 	Plugin_Choice,  // an option of a plugin's select: the plugin hears the change
+	Plugin_Copy,       // a plugin pane's selection
+	Plugin_Select_All, // all of its text
+	Plugin_Copy_Node,  // the message under the pointer (its node, in `choice`)
 	Table_Edit,     // the item's `table_op` on `table`, in the pane's editor
 
 	// A file's or folder's changes in the sidebar (git_menu.odin)
@@ -98,8 +102,9 @@ Context_Menu :: struct {
 	reveal: bool,         // the keys moved the highlight: scroll to it
 }
 
-// A plugin's select the menu lists the options of; its strings are its own,
-// as the plugin's tree may be replaced while it is open
+// A plugin's select the menu lists the options of, or the view (and message)
+// the menu on a pane's text is for; its strings are its own, as the plugin's
+// tree may be replaced while it is open
 Plugin_Choice :: struct {
 	plugin:   ^plugins.Plugin,
 	view:     u32,
@@ -107,7 +112,7 @@ Plugin_Choice :: struct {
 	values:   [MENU_MAX_ITEMS]string, // owned
 	labels:   [MENU_MAX_ITEMS]string, // owned
 	tips:     [MENU_MAX_ITEMS]string, // owned
-	decision: bool,                   // the select is a decision: typo ctl's input can't choose
+	decision: bool,                   // only the user chooses, not typo ctl's input
 }
 
 MENU_WIDTH            :: 180
@@ -291,7 +296,8 @@ menu_handle_event :: proc(event: ^sdl.Event) -> bool {
 
 // Whether this frame's pointer and press, or the key being handled, may move
 // the highlight or choose an item: a plugin's decision (its select's
-// `decision`) takes only the user's own input, not what typo ctl feeds in
+// `decision`) and a message's Copy (the plugin's text, onto the clipboard) take
+// only the user's own input, not what typo ctl feeds in
 @(private = "file")
 menu_takes_input :: proc() -> bool {
 	return !g.menu.choice.decision || !g.control_input
@@ -477,6 +483,11 @@ context_menu_frame :: proc() {
 			open_editor_menu(p, e)
 			return
 		}
+	}
+
+	// A plugin pane's text
+	for p in g.panes.open {
+		if plugin_text_menu(p) do return
 	}
 
 	// A file under RECENT: pinning it or not, showing it in the file manager,
@@ -696,6 +707,8 @@ run_menu_command :: proc(cmd: Menu_Command) {
 		git_menu_run(cmd, m.path)
 	case .Plugin_Choice:
 		run_plugin_choice()
+	case .Plugin_Copy, .Plugin_Select_All, .Plugin_Copy_Node:
+		plugin_text_menu_run(cmd)
 	case .Table_Edit:
 		// On the table as it was when the menu opened (table_edit refuses
 		// another text)
@@ -896,7 +909,11 @@ reveal_item :: proc(list: clay.ElementId, i: int) {
 // Whether an item runs a command, whose key it shows at its right
 @(private = "file")
 shows_shortcut :: proc(item: Menu_Item) -> bool {
-	return item.cmd == .App_Command || item.cmd == .Editor_Command
+	#partial switch item.cmd {
+	case .App_Command, .Editor_Command, .Plugin_Copy, .Plugin_Select_All:
+		return true
+	}
+	return false
 }
 
 

@@ -15,6 +15,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import "../diff"
 import lua "../../vendor/luajit"
 
 
@@ -40,6 +41,10 @@ register_functions :: proc(p: ^Plugin) {
 	set_function(L, "_json_decode", fn_json_decode)
 	set_function(L, "_tree", fn_tree)
 	set_function(L, "_source", fn_source)
+	set_function(L, "_diff_counts", fn_diff_counts)
+	set_function(L, "_words", fn_words)
+	set_function(L, "_marked", fn_marked)
+	set_function(L, "_json_members", fn_json_members)
 
 	set_function(L, "_settings_problems", fn_settings_problems)
 	set_function(L, "_later", fn_later)
@@ -219,6 +224,63 @@ fn_log :: proc "c" (L: ^lua.State) -> c.int {
 }
 
 
+// The longest text diff_counts compares
+@(private = "file")
+DIFF_COUNTS_MAX :: 1024 * 1024
+
+
+// typo._diff_counts(old, new) -> the lines added and removed, as a diff node
+// of them shows, or nothing for text too long to compare
+@(private = "file")
+fn_diff_counts :: proc "c" (L: ^lua.State) -> c.int {
+	context = runtime.default_context()
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+	if lua.type(L, 1) != .STRING || lua.type(L, 2) != .STRING {
+		return raise(L, "diff_counts takes two strings")
+	}
+	old, new := lua_string(L, 1), lua_string(L, 2)
+	if max(len(old), len(new)) > DIFF_COUNTS_MAX do return 0
+
+	added, removed := 0, 0
+	hunks, _, _ := diff.line_hunks(transmute([]u8)old, transmute([]u8)new, context.temp_allocator)
+	for h in hunks {
+		added += h.new_hi - h.new_lo
+		removed += h.old_hi - h.old_lo
+	}
+	lua.pushinteger(L, lua.Integer(added))
+	lua.pushinteger(L, lua.Integer(removed))
+	return 2
+}
+
+
+// typo._words(text) -> the words of it a tree counts (TREE_MAX_WORDS)
+@(private = "file")
+fn_words :: proc "c" (L: ^lua.State) -> c.int {
+	context = runtime.default_context()
+	if lua.type(L, 1) != .STRING do return raise(L, "words takes a string")
+
+	lua.pushinteger(L, lua.Integer(words_in(lua_string(L, 1))))
+	return 1
+}
+
+
+// typo._marked(text) -> what a question shows marked in a text (marked_in): how
+// many characters as codes, how long its longest long run of spaces is, and how
+// much in it only looks like such a mark
+@(private = "file")
+fn_marked :: proc "c" (L: ^lua.State) -> c.int {
+	context = runtime.default_context()
+	if lua.type(L, 1) != .STRING do return raise(L, "marked takes a string")
+
+	codes, blanks, alike := marked_in(lua_string(L, 1))
+	lua.pushinteger(L, lua.Integer(codes))
+	lua.pushinteger(L, lua.Integer(blanks))
+	lua.pushinteger(L, lua.Integer(alike))
+	return 3
+}
+
+
 // typo._json_encode(value) -> text
 @(private = "file")
 fn_json_encode :: proc "c" (L: ^lua.State) -> c.int {
@@ -292,6 +354,14 @@ fn_tree :: proc "c" (L: ^lua.State) -> c.int {
 report_tree :: proc(p: ^Plugin, view: u32, problem: string, cut: bool) {
 	heap := runtime.heap_allocator()
 	h := &p.host
+
+	// The plugin hears of every tree cut, so one that shows less each time gets
+	// to one that isn't
+	if cut {
+		info := fmt.tprintf(`{{"view":%d,"problem":%s}}`, view, json_quote(problem))
+		post(p, Msg_Event{strings.clone("tree_cut", heap), strings.clone(info, heap)})
+	}
+
 	last := h.problems[view]
 	if problem == last do return
 
@@ -307,10 +377,6 @@ report_tree :: proc(p: ^Plugin, view: u32, problem: string, cut: bool) {
 	h.problems[view] = strings.clone(problem, heap)
 
 	log_line(p, true, "%s: %s", p.name, problem)
-	if cut {
-		info := fmt.tprintf(`{{"view":%d,"problem":%s}}`, view, json_quote(problem))
-		post(p, Msg_Event{strings.clone("tree_cut", heap), strings.clone(info, heap)})
-	}
 }
 
 

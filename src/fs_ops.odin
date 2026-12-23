@@ -1,11 +1,8 @@
 package editor
 
 import "core:fmt"
-import "core:os"
 import "core:path/filepath"
 import "core:strings"
-
-import "longpath"
 
 // Creating, renaming and deleting files and folders from the tree, keeping open
 // files, the tree and the finder's index in step
@@ -51,11 +48,27 @@ delete_landed :: proc(r: Delete_Result) {
 
 // Whether `path` is `dir` or inside it
 path_within :: proc(path, dir: string) -> bool {
-	if path == dir do return true
+	return strings.has_prefix(path, dir) && ends_a_folder(path, len(dir))
+}
 
-	return len(path) > len(dir) &&
-	       strings.has_prefix(path, dir) &&
-	       is_separator(path[len(dir)])
+
+// Whether the first `at` bytes of a path name it or a folder it is in, rather
+// than end inside a name. A drive's root ("D:\") ends in its separator
+@(private)
+ends_a_folder :: proc(path: string, at: int) -> bool {
+	if len(path) == at do return true
+	return is_separator(path[at]) || (at > 0 && is_separator(path[at - 1]))
+}
+
+
+// As path_within, for telling what a rename moves: compared as the system does
+// (same_path), as a file may be open by another case of its name
+@(private)
+path_names :: proc(path, dir: string) -> bool {
+	if len(path) < len(dir) || !same_path(path[:len(dir)], dir) {
+		return false
+	}
+	return ends_a_folder(path, len(dir))
 }
 
 
@@ -106,9 +119,9 @@ name_problem :: proc(name: string) -> string {
 
 // Renames a file or folder to `name` in the same folder. Returns why it
 // can't, or "". The rename itself is made on the writer thread, after the saves
-// asked before it (so none brings the old name back); open files take the new
-// path at once, so saves asked after it go there. rename_landed takes the
-// outcome
+// asked before it (so none brings the old name back). Open files keep their path
+// until rename_landed takes the outcome: the writer has a save asked meanwhile
+// follow the file. What is being renamed can't be again
 rename_path :: proc(path, name: string) -> (problem: string) {
 	if strings.contains_any(name, `/\`) {
 		return "A name can't contain slashes."
@@ -119,16 +132,19 @@ rename_path :: proc(path, name: string) -> (problem: string) {
 	if name == filepath.base(path) do return ""
 
 	to, _ := filepath.join({filepath.dir(path), name}, context.temp_allocator)
+	if rename_in_the_way(path) || rename_in_the_way(to) {
+		return "It is still being renamed."
+	}
 
-	// Only the case differs: the same file on Windows, so no clash. (The
-	// writer's rename refuses a file this misses, one that can't be looked at)
+	// What the tree shows there or is open, or else the writer finds as it renames. Only the
+	// case differs: the same file on Windows, so no clash
 	same_file := ODIN_OS == .Windows && strings.equal_fold(to, path)
-	if os.exists(longpath.utf8(to)) && !same_file {
+	taken := workspace_has(&g.workspace, to) || open_under(to, except = path)
+	if !same_file && taken {
 		return fmt.tprintf("%s already exists.", name)
 	}
 
-	editors_moved(path, to)
-	r, done := io_post_rename(Rename_Job{strings.clone(path), strings.clone(to)})
+	r, done := io_post_rename(Rename_Job{from = strings.clone(path), to = strings.clone(to)})
 	if done {
 		rename_landed(r)
 		io_result_destroy(r)
@@ -137,23 +153,79 @@ rename_path :: proc(path, name: string) -> (problem: string) {
 }
 
 
-// A rename made on the writer thread, or refused there: open files go back to
-// the old path if it failed; else the rest follows the new one
+// Whether a file or folder's rename is on its way, or that of a folder it is in
+@(private)
+rename_under_way :: proc(path: string) -> bool {
+	for n in io_renaming() {
+		if path_names(path, n.from) do return true
+	}
+	return false
+}
+
+
+// Whether a rename on its way is of `path`, or to it, or of something in it or
+// around it
+@(private = "file")
+rename_in_the_way :: proc(path: string) -> bool {
+	for n in io_renaming() {
+		for name in ([]string{n.from, n.to}) {
+			if path_names(path, name) || path_names(name, path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+
+// The other name of a file whose rename is on its way (temp): the new one for
+// the old, the old for the new; "" for another
+@(private)
+name_while_renaming :: proc(path: string) -> string {
+	for n in io_renaming() {
+		if path_names(path, n.from) {
+			return strings.concatenate({n.to, path[len(n.from):]}, context.temp_allocator)
+		}
+		if path_names(path, n.to) {
+			return strings.concatenate({n.from, path[len(n.to):]}, context.temp_allocator)
+		}
+	}
+	return ""
+}
+
+
+// Whether a file is open at `path` or in it, but for those in `except`
+@(private = "file")
+open_under :: proc(path, except: string) -> bool {
+	for d in all_documents() {
+		inside := path_names(d.file, path)
+		if inside && !path_names(d.file, except) {
+			return true
+		}
+	}
+	return false
+}
+
+
+// A rename made on the writer thread: open files and the rest follow it. Or
+// refused there: nothing moved
 rename_landed :: proc(r: Rename_Result) {
+	io_rename_landed(r.serial)
+	if r.problem == "" do workspace_renamed(&g.workspace, r.from, r.to)
 	defer {
 		workspace_refresh(&g.workspace)
 		finder_invalidate()
 	}
 
 	if r.problem != "" {
-		editors_moved(r.to, r.from)
 		show_notice("Couldn't rename", r.problem)
 		return
 	}
 
 	// Open files take in their new path (language, highlighter, the watcher)
+	editors_moved(r.from, r.to)
 	for d in all_documents() {
-		if path_within(d.file, r.to) do editor_path_changed(d.views[0])
+		if path_names(d.file, r.to) do editor_path_changed(d.views[0])
 	}
 
 	// So do the Markdown modes chosen this session
@@ -180,7 +252,7 @@ rename_landed :: proc(r: Rename_Result) {
 @(private = "file")
 editors_moved :: proc(from, to: string) {
 	for d in all_documents() {
-		if !path_within(d.file, from) do continue
+		if !path_names(d.file, from) do continue
 
 		rest := d.file[len(from):]
 		renamed := strings.concatenate({to, rest}, context.temp_allocator)
@@ -214,60 +286,67 @@ moved_real :: proc(real, from, to, rest: string) -> string {
 }
 
 
+@(private = "file")
+create_serial: u64
+
+
 // Creates a file or folder `name` in `dir`; slashes in it make the folders
-// between. A new file opens. Returns why it couldn't, or ""
-create_path :: proc(dir, name: string, folder: bool) -> (problem: string) {
-	if name == "" do return "Enter a name."
+// between. A new file opens. Made on the writer thread: create_landed takes
+// what came of it, naming it by `id`. Without the threads it is made at once
+// (`id` 0). Returns why it can't be, or ""
+create_path :: proc(dir, name: string, folder: bool) -> (id: u64, problem: string) {
+	if name == "" do return 0, "Enter a name."
 
 	for part in strings.split_multi(name, {"/", `\`}, context.temp_allocator) {
-		if part == "" do return "That name isn't allowed."
+		if part == "" do return 0, "That name isn't allowed."
 
 		if problem := name_problem(part); problem != "" {
-			return problem
+			return 0, problem
 		}
 	}
 
 	path, _ := filepath.join({dir, name}, context.temp_allocator)
-	if os.exists(longpath.utf8(path)) {
-		return fmt.tprintf("%s already exists.", name)
+	create_serial += 1
+	job := Create_Job {
+		id     = create_serial,
+		opened = g.workspace.opened,
+		dir    = strings.clone(dir),
+		path   = strings.clone(path),
+		folder = folder,
 	}
+	r, done := io_post_create(job)
+	if !done do return create_serial, ""
 
-	// A file is created only if none is there, so one the check missed (a
-	// network error) is never emptied
-	err: os.Error
-	if folder {
-		err = os.make_directory_all(longpath.utf8(path))
-	} else {
-		parent := filepath.dir(path)
-		if parent != dir {
-			err = os.make_directory_all(longpath.utf8(parent))
-		}
-		if err == nil {
-			err = create_empty(path)
-		}
+	defer io_result_destroy(r)
+	if r.problem != "" {
+		return 0, strings.clone(r.problem, context.temp_allocator)
 	}
-	if err == .Exist {
-		return fmt.tprintf("%s already exists.", name)
-	}
-	if err != nil {
-		return fmt.tprintf("Couldn't create it: %v", err)
-	}
-
-	workspace_refresh(&g.workspace)
-	workspace_reveal(&g.workspace, path)
-	finder_invalidate()
-
-	if !folder do panes_open_file(path)
-	return ""
+	created(r, open = true)
+	return 0, ""
 }
 
 
-// Creates an empty file; .Exist if one is there
+// What came of a file or folder made on the writer thread: its row takes the
+// place of the field it was named in, or the field says why it couldn't be
+create_landed :: proc(r: Create_Result) {
+	open, named := rename_created(r.id, r.problem)
+	if r.problem != "" || r.opened != g.workspace.opened {
+		return
+	}
+	created(r, open)
+	if named do rename_end()
+}
+
+
+// Shows a new file or folder in the tree, and opens the file
 @(private = "file")
-create_empty :: proc(path: string) -> os.Error {
-	flags := os.File_Flags{.Write, .Create, .Excl}
-	f := os.open(longpath.utf8(path), flags, os.Permissions_Default_File) or_return
-	return os.close(f)
+created :: proc(r: Create_Result, open: bool) {
+	workspace_apply_listings(&g.workspace, r.listings, asked = true)
+	workspace_reveal(&g.workspace, r.path)
+	finder_invalidate()
+	if open && !r.folder {
+		panes_open_file(r.path)
+	}
 }
 
 
@@ -294,6 +373,7 @@ path_deleted :: proc(path: string) {
 	}
 	staged_diffs_let_go(path, deleted = true)
 
+	workspace_removed(&g.workspace, path)
 	workspace_refresh(&g.workspace)
 	finder_invalidate()
 }

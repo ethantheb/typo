@@ -8,6 +8,7 @@ package lsp
 import "core:strings"
 import "core:unicode/utf8"
 
+import "../bom"
 import "../buffer"
 
 
@@ -58,6 +59,16 @@ to_column :: proc(line: string, col: int, enc: Encoding) -> int {
 from_column :: proc(line: string, column: int, enc: Encoding, reading: Reading) -> int {
 	r := string_reader(line)
 	return offset_in(&r, 0, column, enc, reading)
+}
+
+
+// A position in a file the server read itself, whose byte order mark its first
+// line's columns count (as gopls and clangd do), in the file's text without it
+after_mark :: proc(p: Position, enc: Encoding) -> Position {
+	if p.line != 0 do return p
+
+	mark := enc == .UTF8 ? len(bom.MARK) : 1
+	return {0, max(p.character - mark, 0)}
 }
 
 

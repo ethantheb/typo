@@ -65,6 +65,21 @@ Icon :: enum u8 {
 	Save,
 	History,
 	Log_Out,
+	Ban,
+	Bot,
+	Brain,
+	Circle,
+	Circle_Dot,
+	Circle_Stop,
+	Circle_X,
+	Globe,
+	Info,
+	List_Checks,
+	Message,
+	Pause,
+	Question,
+	Square,
+	Wrench,
 	// Files by kind (file_icons.odin in the app picks them)
 	File,
 	File_Braces,
@@ -150,6 +165,21 @@ ICON_GLYPHS := [Icon]string {
 	.Save            = "\ue14d", // save
 	.History         = "\ue1f5", // history
 	.Log_Out         = "\ue10e", // log-out
+	.Ban             = "\ue051", // ban
+	.Bot             = "\ue1bb", // bot
+	.Brain           = "\ue3c6", // brain
+	.Circle          = "\ue076", // circle
+	.Circle_Dot      = "\ue345", // circle-dot
+	.Circle_Stop     = "\ue083", // circle-stop
+	.Circle_X        = "\ue084", // circle-x
+	.Globe           = "\ue0e8", // globe
+	.Info            = "\ue0f9", // info
+	.List_Checks     = "\ue1d0", // list-checks
+	.Message         = "\ue117", // message-square
+	.Pause           = "\ue12e", // pause
+	.Question        = "\ue568", // message-circle-question-mark
+	.Square          = "\ue167", // square
+	.Wrench          = "\ue1b1", // wrench
 	.File            = "\ue0c0", // file
 	.File_Braces     = "\ue36c", // file-braces-corner (apart from file-code at 16 px)
 	.File_Sliders    = "\ue5a0", // file-sliders

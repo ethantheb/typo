@@ -1,6 +1,5 @@
 package editor
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -26,7 +25,7 @@ import "savefile"
 // alone, and a restarted typo reads the file once the one before it has ended.
 // Only the config thread reads and writes the marks, in the file as it is
 // then, so a window's other writes of state.json don't take them out
-// (state_file_write)
+// (state_file.odin)
 
 // How long a restored window runs before its session counts as restored
 RESTORE_SETTLE :: 5 * time.Second
@@ -131,8 +130,8 @@ restore_begin :: proc(path, root: string) -> (skip, is_marked: bool) {
 	restore_end()
 	if path == "" do return
 
-	text, valid, _ := state_text(path)
-	if !valid do return
+	text, readable := state_text(path)
+	if !readable do return
 
 	// The marks that stay: other windows', and other projects'
 	times := 0
@@ -155,7 +154,7 @@ restore_begin :: proc(path, root: string) -> (skip, is_marked: bool) {
 		append(&marks, Restoring{root, pid, started, times + 1})
 	}
 
-	written := state_compose(path, text, text, marks[:])
+	written := state_compose(path, text, {}, {}, marks[:])
 	is_marked = written && !skip
 	if is_marked do marked = strings.clone(path)
 	return
@@ -170,8 +169,8 @@ restore_end :: proc() {
 		marked = ""
 	}
 
-	text, valid, _ := state_text(marked)
-	if !valid do return
+	text, readable := state_text(marked)
+	if !readable do return
 
 	// Its own only
 	pid := os.get_pid()
@@ -181,20 +180,7 @@ restore_end :: proc() {
 		mine := m.pid == pid && m.started == started
 		if !mine do append(&marks, m)
 	}
-	state_compose(marked, text, text, marks[:])
-}
-
-
-// Writes state.json as this window has it, keeping what isn't this window's in
-// the file: the marks, and fields of a newer typo's. A file that is there but
-// can't be read is left as it is
-state_file_write :: proc(path, text: string) -> bool {
-	current, _, err := state_text(path)
-	if err != .None && err != .Missing {
-		return false
-	}
-
-	return state_compose(path, text, current, marks_in(current))
+	state_compose(marked, text, {}, {}, marks[:])
 }
 
 
@@ -206,20 +192,6 @@ mark_running :: proc(m: Restoring) -> bool {
 }
 
 
-// state.json's text (temp), "" without the file. Not `valid`, and "", if it
-// can't be read or isn't an object
-@(private = "file")
-state_text :: proc(path: string) -> (text: string, valid: bool, err: Read_Error) {
-	data: []u8
-	data, err = read_file_waiting(path, context.temp_allocator)
-	if err != .None do return "", err == .Missing, err
-
-	nothing: struct {}
-	_, valid = safejson.unmarshal_fields(string(data), &nothing)
-	return valid ? string(data) : "", valid, .None
-}
-
-
 @(private = "file")
 marks_in :: proc(text: string) -> []Restoring {
 	saved: struct {
@@ -227,50 +199,6 @@ marks_in :: proc(text: string) -> []Restoring {
 	}
 	_, _ = safejson.unmarshal_fields(text, &saved)
 	return saved.restoring
-}
-
-
-// Writes state.json: the fields of `text`, those of `current` this typo
-// doesn't know, and the marks
-@(private = "file")
-state_compose :: proc(path, text, current: string, marks: []Restoring) -> bool {
-	MARKS :: "restoring"
-
-	sb := strings.builder_make(context.temp_allocator)
-	it := safejson.items(text)
-	for key, value in safejson.next(&it) {
-		if key != MARKS do write_member(&sb, key, value)
-	}
-
-	if text != current {
-		it = safejson.items(current)
-		for key, value in safejson.next(&it) {
-			known := safejson.has_field(App_State, key)
-			_, there := safejson.member(text, key)
-			if !known && !there {
-				write_member(&sb, key, value)
-			}
-		}
-	}
-
-	if len(marks) > 0 {
-		value, err := json.marshal(marks, {}, context.temp_allocator)
-		if err == nil do write_member(&sb, MARKS, string(value))
-	}
-	strings.write_string(&sb, strings.builder_len(sb) > 0 ? "\n}" : "{}")
-
-	_, ok := write_file_atomic(path, strings.to_string(sb))
-	return ok
-}
-
-
-@(private = "file")
-write_member :: proc(sb: ^strings.Builder, key, value: string) {
-	strings.write_string(sb, strings.builder_len(sb^) == 0 ? "{" : ",")
-	strings.write_string(sb, "\n\t\"")
-	strings.write_string(sb, key)
-	strings.write_string(sb, "\": ")
-	strings.write_string(sb, value)
 }
 
 

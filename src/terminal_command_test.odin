@@ -190,6 +190,7 @@ in_cmd :: proc(project: string) -> Saved {
 @(private = "file")
 put_back :: proc(saved: Saved) {
 	panes_destroy()
+	term.shells_wait(10 * time.Second)
 	g.settings.terminal_shell = saved.shell
 	g.workspace.root = saved.root
 	if saved.no_cwd != "" {

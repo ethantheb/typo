@@ -69,6 +69,7 @@ Perf :: struct {
 	results:          int,
 	failures:         [dynamic]string,
 	window_size:      [2]i32, // before a resizing phase
+	minimizing:       bool,   // a phase has the window minimized
 	clay_errors:      int,    // Clay's error count when the phase began
 	most_clips:       int,    // the most clipping elements a frame of the phase drew
 	most_temp:        uint,   // the most temp allocator bytes a frame of the phase used
@@ -164,6 +165,7 @@ Phase :: struct {
 PHASES := [?]Phase {
 	{name = "startup", step = phase_startup},
 	{name = "fonts", step = phase_fonts},
+	{name = "fallback fonts", step = phase_fallback_fonts},
 	{name = "text in cells and subpixels", step = phase_text_rendering},
 	{name = "selection shapes", step = phase_selection_shape},
 	{name = "generate test files", step = phase_generate, base = true},
@@ -310,6 +312,7 @@ PHASES := [?]Phase {
 	{name = "several bindings for a command", step = phase_settings_bindings},
 	{name = "keybindings too wide for their row", step = phase_settings_binding_room},
 	{name = "context menu and dialogs", step = phase_menu_dialogs},
+	{name = "a dialog naming files fits the window", step = phase_files_dialog}, // perf_menus.odin
 	// perf_polish.odin
 	{name = "bracket marks and border looks", step = phase_polish},
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
@@ -376,6 +379,12 @@ PHASES := [?]Phase {
 		needs     = "inline diffs in a large file",
 	},
 	{
+		name      = "a diff of a file too large",
+		step      = phase_diff_too_large,
+		git_limit = 1,
+		needs     = "inline diffs in a large file",
+	},
+	{
 		name        = "expanding a huge change inline",
 		step        = phase_inline_huge_change,
 		frame_limit = 8,
@@ -419,6 +428,11 @@ PHASES := [?]Phase {
 		plugin_limit = 1,
 	},
 	{
+		name         = "a plugin's pane of nested scrolls", // perf_plugins.odin
+		step         = phase_plugin_deep,
+		plugin_limit = 1,
+	},
+	{
 		name         = "a plugin pane narrowing and widening", // perf_plugins.odin
 		step         = phase_plugin_resize,
 		plugin_limit = 1,
@@ -428,6 +442,19 @@ PHASES := [?]Phase {
 		step         = phase_plugin_select_big,
 		frame_limit  = 3,
 		max_limit    = 30,
+		plugin_limit = 1,
+	},
+	{
+		name         = "selecting across a plugin pane's texts", // perf_plugin_select.odin
+		step         = phase_plugin_select,
+		frame_limit  = 8,
+		plugin_limit = 1,
+	},
+	{
+		// perf_plugin_select.odin
+		name         = "a selection over a plugin pane's long conversation",
+		step         = phase_plugin_select_long,
+		frame_limit  = 16, // laying the whole tree out
 		plugin_limit = 1,
 	},
 	{name = "theme list (every theme)", step = phase_theme_picker, frame_limit = 15},
@@ -574,7 +601,18 @@ PHASES := [?]Phase {
 		control_limit = 1,
 		plugin_limit  = 1,
 	},
+	{ // perf_question.odin
+		name         = "a question seen whole before it is allowed",
+		step         = phase_question,
+		plugin_limit = 1,
+	},
+	{name = "a plugin pane's widgets", step = phase_widgets, plugin_limit = 1}, // perf_widgets.odin
 	{name = "closing a terminal that runs a program", step = phase_terminal_close},
+	{
+		name           = "a slow shell starting and ending",
+		step           = phase_terminal_start,
+		terminal_limit = 8,
+	},
 	{
 		name        = "persistent terminal (herdr-core)",
 		step        = phase_persistent_terminal,
@@ -617,6 +655,11 @@ PHASES := [?]Phase {
 		lsp_limit = 1,
 	},
 	{name = "hover, go to definition, editor menu", step = phase_lsp_features, lsp_limit = 1},
+	{
+		name  = "scrolling under hovers and tooltips", // perf_hover.odin
+		step  = phase_hover_scroll,
+		needs = "language server (typing)",
+	},
 	{
 		name        = "symbols and references in the finder",
 		step        = phase_lsp_finder,
@@ -699,6 +742,19 @@ perf_end :: proc() {
 	g.perf = nil
 
 	cli.detach_console()
+}
+
+
+// The window was minimized. Unless a phase did it, something outside the suite
+// did (Show desktop, a window manager): it is put back, unfocused and behind the
+// others, before the next frame. A minimized window keeps its layout's size, so
+// every phase that resizes it or reads it back would fail from there on
+perf_window_minimized :: proc() {
+	if g.perf.minimizing do return
+	if !g.window_shown do return // showing it puts it back
+
+	report_note("the window was minimized from outside the suite, and put back")
+	minimize_window_quietly(window_handle(), false)
 }
 
 
@@ -1005,18 +1061,14 @@ phase_startup :: proc(p: ^Perf, frame: int) -> bool {
 
 // A size no UI element uses, so the font is opened here
 @(private = "file")
-PERF_FONT_SIZE :: 37
+PERF_FONT_SIZE :: 35
 
 
 @(private = "file")
 phase_fonts :: proc(p: ^Perf, frame: int) -> bool {
 	t := time.tick_now()
-	font := gfx.text_get_font(&gfx.text_system, .Body, PERF_FONT_SIZE)
+	_ = gfx.text_get_font(&gfx.text_system, .Body, PERF_FONT_SIZE)
 	result(p, "open a new font size", ms_since(t), "ms", 5)
-
-	t = time.tick_now()
-	_ = gfx.text_get(&gfx.text_system, font, "→ ✓ 漢字")
-	result(p, "first text needing fallback fonts", ms_since(t), "ms")
 	return true
 }
 
@@ -3391,7 +3443,7 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.write_entire_file(old, transmute([]u8)string("before"))
 		_ = os.remove(renamed)
 		_ = os.remove(moved)
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		return false
 	}
 
@@ -3488,9 +3540,13 @@ phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 
 		perf_type("created.txt")
 		perf_press(sdl.K_RETURN)
-		step = 8
+		step, since = 8, time.tick_now()
 
 	case 8: // rename it so that it sorts after renamed.txt, and click that row
+		if g.rename.creating != 0 && time.tick_since(since) < 5 * time.Second {
+			return false
+		}
+
 		created_open := !g.rename.active &&
 		                os.exists(created) &&
 		                pane_with_file(created) != nil
@@ -3621,7 +3677,7 @@ phase_sidebar :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.make_directory_all(folder)
 		_ = os.write_entire_file(target, transmute([]u8)string("target\n"))
 		_ = os.write_entire_file(below, transmute([]u8)string("below\n"))
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		finder_invalidate()
 
 		g.sidebar_visible = true
@@ -3875,7 +3931,7 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		shelved = panes_add_terminal()
 		g.sidebar_visible = true
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		p.mark_frame = frame
 		return false
 	}
@@ -3954,7 +4010,7 @@ phase_recent :: proc(p: ^Perf, frame: int) -> bool {
 		users := false
 		for item in all {
 			x, is_setting := item.(Setting)
-			users ||= is_setting && SETTINGS[x].user_only
+			users ||= is_setting && project_policy(x) == .Never
 			_, is_command := item.(Command)
 			if is_command do commands += 1
 		}
@@ -5264,20 +5320,20 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a space typed last moves the caret a space", moved >= space - 0.25)
 		next_step(p, &step, frame)
 
-	case 2: // a press after "quick", once the text scrolled back
+	case 2: // a press after "the", once the text scrolled back
 		if waited < 2 do return false
 
-		press_field(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 9, clicks = 1)
+		press_field(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 3, clicks = 1)
 		next_step(p, &step, frame)
 
-	case 3: // then a drag to after "brown"
-		placed := f.edit.anchor == 9 && f.edit.caret == 9
+	case 3: // then a drag to after "quick", within a narrow pane's field too
+		placed := f.edit.anchor == 3 && f.edit.caret == 3
 		check(p, "a press in the find field places the caret", placed && find_has_keys())
-		g.mouse_pos.x = field_x(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 15)
+		g.mouse_pos.x = field_x(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 9)
 		next_step(p, &step, frame)
 
 	case 4: // and on past the field's end
-		check(p, "dragging in the find field selects", f.edit.anchor == 9 && f.edit.caret == 15)
+		check(p, "dragging in the find field selects", f.edit.anchor == 3 && f.edit.caret == 9)
 		r, _ := element_rect(field)
 		g.mouse_pos.x = r.x + r.w + 40
 		next_step(p, &step, frame)
@@ -5285,20 +5341,20 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 	case 5:
 		if waited < 20 do return false
 
-		scrolled := f.edit.scroll > 0 && f.edit.caret > 15 && f.edit.anchor == 9
+		scrolled := f.edit.scroll > 0 && f.edit.caret > 9 && f.edit.anchor == 3
 		check(p, "dragging past the find field's end scrolls its text", scrolled)
 		g.mouse_down = false
 		perf_press(sdl.K_HOME)
 		next_step(p, &step, frame)
 
-	case 6: // a double press on "brown"
+	case 6: // a double press on "quick"
 		if waited < 2 do return false
 
-		press_field(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 12, clicks = 2)
+		press_field(field, 6, FONT_SIZE_SMALL, PERF_FIND_QUERY, 6, clicks = 2)
 		next_step(p, &step, frame)
 
 	case 7:
-		check(p, "a double press selects a word", f.edit.anchor == 10 && f.edit.caret == 15)
+		check(p, "a double press selects a word", f.edit.anchor == 4 && f.edit.caret == 9)
 		g.mouse_down = false
 		next_step(p, &step, frame)
 
@@ -6387,7 +6443,8 @@ phase_lsp_completion :: proc(p: ^Perf, frame: int) -> bool {
 // field with the name selected, Esc drops it; a new name and Enter ask about the
 // file that isn't open, and once confirmed every "total" in both files is
 // renamed, the caret still in the name; one undo takes the open file's back. A
-// server's workspace/applyEdit is made
+// server's workspace/applyEdit is made, one of a file outside the project only
+// if the user agrees
 @(private = "file")
 phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -6399,6 +6456,10 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 	e := focused_editor()
 	waited_ms := ms_since(step_at)
 	uses_path := path_in_dir(p, "uses.odin")
+
+	// Beside the project's folder
+	LIBRARY_NAME :: "-library.txt"
+	library_path := fmt.tprintf("%s%s", p.dir, LIBRARY_NAME)
 
 	if frame == 0 {
 		step = 0
@@ -6482,6 +6543,35 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "a server's workspace/applyEdit is made", made)
+
+		// One of a file outside the project
+		_ = os.write_entire_file(library_path, "one\n")
+		start := `{"start":{"line":0,"character":0},"end":{"line":0,"character":3}}`
+		uri := lsp.uri_from_path(library_path, context.temp_allocator)
+		edit := fmt.tprintf(`{{%q:[{{"range":%s,"newText":"two"}}]}}`, uri, start)
+		params := fmt.tprintf(`{{"edit":{{"changes":%s}}}}`, edit)
+		lsp.request_json(perf_lsp_client.client, "fake/apply", params)
+		step, step_at = 7, time.tick_now()
+
+	case 7: // asked about by its path; Enter doesn't agree
+		_, asking := g.dialog.purpose.(Applying_Edit)
+		if !(g.dialog.open && asking) && waited_ms < 3000 {
+			return false
+		}
+
+		named := strings.contains(g.dialog.message, LIBRARY_NAME)
+		check(p, "a file outside the project is asked about", asking && named)
+		perf_press(sdl.K_RETURN)
+		step, step_at = 8, time.tick_now()
+
+	case 8:
+		if g.lsp.edits.active && waited_ms < 3000 {
+			return false
+		}
+
+		data, _ := os.read_entire_file(library_path, context.temp_allocator)
+		check(p, "and Enter leaves it as it was", string(data) == "one\n")
+		os.remove(library_path)
 		return true
 	}
 	return false

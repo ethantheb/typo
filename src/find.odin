@@ -52,6 +52,30 @@ FIND_PLAIN_BYTES :: 4 << 20   // searched per frame without a regular expression
 FIND_REGEX_BYTES :: 256 << 10 // with one
 FIND_MAX_MATCHES :: 100_000
 FIND_FIELD_WIDTH :: 200
+FIND_FIELD_MIN   :: 60
+
+// The bar's place: clear of the scroll bar at the pane's right, and of its
+// left edge; the rest of it is the field and its controls
+FIND_BAR_RIGHT   :: 18
+FIND_BAR_LEFT    :: 6
+FIND_PADDING     :: 4
+FIND_GAP         :: 2
+FIND_BUTTON      :: 24
+FIND_COUNT_WIDTH :: 70
+
+// What the controls after the field take: the options and the count, left out
+// of a pane too narrow for them, and the buttons after them
+@(private = "file")
+FIND_OPTIONS_ROOM :: 3 * (FIND_GAP + FIND_BUTTON)
+@(private = "file")
+FIND_COUNT_ROOM   :: FIND_GAP + FIND_COUNT_WIDTH
+@(private = "file")
+FIND_BUTTONS_ROOM :: 3 * (FIND_GAP + FIND_BUTTON)
+
+// The least width of a pane that shows the whole bar
+FIND_FULL_WIDTH ::
+	FIND_BAR_LEFT + FIND_BAR_RIGHT + 2 * FIND_PADDING + FIND_FIELD_WIDTH +
+	FIND_OPTIONS_ROOM + FIND_COUNT_ROOM + FIND_BUTTONS_ROOM
 
 // Commands the field takes itself while typing; other shortcuts still work
 @(private = "file")
@@ -605,37 +629,32 @@ find_bar_ui :: proc(p: ^Pane) {
 	g.in_find_bar = true
 	defer g.in_find_bar = false
 
+	// The field gives way first in a narrow pane, so the bar stays on it, then
+	// the options are left out (their keys still work), then the count
+	room := p.rect.w - FIND_BAR_LEFT - FIND_BAR_RIGHT - 2 * FIND_PADDING
+	room -= FIND_FIELD_MIN + FIND_BUTTONS_ROOM
+	with_count := room >= FIND_COUNT_ROOM
+	if with_count do room -= FIND_COUNT_ROOM
+	with_options := room >= FIND_OPTIONS_ROOM
+	if with_options do room -= FIND_OPTIONS_ROOM
+	field_w := clamp(FIND_FIELD_MIN + room, FIND_FIELD_MIN, FIND_FIELD_WIDTH)
+
 	if clay.UI(clay.ID("FindBar"))(raised_panel(
 		layout = {
-			padding = {left = 4, right = 4, top = 4, bottom = 4},
-			childGap = 2,
+			padding = clay.PaddingAll(FIND_PADDING),
+			childGap = FIND_GAP,
 			childAlignment = {y = .Center},
 		},
 		floating = {
 			attachTo = .Parent,
 			attachment = {element = .RightTop, parent = .RightTop},
-			offset = {-18, PANE_HEADER_HEIGHT + 6}, // clear of the scroll bar
+			offset = {-FIND_BAR_RIGHT, pane_bar_top(p)},
 			zIndex = 5,
 		},
 	)) {
-		find_field()
-
-		// The options
-		case_id, word_id, regex_id := clay.ID("FindCase"), clay.ID("FindWord"), clay.ID("FindRegex")
-		find_toggle(case_id, .Case_Sensitive, .Match_Case, "Match case", .Find_Match_Case)
-		find_toggle(word_id, .Whole_Word, .Whole_Word, "Whole word", .Find_Whole_Word)
-		find_toggle(regex_id, .Regex, .Regex, "Regular expression", .Find_Regex)
-
-		// The count
-		if clay.UI()({
-			layout = {
-				sizing = {width = clay.SizingFixed(70)},
-				padding = {left = 6, right = 4},
-				childAlignment = {x = .Center},
-			},
-		}) {
-			label(find_status(f), gfx.theme.text_dim, FONT_SIZE_SMALL)
-		}
+		find_field(field_w)
+		if with_options do find_options()
+		if with_count do find_count()
 
 		previous := first_chord_label(.Find_Previous)
 		next := first_chord_label(.Find_Next)
@@ -652,10 +671,33 @@ find_bar_ui :: proc(p: ^Pane) {
 }
 
 
+@(private = "file")
+find_options :: proc() {
+	case_id, word_id, regex_id := clay.ID("FindCase"), clay.ID("FindWord"), clay.ID("FindRegex")
+	find_toggle(case_id, .Case_Sensitive, .Match_Case, "Match case", .Find_Match_Case)
+	find_toggle(word_id, .Whole_Word, .Whole_Word, "Whole word", .Find_Whole_Word)
+	find_toggle(regex_id, .Regex, .Regex, "Regular expression", .Find_Regex)
+}
+
+
+@(private = "file")
+find_count :: proc() {
+	if clay.UI()({
+		layout = {
+			sizing = {width = clay.SizingFixed(FIND_COUNT_WIDTH)},
+			padding = {left = 6, right = 4},
+			childAlignment = {x = .Center},
+		},
+	}) {
+		label(find_status(&g.find), gfx.theme.text_dim, FONT_SIZE_SMALL)
+	}
+}
+
+
 // The query field, with the caret while it has the keys. A press on it gives
 // it the keys and focuses its pane
 @(private = "file")
-find_field :: proc() {
+find_field :: proc(width: f32) {
 	f := &g.find
 	id := clay.ID("FindField")
 	if clicked(id) {
@@ -664,8 +706,8 @@ find_field :: proc() {
 	}
 
 	look := Field_Look{
-		width   = FIND_FIELD_WIDTH,
-		height  = 24,
+		width   = width,
+		height  = FIND_BUTTON,
 		size    = FONT_SIZE_SMALL,
 		padding = 6,
 		holder  = .Find,

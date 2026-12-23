@@ -4,7 +4,9 @@ package editor
 // F8 or a failed Go to definition, at the caret), a popup by the text shows the
 // problems there and what the server says about the symbol (Markdown: code
 // blocks colored by language, paragraphs, headings). It closes when the pointer
-// leaves the text and the popup, on a key, a click or an edit
+// leaves the text and the popup, on a key, a click or an edit, or as the text
+// under it is scrolled. None opens during a scroll, nor after it until the
+// pointer moves (tips_held)
 
 import "core:strings"
 
@@ -56,8 +58,8 @@ HOVER_MAX_H :: 340
 lsp_hover_frame :: proc() {
 	h := &g.lsp.hover
 
-	// Close it when the text changed, a press landed elsewhere, or the pointer
-	// has been away from the text and the popup for a moment
+	// Close it when the text changed or is scrolled, a press landed elsewhere,
+	// or the pointer has been away from the text and the popup for a moment
 	if h.open {
 		e := h.editor
 		over_popup := pointer_in(clay.ID("LspHover"))
@@ -72,14 +74,19 @@ lsp_hover_frame :: proc() {
 		}
 		gone := away && now - h.left_at > HOVER_GRACE
 
-		if e.buf.version != h.version || pressed_away || gone {
+		// One at the caret stays as the view goes there (stepping through
+		// problems), until the user scrolls it
+		wheeled := g.wheel != {} && g.scroll.owner == Wheel_Owner(rawptr(e))
+		scrolled := wheeled || editor_scrollbar_dragged(e) || !h.sticky && tips_held()
+
+		if e.buf.version != h.version || pressed_away || gone || scrolled {
 			lsp_hover_close()
 		}
 	}
 
 	// Where the pointer rests
 	e, offset, resting := pointer_char()
-	if !resting {
+	if !resting || tips_held() {
 		h.rest_editor = nil
 		return
 	}

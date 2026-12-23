@@ -282,6 +282,93 @@ test_new_file_saves_dont_ask :: proc(t: ^testing.T) {
 }
 
 
+// The writer thread looks at the file, not Ctrl+S; Save over it then writes.
+// A file with another time and the bytes typo read has nothing to ask
+@(test)
+test_doubt_found_as_it_is_written :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+	defer dialog_close()
+
+	path := fresh_path("doubt")
+	defer os.remove(path)
+	_ = os.write_entire_file(path, "read\n")
+	e, _ := open_in_pane(path)
+	defer close_panes()
+	focus: Key_Focus
+	key_focus(&focus, e)
+	defer key_unfocus(&focus)
+
+	// Only its time moved
+	key_type("a")
+	later := time.time_add(time.now(), time.Hour)
+	testing.expect_value(t, os.change_times(path, later, later), nil)
+	key_press(t, "Ctrl+S")
+	wait_for_saves()
+	testing.expect(t, !g.dialog.open, "the same bytes were asked about")
+	testing.expect_value(t, read_back(path), "aread\n")
+
+	// Another program's text
+	_ = os.write_entire_file(path, "theirs, longer\n")
+	key_type("b")
+	key_press(t, "Ctrl+S")
+	testing.expect(t, !g.dialog.open, "Ctrl+S looked at the disk itself")
+	wait_for_saves()
+	_, asking := g.dialog.purpose.(Overwriting)
+	testing.expect(t, g.dialog.open && asking, "Ctrl+S didn't ask")
+	testing.expect_value(t, read_back(path), "theirs, longer\n")
+	testing.expect(t, editor_is_modified(e), "it isn't unsaved")
+
+	// Save over it
+	key_press(t, "Left")
+	key_press(t, "Return")
+	dialog_frame()
+	wait_for_saves()
+	testing.expect_value(t, read_back(path), "abread\n")
+	testing.expect(t, !g.dialog.open && !editor_is_modified(e), "it wasn't saved")
+}
+
+
+// Ctrl+S over another program's version, then closing at once: the flow, which
+// waits for the save, asks about the file, and not the save too
+@(test)
+test_doubt_under_the_flow :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	io_init()
+	defer io_destroy()
+	defer {
+		dialog_close()
+		delete(g.unsaved.asking)
+		g.unsaved.asking = nil
+	}
+
+	path := fresh_path("doubt-flow")
+	defer os.remove(path)
+	_ = os.write_entire_file(path, "read\n")
+	e, pane := open_in_pane(path)
+	defer close_panes()
+	focus: Key_Focus
+	key_focus(&focus, e)
+	defer key_unfocus(&focus)
+
+	key_type("mine ")
+	_ = os.write_entire_file(path, "theirs, longer\n")
+	key_press(t, "Ctrl+S")
+	resolve_unsaved({pane}, Closing_Pane(pane))
+	testing.expect(t, !g.dialog.open, "asked before the save landed")
+	wait_for_saves()
+	unsaved_frame()
+	_, unsaved := g.dialog.purpose.(Unsaved_Step)
+	testing.expect(t, g.dialog.open && unsaved, "the flow didn't ask")
+	testing.expect_value(t, len(g.dialogs), 0)
+
+	key_press(t, "Escape")
+	dialog_frame()
+	testing.expect_value(t, read_back(path), "theirs, longer\n")
+}
+
+
 // Closing a file opened as new that another program wrote meanwhile: the
 // unsaved-changes flow's Save asks before saving over it, and Cancel stops
 // the flow, nothing written or closed
@@ -319,6 +406,11 @@ test_unsaved_flow_asks_before_saving_over :: proc(t: ^testing.T) {
 	question, asking := g.dialog.purpose.(Overwriting)
 	testing.expect(t, g.dialog.open && asking && question.in_flow, "Save didn't ask")
 	testing.expect_value(t, read_back(path), "theirs\n")
+
+	// Asked once: the flow waits for the answer
+	unsaved_frame()
+	_, asking = g.dialog.purpose.(Overwriting)
+	testing.expect(t, g.dialog.open && asking, "the question went")
 
 	// Cancel
 	key_press(t, "Escape")

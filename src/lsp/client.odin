@@ -33,6 +33,10 @@ Client_Config :: struct {
 	settings:     string, // JSON: the workspace configuration
 	init_options: string, // JSON
 	log_path:     string, // "" for no log
+
+	// Where a file's path really leads, links followed (temp); nil if that
+	// isn't asked. Called on the client's thread
+	real_path:    proc(path: string) -> string,
 }
 
 Client :: struct {
@@ -192,7 +196,7 @@ Hover :: struct {
 // A place in a file, e.g. a definition. If the file is an open document,
 // `offset` is the place in its text at `version`, else -1
 Place :: struct {
-	path:     string, // owned; "" if the URI isn't a file
+	path:     string, // owned; a file typo may open (named_path)
 	position: Position,
 	offset:   int,
 	version:  u64,
@@ -310,6 +314,7 @@ client_start :: proc(c: ^Client, config: Client_Config, wake: Notify_Proc, wake_
 	c.settings = strings.clone(config.settings)
 	c.init_options = strings.clone(config.init_options)
 	c.log_path = strings.clone(config.log_path)
+	c.real_path = config.real_path
 	c.next_id = 1
 	c.allocator = context.allocator
 	c.wake = wake

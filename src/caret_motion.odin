@@ -71,7 +71,7 @@ keys_holder :: proc() -> Keys_Holder {
 @(private = "file")
 takes_keys :: proc(holder: Keys_Holder) -> bool {
 	switch holder {
-	case .Rename:         return g.rename.active
+	case .Rename:         return rename_has_keys()
 	case .Lsp_Rename:     return g.lsp.rename.open
 	case .Settings:       return g.settings_window.open
 	case .Finder:         return g.finder.open

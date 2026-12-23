@@ -17,6 +17,11 @@ import "../process"
 @(private)
 WAIT :: 5 * time.Second
 
+// For what takes a plugin's thread seconds of work: many times that where other
+// programs want the processors too
+@(private)
+SLOW_WAIT :: 2 * time.Minute
+
 // A callback's time in the tests that run past it
 @(private = "file")
 SHORT_LIMIT :: 300 * time.Millisecond
@@ -526,6 +531,27 @@ test_json_numbers_and_arrays :: proc(t: ^testing.T) {
 }
 
 
+// JSON text is one value: white space may follow it, anything else is refused
+@(test)
+test_json_one_value :: proc(t: ^testing.T) {
+	source := `
+		local json = typo.json
+		local read = {}
+		for i, text in ipairs({
+			'{"a":1} \r\n\t', '3', '{"a":1} {"a":2', '{"a":1}}', '[1] x', '1 2', '"a" #', '',
+		}) do
+			read[i] = json.decode(text) ~= nil
+		end
+		typo.send("read", read)
+	`
+	p := start_test_plugin(source)
+	defer destroy(p)
+
+	want := `[true,true,false,false,false,false,false,false]`
+	testing.expect_value(t, expect_call(t, p, "read"), want)
+}
+
+
 // A plugin that fills its memory and is then sent events and answers: the
 // host's own work on the state fails (and says so), typo doesn't
 @(test)
@@ -574,6 +600,7 @@ test_views_render_trees :: proc(t: ^testing.T) {
 						v:update()
 					end }),
 					ui.row({}, { ui.text("a\r\nb\tc\27[31md\7e\255"), ui.code("x\r\n\ty") }),
+					ui.column({ gap = 0/0, padding = 0/0, width = 0/0, height = 1/0 }),
 				})
 			end,
 		})
@@ -588,10 +615,10 @@ test_views_render_trees :: proc(t: ^testing.T) {
 	testing.expect_value(t, tree.view, u32(3))
 	testing.expect_value(t, tree.tree.title, "Kind")
 	nodes := tree.tree.nodes
-	testing.expect_value(t, len(nodes), 6)
+	testing.expect_value(t, len(nodes), 7)
 	testing.expect_value(t, nodes[0].kind, Node_Kind.Column)
 	testing.expect_value(t, nodes[0].padding, [4]u16{8, 8, 2, 2})
-	testing.expect_value(t, nodes[0].count, i32(3))
+	testing.expect_value(t, nodes[0].count, i32(4))
 	testing.expect_value(t, nodes[1].text, "count 0")
 	testing.expect_value(t, nodes[1].style, Text_Style.Heading)
 	testing.expect_value(t, nodes[1].color, Color.Accent)
@@ -601,9 +628,15 @@ test_views_render_trees :: proc(t: ^testing.T) {
 	// Ids by place, "1.2.3"; text as fonts draw it
 	testing.expect_value(t, nodes[1].id, "1")
 	testing.expect_value(t, nodes[3].id, "3")
-	testing.expect_value(t, nodes[4].id, "3.1")
-	testing.expect_value(t, nodes[4].text, "a\nb   cde�")
-	testing.expect_value(t, nodes[5].text, "x\n    y")
+	testing.expect_value(t, nodes[5].id, "3.1")
+	testing.expect_value(t, nodes[5].text, "a\nb   cde�")
+	testing.expect_value(t, nodes[6].text, "x\n    y")
+
+	// Sizes that aren't numbers (0/0) are none, an endless one the most
+	testing.expect_value(t, nodes[4].gap, 0)
+	testing.expect_value(t, nodes[4].padding, [4]u16{})
+	testing.expect_value(t, nodes[4].width.value, 0)
+	testing.expect_value(t, nodes[4].height.value, 100_000)
 	tree_destroy(tree.tree)
 
 	// A click runs its handler, which renders again
@@ -775,22 +808,24 @@ test_outbox_bytes :: proc(t: ^testing.T) {
 			typo.send("done")
 		end)
 	`
-	p := start_test_plugin(source)
+	p := start_test_plugin(source, limits = {callback = SLOW_WAIT})
 	defer destroy(p)
 
-	// Once the plugin waits (or all of it came): what waits stops changing
+	// Until the next call doesn't fit, and a moment for one that comes anyway
 	post_event(p, "flood", "{}")
-	bytes, waiting := 0, -1
+	bytes, waiting := 0, 0
+	full := false
 	start := time.tick_now()
-	for time.tick_since(start) < WAIT {
-		time.sleep(200 * time.Millisecond)
-		sync.lock(&p.mutex)
-		now_bytes, now_waiting := p.outbox_bytes, len(p.outbox)
-		sync.unlock(&p.mutex)
-		if now_waiting == waiting do break
-
-		bytes, waiting = now_bytes, now_waiting
+	for !full && time.tick_since(start) < SLOW_WAIT {
+		time.sleep(10 * time.Millisecond)
+		sync.guard(&p.mutex)
+		full = p.outbox_bytes + 900 * 1024 > OUTBOX_BYTES
 	}
+	testing.expect(t, full, "the outbox never filled")
+	time.sleep(200 * time.Millisecond)
+	sync.lock(&p.mutex)
+	bytes, waiting = p.outbox_bytes, len(p.outbox)
+	sync.unlock(&p.mutex)
 	testing.expectf(t, bytes <= OUTBOX_BYTES, "%d bytes waiting", bytes)
 	testing.expectf(t, waiting < 60, "%d calls waiting", waiting)
 
@@ -800,7 +835,7 @@ test_outbox_bytes :: proc(t: ^testing.T) {
 	calls := 0
 	start = time.tick_now()
 	done := false
-	for !done && time.tick_since(start) < WAIT {
+	for !done && time.tick_since(start) < SLOW_WAIT {
 		take(p, &outs, 4)
 		for &o in outs {
 			if x, is_call := o.(Out_Call); is_call {
@@ -1268,10 +1303,20 @@ test_process_long_lines :: proc(t: ^testing.T) {
 test_process_lines_bounded :: proc(t: ^testing.T) {
 	when ODIN_OS != .Windows do return
 
+	// The lines from a file, a few big writes: cmd's echo makes one for each,
+	// which takes it minutes where other programs want the processors too
+	dir, _ := os.make_directory_temp("", "typo_plugin_lines_*", context.temp_allocator)
+	defer os.remove_all(dir)
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 1 ..= 20000 do fmt.sbprintf(&sb, "%d\r\n", i)
+	path := fmt.tprintf("%s/lines.txt", dir)
+	testing.expect(t, os.write_entire_file(path, sb.buf[:]) == nil)
+
 	source := `
 		local count = 0
 		typo.process.spawn({
-			cmd = { "cmd", "/c", "for /l %i in (1,1,20000) do @echo %i" },
+			cwd = [[DIR]],
+			cmd = { "cmd", "/c", "type lines.txt" },
 			on_stdout = function(line)
 				count = count + 1
 				if line == "1" then
@@ -1282,6 +1327,7 @@ test_process_lines_bounded :: proc(t: ^testing.T) {
 			on_exit = function() typo.send("done", { count }) end,
 		})
 	`
+	source, _ = strings.replace(source, "DIR", dir, 1, context.temp_allocator)
 	p := start_test_plugin(source, {process = true})
 	defer destroy(p)
 
@@ -1296,7 +1342,7 @@ test_process_lines_bounded :: proc(t: ^testing.T) {
 	sync.unlock(&p.mutex)
 	testing.expectf(t, lines <= 256, "%d lines waiting", lines)
 
-	testing.expect_value(t, expect_call(t, p, "done", 20 * time.Second), `[20000]`)
+	testing.expect_value(t, expect_call(t, p, "done", SLOW_WAIT), `[20000]`)
 }
 
 
@@ -1342,20 +1388,22 @@ test_manifest :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.entry, "init")
 	testing.expect(t, m.caps.process)
 	testing.expect_value(t, m.caps.fs, Fs_Access.Project)
-	testing.expect_value(t, len(m.commands), 3)
+	testing.expect_value(t, len(m.commands), 4)
 	if len(m.commands) > 0 {
 		testing.expect_value(t, m.commands[0].id, "open")
 		testing.expect_value(t, m.commands[0].name, "Agent: Open pane")
 	}
 
 	// Its settings, with their defaults as JSON
-	testing.expect_value(t, len(m.settings), 3)
-	if len(m.settings) == 3 {
+	testing.expect_value(t, len(m.settings), 5)
+	if len(m.settings) == 5 {
 		testing.expect_value(t, m.settings[0].key, "command")
 		testing.expect_value(t, m.settings[0].type, Setting_Type.List)
 		testing.expect_value(t, m.settings[0].default, `["claude-agent-acp"]`)
 		testing.expect_value(t, m.settings[1].key, "model")
 		testing.expect_value(t, m.settings[1].default, `""`)
+		testing.expect_value(t, m.settings[3].key, "history_count")
+		testing.expect_value(t, m.settings[3].default, "30")
 	}
 
 	// One written for a newer typo is refused

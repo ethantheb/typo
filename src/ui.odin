@@ -66,16 +66,23 @@ pointer_in :: proc(id: clay.ElementId) -> bool {
 // the window. The settings window's option list sits at the side and leaves the
 // window usable outside it. The find bar covers what is under it (it can reach
 // past a narrow pane). The sidebar reacts only while it shows, where the panes'
-// area doesn't cover it. Nothing else reacts while the sidebar's edge is dragged
-ui_interactive :: proc() -> bool {
+// area doesn't cover it. Nothing else reacts while the sidebar's edge is dragged.
+// `through_cards` asks as if no hover, tooltip or list by the caret were there
+// (the wheel, see wheel_takes)
+ui_interactive :: proc(through_cards := false) -> bool {
 	switch {
 	case g.dialog.open, g.menu.open, g.lsp.popup.open: return g.in_popup
 	case g.zoom_popup.open:                           return g.in_popup
+	case through_cards:
 	case lsp_hover_covers_pointer():                  return g.in_popup
 	case lsp_completion_covers_pointer():             return g.in_popup
 	case lsp_rename_covers_pointer():                 return g.in_popup
 	case tooltip_covers_pointer():                    return false
+	}
+
+	switch {
 	case project_picker_covers_pointer():             return g.in_project_picker
+	case plugin_popup_covers_pointer():               return g.in_plugin_popup
 	case g.sidebar_size.dragging:                     return false
 	case g.in_sidebar && !pointer_on_sidebar():       return false
 	case g.in_modal:                                  return true
@@ -136,6 +143,30 @@ fitted_text :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.Body) 
 	room := max_w - gfx.text_width(ts, font, size, "…")
 	n := gfx.text_fit(ts, font, size, s, room)
 	return strings.concatenate({strings.trim_right_space(s[:n]), "…"}, context.temp_allocator)
+}
+
+
+// Text cut to fit `max_w` (logical pixels) with "…" in its middle where it was
+// cut, so a path shows both where it starts and its file's name; all of it
+// while the width isn't known (0) or it fits (temp)
+fitted_middle :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.Body) -> string {
+	if max_w <= 0 || text_fit_prefix(s, max_w, size, font) >= len(s) {
+		return s
+	}
+
+	// The start takes up to half the room, the end what is left
+	ts := &gfx.text_system
+	room := max_w - gfx.text_width(ts, font, size, "…")
+	head := text_fit_prefix(s, room / 2, size, font)
+	left := room - gfx.text_width(ts, font, size, s[:head])
+
+	tail := len(s)
+	for tail > head {
+		_, n := utf8.decode_last_rune_in_string(s[:tail])
+		if gfx.text_width(ts, font, size, s[tail - n:]) > left do break
+		tail -= n
+	}
+	return strings.concatenate({s[:head], "…", s[tail:]}, context.temp_allocator)
 }
 
 
@@ -404,6 +435,7 @@ Custom_Data :: union {
 	Diff_Draw,
 	Caption_Glyph,
 	Slider_Draw,
+	Ring_Draw,
 }
 
 
@@ -575,7 +607,8 @@ clicked_outside :: proc(panel: clay.ElementId, opened_frame: u64) -> bool {
 // rested on it for TOOLTIP_DELAY the tip appears at the pointer: below it, or
 // above when there is no room, and shifted to stay in the window. Long text
 // wraps; a tip taller than the window is cut at its edges. A click hides it
-// until the pointer leaves.
+// until the pointer leaves, and scrolling what is under the pointer until it
+// moves again (tips_held).
 //
 // A `hoverable` tip (a commit's message) stays while the pointer moves onto it,
 // crossing what lies between within TOOLTIP_GRACE, and scrolls with the wheel
@@ -610,6 +643,90 @@ Tooltip_State :: struct {
 
 
 tooltip :: proc(id: clay.ElementId, text: string, shortcut := "", hoverable := false) {
+	offset, showing := tooltip_showing(id, hoverable)
+	if !showing do return
+	max_size := tooltip_max_size()
+
+	// The width the text wraps in
+	ts := &gfx.text_system
+	text_w := max_size.x - 2 * TOOLTIP_PAD_X
+	if shortcut != "" {
+		text_w -= gfx.text_width(ts, .Body, FONT_SIZE_SMALL, shortcut) + TOOLTIP_GAP
+	}
+	wrapped := break_long_words(text, text_w, FONT_SIZE_SMALL)
+	text_cfg := text_config(gfx.theme.text, FONT_SIZE_SMALL)
+	text_cfg.wrapMode = .Words
+
+	if clay.UI(clay.ID("Tooltip"))(tooltip_box(offset, hoverable)) {
+		// Each tip scrolls on its own, from the top
+		body := clay.ID("TooltipBody", id.id)
+		if hoverable do wheel_scroll_list(body)
+		if clay.UI(body)({
+			layout = {
+				sizing = {
+					clay.SizingFit({max = max_size.x}),
+					clay.SizingFit({max = max_size.y}),
+				},
+				padding = {
+					left = TOOLTIP_PAD_X,
+					right = TOOLTIP_PAD_X,
+					top = TOOLTIP_PAD_Y,
+					bottom = TOOLTIP_PAD_Y,
+				},
+				childGap = TOOLTIP_GAP,
+				childAlignment = {y = .Center},
+			},
+			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
+		}) {
+			clay.TextDynamic(wrapped, text_cfg)
+			if shortcut != "" do label(shortcut, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		}
+	}
+}
+
+
+// The most a tip takes: the window's size, less its margins
+@(private = "file")
+tooltip_max_size :: proc() -> [2]f32 {
+	w := min(f32(TOOLTIP_MAX_WIDTH), f32(g.window_w) - 2 * TOOLTIP_MARGIN)
+	return {w, max(f32(g.window_h) - 2 * TOOLTIP_MARGIN, 0)}
+}
+
+
+// The box of the tip showing, its caller's to fill
+tooltip_box :: proc(offset: [2]f32, hoverable := false) -> clay.ElementDeclaration {
+	max_size := tooltip_max_size()
+	return {
+		layout = {
+			sizing = {
+				clay.SizingFit({max = max_size.x}),
+				clay.SizingFit({max = max_size.y}),
+			},
+		},
+		backgroundColor = gfx.theme.panel,
+		cornerRadius = clay.CornerRadiusAll(5),
+		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
+		floating = {
+			attachTo = .Root,
+			offset = offset,
+			zIndex = 300,
+			pointerCaptureMode = hoverable ? .Capture : .Passthrough,
+		},
+	}
+}
+
+
+// Whether an element's tip shows this frame, the pointer having rested on it,
+// and where: its caller then declares the box ("Tooltip", tooltip_box)
+tooltip_showing :: proc(
+	id: clay.ElementId,
+	hoverable := false,
+) -> (
+	offset: [2]f32,
+	showing: bool,
+) {
+	if tips_held() do return
+
 	t := &g.tooltip
 	now := sdl.GetTicksNS()
 
@@ -652,62 +769,12 @@ tooltip :: proc(id: clay.ElementId, text: string, shortcut := "", hoverable := f
 		t.at = g.mouse_pos
 	}
 
-	tip := clay.ID("Tooltip")
-	offset := TOOLTIP_OUT_OF_SIGHT
-	if size, measured := element_rect(tip); measured && !first {
+	offset = TOOLTIP_OUT_OF_SIGHT
+	if size, measured := element_rect(clay.ID("Tooltip")); measured && !first {
 		offset = tooltip_place(t.at, {size.w, size.h})
 		t.placed = true
 	}
-
-	// At most the window's size, less its margins
-	max_w := min(f32(TOOLTIP_MAX_WIDTH), f32(g.window_w) - 2 * TOOLTIP_MARGIN)
-	max_h := max(f32(g.window_h) - 2 * TOOLTIP_MARGIN, 0)
-
-	// The width the text wraps in
-	ts := &gfx.text_system
-	text_w := max_w - 2 * TOOLTIP_PAD_X
-	if shortcut != "" {
-		text_w -= gfx.text_width(ts, .Body, FONT_SIZE_SMALL, shortcut) + TOOLTIP_GAP
-	}
-	wrapped := break_long_words(text, text_w, FONT_SIZE_SMALL)
-	text_cfg := text_config(gfx.theme.text, FONT_SIZE_SMALL)
-	text_cfg.wrapMode = .Words
-
-	if clay.UI(tip)({
-		layout = {
-			sizing = {clay.SizingFit({max = max_w}), clay.SizingFit({max = max_h})},
-		},
-		backgroundColor = gfx.theme.panel,
-		cornerRadius = clay.CornerRadiusAll(5),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-		floating = {
-			attachTo = .Root,
-			offset = offset,
-			zIndex = 300,
-			pointerCaptureMode = hoverable ? .Capture : .Passthrough,
-		},
-	}) {
-		// Each tip scrolls on its own, from the top
-		body := clay.ID("TooltipBody", id.id)
-		if hoverable do wheel_scroll_list(body)
-		if clay.UI(body)({
-			layout = {
-				sizing = {clay.SizingFit({max = max_w}), clay.SizingFit({max = max_h})},
-				padding = {
-					left = TOOLTIP_PAD_X,
-					right = TOOLTIP_PAD_X,
-					top = TOOLTIP_PAD_Y,
-					bottom = TOOLTIP_PAD_Y,
-				},
-				childGap = TOOLTIP_GAP,
-				childAlignment = {y = .Center},
-			},
-			clip = {vertical = true, childOffset = clay.GetScrollOffset()},
-		}) {
-			clay.TextDynamic(wrapped, text_cfg)
-			if shortcut != "" do label(shortcut, gfx.theme.text_dim, FONT_SIZE_SMALL)
-		}
-	}
+	return offset, true
 }
 
 

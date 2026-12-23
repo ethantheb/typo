@@ -9,7 +9,9 @@ package editor
 // that move input, the focus or the layout are turned away and those that look
 // go on; neither typo ctl's Enter nor a click it began before the button
 // showed presses it; the user's press and Enter answer it, and requests go
-// again
+// again. A question (`whole`) shows long lines and answers on as many rows as
+// they take; what allows it takes no Enter while it is cut, nor while the pane
+// has no room beside other panes to be drawn
 
 import "core:fmt"
 import "core:mem/virtual"
@@ -20,6 +22,7 @@ import "core:time"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
+import "gfx"
 import "ipc"
 import "plugins"
 
@@ -27,6 +30,23 @@ import "plugins"
 // A select choosing how it asks, and a button answering when it asks
 @(private = "file")
 ASKER :: `
+local LONG = string.rep("x=1;", 750)
+local function question(s, answered)
+	return ui.column({ whole = true, gap = 6 }, {
+		ui.scroll({ id = "asked", max_height = 200 }, {
+			ui.diff({ id = "change", old = "", new = LONG, path = "a.txt" }),
+			ui.text(s.question == "cut" and string.rep("a ", 19000) or "short", { id = "said" }),
+		}),
+		ui.row({ gap = 6, wrap = true, first = true }, {
+			ui.button({ id = "accept", label = "Accept", key = "enter", decision = true,
+				on_click = answered }),
+			ui.button({ id = "always", label = string.rep("Accept all like it ", 20),
+				decision = true, on_click = answered }),
+			ui.button({ id = "decline", label = "Decline", decision = true, declines = true,
+				on_click = answered }),
+		}),
+	})
+end
 typo.ui.register_pane("asker", {
 	title = "Asker",
 	render = function(view)
@@ -47,9 +67,22 @@ typo.ui.register_pane("asker", {
 					view:update()
 				end })
 		end
+		if s.question then
+			items[#items + 1] = question(s, function()
+				s.answered = (s.answered or 0) + 1
+				s.question = nil
+				view:update()
+			end)
+		end
 		return ui.column({ gap = 8 }, items)
 	end,
 })
+typo.on("question", function(what)
+	for _, view in ipairs(typo.ui.views("asker")) do
+		view.state.question = what.kind
+		view:update()
+	end
+end)
 typo.on("ask", function()
 	for _, view in ipairs(typo.ui.views("asker")) do
 		view.state.asking = true
@@ -59,9 +92,10 @@ end)
 typo.ui.open_pane("asker", { focus = true })
 `
 
-// The most frames a step waits for what it expects
+// The longest a step waits for what it expects: in time, as a decision settles
+// after one whatever the frames take
 @(private = "file")
-DECISION_WAIT :: 300
+DECISION_WAIT :: 5 * time.Second
 
 // Frames given input typo ctl made to reach the plugin, were it taken
 @(private = "file")
@@ -76,6 +110,7 @@ dp: struct {
 	plugin: ^plugins.Plugin,
 	step:   int,
 	at:     int,                   // the frame the step began
+	began:  time.Tick,
 	slots:  [MAX_SENT]^ipc.Slot,   // requests made, held as their clients hold them
 	cmds:   [MAX_SENT]string,      // what each asked
 	hot:    Maybe(int),            // the menu's highlight the user left
@@ -86,6 +121,7 @@ dp: struct {
 phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == 0 {
 		dp = {}
+		dp.began = time.tick_now()
 		dp.plugin = plugins.start_source("asker", ASKER)
 		append(&plugin_host.list, dp.plugin)
 		return false
@@ -94,26 +130,26 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 	pane := asker_pane()
 	since := frame - dp.at
 	if pane == nil || pane.content.(^Plugin_View).tree == nil {
-		return waited(p, since, "a plugin's pane asking the user opens")
+		return waited(p, "a plugin's pane asking the user opens")
 	}
 	v := pane.content.(^Plugin_View)
 
 	switch dp.step {
 	case 0:
 		// typo ctl's click on the decision's select
-		if !laid_out(v, "mode") do return waited(p, since, "a decision's select is laid out")
+		if !laid_out(v, "mode") do return waited(p, "a decision's select is laid out")
 		check(p, "nothing is asked at first", !user_decides())
 		send(0, click_job(node_id(v, "mode")))
 
 	case 1:
-		if !answered(0) do return waited(p, since, "typo ctl's click is answered")
+		if !answered(0) do return waited(p, "typo ctl's click is answered")
 		check(p, "typo ctl's click opens no decision's menu", !g.menu.open)
 		release_slots()
 		click_element(node_id(v, "mode"))
 
 	case 2:
 		// The user's press opened it: typo ctl's keys and click are turned away
-		if !g.menu.open do return waited(p, since, "the user's press opens a decision's menu")
+		if !g.menu.open do return waited(p, "the user's press opens a decision's menu")
 		check(p, "a decision's open menu has the user decide", user_decides())
 		dp.hot = g.menu.hot
 		send(0, keys_job({"Down", "Down"}))
@@ -121,7 +157,7 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 3:
 		if !answered(0) || !answered(1) {
-			return waited(p, since, "typo ctl's keys and click are answered")
+			return waited(p, "typo ctl's keys and click are answered")
 		}
 		check(p, "typo ctl's keys and click are turned away there", turned_away(0, 1))
 		release_slots()
@@ -133,7 +169,7 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 4:
 		if !answered(0) || since < SETTLE_FRAMES {
-			return waited(p, since, "typo ctl's click under way ends")
+			return waited(p, "typo ctl's click under way ends")
 		}
 		check(p, "typo ctl's pointer moves no decision's highlight", same_highlight())
 		kept := g.menu.open && !shows(v, "mode b")
@@ -142,13 +178,13 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 		click_element(clay.ID("MenuItem", 1))
 
 	case 5:
-		if !shows(v, "mode b") do return waited(p, since, "the user's press chooses")
+		if !shows(v, "mode b") do return waited(p, "the user's press chooses")
 		plugins.post_event(dp.plugin, "ask", "{}")
 
 	case 6:
 		// Asked: what moves input, the focus or the layout is turned away
 		if !v.tree.asks || !laid_out(v, "allow") {
-			return waited(p, since, "a decision's button shows")
+			return waited(p, "a decision's button shows")
 		}
 		check(p, "a decision's button asks the user", user_decides())
 		send(0, keys_job({"Enter"}))
@@ -163,7 +199,7 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 7:
 		for i in 0 ..< 7 {
-			if !answered(i) do return waited(p, since, "requests while it asks are answered")
+			if !answered(i) do return waited(p, "requests while it asks are answered")
 		}
 		check(p, "typo ctl's input, focus and layout wait meanwhile", turned_away(0, 1, 2, 3))
 		looked := handed(4) && ok(5) && handed(6)
@@ -184,7 +220,7 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 9:
 		if !answered(0) || since < SETTLE_FRAMES {
-			return waited(p, since, "typo ctl's click under way ends")
+			return waited(p, "typo ctl's click under way ends")
 		}
 		if !settled(v) do return false
 
@@ -195,13 +231,13 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 10:
 		// The user's own press and Enter answer it
-		if !shows(v, "answered 1") do return waited(p, since, "the user's press answers it")
+		if !shows(v, "answered 1") do return waited(p, "the user's press answers it")
 		check(p, "the user's press answers it", !user_decides())
 		plugins.post_event(dp.plugin, "ask", "{}")
 
 	case 11:
 		if !v.tree.asks || !laid_out(v, "allow") {
-			return waited(p, since, "it asks again")
+			return waited(p, "it asks again")
 		}
 		check(p, "the user's press gave its pane the keys", g.panes.focused == pane)
 
@@ -217,18 +253,67 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 		perf_press(sdl.K_RETURN)
 
 	case 13:
-		if !shows(v, "answered 2") do return waited(p, since, "the user's Enter answers it")
+		if !shows(v, "answered 2") do return waited(p, "the user's Enter answers it")
 		send(0, pane_job("focus", pane))
 
 	case 14:
-		if !answered(0) do return waited(p, since, "a request once answered is answered")
+		if !answered(0) do return waited(p, "a request once answered is answered")
 		check(p, "requests go again once it's answered", ok(0))
+		release_slots()
+		plugins.post_event(dp.plugin, "question", `{"kind":"whole"}`)
+
+	case 15:
+		// A question's long line and long answer, on several rows
+		if !shows(v, "short") || since < SETTLE_FRAMES {
+			return waited(p, "a question shows")
+		}
+		change, _ := element_rect(node_id(v, "change"))
+		always, _ := element_rect(node_id(v, "always"))
+		cell := gfx.text_caret_x(&gfx.text_system, .Editor, FONT_SIZE_SMALL, "0", 1)
+		held := (change.h / CODE_LINE_HEIGHT) * (change.w / cell)
+		check(p, "a question's long line is on as many rows as it takes", held >= 3000)
+		check(p, "a question's long answer is on several lines", always.h > 60)
+		within := always.x + always.w <= pane.rect.x + pane.rect.w + 0.5
+		check(p, "within the pane", within)
+
+	case 16:
+		// Not drawn beside the other panes: Enter answers nothing
+		if !settled(v) do return false
+		pane_focus(pane)
+		v.crowded_out = true
+		perf_press(sdl.K_RETURN)
+		v.crowded_out = false
+
+	case 17:
+		if since < SETTLE_FRAMES do return false
+		check(p, "Enter answers no question that isn't drawn", shows(v, "answered 2"))
+		plugins.post_event(dp.plugin, "question", `{"kind":"cut"}`)
+
+	case 18:
+		if !v.tree.short do return waited(p, "a question too long is cut")
+		check(p, "it still asks the user", v.tree.asks)
+
+	case 19:
+		if since < SETTLE_FRAMES || !settled(v) {
+			return false
+		}
+		perf_press(sdl.K_RETURN)
+		click_element(node_id(v, "accept"))
+
+	case 20:
+		if since < SETTLE_FRAMES do return false
+		check(p, "what allows a question that is cut can't be pressed", shows(v, "answered 2"))
+		click_element(node_id(v, "decline"))
+
+	case 21:
+		if !shows(v, "answered 3") do return waited(p, "declining it works")
 		decisions_stop()
 		return true
 	}
 
 	dp.step += 1
 	dp.at = frame
+	dp.began = time.tick_now()
 	return false
 }
 
@@ -243,8 +328,8 @@ settled :: proc(v: ^Plugin_View) -> bool {
 // Waits for what a step expects: false while there is time, else it fails
 // (`what`) and the phase ends
 @(private = "file")
-waited :: proc(p: ^Perf, since: int, what: string) -> bool {
-	if since < DECISION_WAIT do return false
+waited :: proc(p: ^Perf, what: string) -> bool {
+	if time.tick_since(dp.began) < DECISION_WAIT do return false
 
 	check(p, what, false)
 	decisions_stop()

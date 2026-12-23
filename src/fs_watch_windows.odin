@@ -306,9 +306,16 @@ file_stamp :: proc(path: string) -> (stamp: File_Stamp, err: Read_Error) {
 }
 
 
-// Reads a whole file, letting other programs read, write, rename and delete it
-// meanwhile. Busy when another program holds it locked
-read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8, Read_Error) {
+// Reads a file, whole or its first `most` bytes, letting other programs read,
+// write, rename and delete it meanwhile. Busy when another program holds it locked
+read_file_shared :: proc(
+	path: string,
+	allocator := context.allocator,
+	most := max(int),
+) -> (
+	[]u8,
+	Read_Error,
+) {
 	wpath := longpath.wide(path)
 	h := win32.CreateFileW(
 		wpath,
@@ -328,7 +335,7 @@ read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8,
 	if !win32.GetFileSizeEx(h, &size) do return nil, .Failed
 
 	// It may shrink while read; what is there is read
-	data, alloc_err := make([]u8, int(size), allocator)
+	data, alloc_err := make([]u8, min(int(size), most), allocator)
 	if alloc_err != nil do return nil, .Failed
 
 	n := 0

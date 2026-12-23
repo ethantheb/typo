@@ -242,6 +242,53 @@ test_tree_sitter_close_while_parsing :: proc(t: ^testing.T) {
 }
 
 
+// A line lexed only for its state ends in the state it does lexed for its
+// colors, in every language and from every state
+@(test)
+test_state_lexed_alone_is_the_same :: proc(t: ^testing.T) {
+	PIECES := [?]string {
+		"/", "*", "/*", "*/", "//", "#", "\"", "'", "`", "\"\"\"", "'''", "\\", "\\\"", " ", "a",
+		"r", "f", "1", "1.5e+3", "..", "x'", "@b", "#c", "é", "\x00", "\xff", "-", "{", "word",
+	}
+	rand.reset(909)
+
+	differ := 0
+	changed := 0
+	for lang in Language {
+		rules := rules_for(lang)
+		states := [?]Lex_State {
+			{},
+			{comment_depth = 1},
+			{comment_depth = 2},
+			{raw_string = '`'},
+			{raw_string = '"', triple = true},
+			{raw_string = '\'', triple = true},
+		}
+		for _ in 0 ..< 3000 {
+			sb := strings.builder_make(context.temp_allocator)
+			for _ in 0 ..< rand.int_max(12) {
+				strings.write_string(&sb, rand.choice(PIECES[:]))
+			}
+			line := sb.buf[:]
+			colors := make([]Highlight, len(line), context.temp_allocator)
+
+			for state in states {
+				// An empty slice is no `out` either: a line of no bytes changes nothing
+				if len(line) == 0 do continue
+
+				want := lex_line(rules, state, line, colors)
+				got := lex_line(rules, state, line, nil)
+				if got != want do differ += 1
+				if want != state do changed += 1
+			}
+		}
+		free_all(context.temp_allocator)
+	}
+	testing.expect_value(t, differ, 0)
+	testing.expect(t, changed > 1000, "the states hardly changed: nothing was tested")
+}
+
+
 // While a re-parse is under way, highlight_exact tells comments and strings as
 // a fresh parse of the text does, where the edited old tree can't. Each text's
 // "|" is where `insert` goes
@@ -271,6 +318,10 @@ test_highlight_exact_while_parsing :: proc(t: ^testing.T) {
 		{"a.toml", at_marker(TOML, "\ntext"), " # it's"},
 	}
 
+	// Asked a byte at a time, as at carets, too: a range from the text's start
+	// has the tree's highlights above the edit, one byte below it none
+	single: [1]Highlight
+
 	stale_wrong := 0
 	for c in cases {
 		at := strings.index_byte(c.text, '|')
@@ -291,6 +342,18 @@ test_highlight_exact_while_parsing :: proc(t: ^testing.T) {
 		stale := make([]Highlight, n, context.temp_allocator)
 		highlight_exact(&h, &b, 0, exact)
 		highlight_range(&h, &b, 0, stale)
+		whole := string(buffer.read_alloc(&b, 0, n))
+		for i in 0 ..< n {
+			// A range ending inside a comment's marker reads only half of it
+			rest := whole[i:]
+			if strings.has_prefix(rest, "//") || strings.has_prefix(rest, "/*") {
+				continue
+			}
+
+			highlight_exact(&h, &b, i, single[:])
+			alone, within := scope_class(single[0]), scope_class(exact[i])
+			testing.expectf(t, alone == within, "%q: byte %d alone: %v", c.insert, i, single[0])
+		}
 
 		// What a fresh parse of the edited text says
 		edited := string(buffer.read_alloc(&b, 0, n))
@@ -329,6 +392,49 @@ test_highlight_exact_while_parsing :: proc(t: ^testing.T) {
 		buffer.buffer_destroy(&b)
 	}
 	testing.expect(t, stale_wrong > 0, "the old trees were never wrong: nothing was tested")
+}
+
+
+// A range over a long line's cut, asked for while a re-parse is under way: the
+// lexer stops at the cut, and past it the tree's highlights stay
+@(test)
+test_highlight_exact_over_a_long_lines_cut :: proc(t: ^testing.T) {
+	parse_budget_override = 0
+	defer parse_budget_override = nil
+
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "package demo\n\nmain :: proc() {\n")
+	at := strings.builder_len(sb)
+	for strings.builder_len(sb) < at + LEX_LINE_MAX + 200 {
+		strings.write_string(&sb, "f(\"a\"); ")
+	}
+	strings.write_string(&sb, "\n}\n")
+
+	b := make_buffer(strings.to_string(sb))
+	defer buffer.buffer_destroy(&b)
+	h: Highlighter
+	highlighter_open(&h, &b, "a.odin")
+	defer highlighter_close(&h)
+
+	// An edit at the long line's start, its parse left under way
+	buffer.begin(&b, .Other, 0, {})
+	buffer.replace(&b, at, 0, "f(1); ")
+	buffer.end(&b, {})
+	highlighter_update(&h, &b, buffer.take_changes(&b))
+	testing.expect(t, ts_parsing(&h.ts), "no parse under way")
+
+	// 100 bytes to each side of the cut
+	out: [200]Highlight
+	start := at + LEX_LINE_MAX - 100
+	highlight_exact(&h, &b, start, out[:])
+
+	past := 0
+	for c, i in buffer.read_alloc(&b, start, start + len(out)) {
+		if c != 'a' do continue
+		testing.expectf(t, out[i] == .String, "%d from the cut: %v", i - 100, out[i])
+		if i > 100 do past += 1
+	}
+	testing.expect(t, past > 0, "no string past the cut: nothing was tested")
 }
 
 

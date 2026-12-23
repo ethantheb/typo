@@ -275,10 +275,13 @@ project_unpin :: proc(path: string) {
 
 
 // The pinned files as the settings file lists them, in place of the current
-// ones (each once)
+// ones (each once). The file comes with a repository: a path leading to
+// another machine, or to no file, is passed over
 project_pins_read :: proc(written: []string) {
 	pins_clear()
 	for rel in written {
+		if foreign_path(rel) do continue
+
 		path := project_abs(rel)
 		if !project_pinned(path) {
 			append(&g.project.pinned, strings.clone(path))

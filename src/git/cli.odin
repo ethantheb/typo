@@ -200,7 +200,7 @@ Cli :: struct {
 	input:      []u8,     // owned
 	cwd:        string,   // owned
 	worker:     ^Worker,
-	folder_gen: int,     // the worker's when it started: a later folder drops its result
+	folder_gen: int,     // the worker's when it started
 	running:    Running, // cli_stop and worker_cancel end it
 	cancelled:  bool,    // under the worker's mutex: worker_cancel ended it
 }
@@ -271,18 +271,14 @@ cli_proc :: proc(c: ^Cli) {
 	owned.delete_all(c.args)
 	delete(c.input)
 
-	// Handed over, unless the folder changed meanwhile
+	// Handed over, also when the folder changed meanwhile
 	w := c.worker
 	if sync.guard(&w.mutex) {
 		c.busy = false
 		done.cancelled = c.cancelled
 		if done.cancelled do done.auth = false
-		if c.folder_gen == w.folder_gen {
-			append(&w.events, done)
-		} else {
-			e := Event(done)
-			event_destroy(&e)
-		}
+		done.left = c.folder_gen != w.folder_gen
+		append(&w.events, done)
 		w.refresh_wanted = true
 		sync.cond_signal(&w.cond)
 	}

@@ -267,8 +267,9 @@ update_mouse_cursor :: proc() {
 }
 
 
-// The cursor over the editors: the I-beam while drag-selecting, wherever the
-// mouse goes, else whatever the view under the pointer shows there
+// The cursor over the editors and plugin panes' text: the I-beam while
+// drag-selecting, wherever the mouse goes, else whatever the view under the
+// pointer shows there
 @(private = "file")
 editor_cursor :: proc() -> sdl.SystemCursor {
 	// Drag-selecting
@@ -280,6 +281,10 @@ editor_cursor :: proc() -> sdl.SystemCursor {
 		if e.dragging && g.mouse_down {
 			return .TEXT
 		}
+	}
+
+	if cursor, ok := plugin_text_cursor(); ok {
+		return cursor
 	}
 
 	// The view under the pointer, in the pane drawn on top there (a diff's

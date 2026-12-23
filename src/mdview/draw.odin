@@ -1,6 +1,7 @@
 package mdview
 
 import "core:math"
+import "core:strings"
 
 import clay "../../vendor/clay-odin"
 import "../markdown"
@@ -185,15 +186,31 @@ draw_line_back :: proc(e: ^View, v: Visible, left, scale: f32) {
 		}
 
 		gfx.fill_rounded_rect(r, clay.CornerRadiusAll(6 * scale), gfx.theme.md_code_bg)
-		if img.state == .Failed {
+		if img.state == .Failed || img.state == .Refused {
 			icon_box := clay.BoundingBox{r.x, r.y, r.width, r.height * 0.6}
 			gfx.draw_icon({kind = .Image_Off, color = gfx.theme.text_faint, size = 24}, icon_box)
 		}
 
-		if box.alt[1] <= box.alt[0] do continue
+		// Its alt text, or why it was refused
+		note := v.text[box.alt[0]:max(box.alt[0], box.alt[1])]
+		if img.state == .Refused do note = image_refusal(img)
+		if note == "" do continue
+
+		// Cut to the box
+		NOTE_MARGIN :: 8
+		fits := gfx.text_fit(
+			&gfx.text_system,
+			.Md_Italic,
+			font_size(e),
+			note,
+			box.w - 2 * NOTE_MARGIN,
+		)
+		if fits < len(note) {
+			note = strings.concatenate({note[:fits], "…"}, context.temp_allocator)
+		}
 		font := gfx.text_get_font(&gfx.text_system, .Md_Italic, font_size(e))
 		if font == nil do continue
-		alt := gfx.text_get(&gfx.text_system, font, v.text[box.alt[0]:box.alt[1]])
+		alt := gfx.text_get(&gfx.text_system, font, note)
 		if alt == nil do continue
 
 		tw, th: i32

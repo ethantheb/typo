@@ -901,20 +901,40 @@ matching_brackets :: proc(e: ^Editor) -> (a, b: int, ok: bool) {
 // The rulers setting's columns, as lines down the text
 @(private = "file")
 draw_rulers :: proc(b: gfx.Rect, gutter, text_x, adv, scale: f32) {
-	if g.settings.rulers == "" do return
-
+	columns, count := ruler_columns(g.settings.rulers)
 	width := max(math.round(scale), 1)
-	for part in strings.split(g.settings.rulers, ",", context.temp_allocator) {
-		col, ok := strconv.parse_int(strings.trim_space(part))
-		if !ok || col <= 0 {
-			continue
-		}
-
+	for col in columns[:count] {
 		x := math.round(text_x + f32(col) * adv)
 		in_view := x >= b.x + gutter && x <= b.x + b.w
 		if !in_view do continue
 		gfx.fill_rect(x, b.y, width, b.h, gfx.theme.ruler)
 	}
+}
+
+
+// The most rulers drawn: a project's file can set them, and every view reads
+// them every frame
+@(private)
+RULERS_MAX :: 32
+
+
+// The columns of a rulers setting ("80, 100"), read no further than
+// RULERS_MAX of its parts
+@(private)
+ruler_columns :: proc(setting: string) -> (columns: [RULERS_MAX]int, count: int) {
+	rest := setting
+	for _ in 0 ..< RULERS_MAX {
+		part, more := strings.split_iterator(&rest, ",")
+		if !more do break
+
+		col, ok := strconv.parse_int(strings.trim_space(part))
+		if !ok || col <= 0 {
+			continue
+		}
+		columns[count] = col
+		count += 1
+	}
+	return
 }
 
 

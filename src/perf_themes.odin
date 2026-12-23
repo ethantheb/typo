@@ -100,7 +100,8 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 	}
 
 	waited := frame - s.mark
-	still := !g.animating && waited >= 3
+	settled := !g.animating && !gfx.fallbacks_opening(&gfx.text_system)
+	still := settled && waited >= 3
 	w := &g.settings_window
 
 	switch s.step {
@@ -275,8 +276,16 @@ theme_areas :: proc() -> []gfx.Rect {
 }
 
 
-// How many pixels of two read backs of the whole window differ in the areas, the
-// first few noted
+// The most a channel changes with the order two overlapping glyphs are blended
+// in. Kerned letters overlap by a pixel, and SDL_ttf draws a text's glyphs by the
+// atlas texture each is in, which depends on what was drawn before: each blend
+// rounds to a whole level, so the order moves such a pixel by one
+@(private = "file")
+BLEND_ROUNDING :: 1
+
+
+// How many pixels of two read backs of the whole window differ in the areas, by
+// more than overlapping glyphs' order can make them, the first few noted
 @(private = "file")
 pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 	width := int(f32(g.window_w) * gfx.scale)
@@ -295,7 +304,7 @@ pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 		for y in y0 ..< y1 {
 			for x in x0 ..< x1 {
 				was, now := a[y * width + x], b[y * width + x]
-				if was == now do continue
+				if channels_within(was, now, BLEND_ROUNDING) do continue
 
 				differ += 1
 				if differ <= NOTED {
@@ -306,6 +315,17 @@ pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 	}
 	if differ > 0 do report_note("%d pixels differ", differ)
 	return differ
+}
+
+
+@(private = "file")
+channels_within :: proc(a, b: [4]u8, most: int) -> bool {
+	if a == b do return true
+
+	for c in 0 ..< 4 {
+		if abs(int(a[c]) - int(b[c])) > most do return false
+	}
+	return true
 }
 
 

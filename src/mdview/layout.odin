@@ -742,6 +742,7 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 				}
 
 				size := [2]f32{260, img.state == .Loading ? 140 : 72}
+				if img.state == .Refused do size.x = 340 // room for why
 				if img.w > 0 do size = {f32(img.w), f32(img.h)}
 				append(&images, Item{
 					lo      = i32(min(int(s.open_hi), seg_hi) + line_off),
@@ -749,7 +750,7 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 					kind    = .Image,
 					subst   = path,
 					size    = size,
-					checked = img.state == .Failed,
+					checked = img.state == .Failed || img.state == .Refused,
 				})
 			}
 		}

@@ -159,9 +159,24 @@ design, "Phases" in what order it comes.
   - `column`, `row` (`wrap`: children that don't fit go onto the next line, as
     words do), `scroll` (`follow` keeps it at its end until the user scrolls it up,
     and then shows a Jump to latest button at its foot; `reveal = <id>` scrolls that
-    node into view whenever the value changes, unless it is in view), `spacer`,
-    `divider`.
-  - `text` (styles `body`, `small`, `heading`, `bold`; wraps; `max_lines` shows
+    node into view whenever the value changes, unless it is in view; `max_height`:
+    as tall as what it holds, up to that, keeping `SCROLL_KEEPS` of the pane's height
+    when the pane is short), `spacer`, `divider`. A column or row with `on_click` is
+    one button: it is lit under the pointer and a press let go on it, on none of the
+    widgets in it, clicks it (`widgets_frame`, plugin_widgets.odin, which also finds
+    the widget under the pointer within what the scrolls around it leave in view). A
+    `follow` scroll holds still when a row in it is clicked, so what it opens stays
+    under the pointer (`scroll_hold`). A column's `outlines = <text area>` lights its
+    border while that has the keys.
+  - `icon(name, {color?, width?, tooltip?})`, names from `Icon_Name`.
+  - `ring({id, value, color?, on_show?}, children)`: a circle filled by `value` (0 to
+    1); its children are laid out in its tooltip, `on_show(view)` runs as that comes up.
+  - `actions({...})`, a child of the root: buttons in the pane's header, before the
+    split buttons. `popup({id, on_close}, {...})`, another: a panel under the header
+    at its right; a press outside or Esc runs `on_close`, and it covers the pane's
+    widgets under it.
+  - `text` (styles `body`, `small`, `heading`, `bold`, `mono`: the editor's font,
+    wrapped; wraps; `max_lines` shows
     at most that many lines, the last cut with "…", `clamp_lines`; in a row a text
     is laid out at the width the row gave it). Nothing a tree holds
     widens its pane, however narrow: each node's room (its width) is worked out top
@@ -178,14 +193,7 @@ design, "Phases" in what order it comes.
   - `code(text, {lang?})`: the editor's font; with a `lang` ("python", "rs", a fence's
     name: `syntax.language_for_name`) each line's runs of one highlight, lexed on the
     plugin's thread by `syntax.lex_line` (code.odin) and drawn in the theme's syntax
-    colors. Code and diffs are selectable (`Code_Selection`, kept on the UI thread):
-    a press and drag, a double press for words, a triple for lines, within one block;
-    Copy (its chord, while no text area has the keys) takes it, Esc drops it. Lines
-    are hit-tested from the block's rect (rows of `CODE_LINE_HEIGHT`); a selected
-    line is drawn in pieces, the selected ones on the selection's color, and a plain
-    block a row a line while selected. A code block under the pointer shows a Copy
-    button at its top right (`code_copy_hook` stands in for the clipboard in the perf
-    suite).
+    colors. A code block under the pointer shows a Copy button at its top right.
   - `markdown(text, {color?})`: expanded into nodes on the plugin's thread
     (markdown.odin): paragraphs, headings, list items with their bullet, number or
     task box, quotes with a bar, tables as written, rules, and fenced code highlighted
@@ -208,6 +216,7 @@ design, "Phases" in what order it comes.
     break, what its elements are counted by); past them, in a very narrow
     pane, the rest is plain. Over the tree's element budget texts lose their spans
     first, oldest first. The nodes count against the tree's limits as any do.
+  - `typo.diff_counts(old, new)`: the lines a diff adds and removes.
   - `diff({old, new, path?})`: a Myers line diff (`diff.line_hunks`) of the two texts,
     the lines removed and added on the theme's `diff_removed`/`diff_added`
     backgrounds with a sign, `DIFF_CONTEXT` (3) lines of context around each change and
@@ -220,17 +229,24 @@ design, "Phases" in what order it comes.
     its tooltip; pointer input through `ui_interactive`), and a choice posts a
     `change` UI event with its value to `on_change(value, view)`. The menu keeps its
     own copies of the labels, as the plugin's tree may be replaced while it is open.
-  - `button` (`primary`, `disabled`, `submits` = a text area's id, `key` = "enter" or
-    "escape": pressed by that key while the pane has the keys, unless a text area
+  - `button` (`icon`, alone or before its label; `quiet`: no fill until it is under the
+    pointer, as a select's; `shown_on = <node id>`: floats over that node's bottom
+    right corner while the pointer is on it, taking no room; `primary`, `disabled`,
+    `submits` = a text area's id, `key` = "enter" or "escape": pressed by that key while the pane has the keys, unless a text area
     holding text has them; the tooltip names it), `textarea` (Enter submits,
     Shift+Enter breaks the line, `focus`, `keep_text`; long lines wrap, and past
     `TEXT_AREA_MAX_LINES` rows it scrolls). `value` sets its text whenever it differs
     from the value given last; `on_change(value, view)` hears its text once a frame
     it changed (`areas_frame`); `history` (oldest first, the last
     `TEXTAREA_HISTORY_MAX` kept) is walked by Up on its first row and Down on its
-    last, the draft coming back past the newest.
+    last, the draft coming back past the newest. `bare` leaves out its frame, `rows`
+    is its least height. `choices` ({value, label, tooltip?, checked?}, at most
+    `CHOICES_MAX`) are listed with it, filtered by what is typed (`fuzzy`), Up, Down
+    and Enter or a click choosing one: over the box while its text starts with
+    `trigger` and is one word, the choice put in the box; without a `trigger` always,
+    under it, the choice's value submitted, `empty` shown when none matches.
   - `decision = true` on a button or select marks a choice only the user makes
-    (`Node_Flag.Decision`; the Agent pane's permission prompt and mode). It takes
+    (`Node_Flag.Decision`; the Agent pane's prompts, forms and mode). It takes
     the user's own presses only: input `typo ctl` feeds (`keys`, `type`, `click`,
     `drag`, `hover`, `g.control_input`) doesn't press it or its key, nor move or
     choose in the menu it opened. A tree with a decision button that isn't
@@ -241,7 +257,29 @@ design, "Phases" in what order it comes.
     an agent that runs other programs (docs/agent_control.md, Not a sandbox). A
     decision's button takes nothing until it has shown `DECISION_SETTLE`, nor a key
     that soon after typing, so a message sent with a double Enter approves nothing;
-    a held key presses no button.
+    a held key presses no button. Nor does one press without a label, or in a pane
+    that isn't drawn (too much beside the other plugin panes).
+  - `whole = true` on a column marks a question (`Node_Flag.Whole`): what a decision
+    in it allows is shown whole and as it is, or can't be pressed. In it text loses
+    nothing (`visible_text`, visible.odin: a character without a look of its own, by
+    its Unicode category, shows as `<U+202E>`, a right-to-left letter too, as a line
+    starting with one is laid out from the right, its Latin text included; a run of
+    over 40 spaces shows as `<4000 spaces>`), `max_lines` counts for nothing, code is text
+    that wraps, Markdown keeps its inline marks, links and entities as written, a
+    diff has every line, long lines and labels wrap. If a limit cuts any of it all
+    the same (`Tree.short`), its decisions are off but those with `declines = true`,
+    and a column's last text with `when_cut = true` shows, only then. What the pane
+    cuts is judged by the host from the last layout (plugin_question.odin,
+    `question_frame`), never by the plugin: those decisions also stay off, their keys
+    too, until every scroll in the question was at its end once, in view (a line under
+    it says there is more below; the question asked anew starts over, `Tree.question`),
+    and while the question reaches out of the pane, a text in it has no room or a
+    scroll in it couldn't clip. What declines always works. Page Down, Page Up and End
+    scroll the first question (`question_key`), the user's own keys only and not while
+    the text area that has the keys has text.
+  - `first = true` on a child fills it before the others, so it is what is there when
+    a tree is past its limits (the Agent pane's docked part, before its
+    conversation).
 
   Colors are theme names (`tree.odin`'s `color_of`). Text areas and scrolls keep their
   state on the UI thread, keyed by node id, and lose it when a tree no longer has the
@@ -266,16 +304,24 @@ design, "Phases" in what order it comes.
     budgeted too: `TREE_MAX_ELEMENTS` of Clay's elements and `TREE_MAX_WORDS` words
     (lines past them go), and all plugin panes in a frame `PLUGIN_FRAME_ELEMENTS` and
     `PLUGIN_FRAME_WORDS`, which main.odin adds to Clay's capacities. Past one the tree
-    is cut, the log says why and the plugin gets a `tree_cut` event (`{view,
-    problem}`), once each time the problem changes.
+    is cut, the log says why once each time the problem changes, and the plugin gets
+    a `tree_cut` event (`{view, problem}`) for every tree cut (not for code drawn
+    plain), so one that shows less each time gets to one that fits. `typo.words(text)`
+    counts a text's words as a tree does.
   - Text is cleaned for the fonts: CRLF and CR become a line break, tabs spaces to the
     next 4 columns, escape sequences and other control characters go, invalid UTF-8
-    becomes U+FFFD.
+    becomes U+FFFD. Copying code or a diff gives its tabs back (`Node.tabs`).
   - A `scroll` clips only while the frame's `ROW_CLIP_BUDGET` lasts; past it, it shows
     what fits.
 - **JSON**: `typo.json.encode`/`decode`; `typo.json.array(t?)` marks a table to encode
   as an array even when empty (`[]`, as `mcpServers` needs), and decoded empty arrays
   stay arrays when encoded again. Numbers encode as JSON has them (no `+` sign).
+  `typo.json.members(text, key...)` lists what an object or array in `text` holds,
+  each value as it is written there (`json`, and `text` for a string that says all
+  its characters), and gives nil for what can be read in two ways: decoding loses
+  nulls, a large number's digits and a name given twice.
+- **Marked text**: `typo.marked(text)` gives how many characters a question shows as
+  codes, and the longest run of spaces it writes as a count (0 for none).
 - **Settings** (manifest `[[settings]]`; settings_plugins.odin): each has a `key`, a
   `type` (`string`, `bool`, `number`, `list` of strings, `choice` with `options`), a
   `default` of its type and a `description`; a manifest with a bad one is invalid. The
@@ -323,6 +369,40 @@ design, "Phases" in what order it comes.
   ctl command's (a restart's plan comes from the restart request itself). A
   decision the user makes isn't a control command: a request may come from the
   pane's own agent (`self`), or from any program through a terminal it starts.
+- **Selecting and copying** (`src/plugin_select.odin`, `src/plugin_select_draw.odin`,
+  `src/plugins/select.odin`): a pane has one selection (`Pane_Selection`) over its
+  texts, Markdown, code and diffs, as a web page has; plugins do nothing for it.
+  - The plugin's thread lists the tree's texts in reading order (`Tree.texts`), with
+    what sets each apart from the one before it (a paragraph, a line, a space) and a
+    list item's marker. A place is a text and a byte in it; when a new tree lands
+    it moves to the node with the same id, through what changed in its text
+    (`select_follow`), else to the same text under another id, else into the rest of
+    the selection. Text whose node has an `id` is followed best.
+  - What a ring's tooltip, a popup or `actions` hold isn't selected. A row with
+    `on_click` is clicked by a press let go in place; a drag from it selects.
+  - A drag selects from anywhere to anywhere (words after a double press, paragraphs
+    or lines of code after a triple), Shift+press extends, a drag past a scroll's edge
+    scrolls it. A selection begun in a scroll stays in it. Presses on controls and the
+    scroll bar are theirs and keep it; a text area's press drops it; a link is followed
+    when let go of, unless it was dragged from.
+  - Copy takes the text area's own selection, else the pane's. Select all is the text
+    area's while that has the keys and some text, else it takes the whole scroll. Esc
+    drops it. Text typed while no text area has the keys goes to the one that had them
+    last. A right-click has Copy, Select all and, over a node with `copy`, Copy message.
+  - Copied text: paragraphs apart, wrapped lines whole, list items with their markers,
+    code as shown (tabs are spaces already), a diff within more text with its signs.
+  - `copy` on any node but a select or text area is the text that copies it: a string,
+    or `true` for the node's own source (`markdown(text, {id = "m1", copy = true})`); at
+    most `TREE_MAX_COPY` a tree. `button({id, label, copies = "m1"})` puts that node's
+    `copy` text (else what it shows) on the clipboard, `button({id, label, copy = "..."})`
+    its own. The host does it, on the user's own press only (not typo ctl's, as for a
+    `decision`), so a plugin needs no capability and can't write the clipboard by itself;
+    `on_click` is optional beside it.
+  - Each text's element carries a mark (`text_mark`) as its Clay user data;
+    `plugin_select_gather` finds the lines drawn from the render commands, so only text
+    in view is looked at, and only a selection's ends and the pointer's line measured.
+    A selected text's lines are one shape under it (`gfx.fill_selection`). The work is
+    in `plugins.ui_share`.
 - **Timers**: `typo.after(ms, fn)` runs `fn` as a task of its own once `ms` have
   passed and returns a timer whose `:cancel()` stops it. The plugin's thread keeps
   them soonest first (`Lua_Host.timers`, at most `TIMERS_MAX`, 64, each within
@@ -334,10 +414,7 @@ design, "Phases" in what order it comes.
   first always gets one in), the plugins taking turns at going first; what is left
   keeps frames coming (`plugins_busy`). Long words (base64, minified JSON) are broken
   a piece at a time, each measured on its own (`text_fit_prefix`), so one costs what
-  its pieces do. Selecting in plain code makes rows of the selected lines near the
-  view only (a pane's height around it, `selected_rows`), the rest texts of at most
-  `SELECT_CHUNK_LINES` that keep their lines as the view moves, so Clay measures
-  them once.
+  its pieces do.
 - **Closing**: what plugins' threads call back into (wake, log, the control
   variable) goes through a lock and does nothing once `plugins_destroy` has closed
   it (`plugin_gate`), as a thread stuck in Lua's C code outlives it.
@@ -358,60 +435,132 @@ design, "Phases" in what order it comes.
   (to an agent whose `sessionCapabilities` take `systemPrompt`), `session/new` or,
   for a restored pane, `session/load` (the agent replays the conversation),
   `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_config_option`.
-  The pane shows streamed Markdown replies, thoughts (first line, the rest behind
-  Show), tool calls with their status, Open (at the location's line), Show/Hide and
-  diffs, the permission prompt's options as buttons, the plan, a mode select and a
-  model select (from `configOptions`), the context used and the cost, Stop (which
-  also marks the turn's unfinished tool calls cancelled, as ACP asks), New (a new
-  session on the same process) and the session's title as the pane's. Messages
-  sent during a turn wait, marked as queued (Stop drops them). Without the adapter it
-  shows an install card ("Install in a terminal" runs `npm install -g
-  @agentclientprotocol/claude-agent-acp`, then Try again, which starts no second
-  agent while one runs); an agent that ends, or fails to start, shows its exit code
-  and last stderr lines, marks the messages queued "Not sent" and drops its
-  permission prompts. One whose `initialize` or `session/new` fails (not logged in),
-  or an empty `command`, is said the same way and the agent ended, so nothing waits
-  for it; so is one that can't be written to (`p:write` refused: it doesn't read its
-  input). The next message starts the agent again on the same session
-  (`session/load`), its replay of what the pane already shows hidden. A restored
-  pane starts no agent by itself, as its session may come from a repository's
-  `.typo/session.json`: it offers Continue conversation, and the agent starts (and
-  loads the conversation) on that or the next message. Answers are checked against
-  the agent and conversation they were for (a conversation counter, and a turn's for
-  prompts), and the agent's requests against its process and the session they name,
+  Its files: init.lua (the connection, the session, messages), transcript.lua (what
+  the agent sent), view.lua (the drawing), prompt.lua (permission prompts), usage.lua,
+  history.lua, forms.lua and control.lua.
+  - *The conversation*: streamed Markdown; a line for each tool call (its kind's icon,
+    its title, an edit's line counts, a failed exit code, a button opening the file at
+    its line), which a click opens to its command, output or diff, the end of a running
+    command's output under it; finished reads and searches in a row as one line;
+    thinking, notices and compaction as lines too.
+    A message copies as its Markdown, by the button beside it under the pointer or a
+    right-click's Copy message.
+  - *Subagents* (`subagent_update`, offered with `clientCapabilities.subagents`): a card
+    where each was started with its name, role, state, time and what it is doing,
+    opening to its own transcript, Stop where its capabilities have `cancel`
+    (`session/cancel` with its id). They go on after the turn; the line over the box
+    counts and lists them. At most `SUBS_MAX` are kept, `SUB_ENTRIES_MAX` entries each,
+    and an open card takes at most `SUB_NODES` of the tree. More at once have no card,
+    but what they ask is asked, of "a subagent".
+  - *What waits for the user* is docked over the box, the first asked shown and how
+    many wait: a permission prompt, or the agent's questions (`elicitation/create`,
+    forms of plain properties; anything else is refused). `$/cancel_request` takes one
+    back. A prompt is a question (`whole`): the call as it was when asked about (a
+    copy, `prompt.call_of`; each ask has a `uid` of its own, so its buttons settle
+    anew), under a heading in typo's words (by the call's kind, but one with a
+    `command` always asks to run it) with a subagent's title on a line of its own. What
+    it shows is the call as sent (exact.lua: the JSON text of its title, `rawInput`,
+    content and locations from the line they came in, kept while the call runs): the
+    command, files and changes stand first to read it by, then its input as its JSON,
+    but for one whose fields are all plain strings under known names or numbers,
+    booleans and nulls: these show by name, word for word, the latter as written, over
+    the command (`timeout: 600000`); its content's JSON too unless all of it stands
+    above, and its locations' unless each is listed by its path and line. Over a long
+    or odd text is what to look out for in it (its length, runs of spaces, codes, and
+    text of its own that looks like typo's marks for those). What the agent says of the
+    call (its description, then its title and texts) is labeled as the agent's, and an
+    option whose name doesn't say its kind has that added. A call that says nothing,
+    can't be read for sure, isn't all there any more or is too long to show whole can't
+    be allowed, and says so; one without a way to decline has Dismiss.
+  - *Queued messages* are listed over the box while the agent is busy, starting or
+    loading. Each can be sent now (into the turn under way with the adapter's
+    `_session/steering`, where offered, else as the next), put back in the box or
+    removed (each by its own `uid`). A message goes once, to the conversation it was
+    written for, or stays in sight, held (`item.held`) until the user sends it: after
+    Stop, an error answer, an agent that ends or fails, a write that failed, a
+    conversation left or one that couldn't be loaded. One on its way into a turn
+    (`item.steering`) can't be edited or removed, and nothing is sent until its answer
+    says whether it went. Without an answer (the conversation left, the agent gone, an
+    answer typo can't read, a restart) it is held as one that may have been sent
+    (`"maybe"`), which only its own Send sends again. They are
+    kept with the pane's state and come back held, as a session file may be a
+    repository's; the row of one that doesn't fit (`KEPT_QUEUE`) says so, and the
+    restored pane how many there were.
+  - *The ring* in the box's row fills with the context used; its tooltip has the tokens,
+    the cost (the agent's estimate) and the plan's limits with when they start again.
+    The limits come from `usage_update`'s `_meta["_claude/rateLimit"]` and, when the
+    tooltip shows and `REFRESH_SECS` passed, from the adapter's `/usage`, asked in a
+    session of its own that isn't saved; it makes no model call, and isn't asked again
+    if it ever says it took tokens. The session is closed after, or used again with an
+    agent that closes none. Only what an agent said shows, with its age; times out of
+    range aren't taken (`time_of`).
+  - *Recent chats* (the header's history button): the project's sessions from
+    `session/list`, filtered as typed, loaded with `session/load`. The `history_count`
+    and `history_days` settings bound the list only: the transcripts are Claude Code's
+    and typo deletes none. Leaving while a turn or a subagent runs asks first.
+  - The plan is a line that opens to its steps, gone once a turn ends with all of them
+    done; the agent's commands are the box's
+    choices after a "/"; the mode, model and effort are selects under the box.
+
+  Stop also marks the turn's unfinished tool calls cancelled, as ACP asks; New is a new
+  session on the same process, and the session's title is the pane's. Without the
+  adapter it shows an install card ("Install in a terminal" runs `npm install -g
+  @agentclientprotocol/claude-agent-acp`, then Try again, which starts no second agent
+  while one runs); an agent that ends, or fails to start, shows its exit code and last
+  stderr lines, holds the messages queued and drops its prompts. One whose `initialize`
+  or `session/new` fails (not logged in), or an empty `command`, is said the same way
+  and the agent ended, so nothing waits for it; so is one that can't be written to
+  (`p:write` refused: it doesn't read its input). The next message starts the agent
+  again on the same session (`session/load`), its replay of what the pane already shows
+  hidden. A restored pane starts no agent by itself, as its session may come from a
+  repository's `.typo/session.json`: it offers Continue conversation, and the agent
+  starts (and loads the conversation) on that or the next message. Answers are checked
+  against the agent and conversation they were for (a conversation counter, and a turn's
+  for prompts), and the agent's requests against its process and the session they name,
   so a replaced agent's or a left conversation's late answers change nothing and its
   requests are answered with nothing done; every request gets an answer, an error if
-  handling it failed or its message was past `LINE_MAX` (96 MB, what it is told by the
-  first of its top level keys). An answer without an error went, whatever its result
-  (`null` too). What the agent sends is checked before it is drawn (lists that
-  aren't lists, texts that aren't strings), and an entry that can't be drawn all the
-  same shows a note in its place. typo ctl's `read` cuts an entry larger than one
-  answer holds (`cut`). The box's history holds the newest messages that fit
-  `HISTORY_BYTES` (64 KB), as it goes into every tree. A replayed conversation goes
+  handling it failed or its message couldn't be read (past `LINE_MAX`, 96 MB, not JSON,
+  nested too deep; its id and what it is come from its top level keys). A message that
+  can't be read or answered is said in the pane, one entry for each agent. Past
+  `BULK_KEEP` (64 MB) the conversation and its subagents' let go of their oldest texts,
+  diffs and output, their cards staying. An answer without an error went, whatever its
+  result (`null` too). What the agent sends is checked before it is drawn (lists that
+  aren't lists, texts that aren't strings), and an entry or a part of the pane (the ring,
+  the chats, the plan) that can't be drawn all the same shows a note in its place. The
+  conversation shows the entries that fit its budget of nodes and words (`LOG_NODES`,
+  `LOG_WORDS`), less after a tree cut, until the next turn. typo ctl's `read` cuts an entry larger than one answer holds
+  (`cut`). The box's history holds the newest messages that fit `HISTORY_BYTES` (64 KB),
+  as it goes into every tree. A replayed conversation goes
   before messages typed while it loads, never merged into them. Modes and models
   show once the agent takes them. Without a project it doesn't start (sessions need
   a folder). `plan_update` and `plan_removed` aren't taken: typo doesn't ask for
   them (`clientCapabilities.plan`). File reads and writes go through
-  `typo.files`; terminal requests are refused. A command's card shows its output's
+  `typo.files`; terminal requests are refused. A command's line opens to its output's
   last `TERMINAL_LINES` lines as they stream (the end kept, `TERMINAL_KEEP`), the
   result replacing them, and a failed exit code. The agent is started with
   `control`, so it and its commands use `typo ctl` as the pane. Its control commands
-  (`send`, `ask`, `read`, `status`, `wait`, `cancel`, `new`) don't answer permission
+  (`send`, `ask`, `read`, `status`, `wait`, `cancel`, `queue`, `new`) don't answer
   prompts: the prompt's buttons and the mode select are decisions, so the agent
   can't approve its own requests or switch to a mode that skips them through the
   pane; `wait` answers once a prompt waits for the user. That is all a prompt
   holds: an agent the user lets run `typo ctl` (or Bash) without asking runs any
   program, through a terminal (`typo ctl terminal -- <command>`, or `keys` and
-  `type` into one) or a restart. Settings: `command`, `model`, `mode`.
-  Commands: Agent: Open pane, Agent: New session, Agent: Ask about the selection
-  (which waits for the pane to know its project and the session to be ready).
+  `type` into one) or a restart. Settings: `command`, `model`, `mode`,
+  `history_count`, `history_days`.
+  Commands: Agent: Open pane, Agent: New session, Agent: Recent chats, Agent: Ask about
+  the selection (which waits for the pane to know its project and the session to be
+  ready).
 - **Tests**: `src/plugins/plugins_test.odin` (calls and where they can yield, the
   sandbox, `typo.files`' C functions out of reach, `os.date`, `load`'s reader under
   the limits, JSON limits, numbers and arrays, the memory cap, trees and their
   limits, the problems kept per view, the outbox, errors, a failed entry running
   nothing more, the log, runaway callbacks, processes and their lines' bound, the
   manifest); `nodes_test.odin` (code, Markdown, diffs and selects, their limits, ids
-  kept short, a pane waiting for its kind, decision buttons and selects);
+  kept short, a pane waiting for its kind, decision buttons and selects, questions
+  shown whole or held); `agent_rules_test.odin` (what must hold in the Agent pane:
+  prompts whole, a message sent once or held in sight, nothing an agent sends stopping
+  the pane); `agent_exact_test.odin` (a prompt has all of its call as sent, whatever
+  its shape and size, or can't be allowed; messages that may have been sent);
   `settings_test.odin` (settings merged with problems, bad `[[settings]]`, writing
   an open file); `agent_test.odin` (the
   Agent pane against a fake ACP agent: a turn with streaming, thought, tool call,
@@ -424,7 +573,9 @@ design, "Phases" in what order it comes.
   that aren't what they should be, a large entry read, the history's bound; display
   terminals, the system prompt and `control`; spawn's `control` refused without the
   capability; permission prompts and the mode as decisions, answered by the user's
-  press only, not by any control command); `src/plugin_test.odin` (the API's
+  press only, not by any control command); `agent_chat_test.odin` (subagents, their
+  bounds and wrong updates, the queue held, restored and steered, recent chats, the
+  limits, forms, runs and notices); `src/plugin_test.odin` (the API's
   capability gates, where `panes.open` reaches, trees reaching only their own views,
   the frame's budget, a select's long menu); `src/plugin_control_test.odin` (control
   round trips, failures, a plugin's reply never acting as a restart);
@@ -437,7 +588,13 @@ design, "Phases" in what order it comes.
   also scrolls the pane's `follow` scroll with the wheel and its scroll bar), `a
   plugin's pane with big diffs` (more than Clay's default elements and words, a button
   under them, a select longer than the window), `selecting and copying a plugin
-  pane's code` (a drag, a double press and a drag by words, Copy, the Copy button)
+  pane's code` (a drag, a double press and a drag by words, Copy, the Copy button),
+  `selecting across a plugin pane's texts` and `a selection over a plugin pane's long
+  conversation` (perf_plugin_select.odin; `src/plugin_select_test.odin` and
+  `src/plugins/select_test.odin` have what needs no window)
+  `a question seen whole before it is allowed` (perf_question.odin: in a wide, a
+  narrow and a too narrow pane, what allows it is off until its end was in view;
+  Page Down, Page Up and End scroll it)
   and `decisions only the user makes` (perf_decisions.odin: typo ctl's clicks,
   keys and pointer pressing or highlighting no decision, its requests that move
   input, the focus or the layout turned away while one is shown).

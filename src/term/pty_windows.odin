@@ -48,21 +48,27 @@ Conpty :: struct {
 	close:  proc "system" (hPC: HPCON),
 }
 
+// Shells start and end on threads of their own: both under `conpty_lock`
 @(private = "file")
 bundled: struct {
 	using api: Conpty,
 	tried:     bool,
 	lib:       win.HMODULE,
-	users:     int, // open consoles created by it
+	users:     int, // consoles created by it, or being created
 }
 
 @(private = "file")
 builtin: Conpty
 
-
-// The bundled ConPTY, written out and loaded on first use; nil if unavailable
 @(private = "file")
-load_bundled_conpty :: proc() -> ^Conpty {
+conpty_lock: sync.Mutex
+
+
+// The bundled ConPTY, written out and loaded on first use, for one console more
+// (release_bundled_conpty); nil if unavailable
+@(private = "file")
+take_bundled_conpty :: proc() -> ^Conpty {
+	sync.guard(&conpty_lock)
 	b := &bundled
 	if !b.tried {
 		b.tried = true
@@ -81,30 +87,43 @@ load_bundled_conpty :: proc() -> ^Conpty {
 	}
 
 	loaded := b.create != nil && b.resize != nil && b.close != nil
-	return loaded ? &b.api : nil
+	if !loaded do return nil
+
+	b.users += 1
+	return &b.api
 }
 
 
-// Unloads the bundled conpty.dll once no console uses it, so its folder can be
-// deleted. Loading it again later starts over
 @(private = "file")
-unload_bundled_conpty :: proc() {
-	if bundled.users > 0 do return
+release_bundled_conpty :: proc() {
+	sync.guard(&conpty_lock)
+	bundled.users -= 1
+}
 
-	if bundled.lib != nil do win.FreeLibrary(bundled.lib)
-	bundled = {}
+
+// Unloads the bundled conpty.dll unless a console uses it, and deletes the
+// extracted copies. Loading it again later starts over
+@(private = "file")
+drop_bundled_conpty :: proc() {
+	sync.guard(&conpty_lock)
+	if bundled.users == 0 {
+		if bundled.lib != nil do win.FreeLibrary(bundled.lib)
+		bundled = {}
+	}
+	remove_conpty_folders()
 }
 
 
 @(private = "file")
 close_console :: proc(p: ^Pty) {
 	p.conpty.close(p.hpc)
-	if p.conpty == &bundled.api do bundled.users -= 1
+	if p.conpty == &bundled.api do release_bundled_conpty()
 }
 
 
 @(private = "file")
 load_builtin_conpty :: proc() -> ^Conpty {
+	sync.guard(&conpty_lock)
 	c := &builtin
 	if c.create == nil {
 		kernel := win.GetModuleHandleW(win.L("kernel32.dll"))
@@ -189,6 +208,14 @@ write_new_file :: proc(path: string, data: []u8) -> bool {
 
 // --- The pty -----------------------------------------------------------------------
 
+// What a terminal answers the console, which asks for its device attributes as
+// it starts and waits up to 3 s for them before it does anything else, closing
+// included; and how any such answer starts
+@(private)
+CONSOLE_REPLY: string = "\x1b[?62;22c"
+@(private)
+REPLY_START :: "\x1b[?"
+
 Pty :: struct {
 	hpc:      HPCON,
 	conpty:   ^Conpty,    // the implementation hpc came from
@@ -249,7 +276,8 @@ line_resolved :: proc(line: string) -> (resolved: string, found: bool) {
 // the bundled ConPTY first; without, it uses the built-in one and deletes any
 // extracted copies. The program is started by its full path, found where
 // CreateProcessW looks but never in the current folder
-// (process.command_program); the shell's own lookups are the user's
+// (process.command_program); the shell's own lookups are the user's. Takes a
+// while: on a shell's thread (local.odin), as is pty_close
 pty_spawn :: proc(
 	p: ^Pty,
 	command, cwd: string,
@@ -281,11 +309,10 @@ pty_spawn :: proc(
 	size := win.COORD{i16(cols), i16(rows)}
 	hr := win.HRESULT(-1)
 	if !bundled_conpty {
-		unload_bundled_conpty()
-		remove_conpty_folders()
-	} else if p.conpty = load_bundled_conpty(); p.conpty != nil {
+		drop_bundled_conpty()
+	} else if p.conpty = take_bundled_conpty(); p.conpty != nil {
 		hr = p.conpty.create(size, in_read, out_write, 0, &p.hpc)
-		if hr >= 0 do bundled.users += 1
+		if hr < 0 do release_bundled_conpty()
 	}
 
 	// Also when the bundled host can't start, e.g. blocked by security software

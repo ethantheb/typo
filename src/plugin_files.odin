@@ -24,9 +24,11 @@ import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
 
+import "bom"
 import "buffer"
 import "diff"
 import "localpath"
+import "longpath"
 import "plugins"
 import "savefile"
 import "textedit"
@@ -144,13 +146,10 @@ plugin_real_path :: proc(p: ^plugins.Plugin, path: string) -> (real: string, pro
 
 // Whether a full path is `dir`'s or below it as both are written, in any case
 // on Windows
-@(private = "file")
+@(private)
 written_within :: proc(path, dir: string) -> bool {
 	dir, _ := filepath.clean(dir, context.temp_allocator)
-	if len(path) < len(dir) || !same_path(path[:len(dir)], dir) {
-		return false
-	}
-	return len(path) == len(dir) || is_separator(path[len(dir)])
+	return path_names(path, dir)
 }
 
 
@@ -212,7 +211,7 @@ api_files_open :: proc(p: ^plugins.Plugin, args: string) -> (result: string, pro
 
 	// An editor showing the file, whatever path it was opened by; one still
 	// loading is read from the disk, and not written under it
-	e := editor_for_file(a.path)
+	e := editor_of_file(a.path, a.path)
 	if e != nil && e.status == .Loading && a.write {
 		return "", fmt.tprintf("%s is still loading", relative_to_root(a.path))
 	}
@@ -268,7 +267,7 @@ api_files_apply :: proc(p: ^plugins.Plugin, args: string) -> (result: string, pr
 	defer token_free(&t)
 
 	// The same buffer, unchanged: an editor opened again has a new one
-	e := editor_for_file(t.path)
+	e := editor_of_file(t.path, t.path)
 	current := e != nil && e.status == .Text && e.buf.version == t.version
 	if !current || !snapshot_of(&t.snap, e.buf) {
 		return "", "the file changed since it was read"
@@ -291,21 +290,6 @@ snapshot_of :: proc(snap: ^buffer.Snapshot, b: ^buffer.Buffer) -> bool {
 		if snap.memory[source] != b.stores[source].mem do return false
 	}
 	return true
-}
-
-
-// The editor showing a file, if any (by its path or where that leads)
-@(private = "file")
-editor_for_file :: proc(path: string) -> ^Editor {
-	for d in all_documents() {
-		if same_path(d.file, path) do return d.views[0]
-	}
-	for d in all_documents() {
-		if d.real != "" && same_path(d.real, path) {
-			return d.views[0]
-		}
-	}
-	return nil
 }
 
 
@@ -348,6 +332,7 @@ plugin_file_text :: proc(p: ^plugins.Plugin, token: u64) -> (text: string, probl
 		data, err = read_file_shared(t.path, context.temp_allocator)
 		if err != nil do return "", fmt.tprintf("couldn't read %s", t.path)
 		if len(data) > FILE_READ_MAX do return "", too_large(t.path)
+		data, _ = bom.strip(data)
 	}
 
 	if !utf8.valid_string(string(data)) {
@@ -377,6 +362,7 @@ plugin_file_edits :: proc(
 	if !found do return 0, "no such file token"
 	defer token_free(&t)
 	if len(text) > FILE_READ_MAX do return 0, too_large(t.path)
+	text := text[bom.length(transmute([]u8)text):]
 
 	// A line diff, so carets and undo see the lines that changed
 	old := buffer.snapshot_read_alloc(&t.snap, 0, t.snap.length, context.temp_allocator)
@@ -431,17 +417,33 @@ staged_bytes :: proc(p: ^plugins.Plugin) -> (bytes: int) {
 
 
 // `text` written to a file no editor showed (savefile.save keeps its links,
-// permissions and attributes); the watcher sees it as any change
+// permissions and attributes), after the byte order mark it has, which the
+// plugin wasn't given; the watcher sees it as any change
 plugin_file_write :: proc(p: ^plugins.Plugin, token: u64, text: string) -> (problem: string) {
 	t, found := token_take(p, token, {.Disk}, write = true)
 	if !found do return "no such file token"
 	defer token_free(&t)
 
-	parts := [1][]u8{transmute([]u8)text}
+	text := transmute([]u8)text
+	marked := bom.length(text) == 0 && starts_with_mark(t.path)
+	parts := [2][]u8{bom.prefix(marked), text}
 	if why := savefile.save(t.path, parts[:]); why != "" {
 		return fmt.tprintf("couldn't write %s: %s", t.path, why)
 	}
 	return ""
+}
+
+
+// Whether a file on disk starts with a byte order mark
+@(private = "file")
+starts_with_mark :: proc(path: string) -> bool {
+	f, err := os.open(longpath.utf8(path))
+	if err != nil do return false
+	defer os.close(f)
+
+	start: [len(bom.MARK)]u8
+	n, _ := os.read_full(f, start[:])
+	return bom.length(start[:n]) > 0
 }
 
 

@@ -1,6 +1,7 @@
 package savefile
 
 import "core:fmt"
+import "core:strings"
 import win "core:sys/windows"
 
 import "../longpath"
@@ -17,7 +18,11 @@ foreign kernel32 {
 		lpExclude: rawptr,
 		lpReserved: rawptr,
 	) -> win.BOOL ---
+	GetDriveTypeW :: proc(lpRootPathName: win.LPCWSTR) -> win.UINT ---
 }
+
+@(private = "file")
+DRIVE_REMOTE :: 4
 
 @(private = "file")
 REPLACEFILE_IGNORE_MERGE_ERRORS :: 0x2
@@ -39,21 +44,28 @@ Place :: enum {
 
 
 // Puts `tmp` in place of `target`. ReplaceFileW keeps the original's
-// attributes, ACLs, streams and creation time. It moves the original to a
-// backup name of save's own, deleted once the new text is in place (later if
+// attributes, ACLs, streams and creation time. It moves the original to
+// `backup`, a name of save's own, deleted once the new text is in place (later if
 // another program holds it), so a replace that fails half way leaves it where
 // the problem can say. Without a backup name ReplaceFileW picks one itself, and
 // leaves the original under it when it can't delete it
 @(private)
-replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) {
+replace :: proc(
+	tmp, target, backup: string,
+	exists: bool,
+	record: string,
+) -> (
+	Replace_Outcome,
+	string,
+) {
 	tmp_w := longpath.wide(tmp)
 	target_w := longpath.wide(target)
 	if !exists do return put_new(tmp_w, target_w)
 
-	backup := temporary_name(target)
 	backup_w := longpath.wide(backup)
 	if replace_file(target_w, tmp_w, backup_w) {
-		discard(backup)
+		if test_stop == .Replaced do return .Lost, ""
+		discard(backup, record)
 		return .Replaced, ""
 	}
 	problem := fmt.tprintf("it can't be replaced (error %d)", win.GetLastError())
@@ -65,14 +77,19 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 		return .Held, problem
 
 	case .Unknown:
-		// Left alone, unless the replace moved it aside
-		if look(backup_w) == .There {
+		// Left alone, unless the replace moved it aside, or may have
+		switch look(backup_w) {
+		case .There:
 			return .Lost, fmt.tprintf("%s; the original is in %s", problem, backup)
+		case .Unknown:
+			return .Lost, fmt.tprintf("%s; the original may be in %s", problem, backup)
+		case .Gone:
 		}
 		return .Failed, problem
 
 	case .Gone:
 	}
+	if test_stop == .Moved_Aside do return .Lost, ""
 
 	// Gone: deleted meanwhile, or moved to the backup name by a replace that
 	// failed half way (error 1177). The new text goes there unless something
@@ -80,7 +97,7 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 	outcome, put_problem := put_new(tmp_w, target_w)
 	moved_aside := look(backup_w) == .There
 	if outcome == .Replaced {
-		if moved_aside do discard(backup)
+		if moved_aside do discard(backup, record)
 		return .Replaced, ""
 	}
 	if moved_aside {
@@ -100,6 +117,47 @@ put_new :: proc(tmp_w, target_w: win.wstring) -> (Replace_Outcome, string) {
 		return .Failed, "another program made it meanwhile"
 	}
 	return .Failed, fmt.tprintf("it can't be put in place (error %d)", code)
+}
+
+
+// Finishes a replace that moved the original aside and stopped: the original
+// gets its name back, unless something has it by now, and is replaced again. Not
+// `done` if that can't be. However it ends, or is cut short, each text is under
+// one of the record's names
+@(private)
+finish_replace :: proc(r: Record, record: string) -> (done: bool) {
+	length, hash := hash_file(r.backup) or_return
+	if err, _ := move(r.backup, r.target); err != .None {
+		return false
+	}
+
+	target_w := longpath.wide(r.target)
+	if !replace_file(target_w, longpath.wide(r.tmp), longpath.wide(r.backup)) {
+		return false
+	}
+
+	// Another program may have written the file in between: its text stays
+	moved_length, moved_hash := hash_file(r.backup) or_return
+	if moved_length != length || moved_hash != hash {
+		return false
+	}
+	discard(r.backup, record)
+	return true
+}
+
+
+// Whether a file is on another computer, by its path alone (looking at it can
+// wait on the network)
+@(private)
+is_remote :: proc(path: string) -> bool {
+	if strings.has_prefix(path, `\\`) || strings.has_prefix(path, "//") {
+		return true
+	}
+	if len(path) < 2 || path[1] != ':' {
+		return false
+	}
+	root := fmt.tprintf(`%c:\`, path[0])
+	return GetDriveTypeW(win.utf8_to_wstring(root)) == DRIVE_REMOTE
 }
 
 

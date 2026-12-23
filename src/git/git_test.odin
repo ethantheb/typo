@@ -1561,6 +1561,117 @@ test_worker_follows_commits_made_elsewhere :: proc(t: ^testing.T) {
 }
 
 
+// A commit made while a status is read, between its files and HEAD: the status
+// is all about one commit, never files listed as staged under a HEAD that has
+// them
+@(test)
+test_status_with_a_commit_made_meanwhile :: proc(t: ^testing.T) {
+	library_init()
+	defer library_shutdown()
+	dir, ok := temp_repo(t, "commit-meanwhile")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	write(dir, "a.txt", "changed\n")
+	git(t, dir, "add", "a.txt")
+	r := open_test_repo(t, dir)
+	defer repo_close(&r)
+
+	status_files_listed = proc(r: ^Repo) {
+		status_files_listed = nil
+		commit := []string{"git", "commit", "-q", "-m", "meanwhile"}
+		run(commit, r.info.workdir, nil, context.temp_allocator)
+	}
+	defer status_files_listed = nil
+	s := status_of(t, &r)
+	defer status_destroy(&s)
+
+	testing.expect(t, status_files_listed == nil, "the commit was made")
+	head := git(t, dir, "rev-parse", "HEAD")
+	testing.expect_value(t, s.head, head[:SHORT_ID])
+	testing.expect_value(t, len(s.entries), 0)
+	testing.expect_value(t, s.counts[.Staged], 0)
+}
+
+
+// A file staged in "a terminal" while a status is read, after its files were
+// listed: the poll sees it, though nothing changes after
+@(test)
+test_worker_sees_a_change_made_during_a_status :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "during-status")
+	if !ok do return
+	defer os.remove_all(dir)
+	write(dir, "b.txt", "b\n")
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+	if sync.guard(&w.mutex) {
+		w.files_listed = proc(r: ^Repo) {
+			run([]string{"git", "add", "b.txt"}, r.info.workdir, nil, context.temp_allocator)
+		}
+	}
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	got, _ := wait_for(&w, &last, is_status)
+	testing.expect(t, got && has(&last, .Untracked, "b.txt", .Untracked))
+
+	staged := proc(e: ^Event) -> bool {
+		s, is_status := &e.(Status_Ready)
+		return is_status && has(&s.status, .Staged, "b.txt", .Added)
+	}
+	got, _ = wait_for(&w, &last, staged)
+	testing.expect(t, got, "the file staged meanwhile shows")
+}
+
+
+// An upstream set in "a terminal" while a status is read: a push after it,
+// which moves only the upstream's ref, shows
+@(test)
+test_worker_follows_an_upstream_set_during_a_status :: proc(t: ^testing.T) {
+	dir, ok := temp_repo(t, "upstream-during")
+	if !ok do return
+	defer os.remove_all(dir)
+
+	remote := fmt.tprintf("%s-remote", dir)
+	defer os.remove_all(remote)
+	git(t, dir, "init", "-q", "--bare", remote)
+	git(t, dir, "remote", "add", "origin", remote)
+	git(t, dir, "push", "-q", "origin", "HEAD:refs/heads/main")
+	git(t, dir, "commit", "-q", "--allow-empty", "-m", "more")
+
+	w: Worker
+	worker_start(&w, test_wake, nil)
+	defer worker_stop(&w)
+	if sync.guard(&w.mutex) {
+		w.files_listed = proc(r: ^Repo) {
+			set := []string{"git", "branch", "-q", "--set-upstream-to=origin/main"}
+			run(set, r.info.workdir, nil, context.temp_allocator)
+		}
+	}
+
+	last: Status
+	defer status_destroy(&last)
+	worker_set_folder(&w, dir)
+	got, _ := wait_for(&w, &last, is_status)
+	testing.expect(t, got && last.upstream == "origin/main" && last.ahead == 1)
+
+	// Past the refreshes under way, so that only the poll can see the push
+	time.sleep(1500 * time.Millisecond)
+	for &e in worker_take(&w) do event_destroy(&e)
+
+	git(t, dir, "push", "-q", "origin", "HEAD:refs/heads/main")
+	pushed := proc(e: ^Event) -> bool {
+		s, is_status := &e.(Status_Ready)
+		return is_status && s.status.ahead == 0
+	}
+	got, _ = wait_for(&w, &last, pushed)
+	testing.expect(t, got, "the push shows")
+}
+
+
 @(test)
 test_worker_reports_failures :: proc(t: ^testing.T) {
 	dir, ok := temp_repo(t, "failures")

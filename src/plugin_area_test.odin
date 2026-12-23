@@ -1,6 +1,7 @@
 package editor
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:sync"
@@ -8,6 +9,7 @@ import "core:testing"
 import "core:time"
 
 import sdl "../vendor/sdl3"
+import "fuzzy"
 import "plugins"
 
 // A plugin pane's text area through its keys, with a plugin that has no
@@ -63,6 +65,7 @@ fixture_end :: proc(f: ^Area_Fixture) {
 	delete(plugin_host.list)
 	delete(plugin_host.outs)
 	plugin_host = f.saved_host
+	fuzzy.destroy()
 }
 
 
@@ -88,7 +91,7 @@ chat_tree :: proc() -> ^plugins.Tree {
 // The pane's text areas' part of a frame (the rest reads Clay's layout)
 @(private = "file")
 frame :: proc(f: ^Area_Fixture) {
-	areas_frame(f.view)
+	areas_frame(f.pane, f.view)
 }
 
 
@@ -129,8 +132,8 @@ sent :: proc(f: ^Area_Fixture) -> []string {
 			append(&kept, m)
 			continue
 		}
-		names := [plugins.Ui_Event]string{.Click = "click", .Submit = "submit", .Change = "change"}
-		line := strings.join({names[u.event], u.node, u.value}, " ", context.temp_allocator)
+		name := strings.to_lower(fmt.tprint(u.event), context.temp_allocator)
+		line := strings.join({name, u.node, u.value}, " ", context.temp_allocator)
 		append(&out, line)
 		delete(u.node, runtime.heap_allocator())
 		delete(u.value, runtime.heap_allocator())
@@ -273,6 +276,145 @@ test_plugin_area_value_and_keys :: proc(t: ^testing.T) {
 }
 
 
+// The choices a slash lists, by the box's text and keys: filtered as typed,
+// Down and Enter put one in the box (Tab too), Esc hides them until the text
+// changes, a choice typed whole is sent by Enter, and any other text has none
+@(test)
+test_plugin_area_choices :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+	box := &f.view.tree.nodes[1]
+	options := [?]plugins.Option {
+		{value = "compact", label = "/compact"},
+		{value = "context", label = "/context"},
+		{value = "review", label = "/review"},
+	}
+	box.options = options[:]
+	box.trigger = "/"
+	box.flags += {.Has_Choices}
+	box.flags -= {.Hears_Change}
+	a := f.view.areas["box"]
+	if a == nil {
+		frame(&f)
+		a = f.view.areas["box"]
+	}
+
+	// Nothing until the slash; Up and Down keep their meaning
+	testing.expect(t, !choices_listed(box, a))
+	type_text(&f, "/")
+	frame(&f)
+	testing.expect(t, choices_listed(box, a))
+	testing.expect_value(t, len(a.choices.matches), 3)
+
+	// Filtered, the second taken with Down and Enter
+	type_text(&f, "co")
+	frame(&f)
+	testing.expect_value(t, len(a.choices.matches), 2)
+	press(&f, sdl.K_DOWN)
+	testing.expect(t, press(&f, sdl.K_RETURN))
+	testing.expect_value(t, box_text(&f), "/context ")
+	expect_sent(t, &f)
+	frame(&f)
+	testing.expect(t, !choices_listed(box, a))
+
+	// Enter then sends the box
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f, "submit box /context ")
+
+	// Typed whole, Enter sends it; Esc hides the list, not the box's keys
+	type_text(&f, "/review")
+	press(&f, sdl.K_ESCAPE)
+	testing.expect_value(t, f.view.typing, "box")
+	testing.expect(t, !choices_listed(box, a))
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f, "submit box /review")
+	type_text(&f, "/review")
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f, "submit box /review")
+}
+
+
+// A popup's filtered list: it takes the keys as it shows, Enter submits the
+// choice (its value, not what was typed), Esc asks the plugin to close it, and
+// the box that had the keys gets them back
+@(test)
+test_plugin_popup_list :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+	v := f.view
+	frame(&f)
+
+	options := [?]plugins.Option {
+		{value = "s1", label = "Fix the parser"},
+		{value = "s2", label = "Write the docs"},
+	}
+	plugin_view_set_tree(v, popup_tree(options[:]))
+	frame(&f)
+	set_string(&v.typed_before, v.typing)
+	set_string(&v.typing, "filter")
+	testing.expect(t, plugin_popup_showing() == f.pane.visible)
+
+	type_text(&f, "docs")
+	testing.expect(t, press(&f, sdl.K_RETURN))
+	expect_sent(t, &f, "submit filter s2")
+	testing.expect(t, press(&f, sdl.K_ESCAPE))
+	expect_sent(t, &f, "close popup ")
+
+	// Nothing matches: Enter does nothing
+	type_text(&f, "zzz")
+	testing.expect(t, press(&f, sdl.K_RETURN))
+	expect_sent(t, &f)
+
+	plugin_view_set_tree(v, chat_tree())
+	testing.expect_value(t, v.typing, "box")
+}
+
+
+// The chat with a popup over it holding a filtered list
+@(private = "file")
+popup_tree :: proc(options: []plugins.Option) -> ^plugins.Tree {
+	t := fake_tree()
+	nodes := make([]plugins.Node, 4, virtual.arena_allocator(&t.arena))
+	nodes[0] = {kind = .Column, id = "root", first = 1, count = 2}
+	nodes[1] = {kind = .Textarea, id = "box"}
+	nodes[2] = {kind = .Popup, id = "popup", first = 3, count = 1}
+	nodes[3] = {kind = .Textarea, id = "filter", flags = {.Has_Choices}, options = options}
+	t.nodes = nodes
+	return t
+}
+
+
+// The same value can be set again once the plugin stopped giving it (a queued
+// message edited twice)
+@(test)
+test_plugin_area_value_again :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+	box := &f.view.tree.nodes[1]
+
+	box.value = "later"
+	box.flags += {.Has_Value}
+	frame(&f)
+	press(&f, sdl.K_RETURN)
+	testing.expect_value(t, box_text(&f), "")
+
+	box.value = ""
+	box.flags -= {.Has_Value}
+	frame(&f)
+	testing.expect_value(t, box_text(&f), "")
+	box.value = "later"
+	box.flags += {.Has_Value}
+	frame(&f)
+	testing.expect_value(t, box_text(&f), "later")
+}
+
+
 // A message sent with a double Enter, or a held one, doesn't answer the prompt
 // that comes up: a decision's button takes no key as it shows, nor just after
 // typing; a held key presses no button at all. The user's Enter after that does
@@ -337,7 +479,7 @@ test_plugin_text_clamp_lines :: proc(t: ^testing.T) {
 	SIZE :: 10 // 5 wide a character, so 10 characters in 50
 
 	text := "one two three four five six"
-	testing.expect_value(t, clamp_lines(text, 50, SIZE, .Body, 3), text)
+	testing.expect_value(t, clamp_lines(text, 55, SIZE, .Body, 3), text)
 
 	two := clamp_lines(text, 50, SIZE, .Body, 2)
 	first, _, last := strings.partition(two, "\n")
@@ -349,4 +491,9 @@ test_plugin_text_clamp_lines :: proc(t: ^testing.T) {
 	// A line break counts as a line; the last shown is marked though it fits
 	testing.expect_value(t, clamp_lines("a\nb\nc", 50, SIZE, .Body, 2), "a\nb…")
 	testing.expect_value(t, clamp_lines("a\nb", 50, SIZE, .Body, 2), "a\nb")
+
+	// Clay takes the space after a word along when it wraps: three lines here,
+	// though two words would fit one
+	cut := clamp_lines("aaa bbb ccc d", 35, SIZE, .Body, 2)
+	testing.expect_value(t, cut, "aaa\nbbb cc…")
 }

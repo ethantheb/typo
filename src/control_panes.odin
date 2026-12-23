@@ -424,5 +424,5 @@ pane_json :: proc(p: ^Pane) -> string {
 @(private = "file")
 line_target :: proc(line, col: int) -> Open_Target {
 	position := lsp.Position{line - 1, max(col - 1, 0)}
-	return Lsp_Target{position, .UTF8}
+	return Lsp_Target{position = position, encoding = .UTF8}
 }

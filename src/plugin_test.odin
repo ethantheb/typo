@@ -681,27 +681,6 @@ test_plugin_uncounted_text_cut :: proc(t: ^testing.T) {
 }
 
 
-// Selecting in plain code costs the frame's budget what its selected lines
-// take (a row each) and a text per chunk of lines, not two elements a line
-@(test)
-test_plugin_code_select_cost :: proc(t: ^testing.T) {
-	text := strings.repeat("let x = 1\n", 2_000, context.temp_allocator)
-	nodes := []plugins.Node{{kind = .Code, id = "code", text = text}}
-	tree := plugins.Tree {
-		nodes = nodes,
-	}
-	v := Plugin_View {
-		tree = &tree,
-	}
-	v.select.node = "code"
-	v.select.anchor = {5, 4}
-	v.select.caret = {5, 5}
-
-	cost := code_select_cost(nil, &v)
-	testing.expectf(t, cost > 0 && cost < 100, "costs %d", cost)
-}
-
-
 // The palette lists a running plugin's commands, not those of one whose code
 // failed (its thread has ended), as it doesn't list a disabled one's
 @(test)

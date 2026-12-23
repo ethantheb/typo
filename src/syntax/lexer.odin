@@ -287,6 +287,15 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 			continue
 		}
 
+		// Only lexed for its state: on to what can open a comment or a string
+		if out == nil {
+			for i < n {
+				if can_open(r, line[i]) do break
+				i += 1
+			}
+			if i >= n do break
+		}
+
 		// The token starting here
 		c := line[i]
 		start := i
@@ -353,7 +362,6 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 			for i < n && is_ident(line[i]) {
 				i += 1
 			}
-			// Only lexed for its state: words needn't be looked up
 			if out != nil {
 				paint(out, start, i, classify_ident(r, string(line[start:i]), line[i:]))
 			}
@@ -387,6 +395,18 @@ lex_line :: proc(r: ^Lang_Rules, state: Lex_State, line: []u8, out: []Highlight)
 	}
 
 	return state
+}
+
+
+// Whether a token starting with `c` can be a comment or a string, which alone
+// change the state
+@(private = "file")
+can_open :: #force_inline proc(r: ^Lang_Rules, c: u8) -> bool {
+	switch c {
+	case '/', '"', '\'', r.raw_quote:
+		return true
+	}
+	return r.line_comment != "" && c == r.line_comment[0]
 }
 
 

@@ -5,6 +5,8 @@ package langs
 // handles it through env.response). Requests and answers are byte offsets; the
 // client's thread converts them to and from the server's positions
 
+import "core:time"
+
 import "../lsp"
 import "../uitime"
 
@@ -17,6 +19,7 @@ Request :: struct {
 	feature: lsp.Feature,
 	doc:     ^Doc, // nil for a request about the workspace
 	offset:  int,
+	asked:   time.Tick,
 }
 
 
@@ -60,6 +63,7 @@ track_request :: proc(d: ^Doc, c: ^Client, feature: lsp.Feature, id, offset: int
 		feature = feature,
 		doc     = d,
 		offset  = offset,
+		asked   = time.tick_now(),
 	}
 	append(&state.requests, request)
 }

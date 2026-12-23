@@ -33,6 +33,7 @@ Goto_Line :: struct {
 }
 
 GOTO_FIELD_WIDTH :: 220
+GOTO_FIELD_MIN   :: 80
 
 
 // Opens the bar on the focused editor. Returns false if no editor is focused
@@ -309,17 +310,28 @@ goto_line_ui :: proc(p: ^Pane) {
 	g.in_goto_bar = true
 	defer g.in_goto_bar = false
 
+	// Within the pane, over the middle of the text it is for: a diff's right side
+	PADDING :: 4
+	field_w := clamp(p.rect.w - 4 * PADDING, GOTO_FIELD_MIN, GOTO_FIELD_WIDTH)
+	bar_w := field_w + 2 * PADDING
+	x := (p.rect.w - bar_w) / 2
+	if dv, is_diff := p.content.(^Diff_View); is_diff && dv.areas[.Right].w > 0 {
+		side := dv.areas[.Right]
+		middle := side.x + side.w / 2 - p.rect.x
+		x = clamp(middle - bar_w / 2, PADDING, max(p.rect.w - bar_w - PADDING, PADDING))
+	}
+
 	if clay.UI(clay.ID("GotoBar"))(raised_panel(
-		layout = {padding = clay.PaddingAll(4)},
+		layout = {padding = clay.PaddingAll(PADDING)},
 		floating = {
 			attachTo = .Parent,
-			attachment = {element = .CenterTop, parent = .CenterTop},
-			offset = {0, PANE_HEADER_HEIGHT + 6},
+			attachment = {element = .LeftTop, parent = .LeftTop},
+			offset = {x, pane_bar_top(p)},
 			zIndex = 6, // over the find bar
 		},
 	)) {
 		look := Field_Look {
-			width   = GOTO_FIELD_WIDTH,
+			width   = field_w,
 			height  = 26,
 			size    = FONT_SIZE_SMALL,
 			padding = 8,

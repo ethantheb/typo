@@ -10,6 +10,7 @@ import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "gfx"
 import "git"
+import "owned"
 import "term"
 
 // Dialogs: a panel over the dimmed window with a message and up to three
@@ -44,6 +45,9 @@ Reset_Settings :: struct {
 	scope: Settings_Scope, // the user's settings, or the project's values
 }
 Notice :: struct {}
+Saves_Cut_Short :: struct {
+	records: []string, // owned; told again at the next start until this is answered
+}
 Removing_Server :: struct {
 	name: string, // owned; a server the settings added
 }
@@ -60,6 +64,7 @@ Opening_Large :: struct {
 	id: u64, // the load of a file larger than the ask_above_mb setting
 }
 Ending_Programs :: struct {} // the unsaved-changes flow's step for running programs
+Waiting_For_Git :: struct {} // its step for a git command under way
 Git_Discarding :: struct {
 	tracked:   []string,   // owned; files whose changes go back to the staged version
 	seen:      []git.Seen, // owned; each tracked file as the status showed it
@@ -81,12 +86,14 @@ Dialog_Purpose :: union {
 	Deleting,
 	Reset_Settings,
 	Notice,
+	Saves_Cut_Short,
 	Removing_Server,
 	Applying_Edit,
 	Reloading,
 	Overwriting,
 	Opening_Large,
 	Ending_Programs,
+	Waiting_For_Git,
 	Git_Discarding,
 	Git_Remote_Failed,
 	Opening_Link,
@@ -220,16 +227,24 @@ dialogs_drop :: proc($P: typeid) {
 // they ask about is gone (the project was left). Notices stay
 @(private)
 dialogs_drop_questions :: proc() {
-	_, notice_up := g.dialog.purpose.(Notice)
-	if !notice_up do dialog_close()
+	if !is_message(g.dialog) do dialog_close()
 
 	#reverse for &d, i in g.dialogs {
-		_, is_notice := d.purpose.(Notice)
-		if is_notice do continue
+		if is_message(d) do continue
 
 		dialog_free(&d)
 		ordered_remove(&g.dialogs, i)
 	}
+}
+
+
+// Whether a dialog only says something, whatever project is open
+@(private = "file")
+is_message :: proc(d: Dialog) -> bool {
+	#partial switch _ in d.purpose {
+	case Notice, Saves_Cut_Short: return true
+	}
+	return false
 }
 
 
@@ -245,6 +260,7 @@ dialog_free :: proc(d: ^Dialog) {
 	case Deleting:        delete(p.path)
 	case Removing_Server: delete(p.name)
 	case Reloading:       delete(p.path)
+	case Saves_Cut_Short: delete_paths(p.records)
 	case Overwriting:     delete(p.path)
 	case Git_Remote_Failed:
 		delete(p.line)
@@ -316,6 +332,9 @@ dialog_apply :: proc(d: Dialog) {
 	switch p in d.purpose {
 	case Notice:
 
+	case Saves_Cut_Short:
+		io_post_told({owned.clone_all(p.records)})
+
 	case Reset_Settings:
 		if !confirmed do break
 
@@ -366,6 +385,9 @@ dialog_apply :: proc(d: Dialog) {
 	case Ending_Programs:
 		programs_answer(confirmed)
 
+	case Waiting_For_Git:
+		git_wait_answer(confirmed)
+
 	case Deleting:
 		if confirmed do delete_path(p.path, p.permanent)
 	}
@@ -412,7 +434,35 @@ dialog_handle_event :: proc(event: ^sdl.Event) -> bool {
 
 // --- UI ----------------------------------------------------------------------------
 
-DIALOG_WIDTH :: 420
+DIALOG_WIDTH   :: 420
+DIALOG_PAD_X   :: 20
+DIALOG_MARGIN  :: 16  // at least this between it and the window's edges
+
+// A dialog's height besides its message: the title, the buttons, the padding
+@(private = "file")
+DIALOG_AROUND :: 125
+
+// What a dialog's message has room for in the window as it is
+Message_Room :: struct {
+	width: f32, // of a line, 0 while the window's size isn't known
+	lines: int,
+}
+
+
+dialog_message_room :: proc() -> Message_Room {
+	if g.window_w == 0 || g.window_h == 0 {
+		return {lines = max(int)}
+	}
+	height := f32(g.window_h) - 2 * DIALOG_MARGIN - DIALOG_AROUND
+	return {dialog_message_width(), max(int(height / PARAGRAPH_LINE_HEIGHT), 0)}
+}
+
+
+@(private = "file")
+dialog_message_width :: proc() -> f32 {
+	return max(min(DIALOG_WIDTH, f32(g.window_w) - 2 * DIALOG_MARGIN) - 2 * DIALOG_PAD_X, 1)
+}
+
 
 dialog_ui :: proc() {
 	d := &g.dialog
@@ -435,9 +485,9 @@ dialog_ui :: proc() {
 	}) {
 		if clay.UI(clay.ID("Dialog"))({
 			layout = {
-				sizing = {width = clay.SizingFixed(min(DIALOG_WIDTH, window.x - 32))},
+				sizing = {width = clay.SizingFixed(dialog_message_width() + 2 * DIALOG_PAD_X)},
 				layoutDirection = .TopToBottom,
-				padding = {left = 20, right = 20, top = 18, bottom = 18},
+				padding = {left = DIALOG_PAD_X, right = DIALOG_PAD_X, top = 18, bottom = 18},
 				childGap = 12,
 			},
 			backgroundColor = gfx.theme.panel,
@@ -455,8 +505,7 @@ dialog_ui :: proc() {
 
 			// The message, a long path or link broken to fit
 			if d.message != "" {
-				width := min(DIALOG_WIDTH, window.x - 32) - 2 * 20
-				paragraph(d.message, gfx.theme.text_dim, width)
+				paragraph(d.message, gfx.theme.text_dim, dialog_message_width())
 			}
 
 			// Buttons, on the right
@@ -520,7 +569,10 @@ dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bo
 // would end, about those (terminal_programs.odin); then does what was asked,
 // unless cancelled. Before each question, and before doing it, the flow waits
 // for every write under way to land (the writer thread saves): a file a write
-// saved isn't asked about, and a failed write stops the flow
+// saved isn't asked about, and a failed write stops the flow. Last, a git
+// command quitting would end (a commit with its hooks, a push) is waited for,
+// a dialog saying so with a way to go on without it: a hook can run forever.
+// One that fails stops the flow, so its reason is seen
 
 Closing_Pane :: distinct ^Pane
 Quit :: struct {}
@@ -550,6 +602,8 @@ Unsaved_Flow :: struct {
 	programs: Programs_Step,
 	ending:   [dynamic]^Pane, // checked terminals; nil for one closed meanwhile
 	check:    ^Programs_Check,
+
+	git_let_go: bool, // the user goes on without waiting for git
 }
 
 Programs_Step :: enum {
@@ -564,8 +618,8 @@ Programs_Step :: enum {
 @(private = "file")
 asked_by_flow :: proc(purpose: Dialog_Purpose) -> bool {
 	#partial switch p in purpose {
-	case Unsaved_Step, Ending_Programs: return true
-	case Overwriting:                   return p.in_flow
+	case Unsaved_Step, Ending_Programs, Waiting_For_Git: return true
+	case Overwriting: return p.in_flow
 	}
 	return false
 }
@@ -645,6 +699,7 @@ unsaved_reset :: proc() {
 	u.check = nil
 	u.programs = .Unchecked
 	clear(&u.ending)
+	u.git_let_go = false
 }
 
 
@@ -742,6 +797,12 @@ unsaved_next :: proc() {
 	if u.programs != .Confirmed {
 		check_programs()
 		if u.programs != .Confirmed do return
+	}
+
+	// So is a git command
+	if !u.git_let_go && flow_waits_for_git() {
+		ask_git_wait()
+		return
 	}
 
 	switch t in u.then {
@@ -882,6 +943,93 @@ programs_answer :: proc(confirmed: bool) {
 }
 
 
+// Whether a git command runs that what the flow ends with would end, or, when
+// it opens another folder, leave out of sight
+@(private = "file")
+flow_waits_for_git :: proc() -> bool {
+	#partial switch _ in g.unsaved.then {
+	case Quit, Restarting: return git_command_running()
+	case Open_Folder:      return g.git.remote != nil
+	}
+	return false
+}
+
+
+// Says the flow waits for the git command under way, and offers to go on
+// without it. The dialog goes once the command ended (unsaved_git_ended)
+@(private = "file")
+ask_git_wait :: proc() {
+	name := git_command_name()
+
+	title := fmt.tprintf("Waiting for the %s", name)
+	then, button, now: string
+	#partial switch _ in g.unsaved.then {
+	case Quit:
+		then, button, now = "typo quits", "Quit now", "Quitting now ends it"
+	case Restarting:
+		then, button, now = "typo restarts", "Restart now", "Restarting now ends it"
+	case Open_Folder:
+		then, button = "The other folder opens", "Open now"
+		now = "Opened now, it goes on, and typo says if it fails"
+	}
+
+	// Ended in its middle, a commit can leave the index locked
+	_, leaves := g.unsaved.then.(Open_Folder)
+	locks := !leaves && name == "commit"
+	after := locks ? ", which can leave the repository locked" : ""
+
+	dialog_show(
+		title,
+		fmt.tprintf("git %s is still running. %s once it is done. %s%s.", name, then, now, after),
+		.Git_Branch,
+		{{button, .Danger}, {"Cancel", .Normal}},
+		focus = 1,
+		cancel = 1,
+		purpose = Waiting_For_Git{},
+	)
+}
+
+
+// Go on without waiting for git, or Cancel
+@(private = "file")
+git_wait_answer :: proc(confirmed: bool) {
+	if !confirmed {
+		unsaved_reset()
+		return
+	}
+
+	g.unsaved.git_let_go = true
+	unsaved_next()
+}
+
+
+// A git command ended: a flow waiting for it goes on, one it failed under
+// stops, so the failure isn't missed. `left`: it ran in the repository before,
+// which opening a folder doesn't wait for
+unsaved_git_ended :: proc(failed, left: bool) {
+	#partial switch _ in g.unsaved.then {
+	case Quit, Restarting:
+	case Open_Folder:
+		if left do return
+	case:
+		return
+	}
+
+	if failed {
+		unsaved_reset()
+		return
+	}
+
+	_, waits := g.dialog.purpose.(Waiting_For_Git)
+	if !waits do return
+
+	// At the next unsaved_frame, once this result was taken in
+	dialog_close()
+	g.unsaved.waiting = true
+	wake_main_loop(nil)
+}
+
+
 // Save, Don't save or Cancel for the file in `p`, the pane asked about. One
 // not among those to ask about has closed since: only Cancel means anything
 @(private = "file")
@@ -897,8 +1045,11 @@ unsaved_answer :: proc(p: ^Pane, choice: int) {
 		}
 
 		e := pane_editor(p)
-		if ask_overwrite(e, in_flow = true) do return
-		unsaved_save(e)
+		if e.disk.pending != nil {
+			ask_overwrite(e, .Changed, in_flow = true)
+		} else {
+			unsaved_save(e, .Ask_In_Flow)
+		}
 
 	case 1: // Don't save
 		if asked do ordered_remove(&u.asking, index)
@@ -910,11 +1061,29 @@ unsaved_answer :: proc(p: ^Pane, choice: int) {
 }
 
 
+// Whether the flow has yet to settle a file's changes
+unsaved_asks_about :: proc(e: ^Editor) -> bool {
+	for p in g.unsaved.asking {
+		if pane_editor(p).doc == e.doc do return true
+	}
+	return false
+}
+
+
+// The flow waits for its question's answer, no longer for the write
+unsaved_hold :: proc() {
+	g.unsaved.waiting = false
+}
+
+
 // Saves a file the flow asked about, then goes on (asking again if it is
 // edited before the write landed)
 @(private = "file")
-unsaved_save :: proc(e: ^Editor) {
-	if !editor_save(e) {
+unsaved_save :: proc(e: ^Editor, over := Save_Over.Replace) {
+	saved := editor_save(e, over = over)
+	if asked_by_flow(g.dialog.purpose) do return // written at once, and asked about
+
+	if !saved {
 		name := strings.clone(relative_to_root(e.path), context.temp_allocator)
 		unsaved_reset()
 		message := fmt.tprintf("%s could not be saved, so nothing was closed.", name)

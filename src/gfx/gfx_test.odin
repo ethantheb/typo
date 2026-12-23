@@ -3,6 +3,7 @@ package gfx
 import "core:testing"
 
 import clay "../../vendor/clay-odin"
+import sdl "../../vendor/sdl3"
 
 // Every built-in theme has a unique key and all of its syntax colors set
 @(test)
@@ -119,4 +120,38 @@ test_font_weights :: proc(t: ^testing.T) {
 
 	md, _ = markdown_family_sources(&sf, "Upright")
 	testing.expect(t, md[.Italic].synthetic_italic && !md[.Regular].synthetic_italic)
+}
+
+
+// Clips and overlays nest to any depth, each clip within the one around it,
+// and ending one restores it
+@(test)
+test_clips_nest_deep :: proc(t: ^testing.T) {
+	DEPTH :: 200
+	begin_frame()
+	defer begin_frame()
+
+	// Each a pixel narrower on the left
+	for i in 0 ..< i32(DEPTH) {
+		push_clip({i, 0, 1000, 10})
+		clip, clipped := current_clip()
+		testing.expect(t, clipped)
+		testing.expect_value(t, clip, sdl.Rect{i, 0, 1000 - i, 10})
+	}
+	for i := i32(DEPTH) - 1; i >= 0; i -= 1 {
+		clip, _ := current_clip()
+		testing.expect_value(t, clip, sdl.Rect{i, 0, 1000 - i, 10})
+		pop_clip()
+	}
+	_, clipped := current_clip()
+	testing.expect(t, !clipped, "a clip is left")
+
+	// The innermost overlay alone covers what is drawn
+	for i in 0 ..< DEPTH {
+		push_overlay({0, 200, 0, i == DEPTH - 1 ? 255 : 0})
+	}
+	under := clay.Color{100, 100, 100, 255}
+	testing.expect_value(t, apply_overlays(under), clay.Color{0, 200, 0, 255})
+	pop_overlay()
+	testing.expect_value(t, apply_overlays(under), under)
 }

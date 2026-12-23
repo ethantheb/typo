@@ -325,6 +325,7 @@ read_commit_version :: proc(
 	id: Oid,
 	parent: bool,
 	allocator := context.allocator,
+	marked: ^bool = nil,
 ) -> (
 	data: []u8,
 	blob: Oid,
@@ -335,6 +336,6 @@ read_commit_version :: proc(
 	if !found do return
 
 	crel := strings.clone_to_cstring(rel, context.temp_allocator)
-	data, problem = blob_text(r, &blob, crel, allocator)
+	data, problem = unmarked_text(r, &blob, crel, allocator, marked)
 	return data, blob, problem == "", problem
 }

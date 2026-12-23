@@ -78,6 +78,7 @@ Env :: struct {
 	response:    proc(c: ^Client, r: Request, resp: lsp.Response),
 	apply_edit:  proc(c: ^Client, x: ^lsp.Apply_Edit), // a server's workspace/applyEdit
 	wake:        lsp.Notify_Proc,    // from any thread: run a frame
+	real_path:   proc(path: string) -> string, // lsp.Client_Config's
 }
 
 Config :: struct {
@@ -429,6 +430,7 @@ start_client :: proc(c: ^Client, s: ^Server, root: string) {
 		settings     = s.settings,
 		init_options = s.init_options,
 		log_path     = log_path(s.name, root),
+		real_path    = env.real_path,
 	}
 	c.client = new(lsp.Client)
 	lsp.client_start(c.client, config, env.wake, nil)

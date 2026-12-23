@@ -151,8 +151,11 @@ frame_subclass :: proc "system" (
 		return result
 
 	// The pointer over the strip and the background: SDL sees it leave, so
-	// what it hovered last would stay lit. Then the maximize button's hover
+	// what it hovered last would stay lit. Then the maximize button's hover.
+	// The perf suite's pointer is its own (app_event)
 	case win.WM_NCMOUSEMOVE:
+		if g.perf != nil do break
+
 		if p, inside := client_point(hwnd, lparam); inside {
 			g.mouse_pos = p
 			wake_main_loop(nil)
@@ -319,6 +322,20 @@ frame_platform_press :: proc(p: [2]f32, right: bool) -> bool {
 
 	win.SendMessageW(hwnd, win.WM_NCLBUTTONDOWN, hit, at)
 	win.SendMessageW(hwnd, win.WM_NCMOUSELEAVE, 0, 0)
+	return true
+}
+
+
+// Sends typo's own window the pointer moving over a point the system has (the
+// strip, the background), for the perf suite. False where it can't be sent
+frame_platform_move :: proc(p: [2]f32) -> bool {
+	hwnd, at, ok := screen_lparam(p)
+	if !ok do return false
+
+	hit := win.WPARAM(win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, at))
+	if hit == win.HTCLIENT do return false
+
+	win.SendMessageW(hwnd, win.WM_NCMOUSEMOVE, hit, at)
 	return true
 }
 

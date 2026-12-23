@@ -129,36 +129,59 @@ line_end :: proc(b: ^Buffer, line: int) -> int {
 
 // Zero-based line containing `offset`
 offset_to_line :: proc(b: ^Buffer, offset: int) -> int {
+	piece, at, line := piece_holding(b, offset)
+	if piece.length == 0 do return line
+	return line + lf_count(&b.stores[piece.source], piece.start, piece.start + at)
+}
+
+
+// Bytes before an offset point_at looks through for its line's start
+@(private = "file")
+LINE_LOOK_BACK :: 256
+
+
+point_at :: proc(b: ^Buffer, offset: int) -> Point {
+	piece, at, row := piece_holding(b, offset)
+	if piece.length > 0 {
+		store := &b.stores[piece.source]
+		row += lf_count(store, piece.start, piece.start + at)
+
+		// The line mostly starts a little before the offset, in the same piece
+		near := min(at, LINE_LOOK_BACK)
+		before := store_bytes(store, piece.start + at - near, near)
+		#reverse for c, i in before {
+			if c == '\n' do return {row, near - i - 1}
+		}
+	}
+	return {row, offset - line_start(b, row)}
+}
+
+
+// The piece holding `offset`, the offset's place in it and the line the piece
+// starts on. At the text's end there is none (its length 0), only the last line
+@(private = "file")
+piece_holding :: proc(b: ^Buffer, offset: int) -> (piece: Piece, at, line: int) {
 	t := b.root
-	offset := offset
-	line := 0
+	at = offset
 	for t != NIL {
 		n := &b.nodes[t]
 		left := &b.nodes[n.left]
-		if offset < left.len {
+		if at < left.len {
 			t = n.left
 			continue
 		}
 
-		offset -= left.len
+		at -= left.len
 		line += left.lf
-		if offset < n.piece.length {
-			store := &b.stores[n.piece.source]
-			return line + lf_count(store, n.piece.start, n.piece.start + offset)
+		if at < n.piece.length {
+			return n.piece, at, line
 		}
 
-		offset -= n.piece.length
+		at -= n.piece.length
 		line += n.piece.lf
 		t = n.right
 	}
-
-	return line
-}
-
-
-point_at :: proc(b: ^Buffer, offset: int) -> Point {
-	row := offset_to_line(b, offset)
-	return {row, offset - line_start(b, row)}
+	return
 }
 
 
@@ -171,26 +194,47 @@ take_changes :: proc(b: ^Buffer, allocator := context.temp_allocator) -> []Chang
 }
 
 
-// Call before replacing [offset, offset+old_len); finish with end_change
+// Call before replacing [offset, offset+old_len), which holds `old_lf` line
+// feeds; finish with end_change
 @(private)
-begin_change :: proc(b: ^Buffer, offset, old_len: int) -> Change {
+begin_change :: proc(b: ^Buffer, offset, old_len, old_lf: int) -> Change {
+	start := point_at(b, offset)
 	return {
 		offset  = offset,
 		old_len = old_len,
-		start   = point_at(b, offset),
-		old_end = point_at(b, offset + old_len),
+		start   = start,
+		old_end = point_past(b, start, offset + old_len, old_len, old_lf),
 	}
 }
 
 
 @(private)
-end_change :: proc(b: ^Buffer, c: Change, new_len: int) {
+end_change :: proc(b: ^Buffer, c: Change, new_len, new_lf: int) {
 	c := c
 	c.new_len = new_len
-	c.new_end = point_at(b, c.offset + new_len)
+	c.new_end = point_past(b, c.start, c.offset + new_len, new_len, new_lf)
 
 	append(&b.changes, c)
 	b.version += 1
+}
+
+
+// The point at `end`, `length` bytes holding `lf` line feeds past `start`:
+// looked up only when it is on another line, as most edits stay on theirs
+@(private = "file")
+point_past :: proc(b: ^Buffer, start: Point, end, length, lf: int) -> Point {
+	if lf == 0 do return {start.row, start.col + length}
+
+	row := start.row + lf
+	return {row, end - line_start(b, row)}
+}
+
+
+// The line feeds in [offset, offset+count)
+@(private)
+lf_within :: proc(b: ^Buffer, offset, count: int) -> int {
+	if count == 0 do return 0
+	return offset_to_line(b, offset + count) - offset_to_line(b, offset)
 }
 
 

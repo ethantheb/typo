@@ -964,7 +964,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.make_directory_all(folder)
 		_ = os.write_entire_file(one, "one\n")
 		_ = os.write_entire_file(two, "two\n")
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		git_workspace_changed()
 		gp.since = time.tick_now()
 		return false
@@ -978,6 +978,7 @@ phase_git_menus :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the folder's untracked files are listed", shown)
 		if !shown do return git_menus_end(sidebar_was)
 		workspace_expand(&g.workspace, {folder})
+		workspace_wait()
 		p.mark_frame = frame
 		step = 1
 
@@ -1136,7 +1137,7 @@ git_menus_end :: proc(sidebar_was: bool) -> bool {
 	// so the phases after it find the repository as it was
 	perf_git(git_perf.repo, "reset", "-q", "--", MENU_FOLDER)
 	_ = os.remove_all(repo_file(MENU_FOLDER))
-	workspace_refresh(&g.workspace)
+	perf_refresh_tree()
 	git_workspace_changed()
 	g.sidebar_visible = sidebar_was
 	return true

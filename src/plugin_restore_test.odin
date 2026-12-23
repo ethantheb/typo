@@ -415,6 +415,15 @@ test_plugin_files :: proc(t: ^testing.T) {
 	on_disk, _ = os.read_entire_file(b, context.temp_allocator)
 	testing.expect_value(t, string(on_disk), "new disk\n")
 
+	// Its byte order mark isn't the plugin's to see, and stays
+	write_in(root, "b.txt", "\ufeffmarked\n")
+	token = open_token(t, p, `{"path":"b.txt"}`, false)
+	text, _ = plugin_file_text(p, token)
+	testing.expect_value(t, text, "marked\n")
+	token = open_token(t, p, `{"path":"b.txt","write":true}`, false)
+	testing.expect_value(t, plugin_file_write(p, token, "again\n"), "")
+	testing.expect_value(t, read_in(root, "b.txt"), "\ufeffagain\n")
+
 	// Outside the project, or without the capability
 	_, problem = api_prepare(p, "files.open", `{"path":"../outside.txt","write":true}`)
 	testing.expectf(t, strings.contains(problem, "outside the project"), "%q", problem)

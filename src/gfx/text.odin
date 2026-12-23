@@ -3,7 +3,6 @@ package gfx
 import "core:c"
 import "core:hash"
 import "core:math"
-import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -81,8 +80,7 @@ TEXT_CACHE_EVICT_FRAMES :: 120
 
 // System fonts tried, in order, for characters the bundled fonts lack:
 // monospace symbols and box drawing first, then symbols and emoji, then other
-// scripts. Missing files are skipped. A font gets them only once some text
-// needs a character it lacks, since opening them all takes milliseconds
+// scripts. Missing files are skipped (fallback.odin opens them)
 when ODIN_OS == .Windows {
 	FALLBACK_FONTS := []string {
 		"CascadiaMono.ttf", // box drawing, block elements, powerline, braille
@@ -143,10 +141,9 @@ Text_Entry :: struct {
 
 Text_System :: struct {
 	engine:         ^ttf.TextEngine,
-	fallback_paths: [dynamic]string, // FALLBACK_FONTS that exist on this system
-	found_paths:    bool,            // fallback_paths has been filled in
 	fonts:          map[Font_Key]^ttf.Font,
-	fallbacks:      map[^ttf.Font][dynamic]^ttf.Font, // attached to each font, at its size
+	fallback_sets:  [dynamic]^Fallback_Set, // owned; one for each size and fit
+	backing:        map[^ttf.Font]Backing,  // the fonts that needed fallback fonts
 	// Each id's font without fallbacks, for asking what it covers itself
 	// (TTF_FontHasGlyph on a font with fallbacks also searches them)
 	bare:           [Font_Id]^ttf.Font,
@@ -241,14 +238,14 @@ bundled_mono :: proc(weight: int, italic := false) -> Font_Source {
 text_destroy :: proc(ts: ^Text_System) {
 	text_clear_caches(ts)
 	delete(ts.fonts)
-	delete(ts.fallbacks)
+	delete(ts.fallback_sets)
+	delete(ts.backing)
+	fallbacks_stop()
 
 	for font in ts.bare {
-		if font != nil do ttf.CloseFont(font)
+		if font != nil do close_font(font)
 	}
 	for src in ts.sources do delete(src.path)
-	for path in ts.fallback_paths do delete(path)
-	delete(ts.fallback_paths)
 
 	delete(ts.texts)
 	delete(ts.char_widths)
@@ -266,23 +263,22 @@ set_scale :: proc(ts: ^Text_System, display_scale: f32) {
 	if display_scale == scale do return
 
 	scale = display_scale
-	if ts.ready do text_clear_caches(ts)
+	if ts.ready do text_clear_caches(ts, keep_fallbacks = true)
 }
 
 
-// Drops every font and text object
-text_clear_caches :: proc(ts: ^Text_System) {
+// Drops every font and text object, the fallback fonts too unless they stand in
+// until the new ones are open
+text_clear_caches :: proc(ts: ^Text_System, keep_fallbacks := false) {
 	for _, entry in ts.texts do ttf.DestroyText(entry.text)
 	clear(&ts.texts)
-	for _, font in ts.fonts do ttf.CloseFont(font)
+	for _, font in ts.fonts do close_font(font)
 	clear(&ts.fonts)
-
-	// After the fonts that use them
-	for _, list in ts.fallbacks {
-		for font in list do ttf.CloseFont(font)
-		delete(list)
+	if keep_fallbacks {
+		fallbacks_keep(ts)
+	} else {
+		fallbacks_clear(ts)
 	}
-	clear(&ts.fallbacks)
 
 	clear(&ts.char_widths)
 	clear(&ts.cell_pixels)
@@ -309,7 +305,7 @@ text_attach_renderer :: proc(ts: ^Text_System) -> bool {
 	lcd_blend := renderer_has_lcd_blend()
 	if lcd_blend != ts.lcd_blend {
 		ts.lcd_blend = lcd_blend
-		text_clear_caches(ts)
+		text_clear_caches(ts, keep_fallbacks = true)
 	}
 	return true
 }
@@ -345,9 +341,9 @@ text_set_contrast :: proc(ts: ^Text_System, c: clay.Color, contrast: f32) {
 	// The renderer's atlas keeps a fallback's glyphs under the font it backs
 	// up, dropped only with that font's own glyphs: they go even where its own
 	// mapping stays (a bold face, when only the contrast changed)
-	for font, list in ts.fallbacks {
-		_ = ttf.SetFontCoverageTable(font, nil)
-		for fallback in list do set_coverage(ts, fallback)
+	for font in ts.backing do _ = ttf.SetFontCoverageTable(font, nil)
+	for set in ts.fallback_sets {
+		for fallback in set.fonts do set_coverage(ts, fallback)
 	}
 
 	// Each font drops its glyphs, and its text objects their layouts
@@ -373,7 +369,7 @@ text_set_antialiasing :: proc(ts: ^Text_System, aa: Antialiasing) {
 
 	ts.antialiasing = aa
 	ts.cleartype, ts.subpixel_order = cleartype, order
-	text_clear_caches(ts)
+	text_clear_caches(ts, keep_fallbacks = true)
 }
 
 
@@ -392,7 +388,7 @@ renderer_has_lcd_blend :: proc() -> bool {
 
 // The subpixel order fonts are rendered for now (ttf.SetFontLCD), 0 for gray.
 // At 2x and above gray is as sharp, as on macOS
-@(private = "file")
+@(private)
 lcd_order :: proc(ts: ^Text_System) -> i32 {
 	if !ts.lcd_blend do return 0
 
@@ -410,7 +406,7 @@ lcd_order :: proc(ts: ^Text_System) -> i32 {
 // enhancing contrast, which DirectWrite does only for dark text but thin light
 // text needs as much. Heavier weights get less, so the gaps in bold letters
 // (the dot of an i) stay open; lighter ones more
-@(private = "file")
+@(private)
 set_coverage :: proc(ts: ^Text_System, font: ^ttf.Font) {
 	b, contrast := ts.coverage_for[0], ts.coverage_for[1]
 	if b < 0 do return
@@ -437,9 +433,10 @@ set_coverage :: proc(ts: ^Text_System, font: ^ttf.Font) {
 }
 
 
-// Opens a font for drawing: fitted to pixels as `fit` says, smoothed as set
-@(private = "file")
-open_font :: proc(ts: ^Text_System, src: Font_Source, size: f32, fit: Glyph_Fit) -> ^ttf.Font {
+// Opens a font for drawing: fitted to pixels as `fit` says, smoothed for the
+// subpixel order `lcd` (lcd_order). Any thread
+@(private)
+open_font :: proc(src: Font_Source, size: f32, fit: Glyph_Fit, lcd: i32) -> ^ttf.Font {
 	font := open_font_file(src, size)
 	if font == nil do return nil
 
@@ -449,13 +446,13 @@ open_font :: proc(ts: ^Text_System, src: Font_Source, size: f32, fit: Glyph_Fit)
 	case .Unhinted: ttf.SetFontHinting(font, .NONE)
 	}
 	_ = ttf.SetFontSubpixelPositioning(font, true)
-	_ = ttf.SetFontLCD(font, lcd_order(ts))
+	_ = ttf.SetFontLCD(font, lcd)
 	return font
 }
 
 
 // How an open font's glyphs are fitted, for the fallback fonts that back it up
-@(private = "file")
+@(private)
 font_fit :: proc(font: ^ttf.Font) -> Glyph_Fit {
 	return ttf.GetFontHinting(font) == .NONE ? .Unhinted : .Hinted
 }
@@ -478,7 +475,7 @@ open_font_file :: proc(src: Font_Source, size: f32) -> ^ttf.Font {
 	_ = sdl.SetFloatProperty(props, ttf.PROP_FONT_CREATE_SIZE_FLOAT, size)
 	_ = sdl.SetNumberProperty(props, ttf.PROP_FONT_CREATE_FACE_NUMBER, src.face)
 
-	font := ttf.OpenFontWithProperties(props)
+	font := open_with(props)
 	if font != nil && src.synthetic_italic {
 		ttf.SetFontStyle(font, {.ITALIC})
 	}
@@ -507,7 +504,7 @@ text_set_source :: proc(ts: ^Text_System, id: Font_Id, src: Font_Source) {
 
 	clear(&ts.widths)
 	if ts.bare[id] != nil {
-		ttf.CloseFont(ts.bare[id])
+		close_font(ts.bare[id])
 		ts.bare[id] = nil
 	}
 
@@ -517,8 +514,8 @@ text_set_source :: proc(ts: ^Text_System, id: Font_Id, src: Font_Source) {
 }
 
 
-// Closes the fonts opened for an id, with their text objects, fallbacks and
-// what was measured with them
+// Closes the fonts opened for an id, with their text objects and what was
+// measured with them. Their fallback fonts back others up too, and stay open
 @(private = "file")
 close_fonts :: proc(ts: ^Text_System, id: Font_Id) {
 	stale := make([dynamic]Font_Key, context.temp_allocator)
@@ -526,20 +523,9 @@ close_fonts :: proc(ts: ^Text_System, id: Font_Id) {
 		if key.id != id do continue
 		append(&stale, key)
 
-		dead := make([dynamic]Text_Key, context.temp_allocator)
-		for text_key, entry in ts.texts {
-			if text_key.font != font do continue
-			ttf.DestroyText(entry.text)
-			append(&dead, text_key)
-		}
-		for k in dead do delete_key(&ts.texts, k)
-
-		ttf.CloseFont(font)
-		if list, ok := ts.fallbacks[font]; ok {
-			for fallback in list do ttf.CloseFont(fallback)
-			delete(list)
-			delete_key(&ts.fallbacks, font)
-		}
+		drop_texts(ts, font)
+		delete_key(&ts.backing, font)
+		close_font(font)
 	}
 
 	for key in stale {
@@ -558,7 +544,8 @@ text_get_font :: proc(ts: ^Text_System, id: Font_Id, size: u16) -> ^ttf.Font {
 		return font
 	}
 
-	font := open_font(ts, ts.sources[id], f32(size) * scale, glyph_fit(id))
+	pixels := f32(size) * scale
+	font := open_font(ts.sources[id], pixels, glyph_fit(id), lcd_order(ts))
 	if font == nil {
 		sdl.Log("opening font %d failed: %s", i32(id), sdl.GetError())
 		return nil
@@ -583,6 +570,7 @@ cell_text_width :: proc(ts: ^Text_System, font: ^ttf.Font, size: u16, s: string)
 	cell := cell_pixels(ts, size, nil)
 	if cell <= 0 do return 0
 
+	s := without_missing(ts, font, s)
 	cells := 0
 	for i := 0; i < len(s); {
 		// ASCII is a cell a byte
@@ -638,62 +626,6 @@ cell_pixels :: proc(ts: ^Text_System, size: u16, regular: ^ttf.Font) -> f32 {
 }
 
 
-// --- Fallback fonts ----------------------------------------------------------------
-
-// Attaches the fallback fonts to `font` if `s` has a character it lacks
-ensure_fallbacks :: proc(ts: ^Text_System, font: ^ttf.Font, s: string) {
-	if font in ts.fallbacks do return
-
-	for r in s {
-		// Until fallbacks are attached, this asks the font itself
-		if r < 0x80 || ttf.FontHasGlyph(font, u32(r)) {
-			continue
-		}
-		if !ts.found_paths do find_fallback_paths(ts)
-
-		list := make([dynamic]^ttf.Font, 0, len(ts.fallback_paths))
-		size := ttf.GetFontSize(font)
-		fit := font_fit(font)
-		for path in ts.fallback_paths {
-			fallback := open_font(ts, {path = path}, size, fit)
-			if fallback == nil do continue
-
-			set_coverage(ts, fallback)
-			if ttf.AddFallbackFont(font, fallback) {
-				append(&list, fallback)
-			} else {
-				ttf.CloseFont(fallback)
-			}
-		}
-		ts.fallbacks[font] = list
-		return
-	}
-}
-
-
-@(private = "file")
-find_fallback_paths :: proc(ts: ^Text_System) {
-	ts.found_paths = true
-
-	when ODIN_OS == .Windows {
-		windir := os.get_env("WINDIR", context.temp_allocator)
-		windows := windir != "" ? windir : `C:\Windows`
-		font_dir := strings.concatenate({windows, `\Fonts\`}, context.temp_allocator)
-	} else {
-		font_dir := ""
-	}
-
-	for name in FALLBACK_FONTS {
-		path := strings.concatenate({font_dir, name})
-		if os.exists(path) {
-			append(&ts.fallback_paths, path)
-		} else {
-			delete(path)
-		}
-	}
-}
-
-
 // Whether the font itself has a glyph for `r`, as opposed to one of
 // its fallbacks. Fallback glyphs have their own advance, so monospace layouts
 // (editor, terminal) draw them separately at their column
@@ -719,13 +651,27 @@ text_get :: proc(ts: ^Text_System, font: ^ttf.Font, s: string) -> ^ttf.Text {
 	}
 
 	ensure_fallbacks(ts, font, s)
-	text := ttf.CreateText(ts.engine, font, cstring(raw_data(s)), uint(len(s)))
+	shown := without_missing(ts, font, s)
+	text := ttf.CreateText(ts.engine, font, cstring(raw_data(shown)), uint(len(shown)))
 	if text == nil do return nil
 
 	// Otherwise SDL_ttf hides leading whitespace, shifting runs that start with a space
 	_ = ttf.SetTextWrapWhitespaceVisible(text, true)
 	ts.texts[key] = {text, ts.frame}
 	return text
+}
+
+
+// Drops a font's text objects
+@(private)
+drop_texts :: proc(ts: ^Text_System, font: ^ttf.Font) {
+	dead := make([dynamic]Text_Key, context.temp_allocator)
+	for key, entry in ts.texts {
+		if key.font != font do continue
+		ttf.DestroyText(entry.text)
+		append(&dead, key)
+	}
+	for key in dead do delete_key(&ts.texts, key)
 }
 
 
@@ -832,6 +778,17 @@ metrics_guess :: proc(size: u16) -> Font_Metrics {
 }
 
 
+// The size of `s` (one line) drawn in a font, in device pixels
+string_pixels :: proc(ts: ^Text_System, font: ^ttf.Font, s: string) -> [2]i32 {
+	ensure_fallbacks(ts, font, s)
+	shown := without_missing(ts, font, s)
+
+	w, h: i32
+	_ = ttf.GetStringSize(font, cstring(raw_data(shown)), uint(len(shown)), &w, &h)
+	return {w, h}
+}
+
+
 // Width of `s` (one line) drawn in a font, cached
 text_width :: proc(ts: ^Text_System, id: Font_Id, size: u16, s: string) -> f32 {
 	if len(s) == 0 do return 0
@@ -845,10 +802,7 @@ text_width :: proc(ts: ^Text_System, id: Font_Id, size: u16, s: string) -> f32 {
 	font := text_get_font(ts, id, size)
 	if font == nil do return 0
 
-	ensure_fallbacks(ts, font, s)
-	w, h: i32
-	_ = ttf.GetStringSize(font, cstring(raw_data(s)), uint(len(s)), &w, &h)
-
+	w := string_pixels(ts, font, s).x
 	if len(ts.widths) >= WIDTH_CACHE_MAX do clear(&ts.widths)
 	width := f32(w) / scale
 	ts.widths[key] = width
@@ -873,10 +827,14 @@ text_fit :: proc(ts: ^Text_System, id: Font_Id, size: u16, s: string, max_w: f32
 	}
 
 	if font := text_get_font(ts, id, size); font != nil {
+		ensure_fallbacks(ts, font, s)
+		shown := without_missing(ts, font, s)
+
 		mw: i32
 		ml: uint
 		max_px := i32(max_w * scale)
-		_ = ttf.MeasureString(font, cstring(raw_data(s)), uint(len(s)), max_px, &mw, &ml)
+		text := cstring(raw_data(shown))
+		_ = ttf.MeasureString(font, text, uint(len(shown)), max_px, &mw, &ml)
 		n = int(ml)
 	}
 	return max(n, first_rune_len(s))

@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
-import "core:thread"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -224,7 +223,7 @@ launch_window :: proc(folder: string) {
 	l := new(Launch, heap)
 	l.exe = strings.clone(exe, heap)
 	l.folder = strings.clone(folder, heap)
-	thread.create_and_start_with_poly_data(l, launch_proc, self_cleanup = true)
+	start_detached(l, launch_proc)
 }
 
 

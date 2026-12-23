@@ -32,8 +32,9 @@ terminal_handle_event :: proc(t: ^Terminal, event: ^sdl.Event) -> bool {
 	}
 	if key.key == sdl.K_F12 do return false // Clay debug view
 
-	// With the shell gone, Enter starts it again
-	if !s.running {
+	// With the shell gone, Enter starts it again. One yet to start gets what
+	// is typed once it does
+	if !s.running && !s.awaited {
 		if key.key == sdl.K_RETURN || key.key == sdl.K_KP_ENTER {
 			terminal_start_shell(t)
 		}
@@ -158,9 +159,9 @@ key_in_run :: proc(first: term.Key, sc, first_sc: sdl.Scancode) -> term.Key {
 }
 
 
-// Mouse over the cell grid: selection, the wheel, and mouse reporting for
-// programs that ask for it (vim, htop, ...). Holding Shift selects text even
-// while a program has mouse reporting on
+// Mouse over the cell grid: selection, and mouse reporting for programs that
+// ask for it (vim, htop, ...). Holding Shift selects text even while a program
+// has mouse reporting on
 terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 	s := &t.session
 	rel := g.mouse_pos - {t.view.x, t.view.y}
@@ -208,14 +209,23 @@ terminal_mouse :: proc(t: ^Terminal, element: clay.ElementId) {
 		term.session_send_mouse(s, .Motion, t.reporting ? .Left : .Unknown, mods, px, t.reporting)
 	}
 	t.last_cell = {col, row}
+}
 
-	// The wheel scrolls the history smoothly, the terminal_lines setting a notch
-	// (see terminal_scroll); a touchpad's follows the fingers
-	if !inside {
-		t.wheel_rest = 0
+
+// The wheel scrolls the history smoothly, the terminal_lines setting a notch
+// (see terminal_scroll); a touchpad's follows the fingers. A full-screen
+// program gets it instead
+terminal_wheel :: proc(t: ^Terminal, element: clay.ElementId, reach: bool) {
+	over := pointer_in(element)
+	if !over do t.wheel_rest = 0
+	if !wheel_takes(rawptr(t), reach, over) || g.wheel.y == 0 {
 		return
 	}
-	if g.wheel.y == 0 do return
+
+	s := &t.session
+	px := (g.mouse_pos - {t.view.x, t.view.y}) * gfx.scale
+	mods := term_mods(sdl.GetModState())
+	report := s.running && mods & term.MOD_SHIFT == {} && term.session_mouse_tracking(s)
 
 	notches := wheel_amount(g.settings.terminal_touchpad).y
 	lines := f32(g.settings.terminal_lines)

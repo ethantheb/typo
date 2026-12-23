@@ -552,10 +552,11 @@ closes_on_press_outside :: proc() -> bool {
 	       g.lsp.completion.open ||
 	       g.lsp.rename.open ||
 	       g.project_picker.open ||
+	       plugin_popup_showing() ||
 	       g.finder.open ||
 	       g.settings_window.open ||
 	       g.goto_line.open ||
-	       g.rename.active ||
+	       rename_has_keys() ||
 	       find_has_keys()
 }
 

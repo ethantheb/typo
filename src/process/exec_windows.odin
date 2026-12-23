@@ -23,7 +23,7 @@ find_executable :: proc(name: string, allocator := context.allocator) -> string 
 	}
 
 	// Each folder on PATH
-	path := os.get_env("PATH", context.temp_allocator)
+	path := env_value("PATH", context.temp_allocator)
 	for entry in strings.split_iterator(&path, ";") {
 		dir := strings.trim(entry, `"`)
 		if !filepath.is_abs(dir) do continue
@@ -44,7 +44,7 @@ try_extensions :: proc(path: string) -> string {
 		return path
 	}
 
-	exts := os.get_env("PATHEXT", context.temp_allocator)
+	exts := env_value("PATHEXT", context.temp_allocator)
 	if exts == "" do exts = ".COM;.EXE;.BAT;.CMD"
 	for ext in strings.split_iterator(&exts, ";") {
 		if ext == "" do continue

@@ -627,6 +627,8 @@ UI_EVENT_NAMES := [Ui_Event]string {
 	.Click  = "click",
 	.Submit = "submit",
 	.Change = "change",
+	.Show   = "show",
+	.Close  = "close",
 }
 
 

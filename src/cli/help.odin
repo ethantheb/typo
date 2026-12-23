@@ -9,8 +9,8 @@ import "core:fmt"
 // clientInfo and --version read it)
 VERSION :: "0.1"
 
-// The commit built, from build.py (`git describe --always --dirty`); "" when
-// built some other way
+// The commit built, from build.py (`git describe --always --dirty`), in
+// parentheses so Odin never reads it as a number; "" when built some other way
 COMMIT :: #config(TYPO_COMMIT, "")
 
 @(private = "file")
@@ -50,7 +50,7 @@ Environment:
 // "typo 0.1 (commit)", or without the commit
 version_text :: proc() -> string {
 	if COMMIT == "" do return "typo " + VERSION
-	return "typo " + VERSION + " (" + COMMIT + ")"
+	return "typo " + VERSION + " " + COMMIT
 }
 
 

@@ -213,7 +213,7 @@ size_begin :: proc(p: ^Perf) {
 
 	ss.long_file = strings.clone(path_in_dir(p, LONG_NAME))
 	_ = os.write_entire_file(ss.long_file, transmute([]u8)string("long\n"))
-	workspace_refresh(&g.workspace)
+	perf_refresh_tree()
 	finder_invalidate()
 
 	if g.panes.root == nil {
@@ -232,7 +232,7 @@ size_end :: proc() {
 	g.mouse_pos = ss.mouse
 
 	_ = os.remove(ss.long_file)
-	workspace_refresh(&g.workspace)
+	perf_refresh_tree()
 	finder_invalidate()
 
 	delete(ss.side)

@@ -27,6 +27,7 @@ Text_Area :: struct {
 	dragging:    bool,
 	drag_from:   int,    // where the press was, for word and line drags
 	wrap:        bool,   // long lines break at the box's width instead of scrolling sideways
+	min_rows:    int,    // its least height in rows (0: TEXT_AREA_MIN_LINES)
 
 	// The widest line's width, measured while scrolled sideways, and the buffer
 	// version it was measured in
@@ -146,7 +147,8 @@ text_area_line_height :: proc() -> f32 {
 
 // The box's height for its rows, within its limits
 text_area_height :: proc(ta: ^Text_Area) -> f32 {
-	rows := clamp(len(area_rows(ta)), TEXT_AREA_MIN_LINES, TEXT_AREA_MAX_LINES)
+	least := ta.min_rows > 0 ? ta.min_rows : TEXT_AREA_MIN_LINES
+	rows := clamp(len(area_rows(ta)), least, TEXT_AREA_MAX_LINES)
 	return f32(rows) * text_area_line_height() + 2 * TEXT_AREA_PADDING
 }
 
@@ -304,8 +306,15 @@ area_command :: proc(ta: ^Text_Area, cmd: Command) {
 
 // --- The box -----------------------------------------------------------------------
 
-// The text area's box. While `focused` it takes the mouse and shows the caret
-text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focused: bool) {
+// The text area's box, or with `bare` only its text, in a box its owner draws.
+// While `focused` it takes the mouse and shows the caret
+text_area :: proc(
+	id: clay.ElementId,
+	ta: ^Text_Area,
+	placeholder: string,
+	focused: bool,
+	bare := false,
+) {
 	ta.focused = focused
 	ta.placeholder = placeholder
 	textedit.take_changes(ta)
@@ -319,7 +328,13 @@ text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focus
 	if focused do area_mouse(id, ta)
 	text_area_scroll(ta)
 
-	edge := focused ? gfx.theme.accent : gfx.theme.border
+	background: clay.Color
+	border: clay.BorderElementConfig
+	if !bare {
+		edge := focused ? gfx.theme.accent : gfx.theme.border
+		background = gfx.theme.bg
+		border = {color = edge, width = clay.BorderOutside(1)}
+	}
 	if clay.UI(id)({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingFixed(text_area_height(ta))},
@@ -330,9 +345,9 @@ text_area :: proc(id: clay.ElementId, ta: ^Text_Area, placeholder: string, focus
 				bottom = TEXT_AREA_PADDING,
 			},
 		},
-		backgroundColor = gfx.theme.bg,
+		backgroundColor = background,
 		cornerRadius = clay.CornerRadiusAll(6),
-		border = {color = edge, width = clay.BorderOutside(1)},
+		border = border,
 		transition = transition({.Height, .BorderColor}),
 	}) {
 		custom_element({}, ta)
@@ -384,7 +399,12 @@ text_area_scroll :: proc(ta: ^Text_Area) {
 // triple press the line); dragging selects; the wheel scrolls
 @(private = "file")
 area_mouse :: proc(id: clay.ElementId, ta: ^Text_Area) {
-	if ui_interactive() && pointer_in(id) && g.wheel.y != 0 {
+	// The wheel, before a list the box is in (as far as it has text to scroll)
+	over := ui_interactive() && pointer_in(id)
+	if over && area_max_scroll(ta) > 0 {
+		g.scroll.on_area = true
+	}
+	if wheel_takes(rawptr(ta), ui_interactive(through_cards = true), over) {
 		notches := f64(wheel_amount(g.settings.touchpad_speed).y)
 		ta.target_y -= notches * f64(g.settings.scroll_lines) * f64(text_area_line_height())
 	}

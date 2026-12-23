@@ -24,9 +24,10 @@ LAST_STEP :: 50 * time.Millisecond // between tries in leftovers_finish
 
 @(private = "file")
 Leftover :: struct {
-	path: string, // owned
-	due:  time.Tick,
-	wait: time.Duration,
+	path:   string, // owned
+	record: string, // owned; its save's in the journal, which goes with it, or ""
+	due:    time.Tick,
+	wait:   time.Duration,
 }
 
 @(private = "file")
@@ -37,11 +38,14 @@ leftovers: struct {
 }
 
 
-// Deletes a file of save's own, now or once nothing holds it
+// Deletes a file of save's own once the save has ended, now or once nothing
+// holds it, its save's record then with it
 @(private)
-discard :: proc(path: string) {
+discard :: proc(path: string, record: string) {
 	if delete_file(path) do return
 
+	// Only that is left to do, should this run end first
+	record := record_done(record)
 	context.allocator = runtime.heap_allocator()
 	sync.guard(&leftovers.mutex)
 	if leftovers.list == nil {
@@ -49,12 +53,24 @@ discard :: proc(path: string) {
 	}
 
 	left := Leftover {
-		path = strings.clone(path),
-		due  = time.tick_add(time.tick_now(), RETRY_FIRST),
-		wait = RETRY_FIRST,
+		path   = strings.clone(path),
+		record = strings.clone(record),
+		due    = time.tick_add(time.tick_now(), RETRY_FIRST),
+		wait   = RETRY_FIRST,
 	}
 	append(&leftovers.list, left)
 	sync.atomic_store(&leftovers.count, len(leftovers.list))
+}
+
+
+// Whether a leftover waits whose save has this record
+@(private)
+leftover_of :: proc(record: string) -> bool {
+	sync.guard(&leftovers.mutex)
+	for left in leftovers.list {
+		if left.record == record do return true
+	}
+	return false
 }
 
 
@@ -79,10 +95,13 @@ leftovers_delete :: proc(all := false) -> (deleted: []string) {
 	}
 
 	gone := make([dynamic]string, context.temp_allocator)
+	records := make([dynamic]string, context.temp_allocator)
 	for &left in due {
 		if delete_file(left.path) {
 			append(&gone, strings.clone(left.path, context.temp_allocator))
+			append(&records, strings.clone(left.record, context.temp_allocator))
 			delete(left.path, runtime.heap_allocator())
+			delete(left.record, runtime.heap_allocator())
 			continue
 		}
 
@@ -92,14 +111,19 @@ leftovers_delete :: proc(all := false) -> (deleted: []string) {
 		append(&leftovers.list, left)
 	}
 
-	sync.guard(&leftovers.mutex)
-	sync.atomic_store(&leftovers.count, len(leftovers.list))
+	if sync.guard(&leftovers.mutex) {
+		sync.atomic_store(&leftovers.count, len(leftovers.list))
+	}
+
+	// Their saves are over, but for those with another still held
+	for record in records do record_end(record)
 	return gone[:]
 }
 
 
 // Before the process ends: tries for up to `patience`, then lets go of those
-// still held, which stay on disk. Returns how many do
+// still held, which stay on disk until the next start (recover). Returns how
+// many do
 leftovers_finish :: proc(patience: time.Duration) -> (left: int) {
 	start := time.tick_now()
 	for {
@@ -111,7 +135,10 @@ leftovers_finish :: proc(patience: time.Duration) -> (left: int) {
 
 	sync.guard(&leftovers.mutex)
 	left = len(leftovers.list)
-	for l in leftovers.list do delete(l.path, runtime.heap_allocator())
+	for l in leftovers.list {
+		delete(l.path, runtime.heap_allocator())
+		delete(l.record, runtime.heap_allocator())
+	}
 	delete(leftovers.list)
 	leftovers.list = nil
 	sync.atomic_store(&leftovers.count, 0)

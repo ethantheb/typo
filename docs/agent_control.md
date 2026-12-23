@@ -138,7 +138,8 @@ project's) say `"allow"`, `"ask"` or `"deny"` for each pair, in effect at once.
   every `do` command, so a new one has to be decided on. `do`'s saves and edits run
   code or change files, its lists and fields take the user's next keys, and a
   selection would be typed over: all `run`. So is `plugin`: a plugin's commands do
-  what the plugin likes (the Agent pane's `send` prompts another agent).
+  what the plugin likes (the Agent pane's `send` prompts another agent, its `queue`
+  sends what waits).
 - **Origins.** `agent`: a process a plugin started with `control`, what it runs, and
   terminals it opened. `terminal`: programs in the user's terminals, a coding agent the
   user starts there too. A terminal made while an agent's `run` request feeds typo
@@ -256,7 +257,9 @@ parents from `/proc` or `sysctl`.
   input (`user_input_reaches`, `menu_takes_input`). A click begun before a prompt
   showed presses nothing there either. Nor does the user's own stray input: a
   decision's button takes no press or key until it has shown `DECISION_SETTLE`, no
-  key that soon after typing, and no held key.
+  key that soon after typing, and no held key. A question that isn't shown whole,
+  or wasn't scrolled to its end yet, takes only an answer that declines
+  (docs/plugins.md, `whole`), and marked keys don't scroll it.
 - `restart` carries its job in the unsaved-changes flow (`Restarting`); the flow's
   end hands the plan (executable, project) to the connection's thread as the slot's
   data (`Restart_Plan`, as the Restart typo command hands it to its own thread),
@@ -309,7 +312,8 @@ to see the result.
   the pointer moves there first (Clay's pointer state is set before requests apply),
   then the button goes down, then up. Element ids are Clay's: "Name" or "Name:index".
 - `wait idle` is answered at the end of a frame after it (`control_frame_end`) that
-  would let the loop sleep (`g.sleeping`) with nothing animating; until then it
+  would let the loop sleep (`g.sleeping`) with nothing animating and no shell still
+  being started; until then it
   wakes the loop for another frame, up to its timeout.
 - `ui` gives where the last layout put the elements named (`element_rect`).
 - `log` returns the last `LOG_LINES` of SDL's log (Clay errors and renderer problems

@@ -1,22 +1,20 @@
 package editor
 
-// The diff views' loader: a thread that reads the two versions a diff view
-// compares (from git, an open editor's snapshot or the file on disk), diffs
-// them, finds the words that changed within changed lines, and builds each
-// side's buffer and highlighter. The UI thread posts a job per view
-// (diff_load_post; a newer job for the same view replaces one still waiting)
-// and takes finished results (diff_load_take). A job carries what its view
-// shows (Diff_Signature): when nothing changed, the result says so without
-// reading or diffing anything. The same thread computes editors' change marks
-// (git_marks.odin: marks_load_post, marks_load_take), the other kind of job
+// Loading a diff view, on a thread of its own (diff_loader.odin): reads the two
+// versions it compares (from git, an open editor's snapshot or the file on
+// disk), diffs them, finds the words that changed within changed lines, and
+// builds each side's buffer and highlighter. A job carries what its view shows
+// (Diff_Signature): when nothing changed, the result says so without reading or
+// diffing anything. A version over DIFF_LARGE_BYTES isn't read unless the view
+// asks for it all the same
 
 import "base:runtime"
 import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 
+import "bom"
 import "buffer"
 import "diff"
 import "git"
@@ -29,8 +27,16 @@ import "syntax"
 WORD_LINE_MAX :: 1000
 WORD_PAIRS_MAX :: 20_000
 
+// A diff with a version over this says so instead of showing: each takes
+// several times its size in memory
+DIFF_LARGE_BYTES :: LARGE_FILE_BYTES
+
 // Bytes looked at for a NUL that makes a file binary
 BINARY_SNIFF :: 8000
+
+// A version too large to diff is looked at for one unless reading its start
+// means reading all of more than this (git.blob_start)
+BINARY_SNIFF_MOST :: 256 << 20
 
 // Where a side's text comes from
 Diff_Source :: enum u8 {
@@ -52,6 +58,7 @@ Diff_Signature :: struct {
 	staged_id:     git.Oid,    // between them, in a staged diff of the file
 	right_stamp:   File_Stamp, // the file on disk's
 	right_version: u64,        // the editor's buffer version
+	right_bom:     bool,       // and whether its file has a byte order mark
 	left_found:    bool,
 	right_found:   bool,
 	staged_found:  bool,
@@ -68,6 +75,7 @@ Diff_Side :: struct {
 	buf:     buffer.Buffer,      // owned
 	hl:      syntax.Highlighter, // owned
 	exists:  bool,               // the version has the file
+	bom:     bool,               // which starts with a byte order mark, not in `buf`
 	endings: diff.Endings,       // its text's, which lines reverted into it take
 }
 
@@ -81,13 +89,16 @@ Diff_Job :: struct {
 	commit:  Maybe(git.Oid),         // a commit's change instead of the area's
 	from:    string,                 // owned; where the commit's parent has it, if renamed
 	editor:  Maybe(buffer.Snapshot), // owned; the open editor's text
+	bom:     bool,                   // the editor's file starts with a byte order mark
 	editing: bool,                   // the view has an editor of the file
 	known:   Maybe(Diff_Signature),  // what the view shows now
+	large:   bool,                   // load it however large it is
 }
 
 Diff_Load_Status :: enum u8 {
 	Ready,
 	Unchanged, // as the view shows it
+	Too_Large, // not read: `size` is over DIFF_LARGE_BYTES
 	Binary,
 	Error,
 }
@@ -97,6 +108,7 @@ Diff_Result :: struct {
 	serial:     u64,
 	status:     Diff_Load_Status,
 	problem:    string, // owned; why it failed
+	size:       int,    // its largest version's, when that is too large
 	signature:  Diff_Signature,
 	left:       Diff_Side,
 	right:      Diff_Side,
@@ -106,156 +118,6 @@ Diff_Result :: struct {
 	right_words: []Word_Span, // owned
 	right_size: int, // a file read from disk: its size and hash, which a revert
 	right_hash: u64, // written there checks it still has
-}
-
-@(private = "file")
-loader: struct {
-	thread:  ^thread.Thread,
-	running: bool, // UI thread only
-
-	// Shared, under the mutex
-	mutex:   sync.Mutex,
-	cond:    sync.Cond,
-	stop:    bool,
-	jobs:    [dynamic]Diff_Job,
-	working: int, // jobs under way
-	results: [dynamic]Diff_Result,
-	retired: [dynamic]Diff_Result, // what views showed, to free
-	marks_jobs:    [dynamic]Marks_Job,
-	marks_results: [dynamic]Marks_Result,
-}
-
-
-// --- UI thread ---------------------------------------------------------------------
-
-diff_load_init :: proc() {
-	if loader.running do return
-	loader.running = true
-
-	ctx := runtime.default_context()
-	ctx.allocator = context.allocator
-	loader.thread = thread.create_and_start(loader_proc, ctx)
-}
-
-
-diff_load_destroy :: proc() {
-	if !loader.running do return
-
-	if sync.guard(&loader.mutex) {
-		loader.stop = true
-	}
-	sync.cond_signal(&loader.cond)
-	thread.join(loader.thread)
-	thread.destroy(loader.thread)
-
-	for &job in loader.jobs do diff_job_destroy(&job)
-	delete(loader.jobs)
-	for &r in loader.results do diff_result_destroy(&r)
-	delete(loader.results)
-	for &r in loader.retired do diff_result_destroy(&r)
-	delete(loader.retired)
-	for &job in loader.marks_jobs do marks_job_destroy(&job)
-	delete(loader.marks_jobs)
-	for &r in loader.marks_results do marks_result_destroy(&r)
-	delete(loader.marks_results)
-	loader = {}
-}
-
-
-// Frees what a view showed (taking it) on the loader thread: a large file's
-// two texts take the UI thread too long to free. At once without the thread
-diff_load_retire :: proc(r: Diff_Result) {
-	r := r
-	if !loader.running {
-		diff_result_destroy(&r)
-		return
-	}
-
-	if sync.guard(&loader.mutex) {
-		append(&loader.retired, r)
-	}
-	sync.cond_signal(&loader.cond)
-}
-
-
-// Queues a job (taking it), in place of one for the same view still waiting.
-// Without the thread (unit tests that don't start it) it runs at once: `done`,
-// with its result
-diff_load_post :: proc(job: Diff_Job) -> (r: Diff_Result, done: bool) {
-	job := job
-	if !loader.running {
-		r = load_diff(&job)
-		diff_job_destroy(&job)
-		return r, true
-	}
-
-	if sync.guard(&loader.mutex) {
-		for i := len(loader.jobs) - 1; i >= 0; i -= 1 {
-			if loader.jobs[i].view != job.view do continue
-			diff_job_destroy(&loader.jobs[i])
-			ordered_remove(&loader.jobs, i)
-		}
-		append(&loader.jobs, job)
-	}
-	sync.cond_signal(&loader.cond)
-	return
-}
-
-
-// Takes the results handed over since the last call (the caller owns them), in
-// the temp allocator
-diff_load_take :: proc() -> []Diff_Result {
-	if !loader.running do return nil
-
-	sync.guard(&loader.mutex)
-	results := slice.clone(loader.results[:], context.temp_allocator)
-	clear(&loader.results)
-	return results
-}
-
-
-// Queues an editor's change marks job (taking it), in place of one for the
-// same editor still waiting. Without the thread it runs at once: `done`, with
-// its result
-marks_load_post :: proc(job: Marks_Job) -> (r: Marks_Result, done: bool) {
-	job := job
-	if !loader.running {
-		r = load_marks(&job)
-		marks_job_destroy(&job)
-		return r, true
-	}
-
-	if sync.guard(&loader.mutex) {
-		for i := len(loader.marks_jobs) - 1; i >= 0; i -= 1 {
-			if loader.marks_jobs[i].id != job.id do continue
-			marks_job_destroy(&loader.marks_jobs[i])
-			ordered_remove(&loader.marks_jobs, i)
-		}
-		append(&loader.marks_jobs, job)
-	}
-	sync.cond_signal(&loader.cond)
-	return
-}
-
-
-// Takes the change marks handed over since the last call (the caller owns
-// them), in the temp allocator
-marks_load_take :: proc() -> []Marks_Result {
-	if !loader.running do return nil
-
-	sync.guard(&loader.mutex)
-	results := slice.clone(loader.marks_results[:], context.temp_allocator)
-	clear(&loader.marks_results)
-	return results
-}
-
-
-// Whether jobs wait or run (tests and the perf suite wait for them)
-diff_load_busy :: proc() -> bool {
-	if !loader.running do return false
-
-	sync.guard(&loader.mutex)
-	return len(loader.jobs) > 0 || len(loader.marks_jobs) > 0 || loader.working > 0
 }
 
 
@@ -290,93 +152,26 @@ diff_result_destroy :: proc(r: ^Diff_Result) {
 }
 
 
-// --- The loader thread -------------------------------------------------------------
-
-@(private = "file")
-loader_proc :: proc() {
-	repo: git.Repo
-	git.library_init()
-	defer {
-		git.repo_close(&repo)
-		git.library_shutdown()
-	}
-
-	for {
-		work, ok := next_work()
-		if !ok do return
-
-		for &r in work.retired do diff_result_destroy(&r)
-		delete(work.retired)
-
-		// An editor's change marks, which are quick, then a diff view's sides
-		if job, has_job := &work.marks.?; has_job {
-			r := load_marks(job, &repo)
-			marks_job_destroy(job)
-			if sync.guard(&loader.mutex) {
-				append(&loader.marks_results, r)
-				loader.working -= 1
-			}
-			wake_main_loop(nil)
-		}
-		if job, has_job := &work.diff.?; has_job {
-			r := load_diff(job, &repo)
-			diff_job_destroy(job)
-			if sync.guard(&loader.mutex) {
-				append(&loader.results, r)
-				loader.working -= 1
-			}
-			wake_main_loop(nil)
-		}
-		free_all(context.temp_allocator)
-	}
-}
-
-
-// What the loader takes at once: what views showed to free (owned), and the
-// next job of each kind, if any
-@(private = "file")
-Loader_Work :: struct {
-	retired: []Diff_Result,
-	diff:    Maybe(Diff_Job),
-	marks:   Maybe(Marks_Job),
-}
-
-
-// Waits for something to do. False once stopping
-@(private = "file")
-next_work :: proc() -> (work: Loader_Work, ok: bool) {
-	sync.guard(&loader.mutex)
-	for !loader.stop && !has_work() {
-		sync.cond_wait(&loader.cond, &loader.mutex)
-	}
-	if loader.stop do return
-
-	work.retired = slice.clone(loader.retired[:])
-	clear(&loader.retired)
-	if len(loader.jobs) > 0 {
-		work.diff = pop_front(&loader.jobs)
-		loader.working += 1
-	}
-	if len(loader.marks_jobs) > 0 {
-		work.marks = pop_front(&loader.marks_jobs)
-		loader.working += 1
-	}
-	return work, true
-}
-
-
-// Whether there is anything to do. Called under the mutex
-@(private = "file")
-has_work :: proc() -> bool {
-	return len(loader.jobs) > 0 || len(loader.marks_jobs) > 0 || len(loader.retired) > 0
+// Whether a job was canceled: what it has so far is freed, not shown
+@(private)
+load_canceled :: proc(cancel: ^bool) -> bool {
+	return cancel != nil && sync.atomic_load(cancel)
 }
 
 
 // Reads, diffs and builds a diff view's sides. `cached` is a repository the
-// caller keeps open between jobs; without it one is opened for this job
-@(private = "file")
-load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
+// caller keeps open between jobs; without it one is opened for this job. Once
+// `cancel` is set it returns early, with an error or part of a result
+@(private)
+load_diff :: proc(
+	job: ^Diff_Job,
+	cached: ^git.Repo = nil,
+	cancel: ^bool = nil,
+) -> (
+	r: Diff_Result,
+) {
 	r.view, r.serial = job.view, job.serial
+	r.status = .Error
 
 	// The repository, opened again for another work tree
 	own: git.Repo
@@ -399,9 +194,22 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 		return
 	}
 
+	// Not read when one is too large, beyond whether it could show at all
+	size := largest_version(repo, job, &r.signature)
+	if size > DIFF_LARGE_BYTES && !job.large {
+		r.status = starts_binary(repo, job, &r.signature) ? .Binary : .Too_Large
+		r.size = size
+		return
+	}
+	if load_canceled(cancel) do return
+
 	// The two texts
-	old_text, old_problem := read_side(repo, job, left)
-	new_text, new_problem := read_side(repo, job, right)
+	old_text, old_problem := read_side(repo, job, left, &r.left.bom)
+	new_text: []u8
+	new_problem: string
+	if !load_canceled(cancel) {
+		new_text, new_problem = read_side(repo, job, right, &r.right.bom)
+	}
 	if old_problem != "" || new_problem != "" {
 		delete(old_text)
 		delete(new_text)
@@ -410,8 +218,10 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 		return
 	}
 	if right == .Work_Tree {
+		// Of all its bytes, as a patch checks them
 		r.right_size = len(new_text)
 		r.right_hash = file_hash(new_text)
+		new_text, r.right.bom = bom.strip(new_text)
 	}
 	if is_binary(old_text) || is_binary(new_text) {
 		delete(old_text)
@@ -427,6 +237,7 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 	r.right.endings = diff.endings(new_text)
 	buffer.buffer_init(&r.left.buf, old_text)
 	buffer.buffer_init(&r.right.buf, new_text)
+	if load_canceled(cancel) do return
 
 	// The diff, side by side
 	hunks, old_lines, new_lines := diff.line_hunks(old_text, new_text)
@@ -446,6 +257,7 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 		for c, i in r.changes do hunks[i] = c.lines
 	}
 	r.rows = diff.rows_make(hunks, old_lines, new_lines)
+	if load_canceled(cancel) do return
 
 	// And their highlighting
 	syntax.highlighter_open(&r.left.hl, &r.left.buf, job.path)
@@ -455,9 +267,57 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 		r.rows.hunks,
 		&r.left.buf,
 		&r.right.buf,
+		cancel,
 	)
 	r.status = .Ready
 	return
+}
+
+
+// The size of the largest version a diff reads, found without reading them
+@(private = "file")
+largest_version :: proc(repo: ^git.Repo, job: ^Diff_Job, s: ^Diff_Signature) -> int {
+	size := 0
+	if s.left_found do size = git.blob_size(repo, s.left_id)
+	if s.staged_found do size = max(size, git.blob_size(repo, s.staged_id))
+
+	#partial switch s.right {
+	case .Index, .Commit:
+		if s.right_found do size = max(size, git.blob_size(repo, s.right_id))
+	case .Work_Tree:
+		size = max(size, int(s.right_stamp.size))
+	case .Editor:
+		size = max(size, job.editor.?.length)
+	}
+	return size
+}
+
+
+// Whether a version a diff shows is binary, by its start: the file or the
+// editor's text first, as git's may have to be read whole
+@(private = "file")
+starts_binary :: proc(repo: ^git.Repo, job: ^Diff_Job, s: ^Diff_Signature) -> bool {
+	#partial switch s.right {
+	case .Work_Tree:
+		start, _ := read_file_shared(job.path, context.temp_allocator, BINARY_SNIFF)
+		if is_binary(start) do return true
+	case .Editor:
+		snap := &job.editor.?
+		count := min(snap.length, BINARY_SNIFF)
+		start := buffer.snapshot_read_alloc(snap, 0, count, context.temp_allocator)
+		if is_binary(start) do return true
+	case .Index, .Commit:
+		if s.right_found && blob_starts_binary(repo, s.right_id) {
+			return true
+		}
+	}
+	return s.left_found && blob_starts_binary(repo, s.left_id)
+}
+
+
+@(private = "file")
+blob_starts_binary :: proc(repo: ^git.Repo, id: git.Oid) -> bool {
+	return is_binary(git.blob_start(repo, id, BINARY_SNIFF, BINARY_SNIFF_MOST))
 }
 
 
@@ -546,6 +406,7 @@ signature :: proc(repo: ^git.Repo, job: ^Diff_Job, left, right: Diff_Source) -> 
 		s.right_stamp, s.right_found = stamp, err != .Missing
 	case .Editor:
 		s.right_version = job.editor.?.version
+		s.right_bom = job.bom
 		s.right_found = true
 	}
 
@@ -557,16 +418,25 @@ signature :: proc(repo: ^git.Repo, job: ^Diff_Job, left, right: Diff_Source) -> 
 }
 
 
-// A side's text, owned; empty when the version has no such file
+// A side's text, owned; empty when the version has no such file. Without its
+// byte order mark, which `marked` takes, but for the file on disk: all its bytes
 @(private = "file")
-read_side :: proc(repo: ^git.Repo, job: ^Diff_Job, source: Diff_Source) -> ([]u8, string) {
+read_side :: proc(
+	repo: ^git.Repo,
+	job: ^Diff_Job,
+	source: Diff_Source,
+	marked: ^bool,
+) -> (
+	[]u8,
+	string,
+) {
 	switch source {
 	case .None:
 		return nil, ""
 
 	case .Head, .Index:
 		version: git.Version = source == .Head ? .Head : .Index
-		text, _, _, problem := git.read_version(repo, job.rel, version)
+		text, _, _, problem := git.read_version(repo, job.rel, version, marked = marked)
 		return text, problem
 
 	case .Work_Tree:
@@ -579,12 +449,14 @@ read_side :: proc(repo: ^git.Repo, job: ^Diff_Job, source: Diff_Source) -> ([]u8
 
 	case .Editor:
 		snap := &job.editor.?
+		marked^ = job.bom
 		return buffer.snapshot_read_alloc(snap, 0, snap.length, context.allocator), ""
 
 	case .Before, .Commit:
 		parent := source == .Before
 		rel := parent ? before_path(job) : job.rel
-		text, _, _, problem := git.read_commit_version(repo, rel, job.commit.?, parent)
+		id := job.commit.?
+		text, _, _, problem := git.read_commit_version(repo, rel, id, parent, marked = marked)
 		return text, problem
 	}
 	return nil, ""
@@ -609,6 +481,7 @@ is_binary :: proc(text: []u8) -> bool {
 hunk_words :: proc(
 	hunks: []diff.Line_Hunk,
 	base, now: ^buffer.Buffer,
+	cancel: ^bool = nil,
 ) -> (
 	old, new: []Word_Span,
 ) {
@@ -620,8 +493,13 @@ hunk_words :: proc(
 		n := min(h.old_hi - h.old_lo, h.new_hi - h.new_lo)
 		for i in 0 ..< n {
 			pairs += 1
-			if pairs > WORD_PAIRS_MAX do break pairing
+			if pairs > WORD_PAIRS_MAX || load_canceled(cancel) {
+				break pairing
+			}
 
+			// Each pair's temp memory goes with it: with long lines it is tens of
+			// KB, a GB over a file whose every line changed
+			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 			old_line, new_line := h.old_lo + i, h.new_lo + i
 			a := buffer_line(base, old_line)
 			b := buffer_line(now, new_line)

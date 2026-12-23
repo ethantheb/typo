@@ -3,7 +3,9 @@ package savefile
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
+import "core:sync"
 import win "core:sys/windows"
 import "core:testing"
 import "core:time"
@@ -15,6 +17,11 @@ import "../longpath"
 // fails half way is finished or says where the texts are, a new file never
 // replaces one made meanwhile, one that can't be looked at is left alone, and
 // a file of save's own another program holds is deleted later
+
+
+// Held by the tests that leave files for later, as those are the process's
+@(private = "file")
+leftovers_lock: sync.Mutex
 
 
 // A fresh folder for a test (temp)
@@ -188,6 +195,96 @@ test_half_done_replace_finishes :: proc(t: ^testing.T) {
 	testing.expect_value(t, save(path, bytes("the new text")), "")
 	testing.expect_value(t, read(path), "the new text")
 	expect_no_temporaries(t, dir)
+
+	// Ended between the two: finished at the next start
+	_ = os.write_entire_file(path, "the original")
+	test_journal = fmt.tprintf(`%s\saves`, dir)
+	defer test_journal = ""
+	test_stop = .Moved_Aside
+	testing.expect_value(t, save(path, bytes("the newer text")), STOPPED)
+	test_stop = .None
+	testing.expect(t, !os.exists(path), "it wasn't moved aside")
+	test_replace_file = nil
+	testing.expect_value(t, len(recover()), 0)
+	testing.expect_value(t, read(path), "the newer text")
+	expect_no_temporaries(t, dir)
+
+	// Another program writing the file as the next start finishes it: its text
+	// is moved aside, kept and told
+	_ = os.write_entire_file(path, "the original")
+	test_replace_file = fail_half_way
+	test_stop = .Moved_Aside
+	testing.expect_value(t, save(path, bytes("the last text")), STOPPED)
+	test_stop = .None
+	test_replace_file = replace_as_written
+	expect_texts_told(t, dir, {"another program's"})
+	testing.expect_value(t, read(path), "the last text")
+}
+
+
+// Finishing a replace that stops too, as a crash would or half way again: each
+// text is in a file the user is told, or at the file's name
+@(test)
+test_finishing_stops_too :: proc(t: ^testing.T) {
+	Case :: struct {
+		replace: proc(target, tmp, backup: win.wstring) -> bool,
+		at_name: string,
+		told:    []string,
+	}
+	cases := []Case {
+		{fail_replace, "the original", {"the new text"}},
+		{fail_half_way, "", {"the new text", "the original"}},
+	}
+	defer test_replace_file = nil
+
+	for c in cases {
+		dir := test_dir(t, "typo-save-again")
+		defer os.remove_all(dir)
+		path := fmt.tprintf(`%s\file.txt`, dir)
+		_ = os.write_entire_file(path, "the original")
+		test_journal = fmt.tprintf(`%s\saves`, dir)
+		defer test_journal = ""
+
+		test_replace_file = fail_half_way
+		test_stop = .Moved_Aside
+		testing.expect_value(t, save(path, bytes("the new text")), STOPPED)
+		test_stop = .None
+		test_replace_file = c.replace
+		expect_texts_told(t, dir, c.told)
+		testing.expect_value(t, read(path), c.at_name)
+	}
+}
+
+
+// Recovers, expecting one file told, naming each of save's own files left: they
+// hold `texts` (sorted)
+@(private = "file")
+expect_texts_told :: proc(t: ^testing.T, dir: string, texts: []string, loc := #caller_location) {
+	told := recover()
+	testing.expect_value(t, len(told), 1, loc = loc)
+	if len(told) != 1 do return
+
+	kept: [dynamic]string
+	kept.allocator = context.temp_allocator
+	infos, _ := os.read_all_directory_by_path(dir, context.temp_allocator)
+	for info in infos {
+		if !is_temporary(info.name) do continue
+
+		append(&kept, read(info.fullpath))
+		named := strings.contains(told[0].line, info.name)
+		testing.expectf(t, named, "%s isn't in %q", info.name, told[0].line, loc = loc)
+	}
+	slice.sort(kept[:])
+	testing.expectf(t, slice.equal(kept[:], texts), "%q", kept[:], loc = loc)
+}
+
+
+// Replaces, another program writing the file just before
+@(private = "file")
+replace_as_written :: proc(target, tmp, backup: win.wstring) -> bool {
+	path, _ := win.wstring_to_utf8(target, -1, context.temp_allocator)
+	_ = os.write_entire_file(path, "another program's")
+	return bool(ReplaceFileW(target, tmp, backup, 0, nil, nil))
 }
 
 
@@ -275,10 +372,10 @@ replace_and_hold :: proc(target, tmp, backup: win.wstring) -> bool {
 
 // The original moved aside is deleted once the program holding it lets go: on
 // a later try, or as the process ends. One held to the end stays, and nothing
-// else save didn't make is touched. (One test, as the leftovers are the
-// process's)
+// else save didn't make is touched
 @(test)
 test_held_backup_goes_later :: proc(t: ^testing.T) {
+	sync.guard(&leftovers_lock)
 	dir := test_dir(t, "typo-save-left")
 	defer os.remove_all(dir)
 	path := fmt.tprintf(`%s\file.txt`, dir)
@@ -308,13 +405,154 @@ test_held_backup_goes_later :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(backup_seen), "the original is still there")
 
 	// Held to the end: it stays, after the wait and no longer
+	test_journal = fmt.tprintf(`%s\saves`, dir)
+	defer test_journal = ""
 	testing.expect_value(t, save(path, bytes("again")), "")
 	testing.expect_value(t, leftovers_finish(120 * time.Millisecond), 1)
 	testing.expect(t, os.exists(backup_seen), "the held one is gone")
 	win.CloseHandle(held_backup)
 	testing.expect_value(t, len(leftovers_delete(all = true)), 0)
 
+	// The next start knows it by its save's record
+	testing.expect_value(t, len(recover()), 0)
+	testing.expect(t, !os.exists(backup_seen), "the next start left it")
+	testing.expect_value(t, read(path), "again")
+
 	for other in lookalikes do testing.expect_value(t, read(other), "the user's")
+}
+
+
+@(private = "file", thread_local)
+seen_tmp: win.HANDLE // the temporary file, held by another program as it appears
+
+
+// Another program (a sync client) opens the temporary file without letting it
+// be deleted
+@(private = "file")
+hold_tmp :: proc(target: string) {
+	infos, _ := os.read_all_directory_by_path(os.dir(target), context.temp_allocator)
+	for info in infos {
+		if !is_temporary(info.name) do continue
+
+		share := win.FILE_SHARE_READ | win.FILE_SHARE_WRITE
+		path := longpath.wide(info.fullpath)
+		seen_tmp = win.CreateFileW(path, win.GENERIC_READ, share, nil, win.OPEN_EXISTING, 0, nil)
+	}
+}
+
+
+// A save that ended, its temporary file held to typo's end: the next start only
+// deletes that, whatever the file has by then. Saved again with less, or never
+// saved, as the save was reported to have failed
+@(test)
+test_ended_save_is_over :: proc(t: ^testing.T) {
+	sync.guard(&leftovers_lock)
+	dir := test_dir(t, "typo-save-over")
+	defer os.remove_all(dir)
+	test_journal = fmt.tprintf(`%s\saves`, dir)
+	defer test_journal = ""
+
+	// Written in place, as it has a hard link
+	path := fmt.tprintf(`%s\file.txt`, dir)
+	_ = os.write_entire_file(path, "original")
+	testing.expect_value(t, os.link(path, fmt.tprintf(`%s\link.txt`, dir)), nil)
+	test_before_replace = hold_tmp
+	testing.expect_value(t, save(path, bytes("keep, delete me")), "")
+	test_before_replace = nil
+	testing.expect_value(t, save(path, bytes("keep")), "")
+	next_start(t, dir)
+	testing.expect_value(t, read(path), "keep")
+
+	// Failed, as another program lets nobody write it
+	other := fmt.tprintf(`%s\other.txt`, dir)
+	_ = os.write_entire_file(other, "original")
+	share := win.DWORD(win.FILE_SHARE_READ)
+	wide := longpath.wide(other)
+	block := win.CreateFileW(wide, win.GENERIC_READ, share, nil, win.OPEN_EXISTING, 0, nil)
+	test_before_replace = hold_tmp
+	testing.expect(t, save(other, bytes("abandoned")) != "", "it was saved")
+	test_before_replace = nil
+	win.CloseHandle(block)
+	next_start(t, dir)
+	testing.expect_value(t, read(other), "original")
+}
+
+
+// Typo ends with the temporary file still held, then starts again
+@(private = "file")
+next_start :: proc(t: ^testing.T, dir: string, loc := #caller_location) {
+	testing.expect_value(t, leftovers_finish(0), 1, loc = loc)
+	win.CloseHandle(seen_tmp)
+	testing.expect_value(t, len(recover()), 0, loc = loc)
+	expect_no_temporaries(t, dir)
+}
+
+
+// A hard-linked file in a folder that takes no new files is written where it is
+// without a copy: cut short there, the next start says so
+@(test)
+test_cut_short_without_a_copy :: proc(t: ^testing.T) {
+	dir := test_dir(t, "typo-save-nocopy")
+	defer os.remove_all(dir)
+	folder := fmt.tprintf(`%s\full`, dir)
+	_ = os.make_directory(folder)
+	path := fmt.tprintf(`%s\file.txt`, folder)
+	_ = os.write_entire_file(path, "original")
+	testing.expect_value(t, os.link(path, fmt.tprintf(`%s\link.txt`, folder)), nil)
+	test_journal = fmt.tprintf(`%s\saves`, dir)
+	defer test_journal = ""
+
+	testing.expect(t, set_access(folder, "D:P(D;;0x2;;;WD)(A;OICI;FA;;;WD)"))
+	defer set_access(folder, "D:P(A;OICI;FA;;;WD)")
+	testing.expect_value(t, save(path, bytes("saved whole")), "")
+	testing.expect_value(t, len(recover()), 0)
+
+	test_stop = .Half_In_Place
+	testing.expect_value(t, save(path, bytes("cut short")), STOPPED)
+	test_stop = .None
+	told := recover()
+	testing.expect_value(t, len(told), 1)
+	if len(told) == 1 {
+		says := strings.contains(told[0].line, "There is no copy")
+		testing.expectf(t, says, "%q", told[0].line)
+	}
+	testing.expect_value(t, read(path), "cut ")
+}
+
+
+// A record of a file on another computer waits for its own turn, untouched while
+// those of files here are ended: looking at it can wait on the network
+@(test)
+test_remote_records_wait :: proc(t: ^testing.T) {
+	dir := test_dir(t, "typo-save-remote")
+	defer os.remove_all(dir)
+	test_journal = fmt.tprintf(`%s\saves`, dir)
+	defer test_journal = ""
+	_ = os.make_directory(test_journal)
+
+	target :: `\\typo-test.invalid\share\file.txt`
+	fields := []string {
+		"typo save 1",
+		target,
+		target + ".1-2-3.typo.tmp",
+		target + ".1-2-4.typo.tmp",
+		"1",
+		"5",
+		"5",
+		"end",
+	}
+	record := fmt.tprintf(`%s\0-1-1.save`, test_journal)
+	text := strings.join(fields, "\x00", context.temp_allocator)
+	_ = os.write_entire_file(record, text)
+
+	testing.expect_value(t, len(recover()), 0)
+	testing.expect(t, os.exists(record), "it was looked at")
+
+	// Nor is any once stopping
+	stop := true
+	testing.expect_value(t, len(recover(remote = true, stop = &stop)), 0)
+	testing.expect(t, os.exists(record), "it was looked at, stopping")
+	testing.expect(t, !is_remote(dir) && is_remote("//host/share/x"))
 }
 
 

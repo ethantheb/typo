@@ -193,6 +193,14 @@ C._array_mt = nil
 
 typo.json = { encode = C._json_encode, decode = C._json_decode }
 
+-- json.members(text, key...): what the object or array in a JSON text holds (or
+-- the one the keys lead to), as it is written: a list of { name, json, text }
+-- in its order, `json` a value's own text, `text` what a string says when that
+-- is all plain (nil for anything else). nil when it can't be told for sure: no
+-- object or array there, or one of the keys given twice
+typo.json.members = C._json_members
+C._json_members = nil
+
 function typo.json.array(t)
   return setmetatable(t or {}, ARRAY_MT)
 end
@@ -284,6 +292,22 @@ local function merge_settings(user)
 end
 
 typo.settings = merge_settings(user_settings)
+
+-- typo.diff_counts(old, new): the lines a diff node of two texts adds and
+-- removes, or nothing for texts too long to compare
+typo.diff_counts = C._diff_counts
+C._diff_counts = nil
+
+-- typo.words(text): the words of a text as a tree counts them, which has room
+-- for 20,000
+typo.words = C._words
+C._words = nil
+
+-- typo.marked(text): what a question (a column with `whole`) shows marked in a
+-- text: how many characters as codes, and the columns of its longest run of
+-- spaces when that is shown as a number (else 0)
+typo.marked = C._marked
+C._marked = nil
 
 -- Calls of typo's API: typo.call waits for the answer (inside a callback),
 -- typo.send doesn't
@@ -502,6 +526,24 @@ function ui.diff(props) return node("diff", props) end
 -- A button showing the option chosen, which opens typo's menu of `options`
 -- ({value, label, tooltip}); on_change(value) hears a choice
 function ui.select(props) return node("select", props) end
+
+-- One of typo's icons by name ("search", "terminal", ...)
+function ui.icon(name, props)
+  local n = node("icon", props)
+  n.name = name
+  return n
+end
+
+-- A circle filled as far as `value` (0 to 1). Its children show as its tooltip,
+-- on_show() hears the tooltip come up
+function ui.ring(props, children) return node("ring", props, children) end
+
+-- Buttons shown in the pane's header rather than in its body
+function ui.actions(children) return node("actions", nil, children) end
+
+-- A panel over the pane, under its header; on_close() hears Esc or a press
+-- outside it
+function ui.popup(props, children) return node("popup", props, children) end
 
 -- Processes, with the `process` capability
 local processes = {}

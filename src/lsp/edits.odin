@@ -13,6 +13,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 
+import "../bom"
 import "../buffer"
 import "../savefile"
 
@@ -32,6 +33,7 @@ File_Edit :: struct {
 	stale:   bool,   // the server meant an older version of the open document
 	size:    int,    // a file that isn't open: its size and hash when read, which
 	hash:    u64,    // it must still have to be rewritten
+	real:    string, // owned; where the file really is (Client_Config.real_path), or ""
 }
 
 // The server asks for edits (workspace/applyEdit); answered by reply_apply_edit
@@ -71,13 +73,18 @@ write_file_edit :: proc(fe: File_Edit) -> string {
 
 
 workspace_edit_destroy :: proc(edit: ^Workspace_Edit) {
-	for fe in edit.files {
-		delete(fe.path)
-		for e in fe.edits do delete(e.text)
-		delete(fe.edits)
-	}
+	for fe in edit.files do file_edit_destroy(fe)
 	delete(edit.files)
 	edit^ = {}
+}
+
+
+@(private = "file")
+file_edit_destroy :: proc(fe: File_Edit) {
+	delete(fe.path)
+	delete(fe.real)
+	for e in fe.edits do delete(e.text)
+	delete(fe.edits)
 }
 
 
@@ -85,7 +92,7 @@ workspace_edit_destroy :: proc(edit: ^Workspace_Edit) {
 
 // A WorkspaceEdit as byte ranges, in the open documents' texts or in the files
 // read from disk. Fails, with the reason, if it does more than edit text, a file
-// can't be read, or edits overlap
+// can't be read or is on another machine, or edits overlap
 @(private)
 read_workspace_edit :: proc(w: ^Worker, v: json.Value) -> (edit: Workspace_Edit, error: string) {
 	docs, ok := parse_workspace_edit(v)
@@ -101,6 +108,16 @@ read_workspace_edit :: proc(w: ^Worker, v: json.Value) -> (edit: Workspace_Edit,
 			break
 		}
 
+		// One that isn't open is read here, so its path is checked first
+		if find_doc(w, info.uri) == nil {
+			local: bool
+			path, local = local_file(client_of(w), path)
+			if !local {
+				error = fmt.tprintf("%s is on another computer, or is no file", info.uri)
+				break
+			}
+		}
+
 		// A file named twice gets the edits together
 		fe: ^File_Edit
 		for &other in files {
@@ -109,6 +126,8 @@ read_workspace_edit :: proc(w: ^Worker, v: json.Value) -> (edit: Workspace_Edit,
 		if fe == nil {
 			append(&files, File_Edit{path = strings.clone(path)})
 			fe = &files[len(files) - 1]
+			real_path := client_of(w).real_path
+			if real_path != nil do fe.real = strings.clone(real_path(path))
 		}
 
 		error = read_file_edits(w, fe, info)
@@ -116,6 +135,7 @@ read_workspace_edit :: proc(w: ^Worker, v: json.Value) -> (edit: Workspace_Edit,
 	}
 
 	if error == "" do error = sort_edits(files[:])
+	if error == "" do error = join_same_files(&files)
 	slice.sort_by(files[:], file_less)
 	edit = {files[:]}
 	if error != "" do workspace_edit_destroy(&edit)
@@ -153,16 +173,30 @@ read_file_edits :: proc(w: ^Worker, fe: ^File_Edit, info: Document_Edit_Info) ->
 
 	fe.size = len(data)
 	fe.hash = hash.fnv64a(data)
+
 	file_text: buffer.Buffer
 	buffer.buffer_init(&file_text, data)
 	defer buffer.buffer_destroy(&file_text)
 
-	for e in info.edits {
-		lo := offset_at(&file_text, e.range.start, w.encoding, .Raw)
-		hi := max(offset_at(&file_text, e.range.end, w.encoding, .Raw), lo)
-		append(&edits, Edit{lo, hi - lo, strings.clone(e.text)})
-	}
+	mark := bom.length(data)
+	for e in info.edits do append(&edits, file_edit(&file_text, mark, e, w.encoding))
 	return ""
+}
+
+
+// A server's edit of a file's text as it is on disk, its text owned. The byte
+// order mark the file starts with (`mark` bytes, 0 for none) stays, once,
+// whatever the server makes of it
+@(private)
+file_edit :: proc(file_text: ^buffer.Buffer, mark: int, e: Text_Edit, enc: Encoding) -> Edit {
+	lo := max(offset_at(file_text, e.range.start, enc, .Raw), mark)
+	hi := max(offset_at(file_text, e.range.end, enc, .Raw), lo)
+
+	text := e.text
+	if mark > 0 && lo == mark {
+		text = text[bom.length(transmute([]u8)text):]
+	}
+	return {lo, hi - lo, strings.clone(text)}
 }
 
 
@@ -177,6 +211,44 @@ sort_edits :: proc(files: []File_Edit) -> string {
 				return fmt.tprintf("its edits of %s overlap", fe.path)
 			}
 		}
+	}
+	return ""
+}
+
+
+// A file named by two paths that lead to it (by a link and past it) is changed
+// once: its edits, sorted, are the same by both, and the open document's are
+// kept. Fails if they differ, as each is of the text before any edit. Two open
+// documents are two texts, and stay
+@(private = "file")
+join_same_files :: proc(files: ^[dynamic]File_Edit) -> string {
+	seen := make(map[string]int, context.temp_allocator)
+	for i := 0; i < len(files); {
+		fe := &files[i]
+		key := fe.real
+		when ODIN_OS == .Windows {
+			key = strings.to_lower(key, context.temp_allocator)
+		}
+
+		at, named := seen[key]
+		if key == "" || !named {
+			seen[strings.clone(key, context.temp_allocator)] = i
+			i += 1
+			continue
+		}
+
+		other := &files[at]
+		if fe.open && other.open {
+			i += 1
+			continue
+		}
+		if !slice.equal(fe.edits, other.edits) {
+			return fmt.tprintf("it changes %s by two paths, not alike", fe.path)
+		}
+
+		if fe.open do fe^, other^ = other^, fe^
+		file_edit_destroy(fe^)
+		ordered_remove(files, i)
 	}
 	return ""
 }

@@ -3,7 +3,8 @@ package fake_server
 // A language server for tests (build.py builds it as build/fake_lsp). It keeps
 // the documents it is sent, applying each change the way a real server would,
 // so a test can ask for its copy ("fake/text") and compare it with the buffer.
-// Hover returns the word under the position; "FIXME" in a document is reported
+// Hover returns the word under the position ("slow_hover" after a wait,
+// "long_hover" followed by a long list); "FIXME" in a document is reported
 // as a diagnostic. Symbols are lines "name :: ..." with indented "name := ..."
 // inside them; references are the word wherever it is in the open documents.
 // Completion offers every word of the open documents (but the one typed), a
@@ -20,7 +21,8 @@ package fake_server
 // as clangd does, over the file's bytes. "fake/apply" makes it ask the client
 // to replace each "FIXME" of a document with "FIXED" (workspace/applyEdit; with
 // `"lines": true` each line holding one replaced whole, as a formatter's edits
-// do), and answers with the client's answer. `--utf16` makes
+// do; with an `edit` that WorkspaceEdit instead), and answers with the client's
+// answer. `--utf16` makes
 // it refuse UTF-8 positions; "fake/crash" makes it exit at once. `--copy-to
 // <path>` copies the program there and exits (an install command for the perf
 // suite). It reads messages as strictly as servers on Rust's lsp-server (ruff,
@@ -29,7 +31,8 @@ package fake_server
 // asks for the text with didSave. "fake/deep" answers with `levels` arrays
 // within each other, after a request of its own whose params nest as deep (the
 // client's answer to it is "fake/last"'s for "fake/deep-answer"); `--deep-init`
-// answers initialize that way
+// answers initialize that way. "fake/answer" makes every later request of a
+// `method` answer with `result`, as given
 
 import "core:encoding/json"
 import "core:fmt"
@@ -43,11 +46,16 @@ import "core:unicode/utf8"
 import lsp ".."
 
 
+SLOW_HOVER       :: 150 * time.Millisecond
+LONG_HOVER_LINES :: 18
+
+
 Server :: struct {
 	encoding:    lsp.Encoding,
 	save_text:   bool,              // didSave carries the text
 	deep_init:   bool,              // initialize's result nests too deep to read
 	last:        map[string]string, // the last message of each method, as received (owned)
+	answers:     map[string]string, // what fake/answer gave for a method, as JSON (owned)
 	incomplete:  bool,              // completion lists a few words starting with the typed one
 	completion:  enum {
 		Words,
@@ -148,8 +156,19 @@ handle :: proc(s: ^Server, body: string) {
 		remember(s, method, body)
 	}
 
+	if given, found := s.answers[method]; found {
+		reply(s, id, lsp.parse_json(given))
+		return
+	}
+
 	params := lsp.get(v, "params")
 	switch method {
+	case "fake/answer":
+		// Kept as long as the server runs, one given again too
+		asked := strings.clone(lsp.get_string(params, "method"))
+		s.answers[asked] = strings.clone(lsp.to_json(lsp.get(params, "result")))
+		reply(s, id, nil)
+
 	case "initialize":
 		root, _ := lsp.path_from_uri(lsp.get_string(params, "rootUri"))
 		s.root = root
@@ -279,7 +298,9 @@ handle :: proc(s: ^Server, body: string) {
 		s.applying = clone_id(id)
 		uri := lsp.get_string(params, "uri")
 		lines := lsp.get_bool(params, "lines")
-		request(s, "fake-apply", "workspace/applyEdit", fixed_edit(s, uri, lines))
+		asked := Apply_Params{"fake", lsp.get(params, "edit")}
+		if asked.edit == nil do asked = fixed_edit(s, uri, lines)
+		request(s, "fake-apply", "workspace/applyEdit", asked)
 
 	case "":
 		if lsp.get_string(v, "id") == "fake-deep" do remember(s, "fake/deep-answer", body)
@@ -303,7 +324,14 @@ handle :: proc(s: ^Server, body: string) {
 			Hover :: struct {
 				contents: Contents `json:"contents"`,
 			}
-			reply(s, id, Hover{{"markdown", fmt.tprintf("**%s**", word)}})
+			if word == "slow_hover" do time.sleep(SLOW_HOVER)
+
+			text := fmt.tprintf("**%s**", word)
+			if word == "long_hover" {
+				lines := strings.repeat("\n- a line", LONG_HOVER_LINES, context.temp_allocator)
+				text = strings.concatenate({text, "\n", lines}, context.temp_allocator)
+			}
+			reply(s, id, Hover{{"markdown", text}})
 		}
 	}
 }

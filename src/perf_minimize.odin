@@ -4,7 +4,8 @@ import sdl "../vendor/sdl3"
 
 // Perf phase: minimizing the window. Windows makes a minimized window a stub
 // of a few hundred pixels; the layout and the terminals' grids keep the size
-// they had, as a shell made that small loses the start of its prompt
+// they had, as a shell made that small loses the start of its prompt. Then it is
+// minimized as from outside the suite (Show desktop), which the suite undoes
 
 
 @(private = "file")
@@ -41,6 +42,7 @@ phase_minimize :: proc(p: ^Perf, frame: int) -> bool {
 			grid   = {t.session.cols, t.session.rows},
 			kept   = true,
 		}
+		p.minimizing = true
 		minimize_window_quietly(hwnd, true)
 		return false
 	}
@@ -54,10 +56,18 @@ phase_minimize :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the window is minimized, to a stub", minimized && size.y < mz.real.y / 2)
 		check(p, "the layout and the terminal keep their size meanwhile", mz.kept)
 		minimize_window_quietly(hwnd, false)
+		p.minimizing = false
 
 	case 2 * MINIMIZE_FRAMES:
 		check(p, "the window is back at its size", !minimized && size == mz.real)
 		check(p, "and the terminal never changed its own", mz.kept)
+
+		// As something outside the suite would; put back before the next frame
+		minimize_window_quietly(hwnd, true)
+
+	case 2 * MINIMIZE_FRAMES + 1:
+		check(p, "minimized from outside, it is put back", !minimized && size == mz.real)
+		check(p, "and isn't given the focus", .INPUT_FOCUS not_in sdl.GetWindowFlags(g.window))
 		return true
 	}
 	return false

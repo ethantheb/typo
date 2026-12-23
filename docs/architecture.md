@@ -439,7 +439,9 @@ flowchart TD
 
 Keys are handled as SDL delivers them, between frames; the pointer is only recorded
 and handled in the next frame, where `ui_interactive` decides which part of the UI may
-react (anything under a popup, a dialog or the maximized pane refuses it).
+react (anything under a popup, a dialog or the maximized pane refuses it). The wheel
+goes on to what its gesture began over, past hovers and lists by the caret that come
+under the pointer (`wheel_takes`, scrollbar.odin).
 
 The loop sleeps when nothing changes. An input event asks for `WAKE_FRAMES` (3)
 frames, a wake event for one. Each frame sets `g.sleeping` when no frames are owed and

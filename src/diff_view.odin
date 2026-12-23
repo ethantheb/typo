@@ -52,6 +52,7 @@ DIFF_MIN_WIDTH   :: 280 // its least width; a window too narrow cuts the diff of
 Diff_Status :: enum u8 {
 	Loading,
 	Ready,
+	Too_Large, // not loaded; the pane offers to
 	Binary,
 	Error,
 }
@@ -92,6 +93,8 @@ Diff_View :: struct {
 	// What is shown, from the loader
 	status:      Diff_Status,
 	problem:     string, // owned; why it couldn't load
+	size:        int,    // its largest version's, when that is too large
+	load_large:  bool,   // asked for however large it is
 	signature:   Diff_Signature,
 	left:        Diff_Side,
 	right:       Diff_Side,
@@ -172,6 +175,7 @@ diff_view_open_commit :: proc(dv: ^Diff_View, path: string, id: git.Oid, from :=
 
 // Frees what the view shows; it can be opened again
 diff_view_close :: proc(dv: ^Diff_View) {
+	diff_load_cancel(dv.id)
 	close_editor(dv)
 	delete(dv.rel)
 	delete(dv.path)
@@ -263,7 +267,7 @@ diff_area_named :: proc(name: string) -> (area: git.Area, ok: bool) {
 // file goes
 diff_of_work_tree :: proc(dv: ^Diff_View, path: string) -> bool {
 	work_tree := dv.area != .Staged && dv.commit == nil
-	return work_tree && path_within(dv.path, path)
+	return work_tree && path_names(dv.path, path)
 }
 
 
@@ -294,7 +298,7 @@ staged_diffs_let_go :: proc(path: string, deleted := false) {
 	for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
 		p := g.panes.open[i]
 		dv, is_diff := p.content.(^Diff_View)
-		if !is_diff || dv.area != .Staged || dv.editor == nil || !path_within(dv.path, path) {
+		if !is_diff || dv.area != .Staged || dv.editor == nil || !path_names(dv.path, path) {
 			continue
 		}
 
@@ -488,9 +492,15 @@ post_load :: proc(dv: ^Diff_View) {
 	job.editing = dv.editor != nil
 	if dv.from_editor {
 		job.editor = buffer.snapshot(e.buf)
+		job.bom = e.bom
 		dv.seen = e.buf.version
 	}
-	if dv.status == .Ready do job.known = dv.signature
+	if dv.status == .Ready || dv.status == .Binary {
+		job.known = dv.signature
+	}
+
+	// One edited here goes on showing as it grows
+	job.large = dv.load_large || diff_editing(dv)
 
 	if r, done := diff_load_post(job); done {
 		result_landed(dv, &r)
@@ -508,10 +518,15 @@ result_landed :: proc(dv: ^Diff_View, r: ^Diff_Result) {
 	switch r.status {
 	case .Unchanged:
 		return
-	case .Binary, .Error:
+	case .Too_Large, .Binary, .Error:
 		drop_shown(dv)
-		dv.status = r.status == .Binary ? .Binary : .Error
+		#partial switch r.status {
+		case .Too_Large: dv.status = .Too_Large
+		case .Binary:    dv.status = .Binary
+		case:            dv.status = .Error
+		}
 		set_string(&dv.problem, r.problem)
+		dv.size = r.size
 		dv.signature = r.signature
 		return
 	case .Ready:
@@ -625,9 +640,9 @@ diff_scroll_to_editor :: proc(dv: ^Diff_View, at_once := false) {
 
 
 // The editor's frame, as the right side: the editor scrolls both sides, a
-// wheel over the left side scrolling it too
+// wheel over the left side scrolling it too (editor_wheel)
 @(private = "file")
-editor_side_frame :: proc(dv: ^Diff_View, right: clay.ElementId, interactive: bool) {
+editor_side_frame :: proc(dv: ^Diff_View, right: clay.ElementId, interactive, wheel: bool) {
 	e := dv.editor
 	if !dv.placed {
 		dv.placed = true
@@ -635,18 +650,7 @@ editor_side_frame :: proc(dv: ^Diff_View, right: clay.ElementId, interactive: bo
 		diff_scroll_to_editor(dv, at_once = true)
 	}
 
-	over_left := gfx.rect_contains(dv.areas[.Left], g.mouse_pos)
-	if interactive && over_left && g.wheel != {} {
-		wheel := wheel_amount(g.settings.touchpad_speed)
-		step_y := f64(wheel.y) * f64(g.settings.scroll_lines) * f64(text_line_height(e))
-		if g.wheel_precise {
-			e.glide.y -= step_y
-		} else {
-			e.target_y -= step_y
-		}
-	}
-
-	editor_frame(e, right, interactive)
+	editor_frame(e, right, interactive, wheel)
 	dv.scroll_y, dv.target_y = e.scroll_y, e.target_y
 	dv.scroll_x = e.scroll_x
 }
@@ -940,8 +944,12 @@ diff_view_set_zoom :: proc(dv: ^Diff_View, step: int) {
 
 
 // Before layout: each side's place, the mouse and scrolling. `left`, `right` are
-// the sides' elements
-diff_view_frame :: proc(dv: ^Diff_View, left, right: clay.ElementId, interactive: bool) {
+// the sides' elements; `wheel` tells whether the wheel can reach it (wheel_takes)
+diff_view_frame :: proc(
+	dv: ^Diff_View,
+	left, right: clay.ElementId,
+	interactive, wheel: bool,
+) {
 	for side in Diff_Pane_Side {
 		r, placed := element_rect(side == .Left ? left : right)
 		if placed do dv.areas[side] = r
@@ -955,9 +963,11 @@ diff_view_frame :: proc(dv: ^Diff_View, left, right: clay.ElementId, interactive
 		if interactive || dv.split_drag != nil {
 			divider_mouse(dv)
 		}
-		editor_side_frame(dv, right, interactive)
+		editor_side_frame(dv, right, interactive, wheel)
 		return
 	}
+
+	diff_wheel(dv, wheel)
 
 	// The mouse; a divider drag goes on wherever the pointer goes
 	if interactive {
@@ -970,26 +980,31 @@ diff_view_frame :: proc(dv: ^Diff_View, left, right: clay.ElementId, interactive
 }
 
 
-// The wheel scrolls (sideways with Shift), the scroll bars and the divider drag
+// The wheel scrolls, sideways with Shift
+@(private = "file")
+diff_wheel :: proc(dv: ^Diff_View, reach: bool) {
+	over := gfx.rect_contains(dv.areas[.Left], g.mouse_pos) ||
+	        gfx.rect_contains(dv.areas[.Right], g.mouse_pos)
+	if !wheel_takes(rawptr(dv), reach, over) do return
+
+	wheel := wheel_amount(g.settings.touchpad_speed)
+	dx, dy := wheel.x, wheel.y
+	if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
+
+	step_y := f64(dy) * f64(g.settings.scroll_lines) * f64(diff_line_height(dv))
+	if g.wheel_precise {
+		dv.glide -= step_y
+	} else {
+		dv.target_y -= step_y
+	}
+	dv.scroll_x -= dx * WHEEL_COLUMNS * dv.char_w
+}
+
+
+// The scroll bars and the divider drag
 @(private = "file")
 diff_mouse :: proc(dv: ^Diff_View) {
 	divider_mouse(dv)
-
-	over := gfx.rect_contains(dv.areas[.Left], g.mouse_pos) ||
-	        gfx.rect_contains(dv.areas[.Right], g.mouse_pos)
-	if over && g.wheel != {} {
-		wheel := wheel_amount(g.settings.touchpad_speed)
-		dx, dy := wheel.x, wheel.y
-		if sdl.GetModState() & sdl.KMOD_SHIFT != {} do dx, dy = dy, 0
-
-		step_y := f64(dy) * f64(g.settings.scroll_lines) * f64(diff_line_height(dv))
-		if g.wheel_precise {
-			dv.glide -= step_y
-		} else {
-			dv.target_y -= step_y
-		}
-		dv.scroll_x -= dx * WHEEL_COLUMNS * dv.char_w
-	}
 
 	for axis in gfx.Axis {
 		track, thumb, ok := diff_scrollbar(dv, axis)
@@ -1195,6 +1210,9 @@ diff_view_ui :: proc(p: ^Pane, dv: ^Diff_View, left, right: clay.ElementId) {
 			centered_message("Loading…")
 		}
 		return
+	case .Too_Large:
+		too_large_message(p, dv)
+		return
 	case .Binary:
 		centered_message("Binary file not shown")
 		return
@@ -1218,6 +1236,37 @@ diff_view_ui :: proc(p: ^Pane, dv: ^Diff_View, left, right: clay.ElementId) {
 			custom_element(right, Diff_Draw{dv, .Right})
 		}
 	}
+}
+
+
+// In place of a diff too large to load unasked: its size, and a button to load
+// it all the same
+@(private = "file")
+too_large_message :: proc(p: ^Pane, dv: ^Diff_View) {
+	if clay.UI()({
+		layout = {
+			sizing = {clay.SizingGrow(), clay.SizingGrow()},
+			layoutDirection = .TopToBottom,
+			childAlignment = {x = .Center, y = .Center},
+			childGap = 8,
+		},
+	}) {
+		size := size_text(i64(dv.size))
+		label(fmt.tprintf("Large file (%s), not compared", size), gfx.theme.text_dim)
+		if button(clay.ID("DiffLoadLarge", p.id), "Compare anyway") {
+			diff_load_anyway(dv)
+		}
+	}
+}
+
+
+// Loads a diff left out for its size
+@(private)
+diff_load_anyway :: proc(dv: ^Diff_View) {
+	dv.load_large = true
+	dv.stale = true
+	dv.status = .Loading
+	dv.opened_at = sdl.GetTicksNS()
 }
 
 
@@ -1274,13 +1323,25 @@ diff_toolbar :: proc(p: ^Pane, dv: ^Diff_View) {
 				label(fmt.tprintf("+%d", dv.added), gfx.theme.git_added, FONT_SIZE_SMALL)
 			}
 			if dv.status == .Ready && dv.added == 0 && dv.removed == 0 {
-				none := dv.area == .Staged ? "Nothing staged" : "No changes"
-				label(none, gfx.theme.text_faint, FONT_SIZE_SMALL)
+				label(no_changes_text(dv), gfx.theme.text_faint, FONT_SIZE_SMALL)
 			}
 			push_right()
 			diff_toolbar_buttons(p, dv)
 		}
 	}
+}
+
+
+// What the toolbar says of two sides whose lines are the same. A byte order
+// mark one of them lacks isn't in their texts
+@(private)
+no_changes_text :: proc(dv: ^Diff_View) -> string {
+	both := dv.left.exists && dv.right.exists
+	switch {
+	case both && dv.left.bom != dv.right.bom: return "Only the byte order mark changed"
+	case dv.area == .Staged:                  return "Nothing staged"
+	}
+	return "No changes"
 }
 
 

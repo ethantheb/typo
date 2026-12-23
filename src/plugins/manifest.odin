@@ -5,6 +5,7 @@ package plugins
 // declares (the user sets them in settings.toml's [plugins.<name>] table)
 
 import "core:fmt"
+import "core:math"
 import "core:strings"
 
 import "../toml"
@@ -241,8 +242,12 @@ setting_fits :: proc(s: ^Setting_Spec, value: toml.Value) -> bool {
 		}
 	case bool:
 		return s.type == .Bool
-	case i64, f64:
+	case i64:
 		return s.type == .Number
+	case f64:
+		// JSON, which hands it to the plugin, has no nan or inf
+		finite := !math.is_nan(v) && !math.is_inf(v)
+		return s.type == .Number && finite
 	case []toml.Value:
 		if s.type != .List do return false
 		for item in v {

@@ -121,7 +121,7 @@ asked about (typo can't say what they would press), so they need "allow".
                                       a plugin pane's own commands; without one,
                                       the commands it has. An argument "-" is the
                                       text piped in (the Agent pane: send, ask,
-                                      read, status, wait, cancel, new)
+                                      read, status, wait, cancel, queue, new)
   typo ctl restart [--exe <path>]     saves, quits and starts typo again in this
                                       project (this typo, or --exe); pinned
                                       terminals (yours) come back
@@ -334,10 +334,8 @@ control_parse :: proc(args: []string) -> (request: ipc.Control_Args, problem: st
 				return {}, fmt.tprintf("wait doesn't take %q", rest[i])
 			}
 			i += 1
-			seconds, ok := strconv.parse_f64(rest[i])
-			if !ok || seconds <= 0 {
-				return {}, "--timeout takes seconds"
-			}
+			seconds, ok := parse_seconds(rest[i])
+			if !ok do return {}, "--timeout takes seconds"
 			request.timeout = seconds
 		}
 
@@ -468,6 +466,15 @@ parse_pane_command :: proc(
 }
 
 
+// A time in seconds, more than 0 ("nan" and "inf" parse as numbers, but aren't
+// times)
+@(private = "file")
+parse_seconds :: proc(text: string) -> (seconds: f64, ok: bool) {
+	n := strconv.parse_f64(text) or_return
+	return n, n > 0 && n <= max(f64)
+}
+
+
 // `plugin [--timeout S] <pane> [<command> [<arg>...]]`: what follows the command
 // goes to the plugin as it is, but "-", which is the text piped in (`stdin`,
 // read once however many there are). Without a command, the pane lists the
@@ -491,10 +498,8 @@ parse_plugin_command :: proc(
 		}
 
 		if len(rest) < 2 do return {}, "--timeout takes seconds"
-		seconds, ok := strconv.parse_f64(rest[1])
-		if !ok || seconds <= 0 {
-			return {}, "--timeout takes seconds"
-		}
+		seconds, ok := parse_seconds(rest[1])
+		if !ok do return {}, "--timeout takes seconds"
 		r.timeout = seconds
 		rest = rest[2:]
 	}

@@ -36,6 +36,16 @@ open_loaded :: proc(path: string) -> ^Pane {
 }
 
 
+// The tree read again, with the folders at `expand` open, waiting for its rows
+@(private)
+perf_refresh_tree :: proc(expand: []string = nil) {
+	workspace_refresh(&g.workspace)
+	workspace_wait()
+	workspace_expand(&g.workspace, expand)
+	workspace_wait()
+}
+
+
 // pane_for_file, waiting for the file's text
 @(private)
 pane_loaded :: proc(path: string) -> ^Pane {
@@ -49,6 +59,7 @@ pane_loaded :: proc(path: string) -> ^Pane {
 wait_loaded :: proc(pane: ^Pane) {
 	e, is_file := pane.content.(^Editor)
 	if is_file do editor_wait_loaded(e)
+	workspace_wait() // its folders in the tree
 }
 
 
@@ -336,7 +347,7 @@ phase_jump_closed :: proc(p: ^Perf, frame: int) -> bool {
 		back_to = e.sels[0].head
 
 		target = {line = 300, character = 4}
-		jump_to(code, Lsp_Target{target, .UTF8})
+		jump_to(code, Lsp_Target{position = target, encoding = .UTF8})
 		check(p, "the file isn't open before the jump", pane_with_file(code) == nil)
 		step, since = 0, time.tick_now()
 		return false

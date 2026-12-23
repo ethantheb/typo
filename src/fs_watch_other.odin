@@ -194,8 +194,28 @@ file_stamp :: proc(path: string) -> (stamp: File_Stamp, err: Read_Error) {
 }
 
 
-// Reads a whole file. Files here aren't locked against reading, so never Busy
-read_file_shared :: proc(path: string, allocator := context.allocator) -> ([]u8, Read_Error) {
+// Reads a file, whole or its first `most` bytes. Files here aren't locked
+// against reading, so never Busy
+read_file_shared :: proc(
+	path: string,
+	allocator := context.allocator,
+	most := max(int),
+) -> (
+	[]u8,
+	Read_Error,
+) {
+	if most < max(int) {
+		f, open_err := os.open(path)
+		if open_err != nil {
+			return nil, os.exists(path) ? .Failed : .Missing
+		}
+		defer os.close(f)
+
+		start := make([]u8, most, allocator)
+		n, _ := os.read_full(f, start)
+		return start[:max(n, 0)], .None
+	}
+
 	data, err := os.read_entire_file(path, allocator)
 	if err == nil do return data, .None
 	if !os.exists(path) do return nil, .Missing

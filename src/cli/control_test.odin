@@ -63,6 +63,10 @@ test_plugin_command_reads_stdin_once :: proc(t: ^testing.T) {
 
 	_, problem = parse_plugin_command({cmd = "plugin"}, {"--timeout"}, fake_stdin)
 	testing.expect_value(t, problem, "--timeout takes seconds")
+	for text in ([]string{"nan", "inf", "0", "-1", "soon"}) {
+		_, problem = parse_plugin_command({cmd = "plugin"}, {"--timeout", text, "p2"}, fake_stdin)
+		testing.expectf(t, problem == "--timeout takes seconds", "%s seconds: %q", text, problem)
+	}
 	_, problem = parse_plugin_command({cmd = "plugin"}, {"--wait", "p2"}, fake_stdin)
 	testing.expect_value(t, problem, `plugin doesn't take "--wait" before the pane`)
 	free_all(context.temp_allocator)

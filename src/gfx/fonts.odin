@@ -478,7 +478,7 @@ add_font_file :: proc(found: ^[dynamic]Font_Family, path: string) {
 	for face := 0; face < faces; face += 1 {
 		font := open_face(cpath, i64(face))
 		if font == nil do return
-		defer ttf.CloseFont(font)
+		defer close_font(font)
 
 		if face == 0 do faces = max(int(ttf.GetNumFontFaces(font)), 1)
 		if !has_ascii(font) do continue
@@ -494,7 +494,7 @@ add_font_file :: proc(found: ^[dynamic]Font_Family, path: string) {
 
 			style := string(ttf.GetFontStyleName(inst))
 			if instance <= 2 && style == base {
-				ttf.CloseFont(inst)
+				close_font(inst)
 				if instance == 2 do break
 				continue
 			}
@@ -502,7 +502,7 @@ add_font_file :: proc(found: ^[dynamic]Font_Family, path: string) {
 			weight, named := weight_from_style(style)
 			inst_weight := named ? weight : int(ttf.GetFontWeight(inst))
 			add_face(found, inst, path, index, inst_weight)
-			ttf.CloseFont(inst)
+			close_font(inst)
 		}
 	}
 }
@@ -526,7 +526,7 @@ open_face :: proc(path: cstring, index: i64) -> ^ttf.Font {
 	_ = sdl.SetStringProperty(props, ttf.PROP_FONT_CREATE_FILENAME_STRING, path)
 	_ = sdl.SetFloatProperty(props, ttf.PROP_FONT_CREATE_SIZE_FLOAT, 12)
 	_ = sdl.SetNumberProperty(props, ttf.PROP_FONT_CREATE_FACE_NUMBER, index)
-	return ttf.OpenFontWithProperties(props)
+	return open_with(props)
 }
 
 

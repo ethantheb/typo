@@ -96,6 +96,7 @@ test_manifest_settings_problems :: proc(t: ^testing.T) {
 		{"name = \"m\"\n[[settings]]\nkey = \"k\"\ntype = \"color\"\n", "unknown type"},
 		{"name = \"m\"\n[[settings]]\nkey = \"k\"\ntype = \"choice\"\n", "needs options"},
 		{"name = \"m\"\n[[settings]]\nkey = \"k\"\ntype = \"bool\"\ndefault = 1\n", "isn't a"},
+		{"name = \"m\"\n[[settings]]\nkey = \"k\"\ntype = \"number\"\ndefault = nan\n", "isn't a"},
 	}
 	for c in cases {
 		m, problem := manifest_parse(c[0])

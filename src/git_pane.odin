@@ -586,6 +586,7 @@ git_view_ui :: proc(p: ^Pane, gv: ^Git_View) {
 		text_area(clay.ID("GitMessage"), &gv.message, "Message", gv.typing)
 		action_row(gv)
 		note_line()
+		left_line()
 		status_problem_line()
 		file_list(p, gv)
 	}
@@ -594,7 +595,7 @@ git_view_ui :: proc(p: ^Pane, gv: ^Git_View) {
 
 // Beside the pane's title, faded: the upstream the branch follows (else the
 // branch), then the operation under way (a merge or rebase)
-git_title_note :: proc() {
+git_title_note :: proc(room: ^f32) {
 	s := &g.git.status
 	if !git_available() || !g.git.loaded {
 		return
@@ -606,11 +607,11 @@ git_title_note :: proc() {
 	case s.branch != "": name = s.branch
 	case s.head != "":   name = fmt.tprintf("detached at %s", s.head)
 	}
-	if name != "" do label(name, gfx.theme.text_faint, FONT_SIZE_SMALL)
+	if name != "" do title_label(name, gfx.theme.text_faint, room)
 
 	if s.operation != .None {
 		operation := git.operation_name(s.operation)
-		label(operation, gfx.theme.git_conflict, FONT_SIZE_SMALL, .SemiBold)
+		title_label(operation, gfx.theme.git_conflict, room, .SemiBold)
 	}
 }
 
@@ -660,7 +661,8 @@ commit_button :: proc(gv: ^Git_View) {
 	// Its key in the tooltip, whether it can commit now or not
 	tip := "Commit the staged changes"
 	switch {
-	case gs.remote != nil:                  tip = "A git command is running"
+	case git_left_running() != "":          tip = git_left_running()
+	case git_command_running():             tip = "A git command is running"
 	case gs.status.counts[.Staged] == 0:    tip = "Stage changes to commit them"
 	case strings.trim_space(message) == "": tip = "Write a message to commit"
 	}
@@ -692,7 +694,7 @@ commits :: proc(n: int) -> string {
 remote_buttons :: proc() {
 	gs := &g.git
 	s := &gs.status
-	busy := gs.remote != nil
+	busy := git_command_running()
 
 	if clay.UI()({
 		layout = {
@@ -753,7 +755,8 @@ remote_button :: proc(
 		if count > 0 do label(fmt.tprintf("%d", count), color, FONT_SIZE_SMALL)
 	}
 
-	tooltip(id, tip)
+	left := git_left_running()
+	tooltip(id, left != "" ? left : tip)
 	return !busy && clicked(id)
 }
 
@@ -784,6 +787,34 @@ note_line :: proc() {
 			tip := "End git and what it started"
 			if button(clay.ID("GitCancel"), "Cancel", tip) do git_remote_cancel()
 		}
+	}
+}
+
+
+// The command the repository left still runs, which this one's wait for, and
+// Cancel
+@(private = "file")
+left_line :: proc() {
+	text := git_left_running()
+	if text == "" do return
+
+	if clay.UI(clay.ID("GitLeft"))({
+		layout = {
+			sizing = {width = clay.SizingGrow()},
+			childGap = 6,
+			childAlignment = {y = .Center},
+		},
+	}) {
+		if clay.UI()({
+			layout = {sizing = {width = clay.SizingGrow()}},
+			clip = {horizontal = true},
+		}) {
+			label(text, gfx.theme.text_dim, FONT_SIZE_SMALL)
+		}
+
+		tip := "End git and what it started"
+		if g.git.left == .Commit do tip = "End the commit, which can leave its repository locked"
+		if button(clay.ID("GitLeftCancel"), "Cancel", tip) do git_left_cancel()
 	}
 }
 

@@ -187,7 +187,7 @@ program_folders :: proc() -> []string {
 		append(&dirs, windows)
 	}
 
-	path := os.get_env("PATH", context.temp_allocator)
+	path := env_value("PATH", context.temp_allocator)
 	for entry in strings.split_iterator(&path, ";") {
 		dir := strings.trim(entry, `"`)
 		if filepath.is_abs(dir) do append(&dirs, dir)

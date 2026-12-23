@@ -40,11 +40,13 @@ App :: struct {
 	wheel:           [2]f32, // in notches
 	wheel_precise:   bool,   // the wheel is a touchpad's (see wheel_event)
 	wheel_fraction:  u64,    // event time of the last fraction of a notch
+	scroll:          Scroll_State, // what the wheel's gesture scrolls, tips held back
 	button_chord:    Maybe(Chord), // a mouse button a binding may name went down
 	control_input:   bool,   // typo ctl's: this frame's pointer and press, the key
 
 	frame:           u64,
 	window_shown:    bool,
+	fonts_awaited:   u64,  // when it began to wait for them to show (window_ready)
 	background:      bool, // the window stays behind and unfocused (perf, TYPO_BACKGROUND)
 	last_ticks:      u64,
 	dt:              f32,
@@ -87,6 +89,7 @@ App :: struct {
 	in_find_bar:     bool, // building the find bar (see ui_interactive)
 	in_goto_bar:     bool, // building the go to line bar (see ui_interactive)
 	in_pane:         ^Pane, // building this pane's header or body (see ui_interactive)
+	in_plugin_popup: bool,  // building a plugin pane's popup (see ui_interactive)
 	right_pressed:   bool, // the right button went down this frame
 	quit:            bool, // set once quitting was confirmed
 	finder:          Finder,
@@ -231,6 +234,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	md_env_init()
 	config_init()
 	settings_init(&g.settings)
+	saves_journal_init()
 	state_init()
 	if !create_renderer(g.settings.renderer) do return .FAILURE
 	window_frame_follow()
@@ -260,6 +264,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 
 	// Reading files to open and writing files to save (file_io.odin)
 	io_init()
+	io_post_recover()
 
 	// The words of files, for word completions
 	words_init()
@@ -437,6 +442,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	track_window_size()
 	clay.SetLayoutDimensions({f32(g.window_w), f32(g.window_h)})
 	clay.SetPointerState(g.mouse_pos, g.mouse_down)
+	scroll_frame()
 	update_scroll_containers()
 
 	// Update
@@ -446,6 +452,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 		apply_editor_font()
 		apply_markdown_font()
 	}
+	if gfx.fallbacks_frame(&gfx.text_system) do g.measure_stale = true
 	ipc_frame()
 	window_frame_frame()
 	apply_pending_action()
@@ -504,7 +511,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	if g.perf != nil do perf_mark(.Render)
 	control_capture()
 	_ = sdl.RenderPresent(gfx.renderer)
-	if !g.window_shown && !project_loading() && panes_ready() {
+	if !g.window_shown && window_ready() {
 		_ = sdl.ShowWindow(g.window)
 		g.window_shown = true
 
@@ -537,6 +544,7 @@ needs_continuous_frames :: proc() -> bool {
 	switch {
 	case g.pending != nil,
 	     loads_busy(),
+	     workspace_busy(&g.workspace),
 	     ipc_busy(),
 	     finder_busy(),
 	     find_busy(),
@@ -552,12 +560,29 @@ needs_continuous_frames :: proc() -> bool {
 	     smooth_scrolling(),
 	     g.settings.show_fps, // measure the real frame rate
 	     tooltip_pending(),
+	     tips_held_busy(),
 	     g.animating,
 	     g.measure_stale,
+	     !g.window_shown && gfx.fallbacks_opening(&gfx.text_system), // window_ready
 	     g.perf != nil && perf_running():
 		return true
 	}
 	return false
+}
+
+
+// Whether the window may show, with the frame just drawn: the project and its
+// files are loaded and no character is blank, its fallback font still on its
+// way (EDITOR_SHOW_WAIT at most)
+@(private)
+window_ready :: proc() -> bool {
+	if project_loading() || workspace_busy(&g.workspace) || !panes_ready() {
+		return false
+	}
+	if !gfx.fallbacks_opening(&gfx.text_system) do return true
+
+	if g.fonts_awaited == 0 do g.fonts_awaited = sdl.GetTicksNS()
+	return sdl.GetTicksNS() - g.fonts_awaited > EDITOR_SHOW_WAIT
 }
 
 
@@ -608,6 +633,9 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 	if g.perf != nil {
 		#partial switch event.type {
 		case .QUIT, .USER, .WINDOW_DISPLAY_SCALE_CHANGED:
+		case .WINDOW_MINIMIZED:
+			perf_window_minimized()
+			return .CONTINUE
 		case:
 			return .CONTINUE
 		}
@@ -624,9 +652,11 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 
 	#partial switch event.type {
 	case .QUIT:
-		// Writes under way finish first, and running programs are asked about
+		// Writes and a git command under way finish first, and running programs
+		// are asked about
 		ends_shells := len(terminals_ended_by(Quit{})) > 0
-		if !panes_unsaved() && !saves_pending() && !ends_shells {
+		busy := saves_pending() || git_command_running()
+		if !panes_unsaved() && !busy && !ends_shells {
 			return .SUCCESS
 		}
 		resolve_unsaved(g.panes.open[:], Quit{})
@@ -876,6 +906,9 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	gfx.carets_destroy()
 	render_device_destroy()
 	delete(g.clay_memory)
+
+	// The shells let go of end on their threads: programs in them get to
+	_ = term.shells_wait(SHELLS_END_WAIT)
 
 	if g.perf != nil do perf_end()
 	control_log_destroy()

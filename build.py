@@ -77,6 +77,7 @@ development packages.
 """
 
 import argparse
+import ctypes
 import functools
 import hashlib
 import io
@@ -115,6 +116,9 @@ TEST_WORKERS = 6
 IS_WINDOWS = platform.system() == "Windows"
 EXE        = OUT / ("typo.exe" if IS_WINDOWS else "typo")
 PERF_EXE   = OUT / ("typo-perf.exe" if IS_WINDOWS else "typo-perf")
+
+# For what shouldn't inherit this script's priority (lower_priority)
+NORMAL_PRIORITY = subprocess.NORMAL_PRIORITY_CLASS if IS_WINDOWS else 0
 
 # A language server for the tests and the perf suite (src/lsp/fake_server)
 FAKE_LSP_EXE = OUT / ("fake_lsp.exe" if IS_WINDOWS else "fake_lsp")
@@ -910,7 +914,27 @@ def version_flags():
     commit = found.stdout.strip()
     if found.returncode != 0 or not commit:
         return []
-    return [f"-define:TYPO_COMMIT={commit}"]
+    return [commit_define(commit)]
+
+
+def commit_define(commit):
+    """The flag for cli.COMMIT. In parentheses, as Odin reads a -define value that
+    looks like a number as one: a commit's name of digits only, or 6e57d46449."""
+    return f"-define:TYPO_COMMIT=({commit})"
+
+
+def define_problems():
+    """What Odin says of commits' names that look like numbers, or like true and
+    false, as cli.COMMIT; "" if it reads each as text."""
+    names = ["1234567890", "6e57d46449", "1e5", "0123456789", "0b10110100", "1.2", "t"]
+    problems = ""
+    for name in names:
+        ok, output = run_captured(
+            ["odin", "check", "src/cli", "-no-entry-point", commit_define(name)]
+        )
+        if not ok:
+            problems += f"{commit_define(name)}:\n{output}"
+    return problems
 
 
 def odin_build(cmd, cancel=None):
@@ -1151,12 +1175,13 @@ def run_tests(packages, perf, quick):
     fake_cmd = ["odin", "build", "src/lsp/fake_server", f"-out:{FAKE_LSP_EXE}", "-o:speed"]
     TEST_OUT.mkdir(parents=True, exist_ok=True)
 
-    pool = ThreadPoolExecutor(4)
+    pool = ThreadPoolExecutor(5)
     fake = None
     if perf or any(p in NEEDS_FAKE_LSP for p in packages):
         fake = pool.submit(timed, odin_build, fake_cmd, cancel)
     perf_build = pool.submit(timed, odin_build, perf_cmd, cancel) if perf else None
     style = pool.submit(timed, style_problems) if packages else None
+    defines = pool.submit(timed, define_problems) if packages else None
     perf_run = None
     if perf and quick:
         perf_run = pool.submit(timed, perf_beside, exe, fake, perf_build)
@@ -1164,7 +1189,8 @@ def run_tests(packages, perf, quick):
     try:
         ok = True
         if packages:
-            ok &= report_style(*result_of(style))
+            ok &= report_problems("code style", *result_of(style))
+            ok &= report_problems("commits' names as defines", *result_of(defines))
             ok &= run_unit_tests(packages, fake, cancel, times)
 
         # The builds
@@ -1226,7 +1252,8 @@ def perf_env(quick):
 def run_perf(exe, quick):
     """Runs the perf suite on this console; returns whether it passed."""
     cmd = [str(exe), "--perf"]
-    return subprocess.run(cmd, cwd=ROOT, env=perf_env(quick)).returncode == 0
+    result = subprocess.run(cmd, cwd=ROOT, env=perf_env(quick), creationflags=NORMAL_PRIORITY)
+    return result.returncode == 0
 
 
 def perf_beside(exe, fake, perf_build):
@@ -1242,7 +1269,10 @@ def perf_beside(exe, fake, perf_build):
     env["TYPO_PERF_COLOR"] = "1" if _color else "0"
     with open(TEST_OUT / "perf-quick.txt", "wb") as out:
         cmd = [str(exe), "--perf"]
-        result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
+        result = subprocess.run(
+            cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+            creationflags=NORMAL_PRIORITY,
+        )
     return result.returncode == 0
 
 
@@ -1338,9 +1368,9 @@ def style_problems():
     return problems
 
 
-def report_style(problems, secs):
-    """Prints the style check's line and its problems; returns whether it passed."""
-    print(status_line(problems == "", secs, "code style"), flush=True)
+def report_problems(name, problems, secs):
+    """Prints a check's line and its problems; returns whether it passed."""
+    print(status_line(problems == "", secs, name), flush=True)
     print(problems, end="", flush=True)
     return problems == ""
 
@@ -1501,6 +1531,21 @@ def report_package(package, passed, log, secs):
 # --- Main -------------------------------------------------------------------------
 
 
+def lower_priority():
+    """Runs this script and what it starts below normal priority on Windows
+    (children inherit it): compilers and tests take every core, and what is
+    typed in a terminal meanwhile would wait for one. The perf suite, which
+    measures, and an editor launched get NORMAL_PRIORITY."""
+    if not IS_WINDOWS:
+        return
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.SetPriorityClass(
+        kernel32.GetCurrentProcess(), subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1530,6 +1575,8 @@ def main():
     if packages and (args.perf or args.quick):
         parser.error("--test with packages runs no performance suite: leave out --perf and --quick")
 
+    lower_priority()
+
     # Dependencies, each only when missing or out of date
     OUT.mkdir(exist_ok=True)
     build_dependencies()
@@ -1549,7 +1596,7 @@ def main():
 
     build_odin(args.release)
     if args.run:
-        subprocess.run([EXE], cwd=ROOT)
+        subprocess.run([EXE], cwd=ROOT, creationflags=NORMAL_PRIORITY)
 
 
 if __name__ == "__main__":

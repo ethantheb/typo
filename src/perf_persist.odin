@@ -276,7 +276,7 @@ terminal_shows :: proc(t: ^Terminal, text: string) -> bool {
 
 // The first row the terminal shows that contains `text` (or is it, `whole`,
 // but for spaces), -1 if none
-@(private = "file")
+@(private)
 terminal_row :: proc(t: ^Terminal, text: string, whole: bool) -> int {
 	for row, i in t.rows[:min(t.grid_rows, len(t.rows))] {
 		line := string(row.text[:])

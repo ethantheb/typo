@@ -58,6 +58,7 @@ Line_Column :: struct {
 Lsp_Target :: struct {
 	position: lsp.Position,
 	encoding: lsp.Encoding,
+	on_disk:  bool, // the server read the file itself, its byte order mark too
 }
 
 // A place jumped from, for Go back and Go forward
@@ -86,6 +87,7 @@ set_langs_env :: proc "contextless" () {
 		response    = lsp_response,
 		apply_edit  = lsp_apply_edit_request,
 		wake        = wake_main_loop,
+		real_path   = resolved_path,
 	}
 }
 
@@ -450,7 +452,15 @@ lsp_go_to_definition :: proc(e: ^Editor, offset: int) -> bool {
 definition_response :: proc(r: langs.Request, resp: lsp.Response) {
 	places, _ := resp.result.([]lsp.Place)
 	if resp.error != "" || len(places) == 0 {
-		lsp_hover_message(answer_view(r), r.offset, "No definition found")
+		message := "No definition found"
+		if resp.error == lsp.NOT_OPENED {
+			message = "The definition is " + lsp.NOT_OPENED
+		}
+
+		// Too late to say once the user scrolled on
+		if !wheel_since(r.asked) {
+			lsp_hover_message(answer_view(r), r.offset, message)
+		}
 		return
 	}
 
@@ -461,7 +471,6 @@ definition_response :: proc(r: langs.Request, resp: lsp.Response) {
 	}
 
 	place := places[0]
-	if place.path == "" do return
 	jump_to(place.path, place_target(place, r.client.encoding, editor_with_path(place.path)))
 }
 
@@ -473,7 +482,7 @@ place_target :: proc(place: lsp.Place, encoding: lsp.Encoding, e: ^Editor) -> Op
 	if has_text && place.offset >= 0 && e.buf.version == place.version {
 		return place.offset
 	}
-	return Lsp_Target{place.position, encoding}
+	return Lsp_Target{place.position, encoding, place.offset < 0}
 }
 
 
@@ -564,7 +573,12 @@ apply_open_target :: proc(e: ^Editor, target: Open_Target) {
 	offset: int
 	switch t in target {
 	case int:         offset = t
-	case Lsp_Target:  offset = lsp.offset_at(e.buf, t.position, t.encoding, .Raw)
+	case Lsp_Target:
+		position := t.position
+		if t.on_disk && e.bom {
+			position = lsp.after_mark(position, t.encoding)
+		}
+		offset = lsp.offset_at(e.buf, position, t.encoding, .Raw)
 	case Line_Column: offset = goto_offset(e.buf, t.line, t.column)
 	}
 	offset = clamp(offset, 0, buffer.length(e.buf))

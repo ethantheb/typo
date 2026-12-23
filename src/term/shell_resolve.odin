@@ -37,6 +37,22 @@ shell_resolved :: proc(shell: string) -> string {
 }
 
 
+// The shell setting's command line for a shell started here, never looking for
+// its program: resolved if that is kept, else as written (the default shell's
+// for ""), as pty_spawn finds it on the shell's thread by the same rules (temp)
+shell_for_spawn :: proc(shell: string) -> string {
+	if shell_known(shell) do return shell_resolved(shell)
+	return shell != "" ? shell : default_shell()
+}
+
+
+// Whether a thread is looking the shell setting's program up (shell_prefetch)
+shell_pending :: proc(shell: string) -> bool {
+	sync.guard(&shells.mutex)
+	return shell in shells.pending
+}
+
+
 // Whether the shell setting's line is kept, so shell_resolved looks nothing up
 @(private)
 shell_known :: proc(shell: string) -> bool {
@@ -57,7 +73,9 @@ shell_prefetch :: proc(shell: string) {
 		shells.pending[strings.clone(shell, heap)] = true
 	}
 
-	thread.run_with_poly_data(strings.clone(shell, heap), prefetch_proc)
+	// The thread frees itself, maybe after the caller's allocator is gone
+	context.allocator = heap
+	thread.run_with_poly_data(strings.clone(shell), prefetch_proc)
 }
 
 

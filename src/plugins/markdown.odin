@@ -36,9 +36,11 @@ Md_Block :: struct {
 }
 
 
-// The blocks of Markdown text (temp)
+// The blocks of Markdown text (temp). Fenced code keeps its tabs; elsewhere
+// they are spaces. `as_written` leaves inline Markdown as it is, and a fence's
+// line when it says more than a language, so nothing written is out of sight
 @(private)
-markdown_parse :: proc(text: string) -> []Md_Block {
+markdown_parse :: proc(text: string, as_written := false) -> []Md_Block {
 	out := make([dynamic]Md_Block, context.temp_allocator)
 	para := make([dynamic]string, context.temp_allocator)
 	rest := text
@@ -46,15 +48,20 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 	for {
 		line, more := strings.split_lines_iterator(&rest)
 		if !more do break
+		as_given := line
+		line = spaced(line)
 		trimmed := strings.trim_space(line)
 		indent := indentation(line)
 
 		switch {
 		case strings.has_prefix(trimmed, "```") || strings.has_prefix(trimmed, "~~~"):
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 			fence := trimmed[:3]
 			lang := strings.trim_space(strings.trim_left(trimmed, fence[:1]))
 			code := make([dynamic]string, context.temp_allocator)
+			if as_written && first_word(lang) != lang {
+				append(&code, trimmed)
+			}
 			for {
 				code_line, has_line := strings.split_lines_iterator(&rest)
 				if !has_line do break
@@ -65,23 +72,23 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 			append(&out, Md_Block{kind = .Code, text = joined, lang = first_word(lang)})
 
 		case trimmed == "":
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 
 		case is_rule(trimmed):
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 			append(&out, Md_Block{kind = .Rule})
 
 		case strings.has_prefix(trimmed, "#") && heading_level(trimmed) > 0:
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 			level := heading_level(trimmed)
 			heading := strings.trim_space(strings.trim_right(trimmed[level:], "#"))
-			text, spans := inline_styled(heading)
+			text, spans := inline_text(heading, as_written)
 			append(&out, Md_Block{kind = .Heading, text = text, spans = spans, level = level})
 
 		case strings.has_prefix(trimmed, ">"):
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 			quoted := make([dynamic]string, context.temp_allocator)
-			append(&quoted, quote_body(trimmed))
+			append(&quoted, quote_body(strings.trim_space(as_given)))
 			for strings.has_prefix(strings.trim_space(peek_line(rest)), ">") {
 				next, _ := strings.split_lines_iterator(&rest)
 				append(&quoted, quote_body(strings.trim_space(next)))
@@ -90,7 +97,7 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 			append(&out, Md_Block{kind = .Quote, text = joined})
 
 		case strings.has_prefix(trimmed, "|"):
-			flush_paragraph(&out, &para)
+			flush_paragraph(&out, &para, as_written)
 			rows := make([dynamic]string, context.temp_allocator)
 			append(&rows, trimmed)
 			for strings.has_prefix(strings.trim_space(peek_line(rest)), "|") {
@@ -98,11 +105,11 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 				append(&rows, strings.trim_space(next))
 			}
 			joined := strings.join(rows[:], "\n", context.temp_allocator)
-			append(&out, Md_Block{kind = .Table, text = joined})
+			append(&out, Md_Block{kind = .Table, text = spaced(joined)})
 
 		case:
 			if marker, body, ok := list_item(trimmed); ok {
-				flush_paragraph(&out, &para)
+				flush_paragraph(&out, &para, as_written)
 
 				// Its text, with the lines that carry it on
 				item := make([dynamic]string, context.temp_allocator)
@@ -112,7 +119,7 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 					append(&item, strings.trim_space(next))
 				}
 				joined := strings.join(item[:], " ", context.temp_allocator)
-				text, spans := inline_styled(joined)
+				text, spans := inline_text(spaced(joined), as_written)
 				block := Md_Block {
 					kind   = .Item,
 					text   = text,
@@ -130,14 +137,29 @@ markdown_parse :: proc(text: string) -> []Md_Block {
 			if hard_break do append(&para, "\n")
 		}
 	}
-	flush_paragraph(&out, &para)
+	flush_paragraph(&out, &para, as_written)
 	return out[:]
+}
+
+
+// Text with its tabs as spaces (temp)
+@(private = "file")
+spaced :: proc(s: string) -> string {
+	if strings.index_byte(s, '\t') < 0 do return s
+
+	sb := strings.builder_make(context.temp_allocator)
+	write_expanded(&sb, s, nil)
+	return strings.to_string(sb)
 }
 
 
 // The lines gathered so far as one paragraph
 @(private = "file")
-flush_paragraph :: proc(out: ^[dynamic]Md_Block, para: ^[dynamic]string) {
+flush_paragraph :: proc(
+	out: ^[dynamic]Md_Block,
+	para: ^[dynamic]string,
+	as_written: bool,
+) {
 	if len(para) == 0 do return
 
 	sb := strings.builder_make(context.temp_allocator)
@@ -152,7 +174,7 @@ flush_paragraph :: proc(out: ^[dynamic]Md_Block, para: ^[dynamic]string) {
 		}
 		strings.write_string(&sb, part)
 	}
-	text, spans := inline_styled(strings.trim_space(strings.to_string(sb)))
+	text, spans := inline_text(strings.trim_space(strings.to_string(sb)), as_written)
 	append(out, Md_Block{kind = .Paragraph, text = text, spans = spans})
 	clear(para)
 }
@@ -185,7 +207,7 @@ indentation :: proc(line: string) -> int {
 // its text
 @(private = "file")
 list_item :: proc(s: string) -> (marker, body: string, ok: bool) {
-	if len(s) >= 2 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && s[1] == ' ' {
+	if len(s) >= 2 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && is_blank(s[1]) {
 		body = strings.trim_space(s[2:])
 
 		// A task list's box
@@ -204,10 +226,16 @@ list_item :: proc(s: string) -> (marker, body: string, ok: bool) {
 		return
 	}
 	closes := s[digits] == '.' || s[digits] == ')'
-	if !closes || s[digits + 1] != ' ' {
+	if !closes || !is_blank(s[digits + 1]) {
 		return
 	}
 	return s[:digits + 1], strings.trim_space(s[digits + 2:]), true
+}
+
+
+@(private = "file")
+is_blank :: proc(b: u8) -> bool {
+	return b == ' ' || b == '\t'
 }
 
 
@@ -276,6 +304,13 @@ is_rule :: proc(s: string) -> bool {
 first_word :: proc(s: string) -> string {
 	end := strings.index_any(s, " \t{")
 	return end < 0 ? s : s[:end]
+}
+
+
+@(private = "file")
+inline_text :: proc(s: string, as_written: bool) -> (text: string, spans: []Text_Span) {
+	if as_written do return s, nil
+	return inline_styled(s)
 }
 
 

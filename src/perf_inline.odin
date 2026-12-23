@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
+import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
 import "buffer"
 import "git"
@@ -15,8 +16,8 @@ import "textedit"
 // with the text in view held still, the caret passing a change's removed
 // lines by, the file scrolled with them all open, then all collapsed; a
 // diff pane's right side edited beside an editor pane on the same file, each
-// showing the other's edits; and a change removing a huge number of lines
-// expanded and scrolled through
+// showing the other's edits, and the find and go to line bars over it; and a
+// change removing a huge number of lines expanded and scrolled through
 
 
 @(private = "file")
@@ -150,12 +151,44 @@ phase_inline_diffs :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
+// A window that leaves an editor and a diff beside it less than the find bar's
+// full width each
+@(private = "file")
+BARS_NARROW_WINDOW :: 960
+
+
+// Whether a bar opened at frame `since` is laid out and the panes are still
+@(private = "file")
+bar_settled :: proc(frame, since: int) -> bool {
+	return frame >= since + 3 && !g.animating
+}
+
+
+// Whether a bar over a diff leaves the pane's header and toolbar clear, and is
+// on the pane whole
+@(private = "file")
+bar_clear :: proc(pane: ^Pane, name: string) -> bool {
+	bar, shown := element_rect(clay.ID(name))
+	open, laid_out := element_rect(clay.ID("DiffOpen", pane.id))
+	if !shown || !laid_out {
+		return false
+	}
+
+	r := pane.rect
+	below := bar.y >= r.y + PANE_HEADER_HEIGHT + DIFF_TOOLBAR && bar.y >= open.y + open.h
+	return below && bar.x >= r.x && bar.x + bar.w <= r.x + r.w
+}
+
+
 // A diff pane's right side edited beside an editor pane on the large file:
 // typed into, the editor shows it; typed into the editor, the diff shows it;
-// both undone, neither left modified
+// both undone, neither left modified. Then the find and go to line bars over
+// it, in a wide pane and a narrow one
 phase_diff_editing :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
+	@(static) since: int // the frame a bar's step began
 	@(static) diff_pane: ^Pane
+	@(static) window: [2]i32
 	ip := &inline_perf
 
 	if frame == 0 {
@@ -211,10 +244,101 @@ phase_diff_editing :: proc(p: ^Perf, frame: int) -> bool {
 		run_command(.Undo)
 		run_command(.Undo)
 		check(p, "undone from the diff pane", !editor_is_modified(e))
+		window = {g.window_w, g.window_h}
+		run_command(.Find)
+		step, since = 2, frame
+
+	case 2: // the find bar over the text, not the diff's toolbar
+		if !bar_settled(frame, since) do return false
+
+		check(p, "the find bar is below the diff's toolbar", bar_clear(diff_pane, "FindBar"))
+		run_command(.Go_To_Line)
+		step, since = 3, frame
+
+	case 3: // and the go to line bar
+		if !bar_settled(frame, since) do return false
+
+		check(p, "the go to line bar is too", bar_clear(diff_pane, "GotoBar"))
+		goto_line_close()
+		resize_for_check({BARS_NARROW_WINDOW, window.y})
+		step, since = 4, frame
+
+	case 4: // both in a pane narrower than the find bar's full width
+		if !resized_for_check(p, frame - since) do return false
+		if !bar_settled(frame, since + 3) do return false
+
+		check(p, "the diff pane is narrow", diff_pane.rect.w < FIND_FULL_WIDTH)
+		check(p, "the find bar fits a narrow diff", bar_clear(diff_pane, "FindBar"))
+		run_command(.Go_To_Line)
+		step, since = 5, frame
+
+	case 5:
+		if !bar_settled(frame, since) do return false
+
+		check(p, "the go to line bar fits a narrow diff", bar_clear(diff_pane, "GotoBar"))
+		goto_line_close()
+		find_close()
+		resize_for_check(window)
+		step, since = 6, frame
+
+	case 6:
+		if !resized_for_check(p, frame - since) do return false
 
 		pane_close(diff_pane, ask = false)
 		pane_close(ip.pane, ask = false)
 		ip.pane, diff_pane = nil, nil
+		return true
+	}
+	return false
+}
+
+
+// A diff with a version over DIFF_LARGE_BYTES: the pane says so, and its button
+// loads it, frames going on meanwhile
+phase_diff_too_large :: proc(p: ^Perf, frame: int) -> bool {
+	@(static) step: int
+	@(static) path: string
+	ip := &inline_perf
+
+	if frame == 0 {
+		step = 0
+		line := "a line of a file too large to compare unasked\n"
+		text := strings.repeat(line, DIFF_LARGE_BYTES / len(line) + 1, context.temp_allocator)
+		path = strings.clone(git_full_path("too-large.txt"))
+		_ = os.write_entire_file(path, transmute([]u8)text)
+		git_open_diff("too-large.txt", .Untracked, focus = true)
+		ip.since = time.tick_now()
+		return false
+	}
+
+	pane, dv := perf_diff_view()
+	if dv == nil {
+		check(p, "the diff opens", false)
+		delete(path)
+		return true
+	}
+
+	button := clay.ID("DiffLoadLarge", pane.id)
+	switch step {
+	case 0:
+		_, shown := element_rect(button)
+		settled := shown && !g.animating
+		if waiting(settled) do return false
+
+		check(p, "the pane says the file is too large", dv.status == .Too_Large && shown)
+		click_element(button)
+		ip.since = time.tick_now()
+		step = 1
+
+	case 1:
+		if waiting(dv.status == .Ready) do return false
+
+		check(p, "its button loads the diff", dv.status == .Ready && dv.added > 0)
+		result(p, "loading it", ms_since(ip.since), "ms", 3000)
+
+		pane_close(pane, ask = false)
+		_ = os.remove(path)
+		delete(path)
 		return true
 	}
 	return false

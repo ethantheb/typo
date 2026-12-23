@@ -11,9 +11,16 @@ import "core:sys/posix"
 // itself survives a crash. A rename that fails leaves the original as it was,
 // so it is written in place (a folder the file can't be renamed in, a file
 // mounted on its own as in a container, which is busy). A new file never
-// replaces one that came meanwhile
+// replaces one that came meanwhile. A rename needs no backup name
 @(private)
-replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) {
+replace :: proc(
+	tmp, target, backup: string,
+	exists: bool,
+	record: string,
+) -> (
+	Replace_Outcome,
+	string,
+) {
 	if exists {
 		if err := os.rename(tmp, target); err != nil {
 			return .Held, fmt.tprintf("it can't be replaced (%s)", os.error_string(err))
@@ -31,6 +38,20 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 		posix.close(fd)
 	}
 	return .Replaced, ""
+}
+
+
+// A rename leaves nothing half way, so there is nothing to finish
+@(private)
+finish_replace :: proc(r: Record, record: string) -> (done: bool) {
+	return false
+}
+
+
+// Not told apart here: recovering has a thread of its own
+@(private)
+is_remote :: proc(path: string) -> bool {
+	return false
 }
 
 

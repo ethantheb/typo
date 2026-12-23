@@ -2,6 +2,7 @@ package mdview
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -427,4 +428,343 @@ test_md_wiki_answers :: proc(t: ^testing.T) {
 	media_generation += 1
 	wiki_evict(1024)
 	testing.expect_value(t, len(wiki_entries), 0)
+}
+
+
+// --- Images' limits ----------------------------------------------------------------
+
+// A PNG of a size, with its rows as they are inflated (each after its filter's
+// byte). The data isn't compressed, only wrapped as zlib does (temp)
+@(private = "file")
+png_file :: proc(w, h: u32be, depth, color: u8, rows: []u8) -> []u8 {
+	STORED_MOST :: 65535 // the most a stored block holds
+
+	header := make([dynamic]u8, context.temp_allocator)
+	for side in ([2]u32be{w, h}) {
+		bytes := transmute([4]u8)side
+		append(&header, ..bytes[:])
+	}
+	append(&header, depth, color, 0, 0, 0)
+
+	body := make([dynamic]u8, context.temp_allocator)
+	append(&body, 0x78, 0x01)
+	rest := rows
+	for {
+		n := min(len(rest), STORED_MOST)
+		last := n == len(rest)
+		size := transmute([2]u8)u16le(n)
+		append(&body, last ? 1 : 0, size[0], size[1], ~size[0], ~size[1])
+		append(&body, ..rest[:n])
+		rest = rest[n:]
+		if last do break
+	}
+	append(&body, 0, 0, 0, 0)
+
+	out := make([dynamic]u8, context.temp_allocator)
+	append(&out, 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n')
+	png_chunk(&out, "IHDR", header[:])
+
+	// The data in two pieces, as files have it in many
+	half := len(body) / 2
+	png_chunk(&out, "IDAT", body[:half])
+	png_chunk(&out, "IDAT", body[half:])
+	png_chunk(&out, "IEND", nil)
+	return out[:]
+}
+
+
+@(private = "file")
+png_chunk :: proc(out: ^[dynamic]u8, kind: string, data: []u8) {
+	size := transmute([4]u8)u32be(len(data))
+	append(out, ..size[:])
+	append(out, ..transmute([]u8)kind)
+	append(out, ..data)
+	append(out, 0, 0, 0, 0) // its checksum, which stb_image doesn't look at
+}
+
+
+// An image is refused by its header or its file's size before it is decoded,
+// however little of it there is; one whose data inflates past its header's size
+// isn't shown; others are decoded, scaled down to IMAGE_MAX
+@(test)
+test_md_image_limits :: proc(t: ^testing.T) {
+	// Decoding counts in what the images decoded at once share
+	sync.guard(&media_lock)
+
+	dir, err := os.make_directory_temp("", "typo-images-*", context.allocator)
+	testing.expect(t, err == nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	path := in_dir(dir, "a.png")
+
+	// Headers of images past the limits, a side times the other past 32 bits too
+	for size in ([][2]u32be{{30_000, 30_000}, {70_000, 10}, {10, 70_000}, {1 << 24, 1 << 24}}) {
+		_ = os.write_entire_file(path, png_file(size.x, size.y, 8, 6, {0}))
+		d := decode_at(path)
+		testing.expectf(t, d.refused && d.pixels == nil, "%v isn't refused", size)
+		testing.expect_value(t, d.full, [2]int{int(size.x), int(size.y)})
+	}
+
+	// A file past the limit isn't read (nothing is written past its end)
+	f, open_err := os.create(path)
+	testing.expect(t, open_err == nil)
+	_ = os.truncate(f, IMAGE_FILE_MAX + 1)
+	os.close(f)
+	d := decode_at(path)
+	testing.expect(t, d.refused && d.pixels == nil && d.full == {}, "a huge file isn't refused")
+
+	// A small image with far more data than its size takes
+	bomb := png_file(10, 10, 8, 6, make([]u8, 1 << 20, context.temp_allocator))
+	_ = os.write_entire_file(path, bomb)
+	d = decode_at(path)
+	testing.expect(t, d.pixels == nil, "data past the image's size was decoded")
+	testing.expect(t, !png_inflates_to_size(bomb))
+
+	// One large enough for its data to be checked, as its size says
+	SIDE :: 600
+	rows := make([]u8, (SIDE * 4 + 1) * SIDE, context.temp_allocator)
+	good := png_file(SIDE, SIDE, 8, 6, rows)
+	testing.expect(t, png_inflates_to_size(good), "a whole image's data is refused")
+	_ = os.write_entire_file(path, good)
+	d = decode_at(path)
+	testing.expect(t, !d.refused && d.w == SIDE && d.h == SIDE && len(d.pixels) == SIDE * SIDE * 4)
+	delete(d.pixels, runtime.heap_allocator())
+
+	// A long one is scaled down
+	rows = make([]u8, 2 * 4096, context.temp_allocator)
+	_ = os.write_entire_file(path, png_file(1, 4096, 8, 0, rows))
+	d = decode_at(path)
+	testing.expect_value(t, [2]int{d.w, d.h}, [2]int{1, IMAGE_MAX})
+	delete(d.pixels, runtime.heap_allocator())
+}
+
+
+// An image is read whichever way up its rows are stored: a BMP says from the
+// top down with a height below zero
+@(test)
+test_md_image_top_down :: proc(t: ^testing.T) {
+	sync.guard(&media_lock)
+	dir, err := os.make_directory_temp("", "typo-bmp-*", context.allocator)
+	testing.expect(t, err == nil)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	path := in_dir(dir, "a.bmp")
+
+	for height in ([]i32{2, -2}) {
+		_ = os.write_entire_file(path, bmp_file(2, height))
+		d := decode_at(path)
+		shown := d.pixels != nil && [2]int{d.w, d.h} == {2, 2}
+		testing.expectf(t, shown, "height %d isn't decoded", height)
+		delete(d.pixels, runtime.heap_allocator())
+	}
+
+	// Heights past the limit, the one that has no positive too
+	for height in ([]i32{min(i32), -70_000}) {
+		_ = os.write_entire_file(path, bmp_file(2, height))
+		d := decode_at(path)
+		testing.expectf(t, d.refused && d.pixels == nil, "height %d isn't refused", height)
+	}
+}
+
+
+// A 24-bit BMP's bytes (temp), with the rows of a 2 by 2 one
+@(private = "file")
+bmp_file :: proc(width, height: i32) -> []u8 {
+	Header :: struct #packed {
+		magic:              [2]u8,
+		file_size, zero:    u32le,
+		pixels_at:          u32le,
+		header_size:        u32le,
+		width, height:      i32le,
+		planes, bits:       u16le,
+		rest:               [6]u32le,
+	}
+	#assert(size_of(Header) == 54)
+	ROWS :: 16
+
+	file := make([]u8, size_of(Header) + ROWS, context.temp_allocator)
+	header := Header {
+		magic       = {'B', 'M'},
+		file_size   = u32le(len(file)),
+		pixels_at   = size_of(Header),
+		header_size = 40,
+		width       = i32le(width),
+		height      = i32le(height),
+		planes      = 1,
+		bits        = 24,
+	}
+	copy(file, mem.ptr_to_bytes(&header))
+	return file
+}
+
+
+// What decoding a file gives, on this thread
+@(private = "file")
+decode_at :: proc(path: string) -> Decoded {
+	job := Image_Job{path = path}
+	_ = decode_file(&job)
+	decoding_give(&job)
+	return job.decoded
+}
+
+
+// Small images of a folder of its own, asked for while others take all of the
+// pixels decoded at once (`others` holds them). Returns the folder
+@(private = "file")
+ask_while_full :: proc(t: ^testing.T, others: ^Image_Job, count: int) -> string {
+	dir, err := os.make_directory_temp("", "typo-turn-*", context.allocator)
+	testing.expect(t, err == nil)
+	testing.expect(t, decoding_take(others, IMAGE_PIXELS_MAX))
+
+	rows := make([]u8, (8 * 4 + 1) * 8, context.temp_allocator)
+	for i in 0 ..< count {
+		path := in_dir(dir, fmt.tprintf("%d.png", i))
+		_ = os.write_entire_file(path, png_file(8, 8, 8, 6, rows))
+		get_image(path)
+	}
+	return dir
+}
+
+
+@(private = "file")
+images_waiting :: proc() -> int {
+	sync.guard(&decoding.mutex)
+	return len(decoding.waiting)
+}
+
+
+// The images decoded at once are held to the limit together: more wait for the
+// others, without holding up what else the media threads do
+@(test)
+test_md_images_decode_in_turn :: proc(t: ^testing.T) {
+	sync.guard(&media_lock)
+	test_env()
+	defer images_destroy()
+
+	COUNT :: MEDIA_THREADS + 2
+	others: Image_Job
+	dir := ask_while_full(t, &others, COUNT)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+
+	// More than there are threads wait, and a lookup goes through
+	start := time.tick_now()
+	for images_waiting() < COUNT && time.tick_since(start) < 5 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect_value(t, images_waiting(), COUNT)
+	lookup := lookup_start(dir, "", {in_dir(dir, "0.png")})
+	start = time.tick_now()
+	for !sync.atomic_load(&lookup.done) && time.tick_since(start) < 5 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&lookup.done), "a lookup waits behind the images")
+	for _, img in images {
+		testing.expect(t, !sync.atomic_load(&img.job.done), "decoded past the limit")
+	}
+
+	// Each has its turn once there is room
+	decoding_give(&others)
+	start = time.tick_now()
+	for _, img in images {
+		for !sync.atomic_load(&img.job.done) && time.tick_since(start) < 5 * time.Second {
+			time.sleep(time.Millisecond)
+		}
+		testing.expect(t, sync.atomic_load(&img.job.done) && img.job.pixels != nil)
+	}
+	testing.expect_value(t, images_waiting(), 0)
+	testing.expect_value(t, decoding.pixels, 0)
+}
+
+
+// Quitting waits for no image that hasn't begun to decode
+@(test)
+test_md_quitting_with_images_waiting :: proc(t: ^testing.T) {
+	sync.guard(&media_lock)
+	test_env()
+
+	others: Image_Job
+	dir := ask_while_full(t, &others, MEDIA_THREADS + 2)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir)
+	}
+	time.sleep(50 * time.Millisecond)
+
+	since := time.tick_now()
+	images_destroy()
+	took := time.tick_since(since)
+	testing.expectf(t, took < time.Second, "quitting took %v", took)
+
+	// One that has its pixels when typo quits isn't decoded either
+	sync.atomic_store(&decoding.stopping, true)
+	defer sync.atomic_store(&decoding.stopping, false)
+	path := in_dir(dir, "0.png")
+	d := decode_at(path)
+	testing.expect(t, d.full == {8, 8} && d.pixels == nil, "decoded while quitting")
+}
+
+
+// Textures are held to a total: those longest out of view are dropped for a
+// new one, and one is refused when those in view leave no room
+@(test)
+test_md_image_textures_total :: proc(t: ^testing.T) {
+	sync.guard(&media_lock)
+	sync.guard(&mouse_lock)
+	test_env()
+	defer images_destroy()
+
+	frame := test_input.frame
+	defer test_input.frame = frame
+	test_input.frame = 100
+
+	// Four, each a quarter of the total: two in view, two not
+	PART :: IMAGE_TEXTURES_MAX / 4
+	for used, i in ([]u64{99, 40, 100, 30}) {
+		img := new(Image)
+		img.state = .Ready
+		img.bytes = PART
+		img.last_used = used
+		images[fmt.aprintf("%d.png", i)] = img
+		texture_bytes += PART
+	}
+
+	testing.expect(t, image_room(PART))
+	testing.expect(t, "3.png" not_in images, "the one longest out of view stays")
+	testing.expect_value(t, len(images), 3)
+	testing.expect_value(t, texture_bytes, 3 * PART)
+
+	testing.expect(t, image_room(2 * PART))
+	testing.expect(t, "1.png" not_in images && len(images) == 2)
+	testing.expect(t, !image_room(3 * PART), "room is made of the images in view")
+	testing.expect_value(t, len(images), 2)
+
+	// One refused stays so while those in view leave no room, and is let go of,
+	// to load again, once one of them is out of view
+	late := new(Image)
+	late.state = .Refused
+	late.wants = 3 * PART
+	late.last_used = 100
+	images[strings.clone("late.png")] = late
+	testing.expect(t, !images_retry())
+	testing.expect(t, "late.png" in images, "tried again without room")
+	images["2.png"].last_used = 50
+	images["0.png"].last_used = 100
+	testing.expect(t, images_retry())
+	testing.expect(t, "late.png" not_in images, "not tried again with room")
+	testing.expect_value(t, len(images), 2)
+
+	// What a refused one says
+	refused := Image{state = .Refused, full = {30_000, 20_000}}
+	testing.expect_value(t, image_refusal(&refused), "Image too large to show (30000 × 20000)")
+	refused.full = {}
+	testing.expect_value(t, image_refusal(&refused), "Image file too large to show")
+	refused.full = {100, 100}
+	testing.expect_value(t, image_refusal(&refused), "Too many large images to show")
 }

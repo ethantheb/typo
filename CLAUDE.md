@@ -85,6 +85,9 @@ python build.py --quick    unit tests and a quick perf run beside them (a few mi
 odin check src -vet-unused -vet-unused-imports    quick type check (after one build.py run)
 ```
 
+- On Windows `build.py` and what it starts run below normal priority (`lower_priority`),
+  so typing in a terminal meanwhile stays responsive; the perf suite and `--run` get
+  `NORMAL_PRIORITY`.
 - `build.py` builds the dependencies as static libraries, all at once
   (`build_dependencies`), and fetches the ConPTY files `src/term/pty_windows.odin`
   embeds. Fonts and the icon (`assets/`) are embedded: the executable is the only
@@ -202,7 +205,8 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   `-define:SPEC_DETAILS=n` prints n failures.
 - Perf suite (`src/perf.odin`, `PHASES`; bigger phases in perf_*.odin): an optimized
   build that opens a real window (unfocused, behind the others; events other than quit,
-  wake-ups and display scale changes are ignored), runs scripted phases and exits
+  wake-ups and display scale changes are ignored, and minimized from outside it is put
+  back, `perf_window_minimized`), runs scripted phases and exits
   non-zero if a check fails or a result exceeds its limit. Phases drive the UI by
   setting `g.mouse_pos`, `g.mouse_pressed`, `g.right_pressed`, other mouse buttons
   through `mouse_button_event` and keys through `handle_key_event` (`perf_press`,
@@ -231,8 +235,8 @@ Packages import downward only: `editor` (src/) -> `mdview` -> `textedit` -> `gfx
 `markdown`, `buffer` and `syntax` below them (gfx uses syntax for theme colors and
 `listing` to find fonts; syntax imports `buffer` and `uitime`). For language
 servers, `editor` -> `langs` -> `lsp`: `lsp` imports only core, `buffer`, `process`,
-`savefile`, `safejson` and `owned`; `langs` (the app's servers, documents, problems and
-requests, no UI) imports `lsp`, `textedit`, `buffer`, `toml`, `owned` and `uitime`, and reaches
+`savefile`, `safejson`, `localpath` and `owned`; `langs` (the app's servers, documents,
+problems and requests, no UI) imports `lsp`, `textedit`, `buffer`, `toml`, `owned` and `uitime`, and reaches
 the app only through `langs.env` (lsp.odin). `git` imports `process`, `trash`,
 `owned`, `diff` (line endings) and vendor/libgit2; `herdr` imports `process`, `safejson`,
 `owned` and `uitime`; `term` imports `herdr` and `process` (a shell's startup info and
@@ -240,8 +244,9 @@ environment); `toml` imports `safejson`; `words` imports `buffer` and `textedit`
 `toml`, `uitime`, `syntax`, `diff`, `markdown`, `safejson`, `owned` and vendor/luajit,
 reaching the app only through `plugins.env` (plugin_host.odin); `cli` (the command line,
 before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savefile` and
-`listing` import `longpath`. `process`, `fuzzy`, `ipc`, `diff`, `trash`,
-`longpath`, `localpath`, `safejson`, `owned` and `uitime` stand alone.
+`listing` import `longpath`, `savefile` also `process`. `process`, `fuzzy`, `ipc`, `diff`, `trash`,
+`longpath`, `localpath`, `safejson`, `owned`, `uitime` and `bom` (used by the app, `git`
+and `lsp`) stand alone.
 
 - **Paths from content** (localpath/): a path a document or a plugin names (an
   image, an embed, a wikilink, a link, `files.open`, `panes.open`) goes through
@@ -340,6 +345,13 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   `scroll_lines` and `touchpad_speed`, terminals their own (`terminal_smooth`,
   `terminal_lines`, `terminal_touchpad`);
   `wheel_amount` scales a touchpad's input, `glide_take` takes the smooth one.
+  A gesture goes on to the list or view it began over (`wheel_takes`, called every
+  frame by whatever the wheel scrolls), until the wheel rests `WHEEL_GESTURE` or the
+  pointer goes elsewhere: nothing that comes under the pointer takes it. A card (a
+  hover, a tooltip, the completion list) takes one begun on it if it has something to
+  scroll, else what is under it does. While what is under the pointer scrolls (keys
+  and scroll bars too), and after it until the pointer moves, no hover or tooltip
+  opens (`tips_held`); scrolling a hover's text closes it.
 - **Selections** are one padded, rounded shape each (`gfx.fill_selection`,
   `gfx.selection_look`). Both kinds draw what goes behind the text, then the
   selections, then the text.
@@ -385,13 +397,23 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   file meanwhile writes it untrimmed first, `saves_write_trimming`), written by
   `savefile.save` (a unique temp file, flushed, put in place with ReplaceFileW or
   rename; symlinks followed, permissions and attributes kept, files with hard links
-  written in place, and so is an original still there that can't be replaced, held
-  open by another program, denied or on a file system that can't replace
+  written in place (without a temp file only in a folder that takes no new files), and
+  so is an original still there that can't be replaced, held open by another program,
+  denied or on a file system that can't replace
   (`Replace_Outcome.Held`), the temp file kept until the text is in place. ReplaceFileW
   moves the original to a backup name of save's own, deleted after, so a replace that
   fails half way is finished or the problem says where both texts are; a file of
   save's own another program holds then is deleted later (leftovers.odin: only names
-  made in this run, tried by the watcher's thread and as typo quits); a new file
+  made in this run, tried by the watcher's thread and as typo quits). A save is
+  written down before it makes anything (savefile/journal.odin: a record in `saves`
+  beside settings.toml, gone once nothing of the save's own is left), and the next start
+  ends what a crash left half way (`savefile.recover`, on a thread of its own, files on
+  other computers last). It never writes over a file that is there, as nothing tells one
+  the save cut short from one changed since: it finishes a replace that had moved the
+  file aside, deletes what a save that had ended left (`-done` records), and else keeps
+  every text and says where, at each start until the notice is answered
+  (`Saves_Cut_Short`). Only files a record names are ever touched, and a newer
+  typo's record is left for it. A new file
   never replaces one made meanwhile, an original that can't be looked at is left
   alone, and a read-only one says so), hashing what it wrote and telling
   the watcher (`watch_file_synced`, which skips save's temp files); `save_landed`
@@ -399,12 +421,20 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   also patches a file no editor has open (`Patch_Job`, only if unchanged), deletes
   (`Delete_Job`: to the trash, or permanently once confirmed, `remove_tree`) and
   renames (`Rename_Job`, after the saves asked before it, with `savefile.move`, which
-  never replaces what has the new name; open files take the new path when it is
-  asked, the rest follows in `rename_landed`). Every file typo writes (settings,
-  a server's edits) goes through `savefile.save`. The unsaved-changes flow
+  never replaces what has the new name; open files keep their path until
+  `rename_landed`, the writer having a save asked meanwhile follow the file,
+  `write_to_new_name`, and until then neither name can be renamed again,
+  `rename_in_the_way`, and both open the same document, `name_while_renaming`). Every
+  file typo writes (settings, a server's edits) goes through `savefile.save`. The unsaved-changes flow
   waits for writes (`unsaved_frame`); `io_destroy` finishes queued writes. Without the
   threads (unit tests), or from a thread other than the one that started them (another
   test's), a job runs at once on the calling thread.
+- **A byte order mark** (bom/): a UTF-8 file's isn't text. Whatever reads a file or a Git
+  version for its text takes it off (`bom.strip`, after hashing: hashes and sizes are of
+  all the bytes), so offsets are in the text after it, and whatever writes puts it back:
+  a save (`Document.bom`, following the file on a reload), a `Patch_Job`, and
+  `splice_index`, by the staged version's own. A server's columns in a file it read
+  itself count it (`lsp.after_mark`), and its edits there leave it (`file_edit`).
 - **Long paths** (longpath/): Win32 fails on a path of MAX_PATH or more unless it is
   in the long form (`\\?\C:\...`, `\\?\UNC\...`) or the process is long-path aware
   (the manifest and the machine's policy), and core:os leaves paths as they are
@@ -525,6 +555,20 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   project root) have Open in Explorer (fs_reveal*.odin, `reveal_path`: on a thread, a
   file selected in its folder with `SHOpenFolderAndSelectItems`, a folder opened;
   `open -R` or `xdg-open` elsewhere; `reveal_hook` stands in for it in the perf suite).
+- **The tree's disk** (workspace.odin): the UI thread never lists a folder or makes a
+  file. Folders to read go to the lister thread in file_io.odin (`ask_folders`,
+  `List_Job`, parents first), and a folder's row shows it open once its entries land
+  (`node_open`; or after `EDITOR_SHOW_WAIT`), so both change in one frame. Folders to
+  open that aren't listed yet (the session's, those down to a file revealed) wait by path
+  in `Workspace.expand`. `workspace_refresh` lists the loaded folders again and the tree
+  takes them in place; a rename or delete changes its rows as it lands
+  (`workspace_renamed`, `_removed`), and a listing read before what the tree has is
+  dropped (`Node.listed`, `Folder_Listing.at`). Quitting or another folder drops those
+  not read yet and cancels a call in a drive gone (`io_lists_only`). A new entry is made by the writer
+  (`Create_Job`): its field waits (`Inline_Rename.creating`; Esc lets go of it, a press elsewhere
+  gives the keys back, `rename_has_keys`), then
+  its row takes the field's place, or the field says why not. Perf phases read the tree
+  with `perf_refresh_tree`, or wait with `workspace_wait`.
 - **Zoom** (zoom.odin): each pane's text has its own size, a step of
   `textedit.ZOOM_LEVELS` (`textedit.View.zoom`, `Terminal.zoom`); the interface doesn't
   zoom. The metrics take it: `editor_font_size(zoom)`, `editor_char_width(zoom)`,
@@ -540,6 +584,9 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   pane is focused; while it has them it takes them first (`find_handle_event`) and
   `PANE_EDIT_COMMANDS` don't reach the pane. Find and F3 from another pane move the bar
   there. It covers what is under it (`find_bar_covers_pointer`, `g.in_find_bar`).
+  It sits over the pane's text, as the go to line bar does: below the header and a
+  diff's toolbar (`pane_bar_top`); in a narrow pane its field narrows, then the
+  options and the count are left out.
 - **Go to line** (goto_line.odin, Ctrl+G): a bar (`g.goto_line`) at the top of the
   focused editor taking "line" or "line:column" (`goto_parse`, `goto_offset`). Typing
   previews (`View.center` + `reveal`), Enter jumps through `jump_to` (so Go back
@@ -619,8 +666,10 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   writes aren't changes, and `.typo/session.json` saves are ignored (`watch_is_own`).
   A changed file is read once it holds still (`WATCH_STABLE`): without unsaved edits it
   reloads as one undo step from a diff against a snapshot (`reload_apply`), with them a
-  dialog asks; saving over a version typo hasn't read asks first (`ask_overwrite`,
-  from `save_or_ask` and the unsaved-changes flow's Save, `Overwriting.in_flow`), a
+  dialog asks; saving over a version typo hasn't read asks first: the writer compares
+  the file with what typo last read or wrote (`Write_Job.seen`: its stamp, else its
+  bytes) as it is about to write, refuses (`Write_Result.doubt`), and `ask_overwrite`
+  asks (from `save_or_ask` and the unsaved-changes flow's Save, `Save_Over`); a
   file opened as new (or deleted) that is there by now, or can't be looked at then,
   too. A file opened as new stops being new once its text is on disk as typo has it
   (saved, kept over with Keep my version, made empty). A deleted file stays open,
@@ -637,7 +686,9 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   shelved; `terminal_ui` is its share). A repaint after an attach is parsed over
   several frames too, the rows of before staying on screen until it is whole
   (`Pump.repainting`, at most `REPAINT_HOLD`). On Windows a
-  local shell runs in ConPTY, which keeps its own copy of the screen, and the two must
+  local shell is started and ended on a thread of its own (term/local.odin): what is
+  typed before it runs waits (`Session.awaited`, `early`). It
+  runs in ConPTY, which keeps its own copy of the screen, and the two must
   stay row for row the same or the shell draws on the wrong row: on resize ghostty
   doesn't pull scrollback down and its reflow trims trailing spaces (`pty_semantics`,
   the ghostty patch). A herdr terminal resizes the same way (herdr-core passes on its
@@ -709,11 +760,12 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   Leaving the project drops the questions about it, not the notices.
 - **The session ending** (session_end*.odin): Windows asks before a logoff, a shutdown or
   an installer closing typo (`WM_QUERYENDSESSION`, answered in a subclass of its own, as
-  the caption strip's isn't there with the system's frame). With unsaved changes typo
-  refuses, with a reason the system shows (`ShutdownBlockReasonCreate`, taken back once
-  the user answered), and starts the quit flow next frame; without, the session ends,
-  programs running or not. `WM_ENDSESSION` saves the project's state and waits for writes
-  under way (`SESSION_END_WAIT`), then typo quits. A forced end still loses unsaved text.
+  the caption strip's isn't there with the system's frame). With unsaved changes, or
+  a git command running, typo refuses, with a reason the system shows
+  (`ShutdownBlockReasonCreate`, taken back once the user answered), and starts the quit
+  flow next frame; without, the session ends, programs running or not. `WM_ENDSESSION`
+  saves the project's state and waits for writes under way (`SESSION_END_WAIT`), then
+  typo quits. A forced end still loses unsaved text.
   Tests send the messages to a window of their own (never broadcast them).
 - **Starting programs** (process/, term/pty_windows.odin, term/shell_resolve.odin,
   launch_folder.odin): no program is found in a current folder, which can be a cloned
@@ -847,6 +899,9 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
 - **Rename and workspace edits** (lsp_rename.odin, lsp_edits.odin, lsp/edits.odin): F2
   renames the symbol at the caret when the server can, else the pane. The answer is
   read on the client's thread as byte ranges per file (`lsp.File_Edit`);
+  Files a server names, to edit or to open, are checked there (lsp/named_files.odin): one
+  on another machine is refused. An open file is found by where its path leads too
+  (`editor_of_file`).
   `lsp_apply_workspace_edit` refuses it if an open file changed since, edits open files
   in their editors (left unsaved), and asks before a writer thread rewrites files that
   aren't open (`lsp.write_file_edit`, only if unchanged). A server's workspace/applyEdit
@@ -879,7 +934,7 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   never one, and `resolve_places` puts back a path that is there as typed). Before
   a window (`cli.before_window`): help, the version (`cli.VERSION`, the one place it
   is written, and `cli.COMMIT`, build.py's `git describe` through
-  `-define:TYPO_COMMIT`), forwarding, `-r` (`reuse_window`: the window showing the
+  `-define:TYPO_COMMIT`, in parentheses: Odin reads 6e57d46449 as a number), forwarding, `-r` (`reuse_window`: the window showing the
   nearest project above the first file, by the registry; a folder raises its
   window). A place travels as an `edit` request (version 1, so plain opens stay
   `open` for older windows) and lands through `editor_when_ready` as a
@@ -932,7 +987,7 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   and `typo <file>` may do, by kind (`Permission`: look, open, close, run, restart;
   what isn't classified in `CONTROL_COMMANDS` or `DO_OPEN` is run) and origin
   (`Control_Origin`: the Agent pane's agent, or a program in the user's terminals),
-  each allow, ask or deny (`[permissions]`, `user_only`; anything else is deny). By
+  each allow, ask or deny (`[permissions]`, the user's only; anything else is deny). By
   default an agent looks and arranges, asks to close, and doesn't run or restart;
   terminals may do all. Checked on the connection's thread before anything is done
   (`published_access`), then as it is applied (`control_gate`). "ask" is a dialog
@@ -1026,7 +1081,10 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   a pane of a type typo can't read (a newer typo's) is left out, the rest restored. A
   session.json not read, or not all of it, is kept as `session.json.bad` before the
   window's state is saved over it (`keep_aside`: one copy, logged); if it can't be
-  read or kept, this window doesn't save its own (`Project.session_held`).
+  read or kept, this window doesn't save its own (`Project.session_held`). A session
+  that isn't there, or is empty, while another typo's save of it is under way (a
+  temporary file of a process that runs, `session_being_saved`) is waited for, at most
+  `SESSION_SAVE_WAIT`, then counts as unreadable; quitting ends the wait.
 - **A session that ends typo** (restore_mark.odin): before a session is read, the config
   thread puts a mark in state.json (`restoring`: the project, this typo's process id and
   start time, how many times in a row), taken out once the restored window has run
@@ -1037,10 +1095,10 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
 - **Settings layers** (settings.odin): `Settings` holds the values in effect (`using
   values: Setting_Values`, read as `g.settings.x`), the user's (`user`, settings.toml)
   and the project's (`project: Setting_Layer`); `settings_resolve` works out the first.
-  Keybindings, servers' tables, `terminal.commands` and `user_only` settings are the
-  user's only; a project file setting one gets a problem. A project's settings travel
-  with its repository, so anything naming a program or command line (the shell) is
-  `user_only` (settings_test.odin holds free-text settings to it). Files are parsed anywhere
+  Keybindings, servers' tables and `terminal.commands` are the user's only. A project's
+  settings travel with its repository, so `project_policy` says what its file may do
+  with each setting: set it, only turn it off, or nothing (what runs, what agents may
+  do, what typo asks first); one it may not set gets a problem. Files are parsed anywhere
   (`settings_parse`) and taken in on the UI thread (`settings_take_user`/`_project`).
   `settings_changed` saves settings.toml, `project_settings_changed` the project's
   file. The settings window's User/Project switch picks the layer shown and changed
@@ -1131,7 +1189,8 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   meanwhile; a change joining it is tried at once), are tried again after a wait
   that doubles up to `CONFIG_RETRY_MAX` (`retry_wait`); a kept edit gets a last try
   when typo quits. state.json is shared with other windows and typos: a write keeps
-  their restore marks and the fields this typo doesn't know (`state_file_write`), and
+  their restore marks and the fields this typo doesn't know, changing only what this
+  window changed (state_file.odin, `State_Field`, `state_file_write`), and
   one that can't be read as a whole is kept as `state.json.bad`, its readable fields
   used (`state_load`). Without the thread (unit tests) a job runs at once;
   `config_init` starts it in tests too (config_io_test.odin).
@@ -1161,10 +1220,19 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   `GIT_TERMINAL_PROMPT=0`). `git.Worker` owns the repository for writes on its thread,
   takes requests in order, follows each change with a fresh status and hands events
   over (`worker_take`); commands run one at a time on a thread of their own. Events
-  from before a folder change are dropped (they carry the folder generation). The
+  from before a folder change are dropped (they carry the folder generation), but how a
+  command ended (`Remote_Done.left`: only a failure shows). Quitting would end a running
+  one, hooks included, so the unsaved-changes flow waits for it last (`Waiting_For_Git`,
+  `git_command_running`; quitting, restarting, opening another folder), its dialog
+  offering to go on without; one that fails stops the flow. One of the repository left
+  holds up the new one's commands: the pane names it, with Cancel (`git_left_running`,
+  `git_left_cancel`). The
   status follows the watcher's bursts (`git_workspace_changed`) and the worker's poll of
   the repository's files (`git.POLL`), so a commit in a terminal shows up; refreshes
-  are never closer together than the last one took. A status that fails (a file
+  are never closer together than the last one took. A status is about one commit: it
+  is read again if HEAD moved meanwhile (`STATUS_READS`), and what the poll compares
+  with is noted before it is read, so a change made during it is seen by the next
+  poll. A status that fails (a file
   rewritten or held open while it was hashed) is tried again until one succeeds
   (`STATUS_RETRY`, the wait doubling up to `STATUS_RETRY_MAX`) and handed over
   (`Status_Failed`) once `STATUS_TRIES` failed in a row, again only for another reason
@@ -1241,9 +1309,14 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   the sides drags the divider (`Diff_View.split`; a double press puts it back), and
   the vertical scroll bar's track marks each hunk where the thumb is when it's in
   view (`draw_hunk_marks`, `track_place`). The loader
-  thread reads both, diffs by lines (line endings don't count), finds changed words and
-  builds each side's buffer and highlighter; a job that would change nothing
-  (`Diff_Signature`) costs nothing. Rows aren't stored (`diff.row_at`). Each hunk's
+  threads (diff_loader.odin: one for diffs, one for change marks, one for large files'
+  marks, so a slow job holds up only its kind) read both, diff by lines (line endings
+  don't count), find changed words and build each side's buffer and highlighter; a job
+  that would change nothing (`Diff_Signature`) costs nothing. One with a version over
+  `DIFF_LARGE_BYTES` (known from `git.blob_size` and the file's stamp, unread) says so
+  (or that it is binary, by its start: `git.blob_start`), with Compare anyway
+  (`Diff_View.load_large`). A view closed cancels its job, and quitting waits `LOADER_STOP_WAIT` at most, leaving a thread stuck in a step. Rows
+  aren't stored (`diff.row_at`). Each hunk's
   buttons between the sides revert it (in the file's document, one undo step, saved
   when only the diff shows it and nothing was unsaved; else a `Patch_Job`), stage it (`git_splice_index`) or, staged, unstage it. A hunk's bytes
   come from `hunk_bytes` only (change marks too): lines reaching a text's end take the
@@ -1264,11 +1337,11 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   all of it is staged, wider under the pointer. Each change (`Change`,
   change_parts.odin) is put together from the diffs HEAD to index and index to text
   (`diff.compose`), so it knows what of it is staged (`Change_Parts`) and which staged
-  bytes it covers; a file HEAD doesn't have is compared with the index. The diff loader's thread computes them (`load_marks`,
+  bytes it covers; a file HEAD doesn't have is compared with the index. A loader thread computes them (`load_marks`,
   `Marks_Job` from a buffer snapshot) when the editor opens, once edits rest
   `MARKS_EDIT_DELAY` and after every new status; a job whose blobs and buffer
   version are those shown (`Marks_Signature`) costs a lookup. Untracked files, files
-  over `LARGE_FILE_BYTES` and rendered Markdown have none; only marks in view are
+  with a version over `LARGE_FILE_BYTES` and rendered Markdown have none; only marks in view are
   drawn. A press on a mark (`change_at`, from `text_press`) expands the change in
   place (`inline_toggle_mark`), as in Zed; a right-click opens the context menu's
   change items (`open_change_menu`): Open diff (the changes diff, or the staged one
@@ -1314,7 +1387,11 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   selects give way first, `row_rooms`), measured as Clay measures
   (`clay_text_width`), so no tree widens its pane. Text areas take `value`,
   `on_change` and an Up/Down `history` (`areas_frame`), buttons a `key`, scrolls a
-  `reveal`, and a scrolled up `follow` scroll shows Jump to latest; `typo.after`
+  `reveal`, and a scrolled up `follow` scroll shows Jump to latest. The smaller
+  widgets are in plugin_widgets.odin: rows pressed as one button (`widgets_frame`
+  finds what is under the pointer within what the scrolls leave in view), icons,
+  rings with a tooltip of nodes, a pane header's `actions`, a `popup` under it
+  (`PLUGIN_POPUP_LAYER`) and a text area's `choices`. `typo.after`
   timers wait on the plugin's thread (`Lua_Host.timers`).
   Markdown's inline styles and links become a text's `spans` (read by package
   markdown's parser), wrapped by the UI thread a piece per style, each piece as wide
@@ -1334,12 +1411,24 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
   placeholder (`Plugin_View.plugin` nil) until its plugin runs, and is closed if
   the plugin is gone, off or broken (`plugin_views_frame`). The Agent pane
   (builtin/agent) speaks the Agent Client Protocol to the `command` setting's agent
-  (Claude Code's adapter by default), shows its commands' output as it streams
-  (display terminals) and starts it with `control` (the capability): it and what it
+  (Claude Code's adapter by default; its files and what it shows in docs/plugins.md),
+  with subagents, recent chats and the plan's limits, a queue Stop holds and never
+  drops, and starts it with `control` (the capability): it and what it
   runs use `typo ctl` as the pane (`plugins.control_roots`, `publish_roots`). Its
-  permission prompts and mode select are `decision` nodes (`Node_Flag.Decision`,
-  `Tree.asks`): the user's to press, never a control command's. Code
-  and diffs in plugin panes are selectable (`Code_Selection`) with a Copy button.
+  prompts, forms and mode select are `decision` nodes (`Node_Flag.Decision`,
+  `Tree.asks`): the user's to press, never a control command's. A permission prompt
+  is a `whole` column: all it allows is shown as it is (nothing dropped, cut or past
+  the edge), or its allowing buttons are off (`Tree.short`, `hold_decisions`; what the
+  pane cuts, or hasn't scrolled into view yet, by the last layout:
+  `question_frame`, plugin_question.odin); a new way to cut or hide a node's text says
+  so there (`lose`, `question_cut`). The call it shows is the JSON as the agent sent it
+  (exact.lua), never decoded and encoded again. Code
+  blocks have a Copy button. A plugin pane's texts, Markdown, code and diffs take one
+  selection in reading order (plugin_select*.odin, `Tree.texts`): places are a text and
+  a byte, moved to each new tree (`select_follow`); where texts show comes from the
+  frame's render commands (`text_mark` as their user data, `plugin_select_gather`), so
+  a new way of drawing a node's text gives its elements the mark. A node's `copy` and a
+  button's `copies` reach the clipboard on the user's own press only.
   `plugins.ui_share` is the UI thread's share
   (`plugin_limit`).
 
@@ -1355,7 +1444,8 @@ before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savef
 
 - Nothing shows half ready: a new file isn't drawn (`Editor.shown`) until it has loaded
   and has real bounds (or `EDITOR_SHOW_WAIT` passed), and the window starts hidden until
-  the first ready frame (`panes_ready`).
+  the first ready frame (`window_ready`: `panes_ready`, and the fallback fonts its
+  text needs open, waited for as long at most).
 - The loop sleeps when idle: `needs_continuous_frames` lists what keeps it awake; other
   threads call `wake_main_loop`.
 - The GPU device can go (render_device.odin): a driver update or crash, a GPU switched
@@ -1390,7 +1480,8 @@ src/                 package editor: the app
   settings*.odin     Settings model and files (settings_file.odin: saving, in place);
                      the settings window (its page, state and controls, servers,
                      plugins)
-  config_io.odin     The config thread
+  config_io.odin     The config thread; state_file.odin what a window changes in state.json
+  detached.odin      Threads nobody waits for (`start_detached`)
   project.odin       The project and its .typo folder; session.odin its saved state
   layout.odin        Window layout: caption strip, "Main" (sidebar, panes), status bar
   window_frame*.odin typo's caption strip, the system's hit test and size loop
@@ -1420,7 +1511,7 @@ src/                 package editor: the app
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
   command_palette.odin  The command palette (a finder source)
-  workspace.odin     Lazy file tree, folder dialog
+  workspace.odin     Lazy file tree (listed on a thread), folder dialog
   recent.odin        Recent files; project_picker.odin recent projects
   foreground_*.odin  Handing the front to a window this typo started
   ipc_open.odin      `typo <file>` from typo's terminals, the window's side
@@ -1431,7 +1522,8 @@ src/                 package editor: the app
   zoom.odin          Zoom per pane
   git_*.odin         Git in the app, the Git pane, change marks, inline diffs, the
                      sidebar menus' Git items; diff_*.odin the diff pane, its loader
-  plugin_*.odin      Plugins in the app: the host frame, the API table, plugin panes
+  plugin_*.odin      Plugins in the app: the host frame, the API table, plugin panes,
+                     their widgets, selecting in them
   perf*.odin         Perf suite (phases in PHASES)
   *_test.odin        App tests, named after what they cover
 src/gfx/             Drawing: primitives, clips, overlays, selections, scroll bars, text
@@ -1472,7 +1564,8 @@ src/cli/             The command line before SDL starts: typo's arguments read a
 src/console/         typo.com, the console front of a release build on Windows
 src/diff/            Line diffs (Myers), side-by-side rows, changed words, line endings
 src/savefile/        Writing a file without losing it (links, permissions, attributes);
-                     moving one without replacing another (`move`)
+                     moving one without replacing another (`move`); ending saves a crash
+                     left half way (`recover`)
 src/longpath/        Paths past MAX_PATH for Win32 and core:os calls (the long form)
 src/listing/         Listing folders without opening each file (FindFirstFileW on
                      Windows), in the tree's order, and walking a folder's files
@@ -1482,6 +1575,7 @@ src/fuzzy/ words/ toml/ trash/ uitime/   Scorer; document words; TOML reader (wi
 src/owned/           Owned strings: replacing one (`set_string` in the app), copying
                      and freeing lists of them
 src/testlist/        A test binary's list of its tests, for build.py to split them
+src/bom/             A file's UTF-8 byte order mark, kept out of its text
 src/localpath/       Paths written in content checked before anything looks at them:
                      local files, or the base's own share, and no link on the way to
                      another machine
@@ -1523,7 +1617,7 @@ Use Clay before writing UI machinery; read `ref/clay_docs.md` and
   (`g.frame_clips` counts them).
 - **Scrolling**: use `update_scroll_containers`, not `clay.UpdateScrollContainers`. The
   wheel goes to the topmost list registered with `wheel_scroll_list` (`list_scrollbar`
-  does that), not to any clipping element.
+  does that) that has something to scroll, not to any clipping element.
 - **Stacking** (floating zIndex): the sidebar and caption strip in the base layout,
   "WorkArea", leaving panes 1, panes 2 (maximized 4: `pane_layer`), find bar 5, go to
   line 6, popups (`modal`, finder, settings, recent projects) 100 (`POPUP_LAYER`; the
@@ -1555,9 +1649,16 @@ Rendered view (`mdview`):
   drive's own folder) does nothing.
 - Images, embeds and wikilinks look only at local paths (`local_path`, `image_path`;
   a refused image is the "" image, Failed), past links that stay local (`may_look`).
-  The media threads (media.odin, a pool of `MEDIA_THREADS`) decode images and look
-  up linked files (`Lookup_Job`): the candidates beside the document, then a
-  wikilink's name in the workspace's index, which they search there while the app
+  An image is refused (`Image_State.Refused`, its box saying why) by its file's size
+  or its header's before it is decoded (`IMAGE_FILE_MAX`, `IMAGE_SIDE_MAX`,
+  `IMAGE_PIXELS_MAX`, which those decoded at once share: `decoding_take`, where one
+  without room waits its turn in a list, not on its thread), a PNG's
+  data isn't inflated past its header's size (`png_inflates_to_size`), and textures
+  are held to `IMAGE_TEXTURES_MAX`, those longest out of view dropped first
+  (`image_room`; one refused for it loads again once those in view leave room,
+  `images_retry`). Quitting decodes no more (`decoding.stopping`). The media threads
+  (media.odin, a pool of `MEDIA_THREADS`) decode images and look up linked files
+  (`Lookup_Job`): the candidates beside the document, then a wikilink's name in the workspace's index, which they search there while the app
   holds it (`env.index_hold`/`index_release`; the finder keeps a dropped list until
   let go). A wikilink's target is Pending until then (drawn as found, an embed as
   loading, `LOOKING_UP`; its line's layout is `waiting`), and once known keeps its
@@ -1666,7 +1767,7 @@ path_deleted :: proc(path: string) {
   it animates), `scroll_ease_step`, `WHEEL_LINES` and `WHEEL_COLUMNS`.
 - New setting: a `Setting` value (with its section's others: `Setting`'s order is
   the window's and the file's), a `Setting_Values` field, a `SETTINGS` entry, a
-  `setting_value` case; `user_only` if a project can't set it; `heading` on the first
+  `setting_value` case, its place in `project_policy`; `heading` on the first
   of a group shown under a subheading. A setting moved to
   another section or key keeps its old path in `MOVED_SETTINGS`, still read. Long-list string
   settings set `picker = true` and fill `picker_options`; related number settings go
@@ -1731,6 +1832,16 @@ path_deleted :: proc(path: string) {
   (`gfx.text_width` is the inked extent); `gfx.font_metrics` has the cap height for
   optical alignment. Text is subpixel (LCD) below 2x scale with ClearType, else
   grayscale; drawing anything but text outside gfx calls `gfx.flush_text` first.
+- Fallback fonts (gfx/fallback.odin, for characters a font lacks) are opened by a
+  thread, a set for each pixel size and fit that all fonts of that size share
+  (`ts.fallback_sets`), asked for by `ensure_fallbacks` and attached by
+  `gfx.fallbacks_frame` at a frame's start, which bumps `generation`. Until then the
+  open set nearest in size stands in (a new display scale or smoothing keeps the
+  sets of before for it, `fallbacks_keep`; the opener's thread closes them), or the
+  characters are left blank (`without_missing`); code comparing what is drawn waits for
+  `gfx.fallbacks_opening`. Text is measured through `gfx.string_pixels` (or
+  `text_width`), which does both. FreeType allows no font closed while another thread
+  opens one: open and close them with `open_with` and `close_font` only.
 - Temp allocator for per-frame data; free owned data (tests use the tracking allocator).
 - `@(private = "file")` for single-file helpers, `@(private)` for package internals.
 
@@ -1773,7 +1884,6 @@ The architecture should allow these without rewrites:
     aren't used.
   - Completion closes when any caret leaves the word (multi-caret); a crash isn't
     noticed while a child of the server still holds its stdout.
-  - Still on the UI thread: a file's stat before saving (`disk_doubt`).
   - A program installed where PATH only reaches in new processes isn't found until
     typo restarts (Locate… covers it). Workspace settings and initialization options
     are only edited in settings.toml.

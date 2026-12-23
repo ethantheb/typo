@@ -11,6 +11,9 @@ import "core:thread"
 import "core:time"
 
 import sdl "../vendor/sdl3"
+import "listing"
+import "process"
+import "savefile"
 
 // The settings files and the projects' state are read and written on one
 // thread, the config thread, in the order asked, so a read after a write sees
@@ -52,7 +55,6 @@ Config_Write :: struct {
 	watched:  Maybe(Watched_File), // its new write time isn't a change
 	typo_dir: bool,   // in a project's .typo folder: made, with its .gitignore, if missing
 	open:     bool,   // opened in an editor once written
-	state:    bool,   // state.json: what isn't this window's in it stays (state_file_write)
 }
 
 // Edits a settings file in place: the keys a change in typo set or removed,
@@ -89,6 +91,8 @@ Config_Job :: union {
 	Config_Edit,
 	Config_Read,
 	Config_Read_Project,
+	Config_State,
+	Config_State_Read,
 	Config_Restored,
 }
 
@@ -205,6 +209,7 @@ config_destroy :: proc() {
 		thread.destroy(config.worker)
 	} else {
 		restore_end()
+		state_file_finish()
 	}
 
 	for &job in config.jobs do job_destroy(&job)
@@ -232,7 +237,7 @@ config_post :: proc(job: Config_Job) {
 	case Config_Edit:
 		x.writes = note_write(scope_file(x.scope))
 		x.counted = true
-	case Config_Read, Config_Read_Project, Config_Restored:
+	case Config_Read, Config_Read_Project, Config_State, Config_State_Read, Config_Restored:
 	}
 
 	if !config.running {
@@ -510,6 +515,12 @@ job_destroy :: proc(job: ^Config_Job) {
 	case Config_Read_Project:
 		delete(x.root)
 		delete(x.state_path)
+	case Config_State:
+		delete(x.path)
+		state_changes_delete(x.changes)
+	case Config_State_Read:
+		delete(x.path)
+		delete(x.text)
 	case Config_Restored:
 	}
 	job^ = nil
@@ -525,6 +536,7 @@ config_proc :: proc() {
 		if !ok {
 			// Quitting: a session still being restored didn't end typo
 			restore_end()
+			state_file_finish()
 			return
 		}
 
@@ -579,6 +591,13 @@ run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 	case Config_Read_Project:
 		result = read_project(x.root, x.serial, x.state_path)
 
+	case Config_State:
+		path := strings.clone(x.path)
+		result = Config_Written{path = path, ok = state_change_file(&x)}
+
+	case Config_State_Read:
+		state_hold(x.path, x.text)
+
 	case Config_Restored:
 		restore_end()
 	}
@@ -590,11 +609,6 @@ run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 // there is none, with a .gitignore keeping the personal state out of git
 @(private = "file")
 write_config :: proc(job: Config_Write) -> Config_Written {
-	if job.state {
-		ok := state_file_write(job.path, job.text)
-		return {path = strings.clone(job.path), ok = ok}
-	}
-
 	if job.typo_dir do make_typo_dir(job.path)
 	mtime, ok := write_file_atomic(job.path, job.text)
 
@@ -634,6 +648,13 @@ TYPO_GITIGNORE :: "session.json*\n"
 // them
 FILE_READ_TRIES :: 5
 FILE_READ_WAIT  :: 50 * time.Millisecond
+
+// How long opening a project waits for another typo's save of its session (a
+// test waits less)
+SESSION_SAVE_WAIT :: 15 * time.Second
+
+@(private)
+session_save_wait := SESSION_SAVE_WAIT
 
 
 // Reads a file, waiting a moment for another program that holds it
@@ -834,7 +855,7 @@ read_project :: proc(root: string, serial: u64, state_path: string) -> (r: Proje
 read_project_session :: proc(r: ^Project_Read, state_path: string) {
 	restore_end() // the last project's
 	path := project_file(r.root, PROJECT_SESSION)
-	data, err := session_read(path)
+	data, err := session_read_saved(path)
 	#partial switch err {
 	case .Missing:
 		return
@@ -872,6 +893,60 @@ read_project_session :: proc(r: ^Project_Read, state_path: string) {
 	}
 	session_mark_gone(&s, r.root)
 	r.session = s
+}
+
+
+// Reads a session (temp), waiting for a save of it under way: a typo that is
+// quitting saves it after its window is gone, and on a synced drive the file
+// isn't there, or is held, for a while as it is replaced. One still not there
+// after SESSION_SAVE_WAIT counts as unreadable, so this window's state isn't
+// written over it
+@(private = "file")
+session_read_saved :: proc(path: string) -> (data: []u8, err: Bounded_Read) {
+	started := time.tick_now()
+	for {
+		// Looked for before reading, so a save done in between is read
+		saving := session_being_saved(path)
+		data, err = session_read(path)
+
+		empty := err == .None && len(strings.trim_space(string(data))) == 0
+		there := err == .Too_Large || (err == .None && !empty)
+		if there || !saving {
+			return
+		}
+
+		if time.tick_since(started) > session_save_wait || config_stopping() {
+			return nil, .Failed
+		}
+		time.sleep(FILE_READ_WAIT)
+	}
+}
+
+
+// Whether another process that still runs is saving the file: a temporary
+// file of its save is beside it
+@(private = "file")
+session_being_saved :: proc(path: string) -> bool {
+	folder, name := filepath.split(path)
+	entries, _ := listing.list_directory(folder)
+	for entry in entries {
+		pid, temporary := savefile.temporary_owner(entry.name, name)
+		if !temporary || pid == os.get_pid() {
+			continue
+		}
+
+		if _, running := process.process_running(pid); running {
+			return true
+		}
+	}
+	return false
+}
+
+
+@(private = "file")
+config_stopping :: proc() -> bool {
+	sync.guard(&config.mutex)
+	return config.stop
 }
 
 

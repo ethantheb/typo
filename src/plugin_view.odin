@@ -13,6 +13,7 @@ package editor
 import "core:fmt"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 import "buffer"
 import clay "../vendor/clay-odin"
@@ -20,7 +21,6 @@ import sdl "../vendor/sdl3"
 import "gfx"
 import "ipc"
 import "plugins"
-import "textedit"
 
 
 PLUGIN_MIN_WIDTH :: 240 // a plugin pane's least width
@@ -53,10 +53,28 @@ Plugin_View :: struct {
 	areas:   map[string]^Plugin_Area,   // keys owned
 	scrolls: map[string]^Plugin_Scroll, // keys owned
 	typing:  string,        // owned; the id of the text area with the keys, or ""
-	select:  Code_Selection,
+	box:     string,        // owned; the text area that had the keys last, or ""
+	trees:   u32,           // counts the trees taken
 	copy_on: string,        // owned; the code block showing its Copy button, or ""
 	asked:   time.Tick,     // when a decision's button last came up
 	typed:   time.Tick,     // when a text area last took a key
+
+	// The pointer and the smaller widgets (plugin_widgets.odin)
+	hit:          string,    // owned; the widget the pointer is on, or ""
+	hit_row:      string,    // owned; the clickable row or column it is in, or ""
+	row_press:    Row_Press,
+	tip_shown:    bool,      // the ring's tooltip is up
+	typed_before: string,    // owned; the text area whose keys one that took them gives back
+
+	in_scroll: bool, // while laying out what a scroll holds
+
+	crowded_out: bool, // its tree isn't drawn: too much beside the other panes'
+	question:    Question_State, // plugin_question.odin
+
+	select:   Pane_Selection,     // plugin_select.odin
+	frags:    [dynamic]Text_Frag, // the texts as last drawn (plugin_select_draw.odin)
+	frag_shift: int,            // how far the last fragment found moved in it
+	frags_of: u32,                // the tree they are of, as `trees` counts
 }
 
 // How long after a decision's button came up, or after typing, it takes no
@@ -64,29 +82,6 @@ Plugin_View :: struct {
 // with a double Enter) doesn't approve anything
 @(private)
 DECISION_SETTLE :: 500 * time.Millisecond
-
-// Text selected in a code block or a diff, by the mouse: Copy takes it
-Code_Selection :: struct {
-	node:     string, // owned; the block's node id, "" for none
-	anchor:   Code_Pos,
-	caret:    Code_Pos,
-	dragging: bool,
-	unit:     Select_Unit, // what the press took, and a drag extends by
-	pressed:  [2]Code_Pos, // what the press took
-}
-
-// What a press selects: a place, the word (a double press) or the line
-// (a triple press)
-Select_Unit :: enum u8 {
-	Char,
-	Word,
-	Line,
-}
-
-// A place in a block: a shown line, a byte in its text
-Code_Pos :: struct {
-	line, col: int,
-}
 
 // How code blocks and diffs are laid out: every line a row this high, below
 // the block's top padding, its text after the left padding (a diff's after
@@ -111,6 +106,8 @@ Plugin_Area :: struct {
 	browse:   int,
 	draft:    string, // owned
 	shown_in: u64,
+
+	choices:  Choice_List,
 }
 
 Plugin_Scroll :: struct {
@@ -118,6 +115,8 @@ Plugin_Scroll :: struct {
 	at_end:   bool,   // at its end, where the user left it (a `follow` scroll stays there)
 	shown:    f32,    // its position as this left it last frame, to notice the user moving it
 	revealed: string, // owned; the node its `reveal` last brought into view
+	held:     Maybe(f32), // what it holds was this tall when a row in it was clicked
+	seen:     u64,        // the question (Tree.question) whose end it has shown
 }
 
 @(private = "file")
@@ -192,24 +191,19 @@ plugin_view_by_id :: proc(p: ^plugins.Plugin, id: u32) -> ^Plugin_View {
 // areas and scrolls the new tree doesn't have lose their state
 plugin_view_set_tree :: proc(v: ^Plugin_View, tree: ^plugins.Tree) {
 	if asks_anew(v.tree, tree) do v.asked = time.tick_now()
+	select_follow(v, v.tree, tree)
 
 	plugins.release_tree(v.plugin, v.tree)
 	v.tree = tree
+	v.trees += 1
 	if tree.title != "" do set_string(&v.title, plugin_label(tree.title))
 
-	// The widgets' ids in the new tree; a selection stays while its block does
+	// The widgets' ids in the new tree
 	kept := make(map[string]bool, context.temp_allocator)
-	block_kept := false
 	for n in tree.nodes {
 		widget := n.kind == .Textarea || n.kind == .Scroll
 		if widget do kept[n.id] = true
-
-		is_block := n.kind == .Code || n.kind == .Diff
-		if is_block && n.id == v.select.node {
-			block_kept = true
-		}
 	}
-	if !block_kept do code_select_clear(v)
 
 	// Gone ones, found first: a map isn't changed while it is walked
 	gone := make([dynamic]string, context.temp_allocator)
@@ -217,7 +211,11 @@ plugin_view_set_tree :: proc(v: ^Plugin_View, tree: ^plugins.Tree) {
 		if key not_in kept do append(&gone, key)
 	}
 	for key in gone {
-		if v.typing == key do set_string(&v.typing, "")
+		// The keys go back to the box that had them (a popup's filter closing)
+		if v.typing == key {
+			back := v.typed_before in kept ? v.typed_before : ""
+			set_string(&v.typing, back)
+		}
 		owned, a := delete_key(&v.areas, key)
 		area_free(a)
 		delete(owned)
@@ -289,8 +287,11 @@ plugin_view_destroy :: proc(v: ^Plugin_View) {
 	delete(v.title)
 	delete(v.state)
 	delete(v.typing)
-	delete(v.select.node)
+	delete(v.box)
+	delete(v.select.link)
+	delete(v.frags)
 	delete(v.copy_on)
+	widgets_destroy(v)
 	v^ = {}
 }
 
@@ -318,38 +319,52 @@ plugin_label :: proc(s: string) -> string {
 
 // --- Per frame ---------------------------------------------------------------------
 
-// Before layout: the mouse selects in code blocks; a text area loses the keys
-// to a press outside it or to another pane
+// Before layout: the mouse selects in the pane's text; a text area loses the
+// keys to a press outside it or to another pane
 plugin_view_frame :: proc(pane: ^Pane, v: ^Plugin_View) {
-	code_select_frame(pane, v)
-	areas_frame(v)
+	question_frame(pane, v)
+	widgets_frame(pane, v)
+	copy_button_frame(pane, v)
+	plugin_select_frame(pane, v)
+	areas_frame(pane, v)
+	select_follow_box(v)
 	if v.typing == "" do return
 
+	// Its choices are part of a text area, and the pane's header takes no keys
 	pressed := g.mouse_pressed && ui_interactive()
-	outside := pressed && !pointer_in(node_id(v, v.typing))
+	on_area := pointer_in(node_id(v, v.typing)) || pointer_in(choices_id(v, v.typing))
+	outside := pressed && !on_area && !pointer_on_actions(v)
 	if g.panes.focused != pane || outside {
 		set_string(&v.typing, "")
 	}
 }
 
 
-// Keys while the pane is focused: Copy takes the code selected while no text
-// area has the keys; else its text area's, if one has them. Enter submits
+// Keys while the pane is focused: those its selection takes
+// (plugin_select_event), else its text area's, if one has them. Enter submits
 // (Shift+Enter breaks the line), Esc leaves the box
 plugin_view_handle_event :: proc(pane: ^Pane, v: ^Plugin_View, event: ^sdl.Event) -> bool {
-	if v.typing == "" && event.type == .KEY_DOWN {
-		cmd, bound := command_for_key(event.key)
-		if bound && cmd == .Copy && code_select_copy(v) {
-			return true
-		}
-		if event.key.key == sdl.K_ESCAPE && v.select.node != "" {
-			code_select_clear(v)
+	// A list of choices has its keys first, then a popup its Esc
+	typing, has_area := v.areas[v.typing]
+	if has_area && event.type == .KEY_DOWN {
+		n := find_node(v, v.typing)
+		if n != nil && choices_key(v, n, typing, event.key) {
+			v.typed = time.tick_now()
 			return true
 		}
 	}
-	if event.type == .KEY_DOWN && key_button_press(v, event.key) {
+	if event.type == .KEY_DOWN && event.key.key == sdl.K_ESCAPE && popup_close(v) {
 		return true
 	}
+
+	if plugin_select_event(v, event) do return true
+	if event.type == .KEY_DOWN {
+		if key_button_press(v, event.key) || question_key(v, event.key) {
+			return true
+		}
+	}
+
+	// The selection may just have given a box the keys
 	if v.typing == "" do return false
 	a, found := v.areas[v.typing]
 	if !found do return false
@@ -411,13 +426,7 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 	if key.mod & (sdl.KMOD_SHIFT | sdl.KMOD_CTRL | sdl.KMOD_ALT) != {} do return false
 	if v.tree == nil do return false
 
-	// Not while typing
-	if v.typing != "" {
-		a, found := v.areas[v.typing]
-		if found && buffer.length(a.area.buf) > 0 {
-			return false
-		}
-	}
+	if writing(v) do return false
 
 	for &n in v.tree.nodes {
 		if n.kind != .Button || n.key != want || .Disabled in n.flags {
@@ -436,6 +445,16 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 }
 
 
+// Whether a text area with some text in it has the keys
+@(private)
+writing :: proc(v: ^Plugin_View) -> bool {
+	if v.typing == "" do return false
+
+	a, found := v.areas[v.typing]
+	return found && buffer.length(a.area.buf) > 0
+}
+
+
 // Whether this frame's press, or the key being handled, may act on the node:
 // a decision's button or select takes only the user's own input, not what
 // typo ctl feeds in (keys, type, click, drag)
@@ -446,10 +465,15 @@ user_input_reaches :: proc(n: ^plugins.Node) -> bool {
 
 
 // Whether a button takes this frame's press or key: a decision's only the
-// user's own, once it has shown a moment
+// user's own, once it has shown a moment, not while it isn't drawn, nor while
+// not all of the question it allows was in view
 @(private = "file")
 button_takes_input :: proc(v: ^Plugin_View, n: ^plugins.Node) -> bool {
 	if !user_input_reaches(n) do return false
+	if .Decision in n.flags && v.crowded_out {
+		return false
+	}
+	if question_holds(v, n) do return false
 	return .Decision not_in n.flags || time.tick_since(v.asked) >= DECISION_SETTLE
 }
 
@@ -469,7 +493,7 @@ submit_area :: proc(v: ^Plugin_View, id: string, a: ^Plugin_Area) {
 }
 
 
-@(private = "file")
+@(private)
 find_node :: proc(v: ^Plugin_View, id: string) -> ^plugins.Node {
 	if v.tree == nil do return nil
 
@@ -496,12 +520,13 @@ plugin_view_ui :: proc(pane: ^Pane, v: ^Plugin_View) {
 	}
 
 	// Within the frame's share for plugins, which Clay's capacities have room
-	// for (a selection and the Copy button take a few more)
+	// for (the Copy button takes a few more)
+	COPY_BUTTON :: 4
 	drawn := &g.plugin_drawn
-	extra := code_select_cost(pane, v) + 4
-	elements := drawn.elements + v.tree.elements + extra
-	words := drawn.words + v.tree.words + extra
-	if elements > PLUGIN_FRAME_ELEMENTS || words > PLUGIN_FRAME_WORDS {
+	elements := drawn.elements + v.tree.elements + COPY_BUTTON
+	words := drawn.words + v.tree.words + COPY_BUTTON
+	v.crowded_out = elements > PLUGIN_FRAME_ELEMENTS || words > PLUGIN_FRAME_WORDS
+	if v.crowded_out {
 		centered_message("Too much to show beside the other plugin panes")
 		return
 	}
@@ -520,6 +545,10 @@ plugin_view_ui :: proc(pane: ^Pane, v: ^Plugin_View) {
 	}) {
 		node_ui(pane, v, root, room, true)
 	}
+	asks := v.tree.question != 0
+	if asks && room >= 0 {
+		question_drawn(v)
+	}
 }
 
 
@@ -536,6 +565,16 @@ BUTTON_CHROME :: 24
 
 @(private = "file")
 SELECT_CHROME :: 34
+
+// ... of quiet ones, and of an icon before a button's label
+@(private = "file")
+QUIET_BUTTON_CHROME :: 16
+
+@(private = "file")
+QUIET_SELECT_CHROME :: 26
+
+@(private = "file")
+BUTTON_ICON_CHROME :: 18
 
 // The least room a text in a row keeps before selects and buttons give way;
 // with less it is cut to a line
@@ -582,11 +621,22 @@ node_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32, root 
 	case .Diff:
 		lines_ui(pane, v, n, room, true)
 	case .Button:
-		button_ui(v, n, room)
+		if n.shown_on != "" {
+			hover_button_ui(pane, v, n)
+		} else {
+			button_ui(v, n, room)
+		}
 	case .Select:
 		select_ui(v, n, room)
 	case .Textarea:
-		textarea_ui(pane, v, n)
+		textarea_ui(pane, v, n, room)
+	case .Icon:
+		plugin_icon_ui(v, n)
+	case .Ring:
+		ring_ui(pane, v, n)
+	case .Popup:
+		popup_ui(pane, v, n)
+	case .Actions: // drawn in the pane's header (plugin_actions_ui)
 	}
 }
 
@@ -614,6 +664,10 @@ container_ui :: proc(
 	if n.border != .Default {
 		config.border = {color = theme_color(n.border), width = clay.BorderOutside(1)}
 	}
+	if n.outlines != "" && v.typing == n.outlines && g.panes.focused == pane {
+		config.border.color = gfx.theme.accent
+	}
+	if row_hovered(v, n) do config.backgroundColor = gfx.theme.hover
 
 	// A row that wraps is a column of its lines
 	inner := inner_room(n, room, config.layout.padding)
@@ -701,7 +755,7 @@ line_end :: proc(children: []plugins.Node, gap: u16, room: f32, start: int) -> i
 }
 
 
-@(private = "file")
+@(private)
 children_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	for i in n.first ..< n.first + n.count {
 		node_ui(pane, v, &v.tree.nodes[i], room)
@@ -774,18 +828,22 @@ row_rooms :: proc(
 // whether it takes a share of what is left instead
 @(private = "file")
 child_want :: proc(c: ^plugins.Node) -> (want, least: f32, flexible: bool) {
+	if c.shown_on != "" do return 0, 0, false // it floats
 	if c.width.kind == .Fixed {
 		return c.width.value, c.width.value, false
 	}
 
 	#partial switch c.kind {
-	case .Button:
-		w := clay_text_width(c.text, button_font(c), FONT_SIZE_UI) + BUTTON_CHROME
-		return w, min(w, BUTTON_CHROME + LABEL_LEAST), false
-	case .Select:
-		w := clay_text_width(c.text, .Body, FONT_SIZE_UI) + SELECT_CHROME
-		return w, min(w, SELECT_CHROME + LABEL_LEAST), false
-	case .Spacer:
+	case .Button, .Select:
+		look := control_look(c)
+		w := look.chrome
+		if c.text != "" do w += clay_text_width(c.text, look.font, look.size)
+		return w, min(w, look.chrome + LABEL_LEAST), false
+	case .Icon:
+		return glyph_size(c), glyph_size(c), false
+	case .Ring:
+		return glyph_size(c) + 8, glyph_size(c) + 8, false
+	case .Spacer, .Actions, .Popup:
 		return 0, 0, false
 	case .Text:
 		size, font, _ := text_style(c.style)
@@ -800,16 +858,39 @@ child_want :: proc(c: ^plugins.Node) -> (want, least: f32, flexible: bool) {
 // label as cut to fit
 @(private)
 control_width :: proc(n: ^plugins.Node, room: f32) -> f32 {
-	chrome := n.kind == .Select ? f32(SELECT_CHROME) : f32(BUTTON_CHROME)
-	font := n.kind == .Select ? gfx.Font_Id.Body : button_font(n)
-	text := fit_label(n.text, label_room(room, chrome), FONT_SIZE_UI, font)
-	return clay_text_width(text, font, FONT_SIZE_UI) + chrome
+	look := control_look(n)
+	text := fit_label(n.text, label_room(room, look.chrome), look.size, look.font)
+	return clay_text_width(text, look.font, look.size) + look.chrome
+}
+
+
+// How a button or a select is laid out
+@(private = "file")
+Control_Look :: struct {
+	size:   u16,
+	font:   gfx.Font_Id,
+	height: f32,
+	chrome: f32, // its width beside its label's: padding, icons, gaps
 }
 
 
 @(private = "file")
-button_font :: proc(n: ^plugins.Node) -> gfx.Font_Id {
-	return .Primary in n.flags ? .SemiBold : .Body
+control_look :: proc(n: ^plugins.Node) -> Control_Look {
+	quiet := .Quiet in n.flags
+	look := Control_Look{FONT_SIZE_UI, .Body, 28, BUTTON_CHROME}
+	if quiet do look = {FONT_SIZE_SMALL, .Body, 24, QUIET_BUTTON_CHROME}
+
+	if n.kind == .Select {
+		look.chrome = quiet ? QUIET_SELECT_CHROME : SELECT_CHROME
+		return look
+	}
+	if .Primary in n.flags do look.font = .SemiBold
+
+	// An icon before the label, or alone: a square then
+	if n.icon != .None {
+		look.chrome = n.text != "" ? look.chrome + BUTTON_ICON_CHROME : look.height
+	}
+	return look
 }
 
 
@@ -822,9 +903,12 @@ label_room :: proc(room, chrome: f32) -> f32 {
 
 // A label cut ("…") to what Clay lays out within `max_w`; all of it while
 // the width isn't known
-@(private = "file")
+@(private)
 fit_label :: proc(s: string, max_w: f32, size: u16, font: gfx.Font_Id) -> string {
 	if max_w < 0 do return s
+
+	// Given its own width it fits, though measured as drawn it can be wider
+	if clay_text_width(s, font, size) <= max_w do return s
 
 	room := max(max_w, 1)
 	text := fitted_text(s, room, size, font)
@@ -936,19 +1020,25 @@ share_room :: proc(rooms, wants: []f32, flexible: []bool, left: f32) {
 
 // A column that scrolls; a `follow` one stays at its end as it grows, unless
 // the user scrolled it up. Its clipping counts against the frame's row_clip
-// budget: past it, it shows what fits without scrolling
+// budget: past it, it shows what fits without scrolling. A question's says
+// when it holds more than it shows (question_line_ui)
 @(private = "file")
 scroll_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	id := node_id(v, n.id)
 	s := widget_scroll(v, n.id)
 
 	// Where the user left it (the wheel and the scroll bar move it between
-	// frames), and where following its end takes it
+	// frames, and it holds still while a drag selects text), and where following
+	// its end takes it
 	data := clay.GetScrollContainerData(id)
 	if data.found {
 		end := data.contentDimensions.height - data.scrollContainerDimensions.height
-		if data.scrollPosition.y != s.shown {
+		held, holds := s.held.?
+		resized := holds && data.contentDimensions.height != held
+		selecting := v.select.dragging && v.select.moved
+		if data.scrollPosition.y != s.shown || resized || selecting {
 			s.at_end = -data.scrollPosition.y >= end - 2
+			s.held = nil
 		} else if .Follow in n.flags && s.at_end && end > 0 {
 			data.scrollPosition.y = -end
 		}
@@ -959,16 +1049,20 @@ scroll_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		set_string(&s.revealed, "")
 	}
 
-	clips := g.row_clips < ROW_CLIP_BUDGET
+	clips := g.row_clips < ROW_CLIP_BUDGET || question_clips(n)
 	if clips do g.row_clips += 1
 
 	padding := node_padding(n)
 	padding.right = max(padding.right, SCROLLBAR_GUTTER)
+	fallback := clay.SizingGrow()
+	if n.max_height > 0 {
+		fallback = clay.SizingFit({min = scroll_least(pane, n, data), max = n.max_height})
+	}
 	if clay.UI(id)({
 		layout = {
 			sizing = {
 				node_size(n.width, clay.SizingGrow()),
-				node_size(n.height, clay.SizingGrow()),
+				node_size(n.height, fallback),
 			},
 			padding = padding,
 			childGap = n.gap,
@@ -977,12 +1071,43 @@ scroll_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		backgroundColor = theme_color(n.background),
 		clip = scroll_clip(clips),
 	}) {
+		outer := v.in_scroll
+		v.in_scroll = true
 		children_ui(pane, v, n, inner_room(n, room, padding))
+		v.in_scroll = outer
+
 		if clips && .Follow in n.flags && !s.at_end && data.found {
 			latest_button(pane, v, n, s, data)
 		}
 	}
 	if clips do list_scrollbar(id, &s.drag, pane_layer(pane))
+	if .Whole in n.flags do question_line_ui(v, n, s)
+}
+
+
+// A row in a `follow` scroll was clicked: what it opens doesn't take it out of
+// view, so the scroll stays where it is when its height changes next
+@(private)
+scroll_hold :: proc(v: ^Plugin_View, id: string) {
+	data := clay.GetScrollContainerData(node_id(v, id))
+	if data.found {
+		widget_scroll(v, id).held = data.contentDimensions.height
+	}
+}
+
+
+// The part of a pane's height a scroll with a most height keeps for what it
+// holds: Clay takes room from the clipping elements first when the pane is too
+// short, and a prompt's command would be the first to go
+@(private = "file")
+SCROLL_KEEPS :: 0.3
+
+
+// The least height such a scroll is laid out at (0 until it has been)
+@(private = "file")
+scroll_least :: proc(pane: ^Pane, n: ^plugins.Node, data: clay.ScrollContainerData) -> f32 {
+	if !data.found do return 0
+	return min(data.contentDimensions.height, n.max_height, pane.rect.h * SCROLL_KEEPS)
 }
 
 
@@ -1033,7 +1158,7 @@ latest_button :: proc(
 	s: ^Plugin_Scroll,
 	data: clay.ScrollContainerData,
 ) {
-	id := node_id(v, fmt.tprintf("%s/latest", n.id))
+	id := latest_button_id(v, n.id)
 	if clay.UI()({
 		floating = {
 			attachTo = .Parent,
@@ -1053,6 +1178,12 @@ latest_button :: proc(
 			s.at_end = true
 		}
 	}
+}
+
+
+@(private)
+latest_button_id :: proc(v: ^Plugin_View, scroll: string) -> clay.ElementId {
+	return node_id(v, fmt.tprintf("%s/latest", scroll))
 }
 
 
@@ -1086,6 +1217,7 @@ text_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		first, _, _ := strings.partition(text, "\n")
 		text = fit_label(first, room, size, font)
 		wrap = .None
+		if text != n.text do question_cut(v, n)
 	case room > 0:
 		text = break_long_words(text, room, size, font)
 		if n.max_lines > 0 {
@@ -1093,13 +1225,28 @@ text_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		}
 	}
 
-	clay.TextDynamic(text, {
+	config := clay.TextElementConfig {
+		userData = text_mark(v, n, text),
 		textColor = color,
 		fontId = u16(font),
 		fontSize = size,
 		lineHeight = line,
 		wrapMode = wrap,
-	})
+	}
+
+	// In a pane too short for its nodes, Clay would lay a text out over the
+	// next: it takes the least height from before it wraps
+	if wrap == .Words && room > 0 && !v.in_scroll {
+		lines := wrapped_lines(text, room, size, font, max(int))
+		if len(lines) > 1 {
+			height := f32(len(lines)) * f32(line)
+			if clay.UI()({layout = {sizing = {height = clay.SizingFit({min = height})}}}) {
+				clay.TextDynamic(text, config)
+			}
+			return
+		}
+	}
+	clay.TextDynamic(text, config)
 }
 
 
@@ -1111,14 +1258,19 @@ text_color :: proc(n: ^plugins.Node) -> clay.Color {
 }
 
 
-// A text's first `most` lines as Clay wraps them at `room` (temp), the last cut
-// with "…" when more follow; the text as it is when it has no more
-@(private)
-clamp_lines :: proc(text: string, room: f32, size: u16, font: gfx.Font_Id, most: int) -> string {
+// A text's lines as Clay wraps them at `room`, up to `most` (temp)
+@(private = "file")
+wrapped_lines :: proc(
+	text: string,
+	room: f32,
+	size: u16,
+	font: gfx.Font_Id,
+	most: int,
+) -> []string {
 	space := clay_text_width(" ", font, size)
 	lines := make([dynamic]string, context.temp_allocator)
 
-	// Words onto lines as Clay puts them, until one past the most
+	// Words onto lines as Clay puts them
 	rest := text
 	wrapping: for source in strings.split_lines_iterator(&rest) {
 		start, end := 0, 0
@@ -1127,9 +1279,12 @@ clamp_lines :: proc(text: string, room: f32, size: u16, font: gfx.Font_Id, most:
 		for word in strings.split_iterator(&words, " ") {
 			at := int(uintptr(raw_data(word)) - uintptr(raw_data(source)))
 			word_w := clay_text_width(word, font, size)
-			if end > start && w + space + word_w > room {
+
+			// A word Clay puts on a line takes the space after it along
+			after := at + len(word) < len(source) ? space : 0
+			if end > start && w + space + word_w + after > room {
 				append(&lines, source[start:end])
-				if len(lines) > most do break wrapping
+				if len(lines) >= most do break wrapping
 				start, w = at, 0
 			} else if end > start {
 				w += space
@@ -1138,8 +1293,17 @@ clamp_lines :: proc(text: string, room: f32, size: u16, font: gfx.Font_Id, most:
 			end = at + len(word)
 		}
 		append(&lines, source[start:end])
-		if len(lines) > most do break
+		if len(lines) >= most do break
 	}
+	return lines[:]
+}
+
+
+// A text's first `most` lines as Clay wraps them at `room` (temp), the last cut
+// with "…" when more follow; the text as it is when it has no more
+@(private)
+clamp_lines :: proc(text: string, room: f32, size: u16, font: gfx.Font_Id, most: int) -> string {
+	lines := wrapped_lines(text, room, size, font, most + 1)
 	if len(lines) <= most do return text
 
 	// The last line shown takes what follows it, cut to the room
@@ -1156,13 +1320,13 @@ clamp_lines :: proc(text: string, room: f32, size: u16, font: gfx.Font_Id, most:
 
 
 // The editor's font on the code background, its lines as they are (a long
-// one cut to the room there is): one text, or a row a line while some is
-// selected
+// one cut to the room there is), in one text
 @(private = "file")
 code_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	color := n.color != .Default ? theme_color(n.color) : gfx.theme.text
-	sel := block_selection(v, n)
-	room := code_room(n, room)
+	text := fit_text(n, code_room(n, room))
+	config := code_text_config(color)
+	config.userData = text_mark(v, n, text, cut_lines = true)
 
 	if clay.UI(node_id(v, n.id))({
 		layout = {
@@ -1179,141 +1343,9 @@ code_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		cornerRadius = clay.CornerRadiusAll(4),
 		clip = row_clip(),
 	}) {
-		if sel.ok {
-			selected_code_ui(pane, v, n, sel, room, color)
-		} else {
-			clay.TextDynamic(fit_text(n, room), code_text_config(color))
-		}
+		clay.TextDynamic(text, config)
 		copy_button(pane, v, n)
 	}
-}
-
-
-// Plain code while some of it is selected: the selected lines near the view a
-// row each, as highlighted lines are (selected_rows); the rest of the
-// selection a text on the selection's color, the lines before and after it a
-// text each. Every line is a row of CODE_LINE_HEIGHT either way
-@(private = "file")
-selected_code_ui :: proc(
-	pane: ^Pane,
-	v: ^Plugin_View,
-	n: ^plugins.Node,
-	sel: Block_Selection,
-	room: f32,
-	color: clay.Color,
-) {
-	lines := code_lines(n)
-	config := code_text_config(color)
-	lo, hi := selected_rows(pane, v, n, sel)
-	end := sel.to.line + 1
-
-	i := 0
-	for i < len(lines) {
-		// A row
-		if i >= lo && i < hi {
-			line := lines[i]
-			pieces := make([dynamic]Code_Piece, context.temp_allocator)
-			append(&pieces, Code_Piece{line.start, line.start + len(line.text), color})
-			shown := line
-			shown.text = fit_line(line.text, room)
-			code_row(n, sel, shown, i, pieces[:])
-			i += 1
-			continue
-		}
-
-		// Lines alike up to the next edge: of their chunk, the selection or the
-		// rows
-		stop := min((i / SELECT_CHUNK_LINES + 1) * SELECT_CHUNK_LINES, len(lines))
-		for edge in ([?]int{sel.from.line, lo, hi, end}) {
-			if edge > i do stop = min(stop, edge)
-		}
-		selected := i >= sel.from.line && i < end
-		lines_text(lines[i:stop], room, config, selected)
-		i = stop
-	}
-}
-
-
-// Plain code's lines in one text at most while it is selected, the rows near
-// the view moving by as many: each text keeps its lines as the view moves, so
-// Clay measures its words once, not again each frame
-@(private = "file")
-SELECT_CHUNK_LINES :: 64
-
-
-// The selected lines of plain code drawn as rows, [lo, hi): those within a
-// pane's height of the pane, by last frame's layout (the view may have moved
-// since), whole chunks of SELECT_CHUNK_LINES, so a long selection lays out the
-// rows that can show. All of them before the block has a place, or without a
-// pane
-@(private = "file")
-selected_rows :: proc(
-	pane: ^Pane,
-	v: ^Plugin_View,
-	n: ^plugins.Node,
-	sel: Block_Selection,
-) -> (
-	lo, hi: int,
-) {
-	lo = sel.from.line
-	hi = sel.to.line + 1
-	if pane == nil do return
-
-	r, laid_out := element_rect(node_id(v, n.id))
-	if !laid_out do return
-
-	// Where the pane's height above and below it is, in the block's lines
-	view := pane.rect
-	top := view.y - view.h - r.y - CODE_PAD_TOP
-	bottom := view.y + 2 * view.h - r.y - CODE_PAD_TOP
-	near_lo := max(int(top / CODE_LINE_HEIGHT) - 1, 0)
-	near_hi := max(int(bottom / CODE_LINE_HEIGHT) + 1, 0)
-
-	// Whole chunks
-	k := SELECT_CHUNK_LINES
-	near_lo = near_lo / k * k
-	near_hi = (near_hi + k - 1) / k * k
-
-	lo = clamp(near_lo, sel.from.line, hi)
-	hi = clamp(near_hi, lo, hi)
-	return
-}
-
-
-// Lines of plain code as one text, if any, on the selection's color if
-// `selected`
-@(private = "file")
-lines_text :: proc(
-	lines: []Shown_Line,
-	room: f32,
-	config: clay.TextElementConfig,
-	selected: bool,
-) {
-	if len(lines) == 0 do return
-
-	text := joined_lines(lines, room)
-	if !selected {
-		clay.TextDynamic(text, config)
-		return
-	}
-	if clay.UI()({backgroundColor = gfx.theme.selection}) {
-		clay.TextDynamic(text, config)
-	}
-}
-
-
-// Lines as one text, each cut to the room and an empty one a space, so every
-// line is a row of CODE_LINE_HEIGHT as the selected ones are (temp)
-@(private = "file")
-joined_lines :: proc(lines: []Shown_Line, room: f32) -> string {
-	sb := strings.builder_make(context.temp_allocator)
-	for line, i in lines {
-		if i > 0 do strings.write_byte(&sb, '\n')
-
-		text := fit_line(line.text, room)
-		strings.write_string(&sb, text != "" ? text : " ")
-	}
-	return strings.to_string(sb)
 }
 
 
@@ -1341,6 +1373,13 @@ fit_line :: proc(text: string, room: f32) -> string {
 	cell := gfx.text_caret_x(ts, .Editor, FONT_SIZE_SMALL, "0", 1)
 	if f32(len(text)) * cell <= room do return text
 
+	// No more of it is measured than can fit
+	text := text
+	most := int(room / cell) * utf8.UTF_MAX + utf8.UTF_MAX
+	for most < len(text) && !utf8.rune_start(text[most]) {
+		most += 1
+	}
+	text = text[:min(most, len(text))]
 	return text[:gfx.text_fit(ts, .Editor, FONT_SIZE_SMALL, text, room)]
 }
 
@@ -1350,20 +1389,25 @@ fit_line :: proc(text: string, room: f32) -> string {
 fit_text :: proc(n: ^plugins.Node, room: f32) -> string {
 	if room < 0 do return n.text
 
-	lines := code_lines(n)
 	cut := false
-	for line in lines {
-		if len(fit_line(line.text, room)) < len(line.text) {
+	rest := n.text
+	for line in strings.split_by_byte_iterator(&rest, '\n') {
+		if len(fit_line(line, room)) < len(line) {
 			cut = true
 			break
 		}
 	}
 	if !cut do return n.text
 
+	// Each line cut, its line break kept
 	sb := strings.builder_make(context.temp_allocator)
-	for line, i in lines {
-		if i > 0 do strings.write_byte(&sb, '\n')
-		strings.write_string(&sb, fit_line(line.text, room))
+	rest = n.text
+	for rest != "" {
+		end := strings.index_byte(rest, '\n')
+		line := end < 0 ? rest : rest[:end]
+		strings.write_string(&sb, fit_line(line, room))
+		if end >= 0 do strings.write_byte(&sb, '\n')
+		rest = rest[min(len(line) + 1, len(rest)):]
 	}
 	return strings.to_string(sb)
 }
@@ -1375,7 +1419,7 @@ fit_text :: proc(n: ^plugins.Node, room: f32) -> string {
 @(private = "file")
 lines_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32, is_diff: bool) {
 	room := code_room(n, room)
-	sel := block_selection(v, n)
+	mark := text_mark(v, n, "")
 	if clay.UI(node_id(v, n.id))({
 		layout = {
 			sizing = {clay.SizingGrow(), clay.SizingFit()},
@@ -1398,8 +1442,22 @@ lines_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32, is_d
 				label(note, gfx.theme.text_faint, FONT_SIZE_SMALL)
 			}
 		}
-		for line, i in n.lines {
-			line_ui(n, sel, line, i, is_diff, room)
+		for line in n.lines {
+			if .Whole not_in n.flags {
+				line_ui(n, line, is_diff, room, mark)
+				continue
+			}
+
+			// A question's lines wrap, so none of it is past the edge
+			rest := line
+			for {
+				row, left := rest, plugins.line_text(n, rest)
+				_, least := utf8.decode_rune(left)
+				row.end = row.start + u32(max(len(fit_line(left, room)), least))
+				line_ui(n, row, is_diff, room, mark, carried_on = row.start > line.start)
+				if row.end >= line.end do break
+				rest.start = row.end
+			}
 		}
 		if n.more > 0 {
 			if clay.UI()({layout = {padding = {left = 8, top = 4}}}) {
@@ -1412,14 +1470,16 @@ lines_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32, is_d
 }
 
 
+// A line of them; `mark` is the block's (text_mark), on its text and the
+// background behind it
 @(private = "file")
 line_ui :: proc(
 	n: ^plugins.Node,
-	sel: Block_Selection,
 	line: plugins.Code_Line,
-	index: int,
 	is_diff: bool,
 	room: f32,
+	mark: rawptr,
+	carried_on := false, // from the row before it, which has the sign
 ) {
 	config := code_text_config(gfx.theme.text)
 
@@ -1436,6 +1496,7 @@ line_ui :: proc(
 	if clay.UI()({
 		layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(CODE_LINE_HEIGHT)}},
 		backgroundColor = bg,
+		userData = mark,
 	}) {
 		if line.mark == .Gap {
 			config.textColor = gfx.theme.text_faint
@@ -1449,112 +1510,30 @@ line_ui :: proc(
 			}
 			if clay.UI()({layout = gutter}) {
 				config.textColor = gfx.theme.text_faint
-				clay.TextDynamic(sign, config)
+				clay.TextDynamic(carried_on ? " " : sign, config)
 			}
 		}
 
-		// Its runs, if they are the node's (a tree comes from a plugin), else
-		// its text
-		pieces := make([dynamic]Code_Piece, context.temp_allocator)
-		for run in plugins.line_runs(n, line) {
-			if run.start > run.end || int(run.end) > len(n.text) {
-				continue
-			}
-			piece := Code_Piece{int(run.start), int(run.end), gfx.theme.syntax[run.hl]}
-			append(&pieces, piece)
-		}
-		if len(pieces) == 0 {
-			append(&pieces, Code_Piece{int(line.start), int(line.end), gfx.theme.text})
-		}
 		text := fit_line(plugins.line_text(n, line), room)
-		shown := Shown_Line{text, int(line.start), false}
-		code_pieces_ui(n, sel, shown, index, pieces[:])
-	}
-}
-
-
-// A line of plain code while some of it is selected: a row as highlighted
-// lines have
-@(private = "file")
-code_row :: proc(
-	n: ^plugins.Node,
-	sel: Block_Selection,
-	line: Shown_Line,
-	index: int,
-	pieces: []Code_Piece,
-) {
-	if clay.UI()({
-		layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(CODE_LINE_HEIGHT)}},
-	}) {
-		code_pieces_ui(n, sel, line, index, pieces)
-	}
-}
-
-
-// Bytes [start, end) of a block's text in one color
-@(private = "file")
-Code_Piece :: struct {
-	start, end: int,
-	color:      clay.Color,
-}
-
-
-// A line's text in pieces of a color, what is selected of it on the
-// selection's color (and a space after it where the selection goes on to the
-// next line)
-@(private = "file")
-code_pieces_ui :: proc(
-	n: ^plugins.Node,
-	sel: Block_Selection,
-	line: Shown_Line,
-	index: int,
-	pieces: []Code_Piece,
-) {
-	config := code_text_config(gfx.theme.text)
-	if len(line.text) == 0 && !line_selected(sel, index) {
-		clay.TextDynamic(" ", config)
-		return
-	}
-
-	// What is selected of it, in the block's text, within what shows of it (a
-	// long line is cut)
-	lo, hi, past_end := line_selection(sel, line, index)
-	line_end := line.start + len(line.text)
-	lo = min(lo, line_end)
-	hi = min(hi, line_end)
-
-	// Before the selection, in it, after it
-	pieces_within(n, pieces, line.start, lo, config)
-	if hi > lo || past_end {
-		if clay.UI()({backgroundColor = gfx.theme.selection}) {
-			pieces_within(n, pieces, lo, hi, config)
-			if past_end do clay.TextDynamic(" ", config)
-		}
-	}
-	pieces_within(n, pieces, hi, line_end, config)
-}
-
-
-// The parts of `pieces` within bytes [from, to) of the block's text
-@(private = "file")
-pieces_within :: proc(
-	n: ^plugins.Node,
-	pieces: []Code_Piece,
-	from, to: int,
-	config: clay.TextElementConfig,
-) {
-	if from >= to do return
-
-	config := config
-	for p in pieces {
-		start := max(p.start, from)
-		end := min(p.end, to)
-		if start >= end || end > len(n.text) {
-			continue
+		if text == "" {
+			clay.TextDynamic(" ", config)
+			return
 		}
 
-		config.textColor = p.color
-		clay.TextDynamic(n.text[start:end], config)
+		// Its runs, as far as it shows (a long line is cut), if they are the
+		// node's (a tree comes from a plugin), else its text
+		config.userData = mark
+		config.textColor = gfx.theme.text
+		runs := plugins.line_runs(n, line)
+		if len(runs) == 0 do clay.TextDynamic(text, config)
+		for run in runs {
+			start := max(int(run.start), int(line.start))
+			end := min(int(run.end), int(line.start) + len(text))
+			if start >= end do continue
+
+			config.textColor = gfx.theme.syntax[run.hl]
+			clay.TextDynamic(n.text[start:end], config)
+		}
 	}
 }
 
@@ -1571,6 +1550,11 @@ code_text_config :: proc(color: clay.Color) -> clay.TextElementConfig {
 }
 
 
+// From the corner a button shown on hover floats over
+@(private = "file")
+HOVER_BUTTON_INSET :: 4
+
+
 // A code block's Copy button, at its top right while the pointer is over it
 @(private = "file")
 copy_button :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node) {
@@ -1581,15 +1565,16 @@ copy_button :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node) {
 		floating = {
 			attachTo = .Parent,
 			attachment = {element = .RightTop, parent = .RightTop},
-			offset = {-4, 4},
+			offset = {-HOVER_BUTTON_INSET, HOVER_BUTTON_INSET},
 			zIndex = pane_layer(pane) + 1,
 			clipTo = .AttachedParent,
 		},
 		backgroundColor = gfx.theme.md_code_bg,
 		cornerRadius = clay.CornerRadiusAll(6),
 	}) {
-		if icon_button(id, .Copy, 24, 14, "Copy") {
-			copy_text(n.text)
+		// Only by the user's own press, as it is the plugin's text
+		if icon_button(id, .Copy, 24, 14, "Copy") && !g.control_input {
+			plugin_copy_text(plugins.original_text(n, 0, len(n.text)))
 		}
 	}
 }
@@ -1601,283 +1586,17 @@ copy_button_id :: proc(v: ^Plugin_View, block: string) -> clay.ElementId {
 }
 
 
-// --- Selecting in code -------------------------------------------------------------
-
-// A line a block shows: its text, where it starts in the block's text, and
-// whether it stands for lines not shown (a diff's gap)
+// Before layout: the code block under the pointer shows its Copy button, where
+// the block's top is in view
 @(private = "file")
-Shown_Line :: struct {
-	text:  string,
-	start: int,
-	gap:   bool,
-}
-
-
-// The lines a code block or diff shows (temp): its highlighted lines, or its
-// text's lines
-@(private = "file")
-code_lines :: proc(n: ^plugins.Node) -> []Shown_Line {
-	out := make([dynamic]Shown_Line, context.temp_allocator)
-
-	// Highlighted lines, or a diff's (none: a note, nothing to select)
-	if len(n.lines) > 0 || n.kind == .Diff {
-		for line in n.lines {
-			text := plugins.line_text(n, line)
-			append(&out, Shown_Line{text, int(line.start), line.mark == .Gap})
-		}
-		return out[:]
-	}
-
-	// Plain code: its text, a line at each line break
-	start := 0
-	for i in 0 ..= len(n.text) {
-		if i == len(n.text) || n.text[i] == '\n' {
-			append(&out, Shown_Line{n.text[start:i], start, false})
-			start = i + 1
-		}
-	}
-	return out[:]
-}
-
-
-// The mouse in code blocks: a press selects (a double press a word, a triple
-// a line), a drag extends it; a press elsewhere in the pane drops it. The
-// block under the pointer shows its Copy button
-@(private = "file")
-code_select_frame :: proc(pane: ^Pane, v: ^Plugin_View) {
-	s := &v.select
-	interactive := ui_interactive() && pointer_over_pane(pane)
-	hit, over := code_hit(v)
-	over = over && interactive
-
-	// The Copy button shows where the block's top is in view
+copy_button_frame :: proc(pane: ^Pane, v: ^Plugin_View) {
 	copy_on := ""
-	if over && hit.node.kind == .Code {
+	hit, over := code_hit(v)
+	if over && hit.node.kind == .Code && ui_interactive() && pointer_over_pane(pane) {
 		top := gfx.Rect{hit.rect.x, hit.rect.y, hit.rect.w, 32}
 		if rect_within(top, hit.shown) do copy_on = hit.node.id
 	}
 	if copy_on != v.copy_on do set_string(&v.copy_on, copy_on)
-
-	// A press
-	if g.mouse_pressed && interactive {
-		on_copy := over && pointer_in(copy_button_id(v, hit.node.id))
-		switch {
-		case on_copy:
-		case over:
-			code_select_press(v, hit)
-		case:
-			code_select_clear(v)
-		}
-	}
-
-	// A drag
-	if !s.dragging do return
-	if !g.mouse_down {
-		s.dragging = false
-		return
-	}
-	n := find_node(v, s.node)
-	r, found := element_rect(node_id(v, s.node))
-	if n == nil || !found {
-		s.dragging = false
-		return
-	}
-	code_select_drag(s, n, code_pos_at(n, r, g.mouse_pos))
-}
-
-
-// A press in a block: the selection starts there, a word or a line for a
-// double or triple press
-@(private = "file")
-code_select_press :: proc(v: ^Plugin_View, hit: Code_Hit) {
-	s := &v.select
-	set_string(&s.node, hit.node.id)
-	s.dragging = true
-
-	switch {
-	case g.mouse_clicks >= 3: s.unit = .Line
-	case g.mouse_clicks == 2: s.unit = .Word
-	case:                     s.unit = .Char
-	}
-
-	pos := code_pos_at(hit.node, hit.rect, g.mouse_pos)
-	s.pressed = unit_at(hit.node, pos, s.unit)
-	s.anchor = s.pressed[0]
-	s.caret = s.pressed[1]
-}
-
-
-// The pointer dragged to `pos`: the selection covers what was pressed and the
-// unit (character, word or line) at `pos`
-@(private = "file")
-code_select_drag :: proc(s: ^Code_Selection, n: ^plugins.Node, pos: Code_Pos) {
-	at := unit_at(n, pos, s.unit)
-	if pos_before(at[0], s.pressed[0]) {
-		s.anchor = s.pressed[1]
-		s.caret = at[0]
-	} else {
-		s.anchor = s.pressed[0]
-		s.caret = at[1]
-	}
-}
-
-
-// The character place, word or line at `pos`, from its start to its end
-@(private = "file")
-unit_at :: proc(n: ^plugins.Node, pos: Code_Pos, unit: Select_Unit) -> [2]Code_Pos {
-	lines := code_lines(n)
-	if unit == .Char || pos.line >= len(lines) {
-		return {pos, pos}
-	}
-	text := lines[pos.line].text
-
-	if unit == .Line do return {{pos.line, 0}, {pos.line, len(text)}}
-	start, end := textedit.word_bounds(text, min(pos.col, len(text)))
-	return {{pos.line, start}, {pos.line, end}}
-}
-
-
-@(private = "file")
-pos_before :: proc(a, b: Code_Pos) -> bool {
-	return a.line < b.line || (a.line == b.line && a.col < b.col)
-}
-
-
-@(private = "file")
-code_select_clear :: proc(v: ^Plugin_View) {
-	set_string(&v.select.node, "")
-	v.select.dragging = false
-}
-
-
-// Copies the selected code; false if nothing is selected
-@(private = "file")
-code_select_copy :: proc(v: ^Plugin_View) -> bool {
-	n := find_node(v, v.select.node)
-	if n == nil do return false
-	from, to, ok := code_select_range(v, n)
-	if !ok do return false
-
-	lines := code_lines(n)
-	sb := strings.builder_make(context.temp_allocator)
-	for i in from.line ..= to.line {
-		line := lines[i]
-		if line.gap do continue
-
-		lo := i == from.line ? from.col : 0
-		hi := i == to.line ? to.col : len(line.text)
-		if i > from.line do strings.write_byte(&sb, '\n')
-		strings.write_string(&sb, line.text[lo:hi])
-	}
-	copy_text(strings.to_string(sb))
-	return true
-}
-
-
-// Stands in for the clipboard when set (the perf suite)
-code_copy_hook: proc(text: string)
-
-
-@(private = "file")
-copy_text :: proc(text: string) {
-	if code_copy_hook != nil {
-		code_copy_hook(text)
-		return
-	}
-	_ = sdl.SetClipboardText(strings.clone_to_cstring(text, context.temp_allocator))
-}
-
-
-// The selection in `n`, first place first, kept within its lines; ok is
-// false if `n` has none or it is empty
-@(private = "file")
-code_select_range :: proc(v: ^Plugin_View, n: ^plugins.Node) -> (from, to: Code_Pos, ok: bool) {
-	s := &v.select
-	if s.node == "" || s.node != n.id {
-		return
-	}
-
-	lines := code_lines(n)
-	if len(lines) == 0 do return
-	from = clamp_pos(s.anchor, lines)
-	to = clamp_pos(s.caret, lines)
-
-	if pos_before(to, from) do from, to = to, from
-	return from, to, from != to
-}
-
-
-@(private = "file")
-clamp_pos :: proc(pos: Code_Pos, lines: []Shown_Line) -> Code_Pos {
-	line := clamp(pos.line, 0, len(lines) - 1)
-	return {line, clamp(pos.col, 0, len(lines[line].text))}
-}
-
-
-// A block's selection, worked out once a frame for all its lines: finding it
-// takes the block's lines
-@(private = "file")
-Block_Selection :: struct {
-	from, to: Code_Pos,
-	ok:       bool,
-}
-
-
-@(private = "file")
-block_selection :: proc(v: ^Plugin_View, n: ^plugins.Node) -> Block_Selection {
-	from, to, ok := code_select_range(v, n)
-	return {from, to, ok}
-}
-
-
-// Whether line `index` has some of the selection, or its line break
-@(private = "file")
-line_selected :: proc(sel: Block_Selection, index: int) -> bool {
-	return sel.ok && index >= sel.from.line && index <= sel.to.line
-}
-
-
-// What is selected of a line, as bytes [lo, hi) of the block's text, and
-// whether the selection goes on past its end. Nothing selected: lo = hi at
-// the line's end
-@(private = "file")
-line_selection :: proc(
-	sel: Block_Selection,
-	line: Shown_Line,
-	index: int,
-) -> (
-	lo, hi: int,
-	past_end: bool,
-) {
-	line_end := line.start + len(line.text)
-	from, to := sel.from, sel.to
-	if !sel.ok || line.gap || index < from.line || index > to.line {
-		return line_end, line_end, false
-	}
-
-	lo = index == from.line ? line.start + from.col : line.start
-	hi = index == to.line ? line.start + to.col : line_end
-	return lo, hi, index < to.line
-}
-
-
-// The lines of the view's selection, for the frame's element budget: each
-// selected line drawn as a row takes a few more elements (a diff's and
-// highlighted code's all; plain code's near the view, and a text or two
-// around them)
-@(private)
-code_select_cost :: proc(pane: ^Pane, v: ^Plugin_View) -> int {
-	n := find_node(v, v.select.node)
-	if n == nil do return 0
-	from, to, ok := code_select_range(v, n)
-	if !ok do return 0
-
-	if len(n.lines) > 0 do return 3 * (to.line - from.line + 1)
-
-	// Its rows, and its texts (a chunk's or less, each on a box if selected)
-	lo, hi := selected_rows(pane, v, n, {from, to, true})
-	texts := len(code_lines(n)) / SELECT_CHUNK_LINES + 5
-	return 3 * (hi - lo) + 2 * texts
 }
 
 
@@ -1935,29 +1654,7 @@ code_hit_in :: proc(
 }
 
 
-// The place in a block at `pos`, from its rect: lines are rows of
-// CODE_LINE_HEIGHT, their text after the padding (or a diff's gutter)
-@(private = "file")
-code_pos_at :: proc(n: ^plugins.Node, r: gfx.Rect, pos: [2]f32) -> Code_Pos {
-	lines := code_lines(n)
-	if len(lines) == 0 do return {}
-
-	row := int((pos.y - r.y - CODE_PAD_TOP) / CODE_LINE_HEIGHT)
-	if pos.y < r.y + CODE_PAD_TOP do return {0, 0}
-	if row >= len(lines) {
-		last := len(lines) - 1
-		return {last, len(lines[last].text)}
-	}
-
-	left := f32(n.kind == .Diff ? DIFF_GUTTER : CODE_PAD_LEFT)
-	text := lines[row].text
-	x := pos.x - r.x - left
-	col := gfx.text_caret_at(&gfx.text_system, .Editor, FONT_SIZE_SMALL, text, x)
-	return {row, col}
-}
-
-
-@(private = "file")
+@(private)
 rect_overlap :: proc(a, b: gfx.Rect) -> gfx.Rect {
 	x := max(a.x, b.x)
 	y := max(a.y, b.y)
@@ -1981,20 +1678,21 @@ rect_within :: proc(a, b: gfx.Rect) -> bool {
 select_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	id := node_id(v, n.id)
 	enabled := .Disabled not_in n.flags && len(n.options) > 0
-	hovered := enabled && ui_interactive() && pointer_in(id)
+	hovered := enabled && widget_hovered(v, n)
 	open := g.menu.open && g.menu.choice.view == v.id && g.menu.choice.node == n.id
 
-	bg := gfx.theme.panel
-	if hovered || open {
-		bg = gfx.mix(bg, gfx.theme.text_bright, 0.12)
-	}
-	fg := enabled ? gfx.theme.text : gfx.theme.text_faint
+	quiet := .Quiet in n.flags
+	lit := hovered || open
+	look := control_look(n)
+	bg, fg := button_colors(false, true, lit)
+	if quiet do bg, fg = quiet_colors(enabled, lit)
+	if !enabled do fg = gfx.theme.text_faint
 
-	if clay.UI(id)({
+	config := clay.ElementDeclaration {
 		layout = {
 			sizing = {
 				node_size(n.width, clay.SizingFit()),
-				node_size(n.height, clay.SizingFixed(28)),
+				node_size(n.height, clay.SizingFixed(look.height)),
 			},
 			padding = {left = 10, right = 6},
 			childGap = 4,
@@ -2002,17 +1700,24 @@ select_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 		},
 		backgroundColor = bg,
 		cornerRadius = clay.CornerRadiusAll(6),
-		border = {color = gfx.theme.border, width = clay.BorderOutside(1)},
-	}) {
-		text := fit_label(n.text, label_room(room, SELECT_CHROME), FONT_SIZE_UI, .Body)
-		label(text, fg, FONT_SIZE_UI)
-		icon(.Chevron_Down, gfx.theme.text_dim, 14)
+	}
+	if quiet {
+		config.layout.padding = {left = 8, right = 4}
+		config.layout.childGap = 2
+	} else {
+		config.border = {color = gfx.theme.border, width = clay.BorderOutside(1)}
+	}
+
+	if clay.UI(id)(config) {
+		text := fit_label(n.text, label_room(room, look.chrome), look.size, look.font)
+		label(text, fg, look.size)
+		icon(.Chevron_Down, quiet ? fg : gfx.theme.text_dim, quiet ? 12 : 14)
 	}
 	if n.tip != "" && !open {
 		tooltip(id, plugin_tip(n.tip))
 	}
 
-	if enabled && clicked(id) && user_input_reaches(n) {
+	if enabled && widget_clicked(v, n) && user_input_reaches(n) {
 		rect, _ := element_rect(id)
 		listed := menu_select(n)
 		open_plugin_menu(v, &listed, {rect.x, rect.y + rect.h + 2})
@@ -2040,40 +1745,121 @@ menu_select :: proc(n: ^plugins.Node) -> plugins.Node {
 @(private = "file")
 button_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	id := node_id(v, n.id)
-	enabled := .Disabled not_in n.flags
-	hovered := enabled && ui_interactive() && pointer_in(id)
+	held := question_holds(v, n)
+	enabled := .Disabled not_in n.flags && !held
+	hovered := enabled && widget_hovered(v, n)
 	primary := .Primary in n.flags
+	quiet := .Quiet in n.flags && !primary
+	look := control_look(n)
 	bg, fg := button_colors(primary, enabled, hovered)
+	if quiet do bg, fg = quiet_colors(enabled, hovered)
+
+	// An icon alone is a square
+	square := n.icon != .None && n.text == ""
+	pad: u16 = quiet ? QUIET_BUTTON_CHROME / 2 : BUTTON_CHROME / 2
+	if square do pad = 0
+	fallback := square ? clay.SizingFixed(look.height) : clay.SizingFit()
+	tall := clay.SizingFixed(look.height)
+
+	// A question's answers are read whole: one too long for a line has several
+	lines: []string
+	most := label_room(room, look.chrome)
+	if .Whole in n.flags && n.text != "" && most > 0 {
+		text := break_long_words(n.text, most, look.size, look.font)
+		lines = wrapped_lines(text, most, look.size, look.font, max(int))
+		tall = clay.SizingFit({min = look.height})
+	} else if n.text != "" {
+		question_cut(v, n)
+	}
 
 	config := clay.ElementDeclaration {
 		layout = {
 			sizing = {
-				node_size(n.width, clay.SizingFit()),
-				node_size(n.height, clay.SizingFixed(28)),
+				node_size(n.width, fallback),
+				node_size(n.height, tall),
 			},
-			padding = {left = 12, right = 12},
+			padding = {left = pad, right = pad},
+			childGap = 4,
 			childAlignment = {x = .Center, y = .Center},
 		},
 		backgroundColor = bg,
 		cornerRadius = clay.CornerRadiusAll(6),
 	}
-	if !primary {
+	if !primary && !quiet {
 		config.border = {color = gfx.theme.border, width = clay.BorderOutside(1)}
 	}
 
 	if clay.UI(id)(config) {
-		font := button_font(n)
-		text := fit_label(n.text, label_room(room, BUTTON_CHROME), FONT_SIZE_UI, font)
-		label(text, fg, FONT_SIZE_UI, font)
+		if n.icon != .None do icon(plugin_icon(n.icon), fg, 14)
+		if len(lines) > 1 {
+			stack := clay.LayoutConfig {
+				layoutDirection = .TopToBottom,
+				padding         = clay.PaddingAll(4),
+			}
+			if clay.UI()({layout = stack}) {
+				for line in lines do label(line, fg, look.size, look.font)
+			}
+		} else if n.text != "" {
+			label(fit_label(n.text, most, look.size, look.font), fg, look.size, look.font)
+		}
 	}
 	// Its tooltip, with the key that presses it
 	shortcut := KEY_NAMES[n.key]
-	if n.tip != "" || shortcut != "" {
+	why := held ? question_tip(v) : ""
+	if why != "" {
+		tooltip(id, why)
+	} else if n.tip != "" || shortcut != "" {
 		tooltip(id, plugin_tip(n.tip != "" ? n.tip : n.text), shortcut)
 	}
-	if enabled && clicked(id) && button_takes_input(v, n) {
+	if enabled && widget_clicked(v, n) && button_takes_input(v, n) {
 		button_act(v, n)
 	}
+}
+
+
+// A button shown on a node: over its bottom right corner while the pointer is
+// on the node, taking no room. Beside the Copy button of a code block low
+// enough there to have its own in the same place
+@(private = "file")
+hover_button_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node) {
+	on := node_id(v, n.shown_on)
+	r, laid_out := element_rect(on)
+	if !laid_out || !pointer_in(on) || !ui_interactive() {
+		return
+	}
+
+	right: f32 = HOVER_BUTTON_INSET
+	if v.copy_on != "" {
+		copy, shows := element_rect(copy_button_id(v, v.copy_on))
+		if shows && copy.y + copy.h > r.y + r.h - HOVER_BUTTON_INSET - copy.h {
+			right += copy.w + HOVER_BUTTON_INSET
+		}
+	}
+
+	if clay.UI()({
+		floating = {
+			attachTo = .ElementWithId,
+			parentId = on.id,
+			attachment = {element = .RightBottom, parent = .RightBottom},
+			offset = {-right, -HOVER_BUTTON_INSET},
+			zIndex = pane_layer(pane) + 1,
+			clipTo = .AttachedParent,
+		},
+		backgroundColor = gfx.theme.md_code_bg,
+		cornerRadius = clay.CornerRadiusAll(6),
+	}) {
+		button_ui(v, n, -1)
+	}
+}
+
+
+// A quiet control's fill, none until the pointer is on it, and its label
+@(private = "file")
+quiet_colors :: proc(enabled, hovered: bool) -> (bg, fg: clay.Color) {
+	t := &gfx.theme
+	if !enabled do return {}, t.text_faint
+	if hovered do return t.hover, t.text
+	return {}, t.text_dim
 }
 
 
@@ -2103,9 +1889,11 @@ KEY_NAMES := [plugins.Button_Key]string {
 }
 
 
-// What a button does: submits its text area, else a click goes to the plugin
+// What a button does: copies what it is for, then submits its text area, else
+// a click goes to the plugin
 @(private = "file")
 button_act :: proc(v: ^Plugin_View, n: ^plugins.Node) {
+	button_copy(v, n)
 	if a, found := v.areas[n.submits]; found {
 		submit_area(v, n.submits, a)
 		set_string(&v.typing, n.submits) // the keys stay in the box
@@ -2116,46 +1904,72 @@ button_act :: proc(v: ^Plugin_View, n: ^plugins.Node) {
 
 
 @(private = "file")
-textarea_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node) {
+textarea_ui :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	id := node_id(v, n.id)
 	a := widget_area(v, n.id)
+	a.area.min_rows = int(n.rows)
 
 	// A `focus` area takes the keys when it first shows, in the focused pane
 	if .Focus in n.flags && !a.focused && g.panes.focused == pane {
-		set_string(&v.typing, n.id)
+		area_focus(v, n.id)
 	}
-	if clicked(id) do set_string(&v.typing, n.id)
+	if widget_clicked(v, n) do area_focus(v, n.id)
 
 	typing := v.typing == n.id && g.panes.focused == pane
 	if typing do a.focused = true
-	text_area(id, &a.area, n.text, typing)
+
+	// Its choices: above it while typed after their trigger, else under it
+	listed := choices_listed(n, a)
+	above := listed && n.trigger != ""
+	below := listed && n.trigger == ""
+	if above do choices_ui(pane, v, n, a, room)
+	text_area(id, &a.area, n.text, typing, .Bare in n.flags)
+	if below do choices_ui(pane, v, n, a, room)
+}
+
+
+// Gives a text area the keys, noting the one that had them
+@(private = "file")
+area_focus :: proc(v: ^Plugin_View, id: string) {
+	if v.typing == id do return
+	set_string(&v.typed_before, v.typing)
+	set_string(&v.typing, id)
 }
 
 
 // The tree's text areas and their plugin, once a frame before layout
 @(private)
-areas_frame :: proc(v: ^Plugin_View) {
+areas_frame :: proc(pane: ^Pane, v: ^Plugin_View) {
 	if v.tree == nil do return
 
 	for &n in v.tree.nodes {
 		if n.kind == .Textarea {
-			area_sync(v, &n, widget_area(v, n.id))
+			area_sync(pane, v, &n, widget_area(v, n.id))
 		}
 	}
 }
 
 
-// A text area and its plugin: a new `value` sets its text, an edit leaves
-// the history entry shown, and typing goes out to an on_change once a frame
+// A text area and its plugin: a new `value` sets its text (and takes the keys
+// in the focused pane, unless empty), an edit leaves the history entry shown,
+// and typing goes out to an on_change once a frame
 @(private = "file")
-area_sync :: proc(v: ^Plugin_View, n: ^plugins.Node, a: ^Plugin_Area) {
-	// A value set is the plugin's own: not sent back as a change
+area_sync :: proc(pane: ^Pane, v: ^Plugin_View, n: ^plugins.Node, a: ^Plugin_Area) {
+	// A value set is the plugin's own: not sent back as a change. One not given
+	// any more is forgotten, so the same can be set again
+	if .Has_Value not_in n.flags && a.value != "" {
+		set_string(&a.value, "")
+	}
 	if .Has_Value in n.flags && n.value != a.value {
 		set_string(&a.value, n.value)
 		area_show(a, n.value)
 		a.browse = -1
 		a.posted = a.area.buf.version
+		if n.value != "" && g.panes.focused == pane {
+			set_string(&v.typing, n.id)
+		}
 	}
+	choices_sync(v, n, a)
 
 	version := a.area.buf.version
 	if a.browse >= 0 && version != a.shown_in {
@@ -2172,7 +1986,7 @@ area_sync :: proc(v: ^Plugin_View, n: ^plugins.Node, a: ^Plugin_Area) {
 
 
 // Shows text in a text area as typo set it, the caret at its end
-@(private = "file")
+@(private)
 area_show :: proc(a: ^Plugin_Area, text: string) {
 	text_area_set(&a.area, text)
 	a.area.reveal = true
@@ -2231,6 +2045,7 @@ area_free :: proc(a: ^Plugin_Area) {
 	text_area_destroy(&a.area)
 	delete(a.value)
 	delete(a.draft)
+	delete(a.choices.matches)
 	free(a)
 }
 
@@ -2261,7 +2076,7 @@ node_size :: proc(s: plugins.Size, fallback: clay.SizingAxis) -> clay.SizingAxis
 }
 
 
-@(private = "file")
+@(private)
 node_padding :: proc(n: ^plugins.Node) -> clay.Padding {
 	return {left = n.padding[0], right = n.padding[1], top = n.padding[2], bottom = n.padding[3]}
 }
@@ -2297,13 +2112,14 @@ text_style :: proc(style: plugins.Text_Style) -> (size: u16, font: gfx.Font_Id, 
 	case .Small:   return FONT_SIZE_SMALL, .Body, 17
 	case .Heading: return FONT_SIZE_UI + 2, .SemiBold, 22
 	case .Bold:    return FONT_SIZE_UI, .SemiBold, UI_LINE_HEIGHT
+	case .Mono:    return FONT_SIZE_SMALL, .Editor, CODE_LINE_HEIGHT
 	}
 	return FONT_SIZE_UI, .Body, UI_LINE_HEIGHT
 }
 
 
 // A theme color by its name; none (transparent) for the default
-@(private = "file")
+@(private)
 theme_color :: proc(c: plugins.Color) -> clay.Color {
 	t := &gfx.theme
 	switch c {

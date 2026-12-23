@@ -94,6 +94,11 @@ disk_saved :: proc(e: ^Editor, hash: u64, stamp: File_Stamp, generation: u32) {
 	e.disk.missing = false
 	e.disk.generation = generation
 	e.new_file = false
+
+	// Written before the watcher knew the file by the name it was given
+	if generation == 0 {
+		e.disk.generation = watch_file_synced(e.disk.path, hash, stamp)
+	}
 }
 
 
@@ -113,27 +118,42 @@ disk_path_changed :: proc(e: ^Editor) {
 	delete(e.disk.path)
 	e.disk.path = strings.clone(e.path)
 
-	stamp, err := file_stamp(e.path)
-	e.disk.stamp = stamp
-	e.disk.generation = watch_file_open(e.path, e.disk.hash, stamp, exists = err != .Missing)
+	// Renaming changes neither its text nor its time. The watcher's thread looks
+	// whether it is still what typo read
+	exists := !e.new_file && !e.disk.missing
+	e.disk.generation = watch_file_open(e.path, e.disk.hash, e.disk.stamp, exists)
 }
 
 
 // Saves, first asking if the file on disk isn't what typo last read or wrote;
 // `exact` saves the text as it is (see editor_save)
 save_or_ask :: proc(e: ^Editor, exact := false) {
-	if !ask_overwrite(e, exact = exact) do editor_save(e, exact)
+	if e.disk.pending != nil {
+		ask_overwrite(e, .Changed, exact = exact)
+	} else {
+		editor_save(e, exact, over = .Ask)
+	}
+}
+
+
+// The file on disk as typo last read or wrote it, for the writer to compare
+disk_seen :: proc(e: ^Editor) -> Disk_Seen {
+	return {stamp = e.disk.stamp, hash = e.disk.hash, gone = e.new_file || e.disk.missing}
 }
 
 
 // Asks before saving over a file on disk typo hasn't read (save_or_ask, and
 // the unsaved-changes flow's Save with `in_flow`, which the answer goes on
-// with). False if there is nothing to ask
-ask_overwrite :: proc(e: ^Editor, in_flow := false, exact := false) -> bool {
-	doubt := disk_doubt(e)
+// with). A flow about to ask about the file itself asks this after its Save
+ask_overwrite :: proc(e: ^Editor, doubt: Disk_Doubt, in_flow := false, exact := false) {
+	asked := unsaved_asks_about(e)
+	if asked && !in_flow {
+		return
+	}
+
 	what: string
 	switch doubt {
-	case .None:    return false
+	case .None:    return
 	case .Changed: what = "changed on disk since it was read"
 	case .There:   what = "is on disk now"
 	case .Unseen:  what = "can't be looked at, so it may be on disk now"
@@ -151,9 +171,11 @@ ask_overwrite :: proc(e: ^Editor, in_flow := false, exact := false) -> bool {
 		{{"Save over it", .Danger}, {"Cancel", .Normal}},
 		focus = 1,
 		cancel = 1,
-		purpose = Overwriting{strings.clone(e.disk.path), in_flow, exact},
+		purpose = Overwriting{strings.clone(e.disk.path), in_flow && asked, exact},
 	)
-	return true
+	if in_flow && asked {
+		unsaved_hold()
+	}
 }
 
 
@@ -188,37 +210,6 @@ reload_answer :: proc(path: string, reload: bool) {
 	e.new_file = false
 	watch_file_kept(e.disk.path, version.stamp)
 	delete(version.data)
-}
-
-
-// Why a save would go over a file on disk typo hasn't read
-@(private = "file")
-Disk_Doubt :: enum {
-	None,
-	Changed, // a version waits for an answer, or the file's size or time differ
-	There,   // a file opened as new, or deleted, is there now
-	Unseen,  // one of those can't be looked at, so it may be
-}
-
-
-// Whether the file on disk isn't the one typo last read or wrote. Not while a
-// write of typo's own is under way
-@(private = "file")
-disk_doubt :: proc(e: ^Editor) -> Disk_Doubt {
-	if e.disk.pending != nil do return .Changed
-	if e.save.id != 0 do return .None
-
-	stamp, err := file_stamp(e.path)
-	if e.new_file || e.disk.missing {
-		switch err {
-		case .None:          return .There
-		case .Missing:       return .None
-		case .Busy, .Failed: return .Unseen
-		}
-	}
-
-	if err != .None do return .None
-	return stamp != e.disk.stamp ? .Changed : .None
 }
 
 
@@ -351,6 +342,11 @@ reload_ready :: proc(r: Reload_Ready) {
 	}
 
 	reload_apply(e, r.hunks, r.version.data)
+	if e.bom != r.version.bom {
+		// Its diffs show the file's mark, which isn't in the text
+		e.bom = r.version.bom
+		diff_views_follow_status()
+	}
 	disk_synced(e, r.version.hash, r.version.stamp)
 	delete(r.version.data)
 }

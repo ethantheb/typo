@@ -18,6 +18,10 @@ id = "new_session"
 name = "Agent: New session"
 
 [[commands]]
+id = "history"
+name = "Agent: Recent chats"
+
+[[commands]]
 id = "ask_about_selection"
 name = "Agent: Ask about the selection"
 
@@ -38,3 +42,15 @@ key = "mode"
 type = "string"
 default = ""
 description = "Mode sessions start in, e.g. \"plan\". Empty uses the agent's default"
+
+[[settings]]
+key = "history_count"
+type = "number"
+default = 30
+description = "How many recent chats the history lists, 0 for all. Claude Code keeps the chats: this deletes none"
+
+[[settings]]
+key = "history_days"
+type = "number"
+default = 0
+description = "How old a chat the history lists may be, in days, 0 for any age"

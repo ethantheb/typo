@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 
 import sdl "../vendor/sdl3"
+import "bom"
 import "buffer"
 import "diff"
 import "listing"
@@ -66,8 +67,9 @@ File_Stamp :: struct {
 
 // A version of a file on disk
 Disk_Version :: struct {
-	data:  []u8, // owned
-	hash:  u64,
+	data:  []u8, // owned; its text, without a byte order mark
+	bom:   bool, // it starts with one
+	hash:  u64,  // of all its bytes
 	stamp: File_Stamp,
 }
 
@@ -116,6 +118,7 @@ Watch_Inside :: struct {
 Folder_Listing :: struct {
 	dir:     string,             // owned
 	entries: []listing.Dir_Entry, // owned, names too; in tree order
+	at:      time.Tick,          // when it was asked of the disk
 }
 
 // A burst of changes in the workspace: folders of the tree listed again,
@@ -463,6 +466,7 @@ watch_result_destroy :: proc(r: Watch_Result) {
 
 // Lists a folder for the tree (read_tree_folder), owning what it lists
 folder_listing_read :: proc(dir: string) -> (l: Folder_Listing, ok: bool) {
+	at := time.tick_now()
 	entries := listing.read_tree_folder(dir) or_return
 
 	owned := make([]listing.Dir_Entry, len(entries))
@@ -470,7 +474,7 @@ folder_listing_read :: proc(dir: string) -> (l: Folder_Listing, ok: bool) {
 		owned[i] = e
 		owned[i].name = strings.clone(e.name)
 	}
-	return {strings.clone(dir), owned}, true
+	return {strings.clone(dir), owned, at}, true
 }
 
 
@@ -1344,7 +1348,9 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 		return false
 	}
 
-	hand_over_version(c, Disk_Version{data, file_hash(data), stamp})
+	version := Disk_Version{hash = file_hash(data), stamp = stamp}
+	version.data, version.bom = bom.strip(data)
+	hand_over_version(c, version)
 	return true
 }
 

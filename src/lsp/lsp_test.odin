@@ -12,6 +12,7 @@ import "core:time"
 import "core:unicode/utf8"
 
 import "../buffer"
+import "../localpath"
 import "../safejson"
 
 
@@ -1312,6 +1313,32 @@ has_apply_edit :: proc(c: ^Client, got: []Event) -> bool {
 }
 
 
+// An edit of a file that starts with a byte order mark leaves it there, once,
+// also from a server that counts columns without it or writes one itself
+@(test)
+test_file_edits_keep_the_mark :: proc(t: ^testing.T) {
+	b: buffer.Buffer
+	buffer.buffer_init(&b, transmute([]u8)strings.clone("\ufeffone\n"))
+	defer buffer.buffer_destroy(&b)
+
+	Case :: struct {
+		from, to: Position,
+		text:     string,
+		want:     Edit,
+	}
+	cases := []Case {
+		{{0, 0}, {0, 0}, "zero ", {3, 0, "zero "}},
+		{{0, 0}, {1, 0}, "\ufeffall\n", {3, 4, "all\n"}},
+		{{0, 1}, {0, 4}, "two", {3, 3, "two"}},
+	}
+	for c in cases {
+		got := file_edit(&b, 3, Text_Edit{range = {c.from, c.to}, text = c.text}, .UTF16)
+		defer delete(got.text)
+		testing.expect_value(t, got, c.want)
+	}
+}
+
+
 // A rename's edits in a file that isn't open count its columns over its bytes,
 // as the server read it (clangd's count), not as typo would have sent it: a
 // Latin-1 byte before the name leaves the name where the server said
@@ -1326,6 +1353,10 @@ test_client_rename_in_files_read_raw :: proc(t: ^testing.T) {
 		closed, _ := filepath.join({dir, "closed.fake"}, context.temp_allocator)
 		closed_text := "printf(\"Caf\xe9 %d\", count); \x80 count\n\xe2\x82\xac count\n"
 		_ = os.write_entire_file(closed, transmute([]u8)closed_text)
+
+		// A byte order mark, which the server counts on the first line
+		marked, _ := filepath.join({dir, "marked.fake"}, context.temp_allocator)
+		_ = os.write_entire_file(marked, "\ufeffcount = count\ncount\n")
 
 		c: Client
 		defer client_destroy(&c)
@@ -1343,8 +1374,12 @@ test_client_rename_in_files_read_raw :: proc(t: ^testing.T) {
 		testing.expect(t, poll_until(&c, &got, has_response))
 		r, _ := find_event(got[:], Response)
 		edit, _ := r.result.(Workspace_Edit)
-		testing.expect_value(t, len(edit.files), 2)
-		if len(edit.files) != 2 do continue
+		testing.expect_value(t, len(edit.files), 3)
+		if len(edit.files) != 3 do continue
+
+		testing.expect_value(t, write_file_edit(edit.files[1]), "")
+		renamed, _ := os.read_entire_file(marked, context.temp_allocator)
+		testing.expect_value(t, string(renamed), "\ufefftotal = total\ntotal\n")
 
 		// Each "count" where it is, so the file comes out renamed
 		on_disk := edit.files[0]
@@ -1355,6 +1390,283 @@ test_client_rename_in_files_read_raw :: proc(t: ^testing.T) {
 		want := "printf(\"Caf\xe9 %d\", total); \x80 total\n\xe2\x82\xac total\n"
 		testing.expectf(t, string(data) == want, "%v: %q", args, string(data))
 	}
+}
+
+
+// A server's edit of a file on another machine or of a device, by its path or
+// through a link, is refused with the reason before anything looks there; one
+// outside the root is read, by its cleaned path
+@(test)
+test_client_edit_paths :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "typo-edit-paths-*", context.temp_allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp folder")
+	defer os.remove_all(dir)
+	root, _ := filepath.join({dir, "root"}, context.temp_allocator)
+	_ = os.make_directory(root)
+	outside, _ := filepath.join({dir, "outside.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(outside, "text")
+
+	c: Client
+	defer client_destroy(&c)
+	if !start_fake_in(t, &c, root) do testing.fail_now(t, "the server never initialized")
+
+	refused, remote := elsewhere_uris(t, root)
+	defer os.remove(remote)
+	for uri in refused {
+		answer := ask_for_edit(t, &c, uri)
+		no_file := strings.contains(answer, "is on another computer, or is no file")
+		testing.expectf(t, no_file, "%s: %s", uri, answer)
+	}
+
+	// Out of the root through "..", asked as the file it is
+	got: [dynamic]Event
+	defer free_events(&got)
+	uri := uri_from_path(root, context.temp_allocator)
+	request_edit(&c, fmt.tprintf("%s/../outside.txt", uri))
+	testing.expect(t, poll_until(&c, &got, has_apply_edit))
+	apply, _ := find_event(got[:], Apply_Edit)
+	if testing.expect_value(t, len(apply.edit.files), 1) {
+		testing.expect(t, same_file(apply.edit.files[0].path, outside), apply.edit.files[0].path)
+	}
+	reply_apply_edit(&c, apply.id, false, "declined")
+}
+
+
+// A file the server names by two paths that lead to it is changed once, and
+// refused when its edits by each differ
+@(test)
+test_client_edit_by_two_paths :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "typo-two-paths-*", context.temp_allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp folder")
+	defer os.remove_all(dir)
+
+	// "link" stands for a link to "real" (linked_path): the same file in each
+	uris: [2]string
+	for name, i in ([]string{"link", "real"}) {
+		folder, _ := filepath.join({dir, name}, context.temp_allocator)
+		_ = os.make_directory(folder)
+		path, _ := filepath.join({folder, "a.txt"}, context.temp_allocator)
+		_ = os.write_entire_file(path, "one two")
+		uris[i] = uri_from_path(path, context.temp_allocator)
+	}
+
+	c: Client
+	defer client_destroy(&c)
+	if !start_fake_in(t, &c, dir) do testing.fail_now(t, "the server never initialized")
+	c.real_path = linked_path
+
+	// The document opened by the link, and the file on disk: the document's
+	open_text(&c, uris[0], "one two")
+	for order in ([][]string{{uris[0], uris[1]}, {uris[1], uris[0]}}) {
+		got: [dynamic]Event
+		defer free_events(&got)
+		request_edits(&c, order, {"new", "new"})
+		testing.expect(t, poll_until(&c, &got, has_apply_edit))
+
+		apply, _ := find_event(got[:], Apply_Edit)
+		if testing.expect_value(t, len(apply.edit.files), 1) {
+			fe := apply.edit.files[0]
+			testing.expect(t, fe.open)
+			testing.expect(t, strings.contains(fe.path, "link"), fe.path)
+			testing.expect_value(t, len(fe.edits), 1)
+		}
+		reply_apply_edit(&c, apply.id, false, "declined")
+	}
+
+	// Not the same edits
+	got: [dynamic]Event
+	defer free_events(&got)
+	request_edits(&c, uris[:], {"new", "other"})
+	testing.expect(t, poll_until(&c, &got, edit_answered))
+	_, asked := find_event(got[:], Apply_Edit)
+	testing.expect(t, !asked)
+}
+
+
+// Where a path of test_client_edit_by_two_paths leads (temp)
+@(private = "file")
+linked_path :: proc(path: string) -> string {
+	real, _ := strings.replace_all(path, "link", "real", context.temp_allocator)
+	return real
+}
+
+
+@(private = "file")
+edit_answered :: proc(c: ^Client, got: []Event) -> bool {
+	_, asked := find_event(got, Apply_Edit)
+	for ev in got {
+		r, is_response := ev.(Response)
+		raw, _ := r.result.(Raw_Result)
+		if is_response && strings.contains(string(raw), "by two paths") {
+			return true
+		}
+	}
+	return asked
+}
+
+
+// Has the fake server ask for a text at each file's start, in one edit
+@(private = "file")
+request_edits :: proc(c: ^Client, uris, texts: []string) {
+	START :: `{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}`
+	changes := make([]string, len(uris), context.temp_allocator)
+	for uri, i in uris {
+		edit := fmt.tprintf(`{{"range":%s,"newText":%q}}`, START, texts[i])
+		document := fmt.tprintf(`{{"uri":%q,"version":null}}`, uri)
+		changes[i] = fmt.tprintf(`{{"textDocument":%s,"edits":[%s]}}`, document, edit)
+	}
+	list := strings.join(changes, ",", context.temp_allocator)
+	request_json(c, "fake/apply", fmt.tprintf(`{{"edit":{{"documentChanges":[%s]}}}}`, list))
+}
+
+
+// URIs of files on another machine or of a device (temp), the last through a
+// link made in `root`: `link`, which the caller removes
+@(private = "file")
+elsewhere_uris :: proc(t: ^testing.T, root: string) -> (uris: []string, link: string) {
+	when ODIN_OS != .Windows do return
+
+	link, _ = filepath.join({root, "remote"}, context.temp_allocator)
+	_ = os.make_directory(link)
+	if !localpath.make_junction(link, `\??\UNC\typo-test.invalid\s\`) {
+		os.remove(link)
+		testing.fail_now(t, "no junction to a share could be made here")
+	}
+	through, _ := filepath.join({link, "a.txt"}, context.temp_allocator)
+
+	out := make([dynamic]string, context.temp_allocator)
+	append(&out, "file://typo-test.invalid/s/a.txt", "file:////typo-test.invalid/s/a.txt")
+	append(&out, "file:///C:/x/NUL", "file://localhost/pipe/x")
+	append(&out, uri_from_path(through, context.temp_allocator))
+	return out[:], link
+}
+
+
+// Definitions, references and symbols in files on another machine, of a device
+// or in no file are left out before anything looks there, by their paths and
+// through links; with none left the answer says why. The rest are kept
+@(test)
+test_client_places_elsewhere :: proc(t: ^testing.T) {
+	dir, dir_err := os.make_directory_temp("", "typo-places-*", context.temp_allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp folder")
+	defer os.remove_all(dir)
+	near, _ := filepath.join({dir, "near.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(near, "its line")
+
+	c: Client
+	defer client_destroy(&c)
+	if !start_fake_in(t, &c, dir) do testing.fail_now(t, "the server never initialized")
+
+	elsewhere, remote := elsewhere_uris(t, dir)
+	defer if remote != "" do os.remove(remote)
+	uris := make([dynamic]string, context.temp_allocator)
+	append(&uris, ..elsewhere)
+	append(&uris, "untitled:1", "jdt://contents/a.class")
+
+	// Each alone
+	for uri in uris {
+		for method in PLACE_METHODS {
+			got := ask_for_places(t, &c, method, {uri})
+			defer free_events(&got)
+			r, _ := find_event(got[:], Response)
+			testing.expectf(t, r.error == NOT_OPENED, "%s of %s: %q", method, uri, r.error)
+			testing.expect_value(t, len(paths_of(r)), 0)
+		}
+	}
+
+	// With a file of this machine's
+	append(&uris, uri_from_path(near, context.temp_allocator))
+	for method in PLACE_METHODS {
+		got := ask_for_places(t, &c, method, uris[:])
+		defer free_events(&got)
+		r, _ := find_event(got[:], Response)
+		testing.expect_value(t, r.error, "")
+		paths := paths_of(r)
+		if testing.expect_value(t, len(paths), 1) {
+			testing.expectf(t, same_file(paths[0], near), "%s: %s", method, paths[0])
+		}
+
+		places, has_lines := r.result.([]Place)
+		if has_lines && len(places) == 1 {
+			testing.expect_value(t, places[0].preview, "its line")
+		}
+	}
+}
+
+
+@(private = "file")
+PLACE_METHODS :: []string{"textDocument/definition", "textDocument/references", "workspace/symbol"}
+
+
+// The events up to the answer to a request the fake server answers with a
+// place at the start of each file
+@(private = "file")
+ask_for_places :: proc(
+	t: ^testing.T,
+	c: ^Client,
+	method: string,
+	uris: []string,
+) -> (
+	got: [dynamic]Event,
+) {
+	START :: `{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}`
+	items := make([dynamic]string, context.temp_allocator)
+	for uri in uris {
+		item := fmt.tprintf(`{{"uri":%q,"range":%s}}`, uri, START)
+		if method == "workspace/symbol" {
+			item = fmt.tprintf(`{{"name":"x","kind":12,"location":%s}}`, item)
+		}
+		append(&items, item)
+	}
+	result := strings.join(items[:], ",", context.temp_allocator)
+	request_json(c, "fake/answer", fmt.tprintf(`{{"method":%q,"result":[%s]}}`, method, result))
+	testing.expect(t, poll_until(c, &got, has_response))
+	for &ev in got do event_destroy(&ev)
+	clear(&got)
+
+	if method == "workspace/symbol" {
+		request_symbols(c, "x")
+	} else {
+		request_json(c, method, "{}")
+	}
+	testing.expect(t, poll_until(c, &got, has_response))
+	return
+}
+
+
+// The files an answer's places are in (temp)
+@(private = "file")
+paths_of :: proc(r: Response) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	#partial switch x in r.result {
+	case []Place:
+		for p in x do append(&out, p.path)
+	case []Symbol:
+		for s in x do append(&out, s.place.path)
+	}
+	return out[:]
+}
+
+
+// Has the fake server ask for "new" at a file's start
+@(private = "file")
+request_edit :: proc(c: ^Client, uri: string) {
+	START :: `{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}`
+	edit := fmt.tprintf(`{{"changes":{{%q:[{{"range":%s,"newText":"new"}}]}}}}`, uri, START)
+	request_json(c, "fake/apply", fmt.tprintf(`{{"edit":%s}}`, edit))
+}
+
+
+// The client's answer to such a request, as JSON (temp)
+@(private = "file")
+ask_for_edit :: proc(t: ^testing.T, c: ^Client, uri: string) -> string {
+	got: [dynamic]Event
+	defer free_events(&got)
+	request_edit(c, uri)
+	testing.expect(t, poll_until(c, &got, has_response))
+	r, _ := find_event(got[:], Response)
+	raw, _ := r.result.(Raw_Result)
+	return strings.clone(string(raw), context.temp_allocator)
 }
 
 

@@ -86,7 +86,7 @@ phase_file_menu :: proc(p: ^Perf, frame: int) -> bool {
 		// the sidebar hidden, which New file shows
 		_ = os.make_directory_all(folder)
 		_ = os.write_entire_file(file, transmute([]u8)string("inner\n"))
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		fm.pane = panes_open_file_beside(file)
 		editor_wait_loaded(fm.pane.content.(^Editor))
 		g.sidebar_visible = false
@@ -293,7 +293,7 @@ phase_file_menu :: proc(p: ^Perf, frame: int) -> bool {
 		_ = os.remove(file)
 		_ = os.remove(folder)
 		_ = os.remove(outer)
-		workspace_refresh(&g.workspace)
+		perf_refresh_tree()
 		if fm.before != nil && slice.contains(g.panes.open[:], fm.before) {
 			pane_focus(fm.before)
 		}

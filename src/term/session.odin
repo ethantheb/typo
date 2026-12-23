@@ -15,7 +15,6 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "core:time"
 
 import "../herdr"
@@ -25,7 +24,7 @@ MULTI_CLICK_NS :: 500 * time.Millisecond
 
 Notify_Proc :: #type proc "contextless" (userdata: rawptr)
 
-@(private = "file")
+@(private)
 READ_CHUNK :: 64 * 1024
 
 // Output fed to the terminal at a time, between checks of the budget
@@ -33,7 +32,7 @@ READ_CHUNK :: 64 * 1024
 PUMP_CHUNK :: 16 * 1024
 
 // The reader pauses while this much output is waiting to be parsed
-@(private = "file")
+@(private)
 MAX_PENDING :: 8 * 1024 * 1024
 
 // Scrollback kept per terminal (libghostty-vt counts it in bytes)
@@ -62,8 +61,11 @@ Session :: struct {
 
 	backend:    Backend,
 	running:    bool, // a program is attached and takes input
+	awaited:    bool, // its first program is yet to start: input is kept for it
+	early:      [dynamic]u8, // that input
 	work:       [dynamic]u8, // UI-thread copy being fed to the terminal
 	work_pos:   int,
+	left_work:  int,       // how much of `work` a program let go of wrote: not answered
 	parsed:     u64, // bytes of program output fed to the terminal so far
 	repainting: bool,      // a repaint is being parsed: the screen isn't whole yet
 	repaint_at: time.Tick, // when it began
@@ -82,21 +84,6 @@ Backend :: union {
 	Remote,
 }
 
-// A shell on a pty, read by a reader thread
-Local :: struct {
-	pty:      Pty,
-	closing:  bool, // set by local_stop for the reader and writer threads (atomic)
-	reader:   ^thread.Thread,
-	mutex:    sync.Mutex,
-	incoming: [dynamic]u8, // written by the reader thread, guarded by mutex
-
-	// Input for the program, written by the writer thread in order: a program
-	// not reading its input can't hold up the UI thread
-	writer:   ^thread.Thread,
-	out_cond: sync.Cond,
-	outgoing: [dynamic]u8, // guarded by mutex
-}
-
 // A herdr-core terminal, through the client's stream
 Remote :: struct {
 	client: ^herdr.Client,
@@ -109,6 +96,7 @@ Pump :: struct {
 	busy:       bool,   // output is still waiting
 	notice:     string, // a line to show in the terminal (temp), or ""
 	ended:      bool,   // the program ended (once): nothing takes input now
+	failed:     bool,   // it never started (`ended` too)
 	repainting: bool,   // a repaint is half parsed: keep showing the screen of before
 }
 
@@ -146,6 +134,9 @@ session_init :: proc(
 ) -> bool {
 	s.cols, s.rows = max(cols, 1), max(rows, 1)
 	s.wake, s.wake_data = wake, wake_data
+	s.work = make([dynamic]u8, runtime.heap_allocator()) // swapped with a shell's (shell_take)
+	s.early = make([dynamic]u8, runtime.heap_allocator())
+	s.awaited = true
 	trace_open()
 
 	// The terminal
@@ -202,6 +193,7 @@ session_destroy :: proc(s: ^Session) {
 	terminal_free(s.vt)
 
 	delete(s.work)
+	delete(s.early)
 	trace_close()
 	s^ = {}
 }
@@ -211,38 +203,39 @@ session_destroy :: proc(s: ^Session) {
 
 // Starts `command` (a full command line) on a pty here, in `cwd`, with `env`
 // ("NAME=value" each) added to its environment. On Windows, `bundled_conpty`
-// runs it through the bundled ConPTY when possible (see pty_spawn)
+// runs it through the bundled ConPTY when possible (see pty_spawn). It starts
+// on a thread (local.odin): session_pump says so if it can't
 session_spawn :: proc(
 	s: ^Session,
 	command, cwd: string,
 	bundled_conpty := true,
 	env: []string = nil,
-) -> bool {
-	if s.backend != nil do return true
+) {
+	if s.backend != nil do return
 
 	pty_semantics(s)
-	s.backend = Local{}
-	l := &s.backend.(Local)
-	spawned := pty_spawn(
-		&l.pty,
-		command,
-		cwd,
-		s.cols,
-		s.rows,
-		s.wake,
-		s.wake_data,
-		bundled_conpty,
-		env,
-	)
-	if !spawned {
-		s.backend = nil
-		return false
-	}
+	size := [2]u16{s.cols, s.rows}
+	sh := shell_start(command, cwd, env, bundled_conpty, size, s.wake, s.wake_data)
+	program_started(s, Local{sh})
+}
 
+
+// The program takes input from now on, what was typed before it first
+@(private = "file")
+program_started :: proc(s: ^Session, backend: Backend) {
+	s.backend = backend
 	s.running = true
-	l.reader = thread.create_and_start_with_poly_data2(s, l, reader_proc)
-	l.writer = thread.create_and_start_with_poly_data(l, writer_proc)
-	return true
+
+	s.awaited = false
+	session_write(s, s.early[:])
+	clear(&s.early)
+}
+
+
+// The first program couldn't even be asked to start: no input is kept for it
+session_not_started :: proc(s: ^Session) {
+	s.awaited = false
+	clear(&s.early)
 }
 
 
@@ -260,8 +253,7 @@ session_start_remote :: proc(
 
 	size := herdr.Size{s.cols, s.rows}
 	stream := herdr.stream_start(client, spec, size, with_cell(s, display), history)
-	s.backend = Remote{client = client, stream = stream, state = .Starting}
-	s.running = true
+	program_started(s, Remote{client = client, stream = stream, state = .Starting})
 }
 
 
@@ -291,8 +283,7 @@ session_attach_remote :: proc(
 	cell := with_cell(s, display)
 	at := herdr.Size{s.cols, s.rows}
 	stream := herdr.stream_attach(client, address, expect, at, cell, history)
-	s.backend = Remote{client = client, stream = stream, state = .Starting}
-	s.running = true
+	program_started(s, Remote{client = client, stream = stream, state = .Starting})
 }
 
 
@@ -345,15 +336,25 @@ session_remote_label :: proc(s: ^Session, key: string) -> (value: string, known:
 
 // The process of the program it runs (the shell), on this machine: a local
 // shell's, or a remote terminal's as of its last attach. 0 when none runs or
-// it isn't known yet
+// it isn't known yet (a shell still starting)
 session_pid :: proc(s: ^Session) -> int {
 	switch &b in s.backend {
 	case Local:
-		return pty_pid(&b.pty)
+		return shell_pid(b.shell)
 	case Remote:
 		return herdr.stream_info(b.stream, b.client).pid
 	}
 	return 0
+}
+
+
+// Whether a shell here is still being started
+session_starting :: proc(s: ^Session) -> bool {
+	l, local := s.backend.(Local)
+	if !local do return false
+
+	sync.guard(&l.shell.mutex)
+	return l.shell.state == .Starting
 }
 
 
@@ -399,14 +400,16 @@ with_cell :: proc(s: ^Session, display: herdr.Display) -> herdr.Display {
 
 
 // Ends the program: a local shell, or a remote terminal (killed and removed
-// from herdr-core). Waits for a local shell's last output
+// from herdr-core). Doesn't wait for it: a local shell ends on its thread
+// (shells_wait), what it still writes shown nowhere
 session_kill :: proc(s: ^Session) {
 	switch &b in s.backend {
 	case Local:
-		local_stop(s, &b)
+		shell_let_go(b.shell, &s.work)
 	case Remote:
 		herdr.stream_close(b.stream, b.client, kill = true)
 	}
+	s.left_work = len(s.work)
 	s.backend = nil
 	s.running = false
 	s.painting = false
@@ -419,105 +422,15 @@ session_kill :: proc(s: ^Session) {
 session_detach :: proc(s: ^Session) {
 	switch &b in s.backend {
 	case Local:
-		local_stop(s, &b)
+		shell_let_go(b.shell, &s.work)
 	case Remote:
 		herdr.stream_close(b.stream, b.client, kill = false)
 	}
+	s.left_work = len(s.work)
 	s.backend = nil
 	s.running = false
 	s.painting = false
 	settle_repaint(s)
-}
-
-
-// Ends the shell and joins the reader and writer threads (keeping what was read)
-@(private = "file")
-local_stop :: proc(s: ^Session, l: ^Local) {
-	// Under the mutex, so the writer can't miss it between its check and its wait
-	sync.lock(&l.mutex)
-	sync.atomic_store(&l.closing, true)
-	sync.cond_signal(&l.out_cond)
-	sync.unlock(&l.mutex)
-
-	// Closing the console ends a write in progress; only then is the input
-	// handle closed
-	pty_close(&l.pty)
-	thread.join(l.writer)
-	thread.destroy(l.writer)
-	pty_close_input(&l.pty)
-	thread.join(l.reader)
-	thread.destroy(l.reader)
-	pty_close_output(&l.pty)
-
-	// What the reader read last, for the terminal
-	append(&s.work, ..l.incoming[:])
-	delete(l.incoming)
-	delete(l.outgoing)
-	l^ = {}
-}
-
-
-// Queues input for the program; the writer thread writes it
-@(private = "file")
-local_write :: proc(l: ^Local, data: []u8) {
-	sync.lock(&l.mutex)
-	append(&l.outgoing, ..data)
-	sync.unlock(&l.mutex)
-	sync.cond_signal(&l.out_cond)
-}
-
-
-// Writes queued input to the pty, in order, until the session stops
-@(private = "file")
-writer_proc :: proc(l: ^Local) {
-	batch: [dynamic]u8
-	defer delete(batch)
-
-	for {
-		// The next input, or the end
-		sync.lock(&l.mutex)
-		for len(l.outgoing) == 0 && !sync.atomic_load(&l.closing) {
-			sync.cond_wait(&l.out_cond, &l.mutex)
-		}
-		if sync.atomic_load(&l.closing) {
-			sync.unlock(&l.mutex)
-			return
-		}
-		batch, l.outgoing = l.outgoing, batch
-		sync.unlock(&l.mutex)
-
-		pty_write(&l.pty, batch[:])
-		clear(&batch)
-	}
-}
-
-
-@(private = "file")
-reader_proc :: proc(s: ^Session, l: ^Local) {
-	buf := make([]u8, READ_CHUNK)
-	defer delete(buf)
-
-	for {
-		n := pty_read(&l.pty, buf)
-		if n <= 0 do break
-		trace("<", buf[:n])
-
-		sync.lock(&l.mutex)
-		append(&l.incoming, ..buf[:n])
-		pending := len(l.incoming)
-		sync.unlock(&l.mutex)
-		s.wake(s.wake_data)
-
-		// Back-pressure: let the UI thread catch up before reading more. Not
-		// while closing: the UI thread is waiting for this thread to finish, and
-		// the pty may only close once its output is drained
-		for pending > MAX_PENDING && !sync.atomic_load(&l.closing) {
-			time.sleep(time.Millisecond)
-			sync.lock(&l.mutex)
-			pending = len(l.incoming)
-			sync.unlock(&l.mutex)
-		}
-	}
 }
 
 
@@ -563,29 +476,32 @@ end_hold :: proc(s: ^Session) {
 
 // Replies to terminal queries (cursor position, device attributes, ...). A
 // remote terminal's go back marked as automatic: herdr-core answers display
-// queries itself, and tells these from typing
+// queries itself, and tells these from typing. What a program let go of asked
+// isn't answered to the one after it
 @(private = "file")
 on_write_pty :: proc "c" (t: Terminal, userdata: rawptr, data: [^]u8, len: uint) {
 	s := (^Session)(userdata)
 	context = runtime.default_context()
+	if s.work_pos < s.left_work do return
 	trace("reply", data[:len])
 
 	switch &b in s.backend {
-	case Local:  local_write(&b, data[:len])
+	case Local:  shell_write(b.shell, data[:len])
 	case Remote: herdr.stream_write(b.stream, b.client, data[:len], automatic = true)
 	}
 }
 
 
-// Sends raw bytes to the program
+// Sends raw bytes to the program, or keeps them for the first one
 session_write :: proc(s: ^Session, data: []u8) {
+	if s.awaited do append(&s.early, ..data)
 	if !s.running || len(data) == 0 {
 		return
 	}
 
 	trace("input", data)
 	switch &b in s.backend {
-	case Local:  local_write(&b, data)
+	case Local:  shell_write(b.shell, data)
 	case Remote: herdr.stream_write(b.stream, b.client, data)
 	}
 }
@@ -607,9 +523,7 @@ session_focus :: proc(s: ^Session, focused: bool) {
 take_output :: proc(s: ^Session) -> (reset: bool, painted: herdr.Size) {
 	switch &b in s.backend {
 	case Local:
-		sync.lock(&b.mutex)
-		s.work, b.incoming = b.incoming, s.work
-		sync.unlock(&b.mutex)
+		shell_take(b.shell, &s.work)
 	case Remote:
 		reset, painted = herdr.stream_take(b.stream, b.client, &s.work)
 	}
@@ -681,14 +595,19 @@ session_settling :: proc(s: ^Session) -> bool {
 check_backend :: proc(s: ^Session) -> (p: Pump) {
 	switch &b in s.backend {
 	case Local:
-		// The reader thread ends once the console is closed; everything it
-		// read is then in s.work and is parsed without a budget
-		if pty_exited(&b.pty) {
-			local_stop(s, &b)
-			s.backend = nil
-			s.running = false
-			return {notice = "Process exited.", ended = true}
+		// Once it ended everything read from it is in s.work, and is parsed
+		// without a budget
+		state := shell_check(b.shell, &s.work)
+		if state != .Ended && state != .Failed {
+			return
 		}
+		shell_release(b.shell)
+		s.backend = nil
+		s.running = false
+		if state == .Failed {
+			return {notice = "Could not start the shell.", ended = true, failed = true}
+		}
+		return {notice = "Process exited.", ended = true}
 
 	case Remote:
 		info := herdr.stream_info(b.stream, b.client)
@@ -749,7 +668,7 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 		// Take what the backend has gathered
 		if s.work_pos >= len(s.work) {
 			clear(&s.work)
-			s.work_pos = 0
+			s.work_pos, s.left_work = 0, 0
 			reset, painted := take_output(s)
 			if reset do begin_repaint(s, painted)
 
@@ -763,8 +682,9 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 		if s.painting do s.painted_at = time.tick_now()
 
 		// Feed the terminal a chunk of it, small enough not to overrun the budget
-		// by much
+		// by much, a program's output apart from that of one before it
 		end := min(s.work_pos + PUMP_CHUNK, len(s.work))
+		if s.work_pos < s.left_work do end = min(end, s.left_work)
 		terminal_vt_write(s.vt, &s.work[s.work_pos], uint(end - s.work_pos))
 		s.parsed += u64(end - s.work_pos)
 		s.work_pos = end
@@ -785,7 +705,8 @@ session_pump :: proc(s: ^Session, budget: time.Duration) -> (p: Pump) {
 // Sends typed input to the program. Like most terminals, this snaps the view
 // back to the bottom and drops the selection
 session_input :: proc(s: ^Session, data: []u8) {
-	if !s.running || len(data) == 0 {
+	takes_input := s.running || s.awaited
+	if !takes_input || len(data) == 0 {
 		return
 	}
 
@@ -929,7 +850,7 @@ session_resize :: proc(s: ^Session, cols, rows: u16, cell_w, cell_h: u32) {
 	terminal_resize(s.vt, cols, rows, cell_w, cell_h)
 
 	switch &b in s.backend {
-	case Local:  pty_resize(&b.pty, cols, rows)
+	case Local:  shell_resize(b.shell, cols, rows)
 	case Remote: herdr.stream_resize(b.stream, b.client, cols, rows, cell_w, cell_h)
 	}
 }

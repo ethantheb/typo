@@ -35,7 +35,7 @@ SIDEBAR_ICON_GAP :: 7
 STRIP_NAME_GAP :: 3
 
 // Between the caption strip, with the File menu's button, and the tree
-@(private = "file")
+@(private)
 SIDEBAR_TOP_GAP :: 6
 @(private = "file")
 SIDEBAR_NAME_LEFT :: SIDEBAR_ROW_LEFT + PANE_ICON_SIZE + SIDEBAR_ICON_GAP
@@ -431,7 +431,9 @@ reveal_focused :: proc(scroll: clay.ScrollContainerData, file: string, moves: bo
 			return
 		}
 	}
-	l.revealing = 0 // not in the tree
+
+	// Not in the tree, or its folder's entries are on their way
+	l.revealing = workspace_listing(&g.workspace) ? REVEAL_FRAMES : 0
 }
 
 
@@ -455,8 +457,10 @@ new_entry_place :: proc() -> (at, depth: int, ok: bool) {
 		return
 	}
 
+	// Not before the folder's own rows, which would push it down
 	ws := &g.workspace
 	if r.path == ws.root {
+		if !ws.nodes[0].loaded do return
 		return len(ws.visible), 0, true
 	}
 
@@ -467,6 +471,9 @@ new_entry_place :: proc() -> (at, depth: int, ok: bool) {
 		if !found {
 			found = node.is_dir && node.path == r.path
 			depth = node.depth + 1
+			if found && !node.loaded {
+				return
+			}
 			continue
 		}
 
@@ -531,7 +538,7 @@ tree_row :: proc(
 		color := row_icon_color(selected)
 		being_renamed := renaming(.Tree, node.path)
 		if node.is_dir {
-			icon(folder_icon(node.expanded), color, TREE_ICON)
+			icon(folder_icon(node_open(&g.workspace, node)), color, TREE_ICON)
 		} else {
 			name := being_renamed ? line_edit_string(&g.rename.edit) : node.path
 			icon(file_icon(name), color, TREE_ICON)

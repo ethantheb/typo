@@ -255,7 +255,7 @@ encode :: proc(enc: Key_Encoder, ev: Key_Event, key: Key, mods: Mods) -> string 
 
 
 // Reads the visible text of the active screen, one string per row
-@(private = "file")
+@(private)
 screen_text :: proc(s: ^Session) -> []string {
 	render_state_update(s.render, s.vt)
 	return captured_text(s)
@@ -299,7 +299,7 @@ test_session_runs_command :: proc(t: ^testing.T) {
 	s: Session
 	testing.expect(t, session_init(&s, 60, 10, noop, nil))
 	defer session_destroy(&s)
-	testing.expect(t, session_spawn(&s, "cmd.exe /c echo hello-from-pty", ""))
+	session_spawn(&s, "cmd.exe /c echo hello-from-pty", "")
 
 	// Pump until the exit is reported
 	exited := false
@@ -354,7 +354,8 @@ test_shell_ignores_a_planted_program :: proc(t: ^testing.T) {
 		old := os.get_working_directory(context.temp_allocator) or_else ""
 		_ = os.set_working_directory(dir)
 
-		testing.expect(t, session_spawn(&s, "cmd.exe /c echo typo-real-shell", system))
+		session_spawn(&s, "cmd.exe /c echo typo-real-shell", system)
+		testing.expect(t, wait_started(&s), "the shell didn't start")
 
 		_ = os.set_working_directory(old)
 		if no_cwd != "" do _ = os.set_env("NoDefaultCurrentDirectoryInExePath", no_cwd)
@@ -385,7 +386,8 @@ test_programs_under :: proc(t: ^testing.T) {
 	s: Session
 	testing.expect(t, session_init(&s, 80, 10, noop, nil))
 	defer session_destroy(&s)
-	testing.expect(t, session_spawn(&s, "cmd.exe /q /k", ""))
+	session_spawn(&s, "cmd.exe /q /k", "")
+	testing.expect(t, wait_started(&s), "the shell didn't start")
 
 	pid := session_pid(&s)
 	testing.expect(t, pid > 0)
@@ -433,7 +435,7 @@ test_session_environment :: proc(t: ^testing.T) {
 	defer session_destroy(&s)
 	env := []string{"TYPO_TEST_VAR=from-typo", "typo_test_replaced=new"}
 	command := "cmd.exe /c echo [%TYPO_TEST_VAR%] [%TYPO_TEST_REPLACED%] [%COLORTERM%]"
-	testing.expect(t, session_spawn(&s, command, "", env = env))
+	session_spawn(&s, command, "", env = env)
 
 	exited := false
 	deadline := time.tick_now()
@@ -944,7 +946,7 @@ reattach_cases :: proc(t: ^testing.T, client: ^herdr.Client, cases: []Reattach_C
 		session_input(&news[i], transmute([]u8)printed)
 		lasts[i] = fmt.tprintf("row %d", c.output)
 	}
-	for printed_ok, i in pump_all_until_shown(news, lasts) {
+	for printed_ok, i in pump_all_until_shown(news, lasts, prompt_after = true) {
 		screen := screen_of(&news[i])
 		testing.expectf(t, printed_ok, "case %v: the output never showed:\n%s", cases[i], screen)
 	}
@@ -975,7 +977,7 @@ reattach_cases :: proc(t: ^testing.T, client: ^herdr.Client, cases: []Reattach_C
 		}
 	}
 	defer for &again in agains do session_destroy(&again)
-	for back, i in pump_all_until_shown(agains, lasts) {
+	for back, i in pump_all_until_shown(agains, lasts, prompt_after = true) {
 		screen := screen_of(&agains[i])
 		testing.expectf(t, back, "case %v: the screen didn't come back:\n%s", cases[i], screen)
 	}
@@ -1000,16 +1002,19 @@ reattach_cases :: proc(t: ^testing.T, client: ^herdr.Client, cases: []Reattach_C
 		)
 	}
 
-	// The next command, and its output right under it
+	// The next command, and its output right under it, once the prompt is back
+	marks := make([]string, len(cases), context.temp_allocator)
 	for &again, i in agains {
-		command := fmt.tprintf("echo %s\r", reattach_mark(first + i))
+		marks[i] = reattach_mark(first + i)
+		command := fmt.tprintf("echo %s\r", marks[i])
 		session_input(&again, transmute([]u8)command)
 	}
-	pump_all_for(agains, 1500 * time.Millisecond)
+	_ = pump_all_until_shown(agains, marks, prompt_after = true)
+	pump_all_for(agains, 500 * time.Millisecond)
 
 	for c, i in cases {
 		again := &agains[i]
-		mark := reattach_mark(first + i)
+		mark := marks[i]
 		lines := screen_text(again)
 		typed, output := -1, -1
 		for line, row in lines {
@@ -1056,9 +1061,14 @@ pump_all_for :: proc(sessions: []Session, d: time.Duration) {
 
 
 // Pumps every session until a row of each contains its text; whether each did
-// within 20 seconds (temp)
+// within 20 seconds (temp). With `prompt_after`, until a row is its text and
+// the shell's prompt is back below it: it printed all it had to
 @(private = "file")
-pump_all_until_shown :: proc(sessions: []Session, texts: []string) -> []bool {
+pump_all_until_shown :: proc(
+	sessions: []Session,
+	texts: []string,
+	prompt_after := false,
+) -> []bool {
 	shown := make([]bool, len(sessions), context.temp_allocator)
 	deadline := time.tick_now()
 	for time.tick_since(deadline) < 20 * time.Second {
@@ -1067,8 +1077,16 @@ pump_all_until_shown :: proc(sessions: []Session, texts: []string) -> []bool {
 			if shown[i] do continue
 
 			_ = session_pump(&s, 4 * time.Millisecond)
+			printed := false
 			for line in screen_text(&s) {
-				if strings.contains(line, texts[i]) do shown[i] = true
+				text := strings.trim_space(line)
+				if !prompt_after {
+					shown[i] |= strings.contains(line, texts[i])
+				} else if text == texts[i] {
+					printed = true
+				} else if printed && text != "" {
+					shown[i] = strings.has_suffix(text, ">")
+				}
 			}
 			if !shown[i] do waiting = true
 		}

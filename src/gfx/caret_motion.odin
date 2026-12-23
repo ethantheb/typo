@@ -692,6 +692,11 @@ drawn_corners :: proc(mc: Moving) -> (corners: [4][2]f32) {
 @(private = "file")
 draw_moved :: proc() {
 	m := &motion
+
+	// A typed caret is two shapes: its smear and itself
+	shapes := m.style == .Typing ? 2 * len(m.moved) : len(m.moved)
+	hull_batch_reserve(&m.batch, shapes, max(m.carets[m.moved[0]].radius, 0.5))
+
 	clip: Maybe(sdl.Rect)
 	for i in m.moved {
 		mc := &m.carets[i]

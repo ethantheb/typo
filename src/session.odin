@@ -126,6 +126,7 @@ state: struct {
 	commands:        [dynamic]Command, // run from the palette, most recent first
 	plugin_commands: [dynamic]string, // owned; plugins' run from it, "<plugin>/<id>"
 	unread:          bool, // the file is there but couldn't be read: it isn't written over
+	changes:         [dynamic]State_Change, // owned; not in the file yet: state_save asks
 	arena:           virtual.Arena,
 }
 
@@ -156,11 +157,9 @@ session_save :: proc(leaving := true) {
 	// state.json: the project to reopen
 	if leaving {
 		recent_drop_missing()
-		if p.keeps do set_string(&state.project, p.root)
-		state_save()
+		if p.keeps do state_set_project(p.root)
 	} else if p.keeps && state.project != p.root {
-		set_string(&state.project, p.root)
-		state_save()
+		state_set_project(p.root)
 	}
 	if !p.keeps || p.session_held {
 		return
@@ -284,6 +283,7 @@ session_build :: proc() -> Session {
 			append(&expanded, project_rel(n.path))
 		}
 	}
+	for path in g.workspace.expand do append(&expanded, project_rel(path))
 	s.expanded = expanded[:]
 
 	// Shown panes, and terminals on the shelf; a file not shown is dropped
@@ -801,14 +801,14 @@ local_paths :: proc(paths: []string) -> []string {
 }
 
 
-// Whether a path from a session is one typo never writes there: on Windows,
+// Whether a path from a project's file is one typo never writes there: on Windows,
 // any starting with a separator (\\server\share, \\?\UNC, \??\UNC, \\.\pipe,
 // \x), as typo writes them relative to the project or with a drive (X:\).
 // Opening such a path, or only asking whether it is there, may connect to
 // another machine. A project on a share keeps its files' paths relative to it.
 // Nor what content may not name (localpath.resolve): a device's name (CON,
 // com1.txt), a drive's own current folder (C:x), characters no file has
-@(private = "file")
+@(private)
 foreign_path :: proc(path: string) -> bool {
 	when ODIN_OS == .Windows {
 		if path == "" do return false
@@ -824,7 +824,7 @@ foreign_path :: proc(path: string) -> bool {
 
 
 // `text` cut to at most `limit` bytes, not inside a character
-@(private = "file")
+@(private)
 cut_text :: proc(text: string, limit: int) -> string {
 	if len(text) <= limit do return text
 
@@ -897,14 +897,20 @@ state_load :: proc(path, text: string, arena: mem.Allocator) {
 		log_text(fmt.tprintf("%s: can't read %s; kept as %s", path, what, aside))
 		config_post(Config_Write{path = aside, text = strings.clone(text)})
 	}
+	if ok do config_post(Config_State_Read{strings.clone(path), strings.clone(text)})
 
 	state.project = strings.clone(saved.project)
 	append(&state.imported, ..saved.imported)
 	g.sidebar_size.width = saved.sidebar_width
 
-	// Folders still there (read once, at startup, as settings.toml)
+	// Folders still there (read once, at startup, as settings.toml); the others
+	// go with the next write
 	for root in saved.recent {
-		if os.is_dir(root) do append(&state.recent, strings.clone(root))
+		if os.is_dir(root) {
+			append(&state.recent, strings.clone(root))
+		} else {
+			state_change(.recent, .Gone, root)
+		}
 	}
 
 	// Commands this typo still has; plugins' as they were, as a plugin may be
@@ -966,6 +972,8 @@ state_import :: proc(legacy: Legacy_Session, session: Session) {
 			append(&state.imported, Imported_Project{folder.root, s})
 		}
 	}
+	state_change_value(.project, state.project)
+	state_change_value(.imported, state.imported[:])
 }
 
 
@@ -994,6 +1002,7 @@ state_project_opened :: proc(root: string) {
 	for len(state.recent) > RECENT_PROJECTS_MAX {
 		delete(pop(&state.recent))
 	}
+	state_change(.recent, .First, root)
 	state_save()
 }
 
@@ -1017,6 +1026,7 @@ state_command_run :: proc(cmd: Command) {
 	if len(state.commands) > RECENT_COMMANDS_MAX {
 		resize(&state.commands, RECENT_COMMANDS_MAX)
 	}
+	state_change(.commands, .First, COMMANDS[cmd].key)
 	state_save()
 }
 
@@ -1041,6 +1051,7 @@ state_plugin_command_run :: proc(key: string) {
 	for len(state.plugin_commands) > RECENT_COMMANDS_MAX {
 		delete(pop(&state.plugin_commands))
 	}
+	state_change(.plugin_commands, .First, key)
 	state_save()
 }
 
@@ -1050,6 +1061,7 @@ state_take_imported :: proc(root: string) -> (s: Session, ok: bool) {
 	for imported, i in state.imported {
 		if same_path(imported.root, root) {
 			ordered_remove(&state.imported, i)
+			state_change(.imported, .Gone, root) // written once its own session is
 			return imported.session, true
 		}
 	}
@@ -1057,36 +1069,49 @@ state_take_imported :: proc(root: string) -> (s: Session, ok: bool) {
 }
 
 
-// The sidebar's width changed: state.json keeps it
-state_save_sidebar :: proc() {
+// The project to reopen: the last one a window showed
+@(private = "file")
+state_set_project :: proc(root: string) {
+	set_string(&state.project, root)
+	state_change_value(.project, root)
 	state_save()
 }
 
 
-// Writes state.json (on the config thread, which keeps what isn't this
-// window's in the file: state_file_write)
+// The sidebar's width changed: state.json keeps it
+state_save_sidebar :: proc() {
+	state_change_value(.sidebar_width, g.sidebar_size.width)
+	state_save()
+}
+
+
+// Notes a change for state.json, written by the next state_save
 @(private = "file")
-state_save :: proc() {
+state_change :: proc(field: State_Field, what: State_Change_Kind, text: string) {
 	if g.settings.path == "" || state.unread {
 		return
 	}
+	append(&state.changes, State_Change{field, what, strings.clone(text)})
+}
 
-	commands := make([]string, len(state.commands), context.temp_allocator)
-	for cmd, i in state.commands do commands[i] = COMMANDS[cmd].key
 
-	saved := App_State {
-		project         = state.project,
-		imported        = state.imported[:],
-		recent          = state.recent[:],
-		commands        = commands,
-		plugin_commands = state.plugin_commands[:],
-		sidebar_width   = g.sidebar_size.width,
-	}
-	data, err := json.marshal(saved, {pretty = true}, context.temp_allocator)
-	if err != nil do return
+// Notes a field of state.json set whole
+@(private = "file")
+state_change_value :: proc(field: State_Field, value: any) {
+	data, err := json.marshal(value, {}, context.temp_allocator)
+	if err == nil do state_change(field, .Set, string(data))
+}
+
+
+// Makes the changes noted in state.json (on the config thread, in the file as
+// it is then: state_file.odin)
+@(private = "file")
+state_save :: proc() {
+	if len(state.changes) == 0 do return
 
 	path := strings.clone(state_file("state.json"))
-	config_post(Config_Write{path = path, text = strings.clone(string(data)), state = true})
+	config_post(Config_State{path, state.changes})
+	state.changes = {}
 }
 
 
@@ -1098,6 +1123,7 @@ state_destroy :: proc() {
 	delete(state.commands)
 	for key in state.plugin_commands do delete(key)
 	delete(state.plugin_commands)
+	state_changes_delete(state.changes)
 	virtual.arena_destroy(&state.arena)
 	state = {}
 }

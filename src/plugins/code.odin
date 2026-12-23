@@ -44,6 +44,14 @@ Code :: struct {
 	text:  string,
 	lines: [dynamic]Code_Line,
 	runs:  [dynamic]Run,
+	tabs:  [dynamic]Text_Tab, // a diff's, whose lines had them
+}
+
+// A line a diff shows: one of the new text's, or a removed one of the old's
+@(private = "file")
+Shown_Line :: struct {
+	line: int,
+	mark: Line_Mark,
 }
 
 
@@ -85,52 +93,69 @@ code_diff :: proc(old, new: string, lang: syntax.Language, a: mem.Allocator) -> 
 
 	// The text: the shown lines, one after another
 	sb := strings.builder_make(a)
-	out := Code{lines = make([dynamic]Code_Line, a), runs = make([dynamic]Run, a)}
-	rules := syntax.rules_for(lang)
-	Shown :: struct {
-		text:  string,
-		state: syntax.Lex_State,
-		mark:  Line_Mark,
+	out := Code {
+		lines = make([dynamic]Code_Line, a),
+		runs  = make([dynamic]Run, a),
+		tabs  = make([dynamic]Text_Tab, a),
 	}
-	shown := make([dynamic]Shown, context.temp_allocator)
+	rules := syntax.rules_for(lang)
+
+	// Into the node's text, each line lexed from its own side's state
+	for shown, i in shown_lines(hunks, len(new_lines)) {
+		if i > 0 do strings.write_byte(&sb, '\n')
+		start := strings.builder_len(sb)
+
+		state: syntax.Lex_State
+		#partial switch shown.mark {
+		case .Gap:
+		case .Removed:
+			write_expanded(&sb, span_text(old, old_lines[shown.line]), &out.tabs)
+			state = old_states[shown.line]
+		case:
+			write_expanded(&sb, span_text(new, new_lines[shown.line]), &out.tabs)
+			state = new_states[shown.line]
+		}
+		out.text = strings.to_string(sb)
+		add_line(&out, rules, state, start, len(out.text), shown.mark)
+	}
+	out.text = strings.to_string(sb)
+	return out
+}
+
+
+// The lines a diff shows, in order: its changes with the context around them,
+// and the gaps between (temp)
+@(private = "file")
+shown_lines :: proc(hunks: []diff.Line_Hunk, new_count: int) -> []Shown_Line {
+	shown := make([dynamic]Shown_Line, context.temp_allocator)
 
 	// The context before each change, the change, and what follows the last
 	context_from := 0 // the first new line not shown yet
 	for h, i in hunks {
 		lo := max(h.new_lo - DIFF_CONTEXT, context_from)
-		if lo > context_from do append(&shown, Shown{mark = .Gap})
+		if lo > context_from do append(&shown, Shown_Line{mark = .Gap})
 		for k in lo ..< h.new_lo {
-			append(&shown, Shown{span_text(new, new_lines[k]), new_states[k], .None})
+			append(&shown, Shown_Line{k, .None})
 		}
 		for k in h.old_lo ..< h.old_hi {
-			append(&shown, Shown{span_text(old, old_lines[k]), old_states[k], .Removed})
+			append(&shown, Shown_Line{k, .Removed})
 		}
 		for k in h.new_lo ..< h.new_hi {
-			append(&shown, Shown{span_text(new, new_lines[k]), new_states[k], .Added})
+			append(&shown, Shown_Line{k, .Added})
 		}
 
 		// Context after it, up to the next change
-		hi := min(h.new_hi + DIFF_CONTEXT, len(new_lines))
+		hi := min(h.new_hi + DIFF_CONTEXT, new_count)
 		if i + 1 < len(hunks) do hi = min(hi, hunks[i + 1].new_lo)
 		for k in h.new_hi ..< hi {
-			append(&shown, Shown{span_text(new, new_lines[k]), new_states[k], .None})
+			append(&shown, Shown_Line{k, .None})
 		}
 		context_from = hi
 	}
-	if len(hunks) > 0 && context_from < len(new_lines) {
-		append(&shown, Shown{mark = .Gap})
+	if len(hunks) > 0 && context_from < new_count {
+		append(&shown, Shown_Line{mark = .Gap})
 	}
-
-	// Into the node's text, each line lexed from its own side's state
-	for line, i in shown {
-		if i > 0 do strings.write_byte(&sb, '\n')
-		start := strings.builder_len(sb)
-		strings.write_string(&sb, line.text)
-		out.text = strings.to_string(sb)
-		add_line(&out, rules, line.state, start, len(out.text), line.mark)
-	}
-	out.text = strings.to_string(sb)
-	return out
+	return shown[:]
 }
 
 

@@ -6,6 +6,7 @@ package git
 // (smudged: with the work tree's line endings), so they compare with the files
 // themselves, and text put in the index is cleaned first
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:os"
@@ -14,6 +15,7 @@ import "core:strings"
 import "core:time"
 
 import lg "../../vendor/libgit2"
+import "../bom"
 import "../diff"
 import "../trash"
 
@@ -80,12 +82,56 @@ repo_close :: proc(r: ^Repo) {
 
 // --- Status ------------------------------------------------------------------------
 
-// The repository's status: its files' changes, the branch, the upstream and
-// how far apart they are
-read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
-	s.generation = generation
+// Reads of a status before one is taken though HEAD moved while it was read
+@(private = "file")
+STATUS_READS :: 3
 
-	// The files, read before HEAD so a commit made meanwhile shows as clean.
+// Runs once a status has listed the files, before HEAD's names are read (tests:
+// what another program does just then)
+@(private, thread_local)
+status_files_listed: proc(r: ^Repo)
+
+
+// The repository's status: its files' changes, the branch, the upstream and
+// how far apart they are. All of it is about one commit: a commit made while it
+// is read would leave files listed as staged under a HEAD that has them, so it
+// is read again then
+read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
+	for _ in 0 ..< STATUS_READS {
+		delete(s.entries)
+		s = {generation = generation}
+
+		commit := head_commit(r)
+		s.entries, problem = list_files(r)
+		if problem != "" do return {}, problem
+		if status_files_listed != nil do status_files_listed(r)
+
+		read_head(r, &s)
+		if head_commit(r) == commit do break
+	}
+
+	for e in s.entries do s.counts[e.area] += 1
+	own_strings(&s)
+	return s, ""
+}
+
+
+// The commit HEAD is at, zero before the first
+@(private = "file")
+head_commit :: proc(r: ^Repo) -> (id: lg.Oid) {
+	head: ^lg.Reference
+	if lg.repository_head(&head, r.handle) != lg.OK do return {}
+	defer lg.reference_free(head)
+
+	target := lg.reference_target(head)
+	return target != nil ? target^ : {}
+}
+
+
+// The files that differ between HEAD, the index and the work tree, by area
+// (their strings temp)
+@(private = "file")
+list_files :: proc(r: ^Repo) -> (files: []Entry, problem: string) {
 	// Files hashed and found unchanged, their time before the index's second,
 	// have their entry's stat refreshed in the index in memory, never written
 	// (a program in the background shouldn't take the index's lock), so the
@@ -108,7 +154,6 @@ read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 	}
 	defer lg.status_list_free(list)
 
-	// Its strings are temp until own_strings moves them into the status
 	count := int(lg.status_list_entrycount(list))
 	entries := make([dynamic]Entry, 0, count)
 	for i in 0 ..< count {
@@ -123,12 +168,7 @@ read_status :: proc(r: ^Repo, generation: u64) -> (s: Status, problem: string) {
 
 	// By area, keeping libgit2's order (by path) within each
 	slice.stable_sort_by(entries[:], area_before)
-	s.entries = entries[:]
-	for e in s.entries do s.counts[e.area] += 1
-
-	read_head(r, &s)
-	own_strings(&s)
-	return s, ""
+	return entries[:], ""
 }
 
 
@@ -281,6 +321,29 @@ read_head :: proc(r: ^Repo, s: ^Status) {
 }
 
 
+// The branch and its upstream, whose refs the worker's poll looks at; "" for
+// what there isn't (temp)
+@(private)
+branch_names :: proc(r: ^Repo) -> (branch, upstream: string) {
+	head: ^lg.Reference
+	code := lg.repository_head(&head, r.handle)
+	if code == lg.EUNBORNBRANCH || code == lg.ENOTFOUND {
+		return unborn_branch(r, context.temp_allocator), ""
+	}
+	if code != lg.OK do return "", ""
+	defer lg.reference_free(head)
+
+	if lg.repository_head_detached(r.handle) == 1 do return "", ""
+	branch = strings.clone(string(lg.reference_shorthand(head)), context.temp_allocator)
+
+	ref: ^lg.Reference
+	if lg.branch_upstream(&ref, head) != lg.OK do return branch, ""
+	defer lg.reference_free(ref)
+	upstream = strings.clone(string(lg.reference_shorthand(ref)), context.temp_allocator)
+	return branch, upstream
+}
+
+
 // The branch HEAD names before its first commit
 @(private = "file")
 unborn_branch :: proc(r: ^Repo, allocator := context.allocator) -> string {
@@ -310,13 +373,15 @@ short_id :: proc(id: lg.Oid, allocator := context.allocator) -> string {
 
 // --- Reading versions --------------------------------------------------------------
 
-// A file's text in HEAD or the index, as it is checked out, in `allocator`,
-// with the blob's id. Not found when the version has no such file
+// A file's text in HEAD or the index, as it is checked out but for its byte
+// order mark (`marked` takes whether it had one), in `allocator`, with the
+// blob's id. Not found when the version has no such file
 read_version :: proc(
 	r: ^Repo,
 	rel: string,
 	version: Version,
 	allocator := context.allocator,
+	marked: ^bool = nil,
 ) -> (
 	data: []u8,
 	id: lg.Oid,
@@ -328,8 +393,81 @@ read_version :: proc(
 	if !in_version do return
 
 	crel := strings.clone_to_cstring(rel, context.temp_allocator)
-	data, problem = blob_text(r, &id, crel, allocator)
+	data, problem = unmarked_text(r, &id, crel, allocator, marked)
 	return data, id, problem == "", problem
+}
+
+
+// How large a blob is as stored, from its header, without reading it; 0 for
+// one that can't be found (reading it says why)
+blob_size :: proc(r: ^Repo, id: Oid) -> int {
+	odb: ^lg.Odb
+	if lg.repository_odb(&odb, r.handle) != lg.OK do return 0
+	defer lg.odb_free(odb)
+
+	id := id
+	size: c.size_t
+	type: c.int
+	if lg.odb_read_header(&size, &type, odb, &id) != lg.OK do return 0
+	return int(size)
+}
+
+
+// The first bytes of a blob as stored, up to `count` (temp). A loose object is
+// read only that far; libgit2 reads a packed one whole, so one over `most`
+// isn't read, and gives none
+blob_start :: proc(r: ^Repo, id: Oid, count, most: int) -> []u8 {
+	odb: ^lg.Odb
+	if lg.repository_odb(&odb, r.handle) != lg.OK do return nil
+	defer lg.odb_free(odb)
+
+	id := id
+	stream: ^lg.Odb_Stream
+	size: c.size_t
+	type: c.int
+	if lg.odb_open_rstream(&stream, &size, &type, odb, &id) == lg.OK {
+		defer lg.odb_stream_free(stream)
+
+		start := make([]u8, min(count, int(size)), context.temp_allocator)
+		n := 0
+		for n < len(start) {
+			rest := start[n:]
+			got := lg.odb_stream_read(stream, raw_data(rest), c.size_t(len(rest)))
+			if got <= 0 do break
+			n += int(got)
+		}
+		return start[:n]
+	}
+
+	if blob_size(r, id) > most do return nil
+	blob: ^lg.Blob
+	if lg.blob_lookup(&blob, r.handle, &id) != lg.OK do return nil
+	defer lg.blob_free(blob)
+
+	data := ([^]u8)(lg.blob_rawcontent(blob))[:int(lg.blob_rawsize(blob))]
+	return slice.clone(data[:min(count, len(data))], context.temp_allocator)
+}
+
+
+// A blob's text as it is checked out, without its byte order mark (`marked`
+// takes whether it had one)
+@(private)
+unmarked_text :: proc(
+	r: ^Repo,
+	id: ^lg.Oid,
+	path: cstring,
+	allocator: runtime.Allocator,
+	marked: ^bool,
+) -> (
+	text: []u8,
+	problem: string,
+) {
+	text, problem = blob_text(r, id, path, allocator)
+
+	had: bool
+	text, had = bom.strip(text)
+	if marked != nil do marked^ = had
+	return text, problem
 }
 
 
@@ -883,8 +1021,9 @@ parent_folder :: proc(path: string) -> string {
 
 // Replaces bytes [lo, hi) of a file's staged text (as checked out) with
 // `text`: staging or unstaging a hunk. Refused if the staged version isn't
-// `base` anymore, as the offsets are in it. The lines put in take the staged
-// text's line endings (diff.with_endings), as the diff doesn't count them
+// `base` anymore, as the offsets are in it (after its byte order mark, which
+// stays as it is). The lines put in take the staged text's line endings
+// (diff.with_endings), as the diff doesn't count them
 splice_index :: proc(r: ^Repo, rel: string, base: lg.Oid, lo, hi: int, text: []u8) -> string {
 	splice := Splice_Index{path = rel, base = base, lo = lo, hi = hi, text = text}
 	problem, _ := change_index(r, splice, splice_into, "staged")
@@ -918,6 +1057,8 @@ splice_into :: proc(r: ^Repo, index: ^lg.Index, splice: Splice_Index) -> (change
 		change.refused = problem
 		return
 	}
+	marked: bool
+	staged, marked = bom.strip(staged)
 	if lo < 0 || hi > len(staged) || lo > hi {
 		change.refused = fmt.tprintf("%s changed in the index meanwhile", rel)
 		return
@@ -926,6 +1067,7 @@ splice_into :: proc(r: ^Repo, index: ^lg.Index, splice: Splice_Index) -> (change
 	// The new text, cleaned as git add would
 	text := diff.with_endings(splice.text, diff.endings(staged), context.temp_allocator)
 	spliced := make([dynamic]u8, 0, len(staged) - (hi - lo) + len(text), context.temp_allocator)
+	append(&spliced, ..bom.prefix(marked))
 	append(&spliced, ..staged[:lo])
 	append(&spliced, ..text)
 	append(&spliced, ..staged[hi:])

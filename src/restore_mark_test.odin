@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 import "safejson"
@@ -222,6 +223,101 @@ test_unreadable_session_kept :: proc(t: ^testing.T) {
 	panes_open_file(a)
 	session_save(leaving = false)
 	testing.expect_value(t, read_in(typo_dir, PROJECT_SESSION), "not a session")
+}
+
+
+// A process that runs as long as the system does, not this one
+@(private = "file")
+RUNNING_PID :: 4 when ODIN_OS == .Windows else 1
+
+
+// Puts a session in place a moment later, as another typo's save does
+@(private = "file")
+finish_save :: proc(typo_dir: string) {
+	time.sleep(400 * time.Millisecond)
+	write_in(typo_dir, PROJECT_SESSION, SESSION_WITH_A)
+	free_all(context.temp_allocator)
+}
+
+
+// A project opened while another typo still saves its session (not there, or
+// empty, meanwhile) restores that session. One that never comes isn't written
+// over, and what a typo that is gone left behind is no save under way
+@(test)
+test_session_saved_as_it_opens :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("being-saved")
+	defer os.remove_all(root)
+	saved_path, saved_restore := marks_begin(root)
+	defer marks_end(saved_path, saved_restore)
+	defer session_save_wait = SESSION_SAVE_WAIT
+
+	a := write_in(root, "a.txt", "a\n")
+	typo_dir := project_file(root, "")
+	session := in_dir(typo_dir, PROJECT_SESSION)
+	temporary := fmt.tprintf("%s.%d-ab-1.typo.tmp", PROJECT_SESSION, RUNNING_PID)
+	write_in(typo_dir, temporary, SESSION_WITH_A)
+
+	// There a moment later
+	for empty in ([]bool{false, true}) {
+		_ = os.remove(session)
+		if empty do write_in(typo_dir, PROJECT_SESSION, "")
+
+		saver := thread.create_and_start_with_poly_data(typo_dir, finish_save, context)
+		g.project.restored = true
+		open_project(root)
+		thread.join(saver)
+		thread.destroy(saver)
+		testing.expectf(t, pane_with_file(a) != nil, "not restored (empty: %v)", empty)
+		close_test_project()
+	}
+
+	// Never there
+	_ = os.remove(session)
+	session_save_wait = 100 * time.Millisecond
+	open_project(root)
+	panes_open_file(a)
+	session_save(leaving = false)
+	testing.expect(t, !os.exists(session), "written over a session being saved")
+	close_test_project()
+
+	// Left by a typo that is gone
+	_ = os.remove(in_dir(typo_dir, temporary))
+	write_in(typo_dir, PROJECT_SESSION + ".2147483644-ab-1.typo.tmp", SESSION_WITH_A)
+	open_project(root)
+	panes_open_file(a)
+	session_save(leaving = false)
+	testing.expect(t, os.exists(session), "its own session isn't saved")
+}
+
+
+// Quitting typo while a project's opening waits for another typo's save doesn't
+// wait for it too, and writes nothing over the session
+@(test)
+test_quit_while_session_is_saved :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("quit-being-saved")
+	defer os.remove_all(root)
+	saved_path, saved_restore := marks_begin(root)
+	defer marks_end(saved_path, saved_restore)
+
+	typo_dir := project_file(root, "")
+	temporary := fmt.tprintf("%s.%d-ab-1.typo.tmp", PROJECT_SESSION, RUNNING_PID)
+	write_in(typo_dir, temporary, SESSION_WITH_A)
+
+	config_init()
+	open_project(root)
+	time.sleep(300 * time.Millisecond)
+	config_frame()
+	testing.expect(t, project_loading(), "it doesn't wait for the save")
+
+	started := time.tick_now()
+	session_save()
+	close_test_project()
+	took := time.tick_since(started)
+	testing.expectf(t, took < SESSION_SAVE_WAIT / 3, "quitting took %v", took)
+	session := in_dir(typo_dir, PROJECT_SESSION)
+	testing.expect(t, !os.exists(session), "written over a session being saved")
 }
 
 

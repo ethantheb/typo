@@ -19,12 +19,21 @@ import "gfx"
 import "ipc"
 import "longpath"
 import sdl "../vendor/sdl3"
+import "term"
 import "uitime"
 
 
 // How long `wait` waits for an idle frame by default
 @(private = "file")
 WAIT_DEFAULT :: 10 * time.Second
+
+// The longest `wait` may ask for
+@(private = "file")
+WAIT_MOST :: 60 * time.Minute
+
+// The furthest from the window's corner a click may be
+@(private = "file")
+CLICK_MOST :: 100_000
 
 // Log lines kept for `log`
 @(private = "file")
@@ -225,12 +234,15 @@ DRAG_STEPS :: 6
 
 
 // Where a click goes: an element's center, or "x,y" in the layout's units
-@(private = "file")
+@(private)
 click_target :: proc(target: string) -> (pos: [2]f32, ok: bool) {
 	if comma := strings.index_byte(target, ','); comma > 0 {
 		x, x_ok := strconv.parse_f32(strings.trim_space(target[:comma]))
 		y, y_ok := strconv.parse_f32(strings.trim_space(target[comma + 1:]))
-		return {x, y}, x_ok && y_ok
+
+		// "nan" and "inf" parse too, and are nowhere
+		place := abs(x) <= CLICK_MOST && abs(y) <= CLICK_MOST
+		return {x, y}, x_ok && y_ok && place
 	}
 
 	r, found := element_rect(element_id(target))
@@ -291,6 +303,17 @@ control_capture :: proc() {
 }
 
 
+// How long a request may take: the seconds it asked for, at most `most`, or
+// `default` when it asked for none (0) or for what is no time (nan)
+@(private)
+asked_timeout :: proc(seconds: f64, default, most: time.Duration) -> time.Duration {
+	asked := seconds > 0
+	if !asked do return default
+	if seconds >= time.duration_seconds(most) do return most
+	return time.Duration(seconds * f64(time.Second))
+}
+
+
 // At the end of a frame: a wait under way is answered once a frame after it
 // had nothing to do; else another frame is asked for, until its time is up
 control_frame_end :: proc() {
@@ -300,10 +323,11 @@ control_frame_end :: proc() {
 		return
 	}
 
-	limit := WAIT_DEFAULT
-	if job.args.timeout > 0 do limit = time.Duration(job.args.timeout * f64(time.Second))
+	fonts_opening := gfx.fallbacks_opening(&gfx.text_system)
+	busy := !g.sleeping || g.animating || fonts_opening || shell_starting()
+	limit := asked_timeout(job.args.timeout, WAIT_DEFAULT, WAIT_MOST)
 	switch {
-	case g.frame > job.frame && g.sleeping && !g.animating:
+	case g.frame > job.frame && !busy:
 		job_reply(job, .Ok, `{"idle":true}`)
 	case time.tick_since(job.start) > limit:
 		problem := fmt.tprintf("typo was still busy after %v", limit)
@@ -311,6 +335,19 @@ control_frame_end :: proc() {
 	case:
 		wake_main_loop(nil)
 	}
+}
+
+
+// Whether a terminal's shell is still being started, on its thread
+@(private)
+shell_starting :: proc() -> bool {
+	for p in g.panes.open {
+		t, is_terminal := p.content.(^Terminal)
+		if is_terminal && t.initialized && term.session_starting(&t.session) {
+			return true
+		}
+	}
+	return false
 }
 
 

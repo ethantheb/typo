@@ -2,6 +2,8 @@ package editor
 
 
 import "core:math"
+import "core:slice"
+import "core:time"
 
 import clay "../vendor/clay-odin"
 import "gfx"
@@ -263,23 +265,21 @@ update_scroll_containers :: proc() {
 		}
 	}
 
-	// The wheel. Of the lists under the pointer, the last declared is the one on top
-	target: u32
+	// The wheel
+	target := list_for_wheel(lists[:n])
 	before: f32
-	if g.wheel != {} {
-		for i := n - 1; i >= 0; i -= 1 {
-			if !clay.PointerOver({id = lists[i]}) do continue
-
-			if data := scroll_data(lists[i]); data.found {
-				target, before = lists[i], data.scrollPosition.y
-				per_notch := WHEEL_STEP * f32(g.settings.scroll_lines) / WHEEL_LINES
-				step := wheel_amount(g.settings.touchpad_speed) * per_notch
-				if data.config.vertical do data.scrollPosition.y += step.y
-				if data.config.horizontal do data.scrollPosition.x += step.x
-			}
-			break
-		}
+	if target != 0 && !wheel_takes(target, reach = true, over = !g.scroll.on_area) {
+		target = 0
 	}
+	if target != 0 {
+		data := scroll_data(target)
+		before = data.scrollPosition.y
+		per_notch := WHEEL_STEP * f32(g.settings.scroll_lines) / WHEEL_LINES
+		step := wheel_amount(g.settings.touchpad_speed) * per_notch
+		if data.config.vertical do data.scrollPosition.y += step.y
+		if data.config.horizontal do data.scrollPosition.x += step.x
+	}
+	g.scroll.on_area = false
 
 	// Keeps every container's position within its content
 	clay.UpdateScrollContainers(false, {}, g.dt)
@@ -347,6 +347,46 @@ update_scroll_containers :: proc() {
 }
 
 
+// The list the wheel is for: the one a gesture under way scrolls, else the one
+// under the pointer, past a card that has nothing to scroll. 0 if none
+@(private = "file")
+list_for_wheel :: proc(lists: []u32) -> u32 {
+	through := ui_interactive(through_cards = true)
+	scrolled, is_list := g.scroll.owner.(u32)
+	if is_list && slice.contains(lists, scrolled) && scroll_data(scrolled).found {
+		if through || clay.PointerOver({id = scrolled}) {
+			return scrolled
+		}
+	}
+
+	on_top := list_under_pointer(lists)
+	under_card := on_top == 0 && through && !ui_interactive()
+	return under_card ? list_under_pointer(lists, through_card = true) : on_top
+}
+
+
+// The list under the pointer with more than it shows, if any. The last declared
+// is the one on top. Clay doesn't see one under a card (`through_card` does)
+@(private = "file")
+list_under_pointer :: proc(lists: []u32, through_card := false) -> u32 {
+	#reverse for id in lists {
+		over := through_card ? pointer_in({id = id}) : clay.PointerOver({id = id})
+		if !over do continue
+
+		data := scroll_data(id)
+		if !data.found do continue
+
+		content, room := data.contentDimensions, data.scrollContainerDimensions
+		taller := data.config.vertical && content.height > room.height + 0.5
+		wider := data.config.horizontal && content.width > room.width + 0.5
+		if taller || wider {
+			return id
+		}
+	}
+	return 0
+}
+
+
 // Where a list's easing came to rest, kept for the next wheel input
 @(private = "file")
 keep_rest :: proc(rest: Scroll_Rest) {
@@ -379,4 +419,172 @@ take_rest :: proc(id: u32, at: f32) -> f32 {
 		return r.shown == at ? r.target : at
 	}
 	return at
+}
+
+
+// --- A scroll under way ------------------------------------------------------------
+
+// A wheel gesture (notches one after another, a touchpad's stroke with its
+// momentum) goes on to what it began over, whatever comes under the pointer
+// meanwhile: a hover, the completion list, a pane easing by. It ends once the
+// wheel rests, the pointer goes elsewhere, or what it scrolls is gone or under
+// a popup. A card the pointer is on (a hover, a tooltip, a list by the caret)
+// takes one only if it has something to scroll, then to the gesture's end; else
+// the wheel goes to what is under the card.
+//
+// While what is under the pointer scrolls, by the wheel, a scroll bar or keys,
+// hovers and tooltips are held back (tips_held), and after it until the pointer
+// moves: the text or row that came to rest under it wasn't pointed at
+
+// How long after its last input a gesture ends
+@(private = "file")
+WHEEL_GESTURE :: 500 * time.Millisecond
+
+// How far (logical pixels) the pointer may drift from where a gesture began: a
+// hand turning the wheel moves the mouse a little
+@(private = "file")
+WHEEL_DRIFT :: 10
+
+// What the wheel scrolls: a list, by its id, or a view (an editor, a diff, a
+// terminal, a text area)
+Wheel_Owner :: union {
+	u32,
+	rawptr,
+}
+
+// Something that scrolls and where it is scrolled to
+@(private = "file")
+Scroll_Place :: struct {
+	what: Wheel_Owner,
+	at:   [2]f64,
+}
+
+Scroll_State :: struct {
+	// The gesture
+	owner:   Wheel_Owner, // nil when none is under way
+	seen:    u64,         // the last frame its owner was there to scroll
+	last:    time.Tick,   // the wheel's last input
+	from:    [2]f32,      // where the pointer was as it began
+	on_area: bool,        // over a text area that scrolls, which takes it before its list
+
+	// Holding tips back
+	held:    bool,
+	held_at: [2]f32,       // where the pointer was as the scroll went on
+	under:   Scroll_Place, // what is under the pointer, as of last frame
+}
+
+
+// Before the frame's wheel goes anywhere: ends a gesture that is over, and
+// notes what scrolled under the pointer since the last frame
+scroll_frame :: proc() {
+	s := &g.scroll
+
+	drift := g.mouse_pos - s.from
+	near := abs(drift.x) <= WHEEL_DRIFT && abs(drift.y) <= WHEEL_DRIFT
+	rested := time.tick_since(s.last) > WHEEL_GESTURE
+	gone := s.seen + 1 < g.frame
+	if rested || !near || gone {
+		s.owner = nil
+	}
+
+	if g.wheel != {} {
+		s.last = time.tick_now()
+		if s.owner == nil do s.from = g.mouse_pos
+	}
+
+	// Scrolled by anything, the wheel's easing included. A scroll bar's drag
+	// takes the pointer along
+	under := scroll_under_pointer()
+	moving := under.what != nil && under.what == s.under.what && under.at != s.under.at
+	s.under = under
+	if moving && (!s.held || g.mouse_down) {
+		hold_tips()
+	}
+
+	if s.held && !moving && s.owner == nil && g.mouse_pos != s.held_at {
+		s.held = false
+	}
+}
+
+
+// Whether the wheel scrolls `owner` this frame: a gesture's first taker keeps
+// it. `reach` tells whether the wheel can get there (no popup over it), `over`
+// whether the pointer is on it. Called every frame, input or not
+wheel_takes :: proc(owner: Wheel_Owner, reach, over: bool) -> bool {
+	s := &g.scroll
+	if !reach do return false
+
+	if s.owner == nil && over && g.wheel != {} {
+		s.owner = owner
+	}
+	if s.owner != owner do return false
+
+	s.seen = g.frame
+	if g.wheel == {} do return false
+
+	if !is_tip_list(owner) do hold_tips()
+	return true
+}
+
+
+// Whether hovers and tooltips wait for the pointer to move, as what is under
+// it scrolls or did since
+tips_held :: proc() -> bool {
+	return g.scroll.held
+}
+
+
+// Whether the wheel turned since `at`
+wheel_since :: proc(at: time.Tick) -> bool {
+	return time.tick_diff(at, g.scroll.last) > 0
+}
+
+
+// Whether frames must keep coming: the pointer moved, and tips are let go once
+// the scroll is over
+tips_held_busy :: proc() -> bool {
+	return g.scroll.held && g.mouse_pos != g.scroll.held_at
+}
+
+
+@(private = "file")
+hold_tips :: proc() {
+	g.scroll.held = true
+	g.scroll.held_at = g.mouse_pos
+}
+
+
+// Whether it is the list a hover or a tooltip scrolls in: scrolling that keeps it
+@(private = "file")
+is_tip_list :: proc(owner: Wheel_Owner) -> bool {
+	list, is_list := owner.(u32)
+	if !is_list do return false
+
+	tooltip_body := clay.ID("TooltipBody", g.tooltip.id)
+	return list == clay.ID("LspHoverBody").id || list == tooltip_body.id
+}
+
+
+// What scrolls under the pointer, by last frame's layout: a list, else the
+// editor or diff of the pane there
+@(private = "file")
+scroll_under_pointer :: proc() -> Scroll_Place {
+	#reverse for id in smooth.lists[:smooth.n_lists] {
+		if !clay.PointerOver({id = id}) do continue
+		if is_tip_list(id) do return {}
+
+		if data := scroll_data(id); data.found {
+			at := data.scrollPosition^
+			return {id, {f64(at.x), f64(at.y)}}
+		}
+	}
+
+	p := pane_under_pointer()
+	if p == nil do return {}
+
+	#partial switch c in p.content {
+	case ^Editor:    return {rawptr(c), {f64(c.scroll_x), c.scroll_y}}
+	case ^Diff_View: return {rawptr(c), {f64(c.scroll_x), c.scroll_y}}
+	}
+	return {}
 }

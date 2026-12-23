@@ -2,18 +2,23 @@ package editor
 
 // Workspace edits from language servers: a rename's answer, or a server's
 // workspace/applyEdit. Files open in an editor are edited there, one undo step
-// each, and left unsaved. Files that aren't open are rewritten on disk, after a
-// dialog says how many, on a thread of their own (each only if it is still as
-// the server read it). Nothing changes if an open file changed since the server
-// worked the edit out. A server's request is answered once it is all done
+// each, and left unsaved. Files that aren't open are rewritten on disk, on a
+// thread of their own (each only if it is still as the server read it). A
+// dialog naming them asks first, and about any file outside the project (a
+// library's, which the server also sees), open or not; one on another machine
+// was refused as the edit was read. Nothing changes if an open file changed
+// since the server worked the edit out. A server's request is answered once it
+// is all done
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 
 import "buffer"
+import "gfx"
 import "langs"
 import "lsp"
 import "textedit"
@@ -78,9 +83,10 @@ lsp_apply_workspace_edit :: proc(c: ^langs.Client, edit: lsp.Workspace_Edit, rep
 		return
 	}
 
-	// Files on disk: asked first, unless a dialog is up already
-	on_disk := files_on_disk(&ed.pending.edit)
-	if len(on_disk) == 0 {
+	// Files on disk or outside the project: asked first, unless a dialog is up
+	// already
+	files := files_asked_about(&ed.pending.edit)
+	if len(files.outside) == 0 && len(files.on_disk) == 0 {
 		edit_open_files(&ed.pending.edit)
 		finish(true, "")
 		return
@@ -90,16 +96,136 @@ lsp_apply_workspace_edit :: proc(c: ^langs.Client, edit: lsp.Workspace_Edit, rep
 		return
 	}
 
-	message := fmt.tprintf(
-		"%s also changes %d %s that %s open. %s changed on disk, which undo can't take back.",
-		ed.pending.what,
-		len(on_disk),
-		len(on_disk) == 1 ? "file" : "files",
-		len(on_disk) == 1 ? "isn't" : "aren't",
-		len(on_disk) == 1 ? "It is" : "They are",
-	)
-	buttons := []Dialog_Button{{"Change files", .Primary}, {"Cancel", .Normal}}
-	dialog_show("Change files that aren't open?", message, .Alert, buttons, 0, 1, Applying_Edit{})
+	// Outside the project, Enter is no agreement
+	outside := len(files.outside) > 0
+	title := outside ? "Change files outside the project?" : "Change files that aren't open?"
+	buttons := []Dialog_Button {
+		{"Change files", outside ? .Danger : .Primary},
+		{"Cancel", .Normal},
+	}
+	message := edit_question(ed.pending.what, files, dialog_message_room())
+	dialog_show(title, message, .Alert, buttons, outside ? 1 : 0, 1, Applying_Edit{})
+}
+
+
+// The files an edit is asked about, as the dialog names them (temp)
+@(private)
+Asked_Files :: struct {
+	outside: []string, // outside the project, open or not: their full paths
+	on_disk: []string, // in the project and not open: their paths in it
+}
+
+// How many files of each kind the dialog names, if the window has the room
+@(private)
+ASKED_FILES_SHOWN :: 6
+
+
+@(private = "file")
+files_asked_about :: proc(edit: ^lsp.Workspace_Edit) -> Asked_Files {
+	outside := make([dynamic]string, context.temp_allocator)
+	on_disk := make([dynamic]string, context.temp_allocator)
+	for fe in edit.files {
+		e := editor_of_edit(fe)
+		real := e != nil ? e.real : fe.real
+		switch {
+		case !file_in_project(fe.path, real):
+			append(&outside, real != "" ? real : fe.path)
+		case e == nil:
+			append(&on_disk, relative_to_root(fe.path))
+		}
+	}
+	return {outside[:], on_disk[:]}
+}
+
+
+// Whether a file is in the project's folder: by where both really are when
+// that is known, so a link in the project leading out of it (a package
+// manager's, to its store) is outside, and a project opened by a junction's or
+// a subst drive's name holds its files; else as the paths are written
+@(private)
+file_in_project :: proc(path, real: string) -> bool {
+	root := g.workspace.root
+	if root == "" do return false
+
+	real_root := g.project.real_root
+	if real != "" && real_root != "" {
+		return written_within(real, real_root)
+	}
+	return written_within(path, root)
+}
+
+
+// What the dialog asks: the files outside the project first, then those that
+// aren't open, the first few of each named, a line each, as many as `room`
+// allows and one at least (temp)
+@(private)
+edit_question :: proc(what: string, files: Asked_Files, room: Message_Room) -> string {
+	UNDONE :: "Files that aren't open are changed on disk, which undo can't take back."
+
+	parts := make([dynamic]string, context.temp_allocator)
+	outside, on_disk := len(files.outside), len(files.on_disk)
+
+	// What comes before the names of each kind
+	outside_head, on_disk_head: string
+	if outside > 0 {
+		noun := outside == 1 ? "file" : "files"
+		outside_head = fmt.tprintf("%s changes %d %s outside the project:", what, outside, noun)
+	}
+	if on_disk > 0 {
+		subject := outside > 0 ? "It" : what
+		noun := on_disk == 1 ? "file that isn't open" : "files that aren't open"
+		on_disk_head = fmt.tprintf("%s also changes %d %s:", subject, on_disk, noun)
+	}
+
+	// The lines left for each kind's names, one of them for how many more
+	kinds := 0
+	lines := room.lines - lines_of(UNDONE, room.width)
+	for head in ([]string{outside_head, on_disk_head}) {
+		if head == "" do continue
+		kinds += 1
+		lines -= lines_of(head, room.width) + 1 // and a blank one
+	}
+	shown := clamp(lines / max(kinds, 1) - 1, 1, ASKED_FILES_SHOWN)
+
+	if outside > 0 do append(&parts, files_named(outside_head, files.outside, shown, room.width))
+	if on_disk > 0 do append(&parts, files_named(on_disk_head, files.on_disk, shown, room.width))
+	append(&parts, UNDONE)
+	return strings.join(parts[:], "\n\n", context.temp_allocator)
+}
+
+
+// About how many lines a text takes, broken at words (at most a tenth of a line
+// lost to each break)
+@(private = "file")
+lines_of :: proc(text: string, width: f32) -> int {
+	if width <= 0 do return 1
+
+	total := gfx.text_width(&gfx.text_system, .Body, FONT_SIZE_SMALL, text)
+	return int(math.ceil(1.1 * total / width))
+}
+
+
+// `head`, then the first files, each cut in its middle to a line (temp)
+@(private = "file")
+files_named :: proc(head: string, names: []string, shown: int, width: f32) -> string {
+	lines := make([]string, len(names), context.temp_allocator)
+	for name, i in names {
+		if i > shown do break // not named
+		lines[i] = fitted_middle(name, width, FONT_SIZE_SMALL)
+	}
+	return strings.concatenate({head, "\n", first_lines(lines, shown)}, context.temp_allocator)
+}
+
+
+// The first of a list for a dialog, a line each, and how many more there are
+// (temp)
+@(private = "file")
+first_lines :: proc(all: []string, most: int) -> string {
+	// One more than fit is named, not counted
+	shown := len(all) <= most + 1 ? len(all) : most
+	list := strings.join(all[:shown], "\n", context.temp_allocator)
+	if shown == len(all) do return list
+	return fmt.tprintf("%s\nand %d more", list, len(all) - shown)
 }
 
 
@@ -159,12 +285,13 @@ lsp_edits_frame :: proc() {
 	}
 
 	// The files that couldn't be changed
+	width := dialog_message_room().width
 	lines := make([dynamic]string, context.temp_allocator)
 	for f in w.failed {
-		name := relative_to_root(w.files[f.index].path)
+		name := fitted_middle(relative_to_root(w.files[f.index].path), width, FONT_SIZE_SMALL)
 		append(&lines, fmt.tprintf("%s: %s", name, f.reason))
 	}
-	list := strings.join(lines[:], "\n", context.temp_allocator)
+	list := first_lines(lines[:], ASKED_FILES_SHOWN)
 	if !g.dialog.open do show_notice("Some files weren't changed", list)
 	finish(false, list, quiet = true)
 }
@@ -172,9 +299,22 @@ lsp_edits_frame :: proc() {
 
 // The server's workspace/applyEdit: made, then answered
 lsp_apply_edit_request :: proc(c: ^langs.Client, x: ^lsp.Apply_Edit) {
-	what := x.label != "" ? x.label : fmt.tprintf("A change from %s", c.name)
+	what := fmt.tprintf("A change from %s", c.name)
+	if x.label != "" do what = edit_label(x.label)
 	lsp_apply_workspace_edit(c, x.edit, x.id, what)
 	x.edit = {}
+}
+
+
+// A server's name for its edit as the dialog shows it (temp): one short line,
+// so it can't push the files out of view
+@(private)
+edit_label :: proc(label: string) -> string {
+	LONGEST :: 80
+	line, _ := strings.replace_all(label, "\n", " ", context.temp_allocator)
+	line, _ = strings.replace_all(line, "\r", " ", context.temp_allocator)
+	if len(line) <= LONGEST do return line
+	return strings.concatenate({cut_text(line, LONGEST), "…"}, context.temp_allocator)
 }
 
 
@@ -209,13 +349,22 @@ clear_failures :: proc(w: ^File_Writing) {
 }
 
 
+// The editor of an edit's file, if one has it open, by whatever path: the
+// server may name a file by where a link leads when typo opened it by the
+// link, and the file isn't changed on disk under its editor
+@(private = "file")
+editor_of_edit :: proc(fe: lsp.File_Edit) -> ^Editor {
+	return editor_of_file(fe.path, fe.real)
+}
+
+
 // Why an edit can't be made now, or "": an open file changed since the server
 // read it, or a file open in an editor (but not on the server) has unsaved
 // changes or isn't what the server read
 @(private = "file")
 check_edit :: proc(edit: ^lsp.Workspace_Edit) -> string {
 	for fe in edit.files {
-		e := editor_with_path(fe.path)
+		e := editor_of_edit(fe)
 		name := relative_to_root(fe.path)
 
 		switch {
@@ -242,7 +391,7 @@ check_edit :: proc(edit: ^lsp.Workspace_Edit) -> string {
 files_on_disk :: proc(edit: ^lsp.Workspace_Edit) -> []lsp.File_Edit {
 	out := make([dynamic]lsp.File_Edit, context.temp_allocator)
 	for fe in edit.files {
-		if !fe.open && editor_with_path(fe.path) == nil {
+		if !fe.open && editor_of_edit(fe) == nil {
 			append(&out, fe)
 		}
 	}
@@ -255,7 +404,7 @@ files_on_disk :: proc(edit: ^lsp.Workspace_Edit) -> []lsp.File_Edit {
 @(private = "file")
 edit_open_files :: proc(edit: ^lsp.Workspace_Edit) {
 	for fe in edit.files {
-		e := editor_with_path(fe.path)
+		e := editor_of_edit(fe)
 		if e == nil do continue
 
 		length := buffer.length(e.buf)

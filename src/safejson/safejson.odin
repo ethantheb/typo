@@ -83,6 +83,15 @@ parse :: proc(
 }
 
 
+// A number written as a float (1.0, 2e3) as a whole one; false for one past
+// what an int holds (1e999 reads as infinity), whose cast could be anything
+whole :: proc(f: json.Float) -> (n: int, ok: bool) {
+	LIMIT :: 1 << 53
+	fits := f >= -LIMIT && f <= LIMIT
+	return fits ? int(f) : 0, fits
+}
+
+
 // Reads text into a struct, unless it nests past MAX_DEPTH. What a failed read
 // made stays in `allocator`, which should be an arena
 unmarshal :: proc(text: string, out: ^$T, allocator := context.temp_allocator) -> Problem {

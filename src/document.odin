@@ -34,6 +34,7 @@ Document :: struct {
 	hl:         syntax.Highlighter,
 	md:         ^markdown.Doc,      // block structure of a Markdown file, else nil
 	new_file:   bool,               // path doesn't exist yet; the first save creates it
+	bom:        bool,               // the file starts with a byte order mark, not in `text`
 	large:      bool,               // over LARGE_FILE_BYTES: not sent to language servers
 	status:     File_Status,
 	load:       Load_State,         // while Loading (file_load.odin)
@@ -65,8 +66,20 @@ all_documents :: proc() -> []^Document {
 }
 
 
-// The document of a file, if it is open (paths compare without case on Windows)
+// The document of a file, if it is open (paths compare without case on Windows).
+// A file being renamed has both names until that lands
 document_with_path :: proc(path: string) -> ^Document {
+	if d := document_named(path); d != nil {
+		return d
+	}
+
+	other := name_while_renaming(path)
+	return other != "" ? document_named(other) : nil
+}
+
+
+@(private = "file")
+document_named :: proc(path: string) -> ^Document {
 	for p in g.panes.open {
 		e := pane_editor(p)
 		if e != nil && e.doc != nil && same_path(e.doc.file, path) {
@@ -81,6 +94,23 @@ document_with_path :: proc(path: string) -> ^Document {
 editor_with_path :: proc(path: string) -> ^Editor {
 	d := document_with_path(path)
 	return d != nil ? d.views[0] : nil
+}
+
+
+// An editor of a file, if it is open: by its path, else by where that really
+// leads (`real`, "" when not known), as a file has more names than the one it
+// was opened by (through a link, a subst drive, a short name)
+editor_of_file :: proc(path, real: string) -> ^Editor {
+	e := editor_with_path(path)
+	if e != nil do return e
+	if real == "" do return nil
+
+	for d in all_documents() {
+		if d.real != "" && same_path(d.real, real) {
+			return d.views[0]
+		}
+	}
+	return nil
 }
 
 

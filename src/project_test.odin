@@ -6,6 +6,9 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
+
+import "term"
 
 // Projects: their settings layered over the user's, pinned files kept in
 // .typo/settings.toml, each project's state saved and restored by itself, and
@@ -114,6 +117,12 @@ test_project_pins_persist :: proc(t: ^testing.T) {
 	project_pins_read({"sub/x.md", "sub/x.md", "other.txt"})
 	expect_files(t, g.project.pinned[:], {x, in_dir(root, "other.txt")})
 	project_unpin(in_dir(root, "other.txt"))
+
+	// Not those a repository's file has on another machine
+	when ODIN_OS == .Windows {
+		project_pins_read({`\\host\share\a.txt`, "//host/share/b.txt", "NUL", "sub/x.md"})
+		expect_files(t, g.project.pinned[:], {x})
+	}
 
 	// A folder renamed in typo: the pin follows
 	project_pins_renamed(in_dir(root, "sub"), in_dir(root, "lib"))
@@ -283,10 +292,11 @@ open_project :: proc(root: string) {
 
 // Closes what open_project opened and what a test did in it: the panes, the
 // project, recent files, the tree, state.json, the config thread and the
-// language servers
+// language servers. Its shells have ended after, so its folder can go
 @(private)
 close_test_project :: proc() {
 	panes_destroy()
+	term.shells_wait(10 * time.Second)
 	project_destroy()
 	recent_destroy(&g.recent)
 	workspace_destroy(&g.workspace)

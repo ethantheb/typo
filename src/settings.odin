@@ -22,11 +22,11 @@ import "textedit"
 // if set), and over it the open project's .typo/settings.toml, where a value
 // set wins for that project (project.odin). The values in effect, read through
 // g.settings, are worked out from the two (settings_resolve). Keybindings and
-// language servers' tables are the user's only, as are settings marked
-// user_only. A change made in typo is edited into its file in place, only the
-// keys it changed (settings_file.odin), and a file edited by hand is read
-// again; after startup both files are read and written on the config thread
-// (config_io.odin).
+// language servers' tables are the user's only, as are the settings
+// project_policy says. A change made in typo is edited into its file in place,
+// only the keys it changed (settings_file.odin), and a file edited by hand is
+// read again; after startup both files are read and written on the config
+// thread (config_io.odin).
 //
 // Each setting is described once in SETTINGS; loading, saving, resetting and
 // the settings window all work from that table
@@ -273,7 +273,6 @@ Setting_Info :: struct {
 	heading:     string, // starts a group under this subheading (to the next one)
 	picker:      bool, // a string setting chosen from a list (see settings_ui.odin)
 	slider:      bool, // a number setting dragged along a track, shown as a percentage
-	user_only:   bool, // not set per project: it applies before or across projects
 }
 
 SETTINGS := [Setting]Setting_Info {
@@ -302,7 +301,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Reopen the last project, with its files and terminals.",
 		keywords    = "startup reopen workspace panes session project",
 		default     = true,
-		user_only   = true,
 	},
 	.Recent_Files = {
 		section     = .General,
@@ -515,7 +513,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Vertical guide lines at these columns, e.g. \"80, 100\".",
 		keywords    = "ruler column guide margin line length wrap",
 		default     = "",
-		user_only   = true, // free text
 	},
 	.Highlight_Words = {
 		section     = .Editing,
@@ -540,7 +537,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Program new terminals run, e.g. \"pwsh -NoLogo\". Empty uses the default.",
 		keywords    = "pwsh powershell cmd bash command line",
 		default     = "",
-		user_only   = true, // a project's settings must not run programs
 	},
 	.Terminal_Backend = {
 		section     = .Terminal,
@@ -588,7 +584,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Run new terminals in a faster console, from Windows Terminal.",
 		keywords    = "conpty openconsole windows terminal",
 		default     = true,
-		user_only   = true,
 	},
 	.Renderer = {
 		section     = .Advanced,
@@ -596,7 +591,6 @@ SETTINGS := [Setting]Setting_Info {
 		description = "Graphics backend. \"auto\" picks one. Applies on restart.",
 		default     = "auto",
 		choices     = []string{"auto", "direct3d11", "direct3d12", "vulkan", "gpu", "opengl"},
-		user_only   = true,
 	},
 	.Show_Fps = {
 		section     = .Advanced,
@@ -724,7 +718,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "agent typo ctl control permission screenshot see",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true, // a repository must not decide what agents may do
 	},
 	.Agent_Open = {
 		section     = .Permissions,
@@ -734,7 +727,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "agent typo ctl control permission move focus diff git",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Agent_Close = {
 		section     = .Permissions,
@@ -744,7 +736,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "agent typo ctl control permission",
 		default     = "ask",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Agent_Run = {
 		section     = .Permissions,
@@ -755,7 +746,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "agent typo ctl control permission terminal command shell keys click",
 		default     = "deny",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Agent_Restart = {
 		section     = .Permissions,
@@ -765,7 +755,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "agent typo ctl control permission",
 		default     = "deny",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Terminal_Look = {
 		section     = .Permissions,
@@ -777,7 +766,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "terminal typo ctl control permission screenshot see",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Terminal_Open = {
 		section     = .Permissions,
@@ -787,7 +775,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "terminal typo ctl control permission move focus diff git",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Terminal_Close = {
 		section     = .Permissions,
@@ -797,7 +784,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "terminal typo ctl control permission",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Terminal_Run = {
 		section     = .Permissions,
@@ -807,7 +793,6 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "terminal typo ctl control permission command shell keys click",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
 	.Terminal_Restart = {
 		section     = .Permissions,
@@ -817,8 +802,75 @@ SETTINGS := [Setting]Setting_Info {
 		keywords    = "terminal typo ctl control permission",
 		default     = "allow",
 		choices     = []string{"allow", "ask", "deny"},
-		user_only   = true,
 	},
+}
+
+
+// What a project's settings file may do with a setting
+Project_Policy :: enum {
+	Any,      // set it
+	Only_Off, // turn it off where the user has it on, never on
+	Never,    // the user's only
+}
+
+
+// Each setting's policy. A project's settings come with its repository, which
+// the user may only be looking at: they decide how the project's files look
+// and are edited, never what runs, what outlives the window, what typo asks
+// before it does, or what the whole window is. The switch names every setting,
+// so a new one doesn't compile until it is placed here
+project_policy :: proc(x: Setting) -> Project_Policy {
+	switch x {
+	// What runs: the shell and its console, and herdr-core, whose terminals
+	// go on after typo
+	case .Terminal_Shell, .Terminal_Backend, .Bundled_Conpty:
+		return .Never
+
+	// Language servers run the project's own code (build scripts, macros). A
+	// project may do without them
+	case .Lsp_Enabled:
+		return .Only_Off
+
+	// What agents and programs in terminals may do
+	case .Agent_Look, .Agent_Open, .Agent_Close, .Agent_Run, .Agent_Restart,
+	     .Terminal_Look, .Terminal_Open, .Terminal_Close, .Terminal_Run, .Terminal_Restart:
+		return .Never
+
+	// What typo asks first: without it, a session naming a huge file would
+	// read it into memory as the project opens
+	case .Ask_Above_Mb:
+		return .Never
+
+	// Read before a project is, or the whole window's (the frame rate keeps
+	// frames coming)
+	case .Restore_Session, .Renderer, .Show_Fps:
+		return .Never
+
+	case .Recent_Files, .Theme, .Ui_Font, .Sidebar_Side, .Font_Family, .Font_Size, .Font_Weight,
+	     .Line_Height, .Letter_Spacing, .Animated_Caret, .Caret_Trail, .Text_Contrast,
+	     .Text_Antialiasing:
+		return .Any
+
+	case .Auto_Close, .Insert_Spaces, .Indent_Size, .Detect_Indentation, .Trim_Whitespace,
+	     .Final_Newline, .Highlight_Words, .Highlight_Brackets:
+		return .Any
+
+	// Free text, but only read as columns (ruler_columns)
+	case .Rulers:
+		return .Any
+
+	case .Smooth_Scroll, .Scroll_Lines, .Touchpad_Speed, .Terminal_Smooth, .Terminal_Lines,
+	     .Terminal_Touchpad:
+		return .Any
+
+	case .Markdown_View, .Markdown_Font, .Markdown_Font_Size, .Markdown_Line_Height,
+	     .Markdown_Max_Width:
+		return .Any
+
+	case .Words, .Words_Min_Length, .Words_In_Text_Files, .Lsp_Fetch_Timeout, .Lsp_Hover_Delay:
+		return .Any
+	}
+	return .Never
 }
 
 
@@ -976,6 +1028,12 @@ settings_clear_project :: proc(s: ^Settings) {
 // user's
 settings_resolve :: proc(s: ^Settings) {
 	for x in Setting {
+		// Turned on again for the project: it follows the user's
+		on, is_bool := setting_value(&s.project.values, x).(^bool)
+		if is_bool && on^ && project_policy(x) == .Only_Off {
+			s.project.set -= {x}
+		}
+
 		from := x in s.project.set ? &s.project.values : &s.user
 		setting_copy(&s.values, from, x)
 	}
@@ -1038,6 +1096,16 @@ settings_init :: proc(s: ^Settings) {
 	mtime, _ := os.last_write_time_by_name(s.path)
 	if unread do mtime = CONFIG_READ_AGAIN
 	config_watch(.User_Settings, s.path, mtime)
+}
+
+
+// Saves are written down beside settings.toml while they are under way
+// (savefile/journal.odin)
+saves_journal_init :: proc() {
+	if g.settings.path == "" do return
+
+	folder, _ := os.join_path({os.dir(g.settings.path), "saves"}, context.temp_allocator)
+	savefile.journal_set(folder)
 }
 
 
@@ -1130,10 +1198,15 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 		}
 		if !found do continue
 
+		policy := scope == .Project ? project_policy(x) : .Any
+		on, _ := v.(bool)
 		switch {
-		case scope == .Project && SETTINGS[x].user_only:
+		case policy == .Never:
 			problem := fmt.tprintf("%s is set in your own settings.toml", path)
 			append(&problems, problem)
+		case policy == .Only_Off && on:
+			why := "%s can only be turned off here; it is turned on in your own settings.toml"
+			append(&problems, fmt.tprintf(why, path))
 		case !set_from_toml(&l.values, x, v):
 			append(&problems, setting_problem(&l.values, x, v, path))
 
@@ -1396,9 +1469,10 @@ set_from_toml :: proc(s: ^Setting_Values, x: Setting, v: toml.Value) -> bool {
 		case i64: n = f64(x)
 		case:     return false
 		}
-		if n < info.min || n > info.max {
-			return false
-		}
+		// Written so nan, which compares false with everything, is refused
+		in_range := n >= info.min && n <= info.max
+		if !in_range do return false
+
 		dst^ = n
 
 	case ^string:

@@ -512,6 +512,34 @@ test_lsp_completion_while_typing :: proc(t: ^testing.T) {
 }
 
 
+// Go to definition into a file on another machine opens nothing and says why
+@(test)
+test_definition_elsewhere :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, false)
+	defer stop_fake_server()
+	e, path := open_focused_file("definition", "fake", "word\n")
+	defer close_focused_file(e, path)
+	testing.expect(t, attach_when_found(e))
+	testing.expect(t, completion_frames(e, completes))
+
+	START :: `{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}`
+	uri := ODIN_OS == .Windows ? "file://typo-test.invalid/s/a.txt" : "untitled:1"
+	result := fmt.tprintf(`{{"uri":%q,"range":%s}}`, uri, START)
+	asked := fmt.tprintf(`{{"method":"textDocument/definition","result":%s}}`, result)
+	c := langs.client_with(&e.lsp, .Definition)
+	lsp.request_json(c.client, "fake/answer", asked)
+
+	testing.expect(t, lsp_go_to_definition(e, 1))
+	completion_frames(e, proc() -> bool {
+		return g.lsp.hover.open || g.pending != nil
+	})
+	testing.expect(t, g.pending == nil)
+	message := g.lsp.hover.message
+	testing.expectf(t, strings.contains(message, "another computer"), "%q", message)
+}
+
+
 // Completion in a second view of a document (an editor pane opened while a
 // diff of the file shows, or a diff's side beside an editor pane): the
 // server's answer reaches the view that asked

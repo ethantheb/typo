@@ -8,7 +8,6 @@ package editor
 
 import "base:runtime"
 import "core:sync"
-import "core:thread"
 
 import "term"
 
@@ -69,8 +68,7 @@ programs_check_start :: proc(panes: []^Pane) -> ^Programs_Check {
 		c.pids[i] = term.session_pid(&t.session)
 	}
 
-	// The default context, which frees the thread's temp memory as it ends
-	thread.create_and_start_with_poly_data(c, programs_check_proc, self_cleanup = true)
+	start_detached(c, programs_check_proc)
 	return c
 }
 

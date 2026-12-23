@@ -120,7 +120,7 @@ persist_note_local :: proc(t: ^Terminal) {
 // Beside a terminal's title, faded: that it ends with typo, where it was to be
 // pinned and couldn't be, the reason in a tooltip. Not a line in the terminal,
 // which ConPTY clears as a shell starts
-persist_title_note :: proc(p: ^Pane) {
+persist_title_note :: proc(p: ^Pane, room: ^f32) {
 	t, is_terminal := p.content.(^Terminal)
 	if !is_terminal || t.persistent || t.why_local == "" {
 		return
@@ -128,7 +128,7 @@ persist_title_note :: proc(p: ^Pane) {
 
 	id := clay.ID("TerminalEndsWithTypo", p.id)
 	if clay.UI(id)({}) {
-		label("ends with typo", gfx.theme.text_faint, FONT_SIZE_SMALL)
+		title_label("ends with typo", gfx.theme.text_faint, room)
 	}
 	tip := fmt.tprintf("Not pinned when it started. %s", t.why_local)
 	tooltip(id, tip)
@@ -142,18 +142,9 @@ persist_new :: proc() -> bool {
 
 
 // Sets what new terminals are (the terminal backend setting): pinned ones run
-// in herdr-core. It changes the value in effect: the project's, if it sets
-// one, else the user's
+// in herdr-core
 persist_set_wanted :: proc(pinned: bool) {
-	s := &g.settings
-	value := pinned ? "herdr" : "local"
-	if .Terminal_Backend in s.project.set {
-		set_string(&s.project.values.terminal_backend, value)
-		project_settings_changed()
-		return
-	}
-
-	set_string(&s.user.terminal_backend, value)
+	set_string(&g.settings.user.terminal_backend, pinned ? "herdr" : "local")
 	settings_changed()
 }
 

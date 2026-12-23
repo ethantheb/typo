@@ -1,6 +1,9 @@
 package mdview
 
 import "base:runtime"
+import "core:encoding/endian"
+import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strconv"
@@ -40,6 +43,25 @@ IMAGE_MAX :: 2048
 @(private)
 IMAGE_EVICT_FRAMES :: 600
 
+// The most an image may be to be decoded at all: its file's bytes, a side and
+// its pixels, by its header. Decoding takes up to 16 bytes a pixel. The images
+// decoded at once share the pixels too (decoding_take)
+@(private)
+IMAGE_FILE_MAX :: 64 << 20
+@(private)
+IMAGE_SIDE_MAX :: 1 << 16
+@(private)
+IMAGE_PIXELS_MAX :: 64 << 20
+
+// A PNG's data that can't inflate past its rows by more than this isn't checked
+@(private = "file")
+IMAGE_INFLATE_FREE :: 64 << 20
+
+// The most bytes of textures kept, in every view: past it the images longest
+// out of view are dropped, and one there is still no room for is refused
+@(private)
+IMAGE_TEXTURES_MAX :: 512 << 20
+
 // Threads decoding images and looking up linked files
 @(private)
 MEDIA_THREADS :: 4
@@ -54,32 +76,60 @@ LOOKING_UP :: "\x00looking up"
 Image_State :: enum u8 {
 	Loading,
 	Ready,
-	Failed, // missing, unreadable, remote, or not a local file's path
+	Failed,  // missing, unreadable, remote, or not a local file's path
+	Refused, // past the limits: too large, or no room beside the others in view
 }
 
 @(private)
 Image :: struct {
 	state:     Image_State,
 	texture:   ^sdl.Texture,
-	w, h:      int, // also while loading again, if it was decoded before
+	w, h:      int,    // also while loading again, if it was decoded before
+	bytes:     int,    // its texture's
+	wants:     int,    // a refused one's, had there been room for it (images_retry)
+	full:      [2]int, // a refused one's size in its file, if its header was read
 	last_used: u64,
 	job:       ^Image_Job,
 }
 
+// What decoding a file gave
+@(private)
+Decoded :: struct {
+	pixels:  []u8,   // RGBA; nil if it can't be shown
+	w, h:    int,
+	full:    [2]int, // its size in the file, once its header was read
+	refused: bool,   // it is past the limits
+}
+
 // Shared with a decoding thread until `done`. Its memory is from the heap
 // allocator, whichever thread frees it
-@(private = "file")
+@(private)
 Image_Job :: struct {
-	path:   string,
-	base:   string, // the folder of the document it was asked for (may_look)
-	done:   bool, // atomic
-	pixels: []u8, // RGBA
-	w, h:   int,
+	path:          string,
+	base:          string, // the folder of the document it was asked for (may_look)
+	done:          bool,   // atomic
+	pixels_held:   int,    // of those decoded at once (decoding_take)
+	pixels_wanted: int,    // while it waits for them
+	using decoded: Decoded,
 }
 
 
-@(private = "file")
+@(private)
 images: map[string]^Image // by full path
+
+// The bytes of every image's texture
+@(private)
+texture_bytes: int
+
+// The pixels of the images being decoded now, and the images waiting for theirs,
+// in turn. None holds a thread while it waits, as lookups run on them too
+@(private)
+decoding: struct {
+	mutex:    sync.Mutex,
+	pixels:   int,
+	waiting:  [dynamic]^Image_Job, // on the heap
+	stopping: bool, // atomic; typo quits: nothing more is decoded
+}
 
 // The size of each image decoded so far, so one whose texture was dropped is
 // laid out at its size while it loads again
@@ -165,35 +215,266 @@ workers_start :: proc() {
 @(private = "file")
 decode_image :: proc(task: thread.Task) {
 	job := (^Image_Job)(task.data)
-	defer {
-		free_all(context.temp_allocator)
-		sync.atomic_store(&job.done, true)
-		if env.wake != nil do env.wake(nil)
+	defer free_all(context.temp_allocator)
+
+	// One that waits for its turn runs again then; it may be running already
+	if !sync.atomic_load(&decoding.stopping) && may_look(job.base, job.path) {
+		outcome := decode_file(job)
+		if outcome == .Waits do return
 	}
 
-	// Read and decode the file
-	if !may_look(job.base, job.path) do return
-	data, err := os.read_entire_file(job.path, runtime.heap_allocator())
-	if err != nil do return
-	defer delete(data, runtime.heap_allocator())
+	decoding_give(job)
+	sync.atomic_store(&job.done, true)
+	if env.wake != nil do env.wake(nil)
+}
 
+
+@(private)
+Decode_Outcome :: enum u8 {
+	Done,  // what it gave is in the job
+	Waits, // for the images being decoded: the job isn't the caller's anymore
+}
+
+
+// Reads and decodes a job's image file, scaled down to IMAGE_MAX. One past the
+// limits is refused, its size known from its header, before it is decoded.
+// Its pixels are the caller's, from the heap allocator, and so is giving back
+// what the job holds (decoding_give)
+@(private)
+decode_file :: proc(job: ^Image_Job) -> Decode_Outcome {
+	d := &job.decoded
+	d^ = {}
+	heap := runtime.heap_allocator()
+	f, open_err := os.open(job.path)
+	if open_err != nil do return .Done
+	defer os.close(f)
+
+	// The file's own size, then its pixels'
+	size, size_err := os.file_size(f)
+	if size_err != nil do return .Done
+	if size > IMAGE_FILE_MAX {
+		d.refused = true
+		return .Done
+	}
+	data, read_err := os.read_entire_file(f, heap)
+	if read_err != nil do return .Done
+	defer delete(data, heap)
+
+	known: bool
+	d.full, known = image_size(data)
+	if !known do return .Done
+	if !image_fits(d.full) {
+		d.refused = true
+		return .Done
+	}
+
+	// Decoded, once the images being decoded leave room for it
+	if !decoding_take(job, d.full.x * d.full.y) do return .Waits
+	if !png_inflates_to_size(data) || sync.atomic_load(&decoding.stopping) {
+		return .Done
+	}
 	w, h, channels: i32
 	pixels := stbi.load_from_memory(raw_data(data), i32(len(data)), &w, &h, &channels, 4)
-	if pixels == nil do return
+	if pixels == nil do return .Done
 	defer stbi.image_free(pixels)
 
 	// Keep its pixels, scaled down if it's too large
-	ow, oh := int(w), int(h)
-	if ow > IMAGE_MAX || oh > IMAGE_MAX {
-		f := f32(IMAGE_MAX) / f32(max(ow, oh))
-		ow, oh = max(int(f32(ow) * f), 1), max(int(f32(oh) * f), 1)
-		job.pixels = make([]u8, ow * oh * 4, runtime.heap_allocator())
-		stbi.resize_uint8(pixels, w, h, 0, raw_data(job.pixels), i32(ow), i32(oh), 0, 4)
+	d.w, d.h = int(w), int(h)
+	if d.w > IMAGE_MAX || d.h > IMAGE_MAX {
+		scale := f32(IMAGE_MAX) / f32(max(d.w, d.h))
+		d.w = max(int(f32(d.w) * scale), 1)
+		d.h = max(int(f32(d.h) * scale), 1)
+		d.pixels = make([]u8, d.w * d.h * 4, heap)
+		stbi.resize_uint8(pixels, w, h, 0, raw_data(d.pixels), i32(d.w), i32(d.h), 0, 4)
 	} else {
-		job.pixels = make([]u8, ow * oh * 4, runtime.heap_allocator())
-		copy(job.pixels, pixels[:ow * oh * 4])
+		d.pixels = make([]u8, d.w * d.h * 4, heap)
+		copy(d.pixels, pixels[:d.w * d.h * 4])
 	}
-	job.w, job.h = ow, oh
+	return .Done
+}
+
+
+// Why a refused image isn't shown, for its box (temp)
+@(private)
+image_refusal :: proc(img: ^Image) -> string {
+	switch {
+	case img.full == {}:
+		return "Image file too large to show"
+	case !image_fits(img.full):
+		return fmt.tprintf("Image too large to show (%d × %d)", img.full.x, img.full.y)
+	}
+	return "Too many large images to show"
+}
+
+
+// Whether an image of this size (from its header, each side positive) is
+// decoded at all
+@(private)
+image_fits :: proc(size: [2]int) -> bool {
+	if size.x > IMAGE_SIDE_MAX || size.y > IMAGE_SIDE_MAX {
+		return false
+	}
+	return size.x * size.y <= IMAGE_PIXELS_MAX
+}
+
+
+// Takes `count` pixels of those decoded at once for a job. Without room for
+// them, or with others waiting, the job waits its turn (false): it is run again,
+// holding them, once there is, and may be before this returns. An image within
+// the limits fits by itself, so each gets its turn
+@(private)
+decoding_take :: proc(job: ^Image_Job, count: int) -> bool {
+	sync.guard(&decoding.mutex)
+	if job.pixels_held == count do return true
+
+	// Its file changed while it waited: in turn for its new size
+	decoding.pixels -= job.pixels_held
+	job.pixels_held = 0
+	job.pixels_wanted = count
+	if decoding.waiting == nil {
+		decoding.waiting = make([dynamic]^Image_Job, runtime.heap_allocator())
+	}
+	append(&decoding.waiting, job)
+	decoding_next(but = job)
+
+	return job.pixels_held == count
+}
+
+
+// Gives back the pixels a job holds, once it is decoded or can't be
+@(private)
+decoding_give :: proc(job: ^Image_Job) {
+	sync.guard(&decoding.mutex)
+	if job.pixels_held == 0 do return
+
+	decoding.pixels -= job.pixels_held
+	job.pixels_held = 0
+	decoding_next()
+}
+
+
+// Hands pixels to the images waiting, in turn, as far as there is room, and
+// runs each (`but` goes on by itself). Under decoding.mutex
+@(private = "file")
+decoding_next :: proc(but: ^Image_Job = nil) {
+	for len(decoding.waiting) > 0 {
+		job := decoding.waiting[0]
+		full := decoding.pixels + job.pixels_wanted > IMAGE_PIXELS_MAX
+		if decoding.pixels > 0 && full {
+			return
+		}
+
+		ordered_remove(&decoding.waiting, 0)
+		decoding.pixels += job.pixels_wanted
+		job.pixels_held = job.pixels_wanted
+		if job != but {
+			thread.pool_add_task(&workers, runtime.heap_allocator(), decode_image, job)
+		}
+	}
+}
+
+
+// An image's size, from its header. stb_image gives none for a PNG it finds
+// too large to decode, which is read here, and a height below zero for a BMP
+// stored from its top row down
+@(private = "file")
+image_size :: proc(data: []u8) -> (size: [2]int, ok: bool) {
+	w, h, channels: i32
+	known := stbi.info_from_memory(raw_data(data), i32(len(data)), &w, &h, &channels)
+	size = {abs(int(w)), abs(int(h))}
+	if known == 0 {
+		at := len(PNG_SIGNATURE)
+		kind, body, _ := png_chunk_at(data, &at)
+		if !strings.has_prefix(string(data), PNG_SIGNATURE) || kind != "IHDR" || len(body) < 8 {
+			return
+		}
+		size.x = int(endian.unchecked_get_u32be(body[0:]))
+		size.y = int(endian.unchecked_get_u32be(body[4:]))
+	}
+	return size, size.x > 0 && size.y > 0
+}
+
+
+@(private = "file")
+PNG_SIGNATURE :: "\x89PNG\r\n\x1a\n"
+
+
+// The chunk of a PNG at `at`, which moves to the next one: its kind and its
+// data, as much as there is of it. Not ok at the file's end
+@(private = "file")
+png_chunk_at :: proc(data: []u8, at: ^int) -> (kind: string, body: []u8, ok: bool) {
+	if at^ + 8 > len(data) do return
+
+	length := int(endian.unchecked_get_u32be(data[at^:]))
+	kind = string(data[at^ + 4:at^ + 8])
+	body = data[at^ + 8:]
+	body = body[:min(length, len(body))]
+	at^ += length + 12
+	return kind, body, true
+}
+
+
+// Whether a PNG's data inflates to no more than its header says (true for
+// other formats, whose decoders write only the pixels of the header's size).
+// stb_image inflates all of it whatever the size, so a few MB of zeros would
+// take gigabytes. Data too short to do so isn't inflated to find out
+@(private)
+png_inflates_to_size :: proc(data: []u8) -> bool {
+	DEFLATE_MOST     :: 1032     // bytes a byte of deflated data can become
+	SLACK            :: 64 << 10 // encoders may leave some more than the rows
+	PIXEL_BYTES_MOST :: 8        // four channels of 16 bits
+	if !strings.has_prefix(string(data), PNG_SIGNATURE) do return true
+
+	// The header's rows, each with its filter's byte (interlaced, up to twice
+	// as many rows), and the pieces of the data
+	heap := runtime.heap_allocator()
+	pieces := make([dynamic]u8, heap)
+	defer delete(pieces)
+	most := 0
+	bare := false // an iPhone's PNG: deflated without zlib's header
+	at := len(PNG_SIGNATURE)
+	for {
+		kind, body, ok := png_chunk_at(data, &at)
+		if !ok || kind == "IEND" {
+			break
+		}
+
+		switch kind {
+		case "CgBI":
+			bare = true
+		case "IDAT":
+			append(&pieces, ..body)
+		case "IHDR":
+			if len(body) < 13 do return false
+			w := int(endian.unchecked_get_u32be(body[0:]))
+			h := int(endian.unchecked_get_u32be(body[4:]))
+			if !image_fits({w, h}) do return false
+			row := w * int(body[8]) * png_channels(body[9]) / 8
+			most = (min(row, w * PIXEL_BYTES_MOST) + 8) * h + SLACK
+		}
+	}
+	if len(pieces) * DEFLATE_MOST <= most + IMAGE_INFLATE_FREE {
+		return true
+	}
+
+	// Inflated into room for that much, which fails past it
+	out, err := mem.alloc_bytes_non_zeroed(most, allocator = heap)
+	if err != nil do return false
+	defer delete(out, heap)
+	inflate := bare ? stbi.zlib_decode_noheader_buffer : stbi.zlib_decode_buffer
+	return inflate(raw_data(out), i32(most), raw_data(pieces), i32(len(pieces))) >= 0
+}
+
+
+// The channels of a PNG's color type
+@(private = "file")
+png_channels :: proc(color_type: u8) -> int {
+	switch color_type {
+	case 2: return 3 // RGB
+	case 4: return 2 // gray and alpha
+	case 6: return 4 // RGBA
+	}
+	return 1 // gray, or a palette's index
 }
 
 
@@ -235,18 +516,13 @@ images_poll :: proc() -> bool {
 		for _ in thread.pool_pop_done(&workers) {}
 	}
 
+	if images_retry() do changed = true
+
+	decoded := make([dynamic]string, context.temp_allocator)
 	stale := make([dynamic]string, context.temp_allocator)
 	for path, img in images {
-		// A decoded image becomes a texture
 		if job := img.job; job != nil && sync.atomic_load(&job.done) {
-			img.state = .Failed
-			img.w, img.h = 0, 0
-			if job.pixels != nil && gfx.renderer != nil {
-				upload_image(path, img, job)
-			}
-			free_job(job)
-			img.job = nil
-			changed = true
+			append(&decoded, path)
 		}
 
 		unused := img.job == nil && env.input().frame - img.last_used > IMAGE_EVICT_FRAMES
@@ -256,7 +532,78 @@ images_poll :: proc() -> bool {
 	// Drop the unused ones
 	for path in stale do drop_image(path)
 
+	// A decoded image becomes a texture
+	for path in decoded {
+		img := images[path]
+		job := img.job
+		img.state = job.refused ? .Refused : .Failed
+		img.full = job.full
+		img.w, img.h = 0, 0
+		if job.pixels != nil && gfx.renderer != nil {
+			upload_image(path, img, job)
+		}
+		free_job(job)
+		img.job = nil
+		changed = true
+	}
+
 	return changed
+}
+
+
+// Lets go of the images in view refused for lack of room that there is room for
+// by now, so that they load again. Returns true if any was
+@(private)
+images_retry :: proc() -> bool {
+	// What the images in view take, those refused among them by path
+	refused := make([dynamic]string, context.temp_allocator)
+	taken := 0
+	for path, img in images {
+		if !image_in_view(img) do continue
+		taken += img.bytes
+		if img.wants > 0 do append(&refused, path)
+	}
+
+	again := false
+	for path in refused {
+		wants := images[path].wants
+		if taken + wants > IMAGE_TEXTURES_MAX do continue
+		taken += wants
+		drop_image(path)
+		again = true
+	}
+	return again
+}
+
+
+// Whether an image was drawn in the last frame, so that it may show still
+@(private = "file")
+image_in_view :: proc(img: ^Image) -> bool {
+	return img.last_used + 1 >= env.input().frame
+}
+
+
+// Drops the images longest out of view until a texture of `bytes` more fits
+// beside the others. Returns false if those in view leave no room for it
+@(private)
+image_room :: proc(bytes: int) -> bool {
+	for texture_bytes + bytes > IMAGE_TEXTURES_MAX {
+		oldest := ""
+		oldest_used := env.input().frame
+		for path, img in images {
+			if img.bytes == 0 || image_in_view(img) {
+				continue
+			}
+			if img.last_used < oldest_used {
+				oldest = path
+				oldest_used = img.last_used
+			}
+		}
+		if oldest == "" do return false
+
+		drop_image(oldest)
+	}
+	return true
 }
 
 
@@ -278,20 +625,31 @@ drop_image :: proc(path: string) {
 	img := images[path]
 	key, _ := delete_key(&images, path)
 	if img.texture != nil do sdl.DestroyTexture(img.texture)
+	texture_bytes -= img.bytes
 	free(img)
 	delete(key)
 }
 
 
-// Makes a decoded image's texture. Without one the image stays Failed
+// Makes a decoded image's texture. Without one the image stays Failed; without
+// room for it, it is refused
 @(private = "file")
 upload_image :: proc(path: string, img: ^Image, job: ^Image_Job) {
+	bytes := job.w * job.h * 4
+	if !image_room(bytes) {
+		img.state = .Refused
+		img.wants = bytes
+		return
+	}
+
 	img.texture = sdl.CreateTexture(gfx.renderer, .RGBA32, .STATIC, i32(job.w), i32(job.h))
 	if img.texture == nil do return
 
 	_ = sdl.UpdateTexture(img.texture, nil, raw_data(job.pixels), i32(job.w * 4))
 	_ = sdl.SetTextureBlendMode(img.texture, {.BLEND})
 	img.w, img.h = job.w, job.h
+	img.bytes = bytes
+	texture_bytes += bytes
 	img.state = .Ready
 
 	if path not_in image_sizes {
@@ -312,10 +670,13 @@ free_job :: proc(job: ^Image_Job) {
 // Stops the media threads and frees images, lookups and wikilink targets
 images_destroy :: proc() {
 	if workers_running {
+		sync.atomic_store(&decoding.stopping, true)
 		thread.pool_join(&workers)
 		thread.pool_destroy(&workers)
 		workers_running = false
 	}
+	delete(decoding.waiting)
+	decoding = {}
 
 	// Images
 	for path, img in images {
@@ -326,6 +687,7 @@ images_destroy :: proc() {
 	}
 	delete(images)
 	images = nil
+	texture_bytes = 0
 
 	for path in image_sizes do delete(path)
 	delete(image_sizes)
@@ -932,7 +1294,7 @@ pending_open: struct {
 
 // Starts looking up `paths`, then `names` in the index if it is built whole
 // (else asking for it to be built); nil when there's neither
-@(private = "file")
+@(private)
 lookup_start :: proc(base, key: string, paths: []string, names: []string = nil) -> ^Lookup_Job {
 	index: []string
 	indexed := false

@@ -151,7 +151,7 @@ field_has_keys :: proc() -> bool {
 	       g.finder.open ||
 	       g.goto_line.open ||
 	       g.project_picker.open ||
-	       g.rename.active ||
+	       rename_has_keys() ||
 	       g.lsp.rename.open ||
 	       g.settings_window.open
 }

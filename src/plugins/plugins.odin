@@ -180,6 +180,8 @@ Ui_Event :: enum u8 {
 	Click,
 	Submit,
 	Change,
+	Show,  // a ring's tooltip came up
+	Close, // a popup is to close: a press outside it, or Esc
 }
 
 // To the UI thread. Strings are owned by the output

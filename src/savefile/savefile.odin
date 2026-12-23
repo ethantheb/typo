@@ -15,11 +15,14 @@ package savefile
 //    can't be looked at is left alone.
 // Temporary names are unique (two windows saving one file don't collide), and
 // a file under one that another program holds is deleted later (leftovers.odin).
+// What a crash leaves half way is ended at the next start (journal.odin).
 // Paths go through longpath, so a file past MAX_PATH saves as any other.
 // Runs on any thread
 
 import "core:fmt"
+import "core:io"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -31,8 +34,8 @@ import "../longpath"
 @(private = "file")
 MAX_LINKS :: 16
 
-// Counts temporary files, for unique names
-@(private = "file")
+// Counts temporary files and records, for unique names
+@(private)
 counter: int
 
 // When this run started, for names no earlier run made: process ids come again
@@ -42,6 +45,17 @@ run_stamp := u32(time.time_to_unix_nano(time.now()) / 1_000_000) & 0xFFFFFF
 // For tests: runs just before the temporary file is put in place
 @(private, thread_local)
 test_before_replace: proc(target: string)
+
+// For tests: a full disk, found creating the temporary file or writing any
+@(private)
+Full_At :: enum {
+	None,
+	Creating,
+	Writing,
+}
+
+@(private, thread_local)
+test_full: Full_At
 
 // What putting the temporary file in place of the original came to
 @(private)
@@ -63,42 +77,67 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 	info, stat_err := os.stat(longpath.utf8(target), context.temp_allocator)
 	exists := stat_err != .Not_Exist
 	known := stat_err == nil
-	if known && link_count(target) > 1 {
-		problem, _ = write_in_place(target, parts)
-		return
-	}
+	linked := known && link_count(target) > 1
 
-	// The temporary file, flushed to disk
-	tmp := temporary_name(target)
-	mode := known ? info.mode & os.Permissions_All : os.Permissions_Default_File
-	if problem = write_new(tmp, parts, mode, known); problem != "" {
-		return
+	// Written down before anything is made, for the next start should this one
+	// end half way
+	r := Record {
+		target  = target,
+		tmp     = temporary_name(target),
+		backup  = temporary_name(target),
+		existed = exists,
 	}
+	r.length, r.hash = hash_parts(parts)
+	record := record_begin(r)
+	defer if test_stop == .None do record_end(record)
+
+	// The temporary file, flushed to disk. A file with hard links can do without
+	// one, in a folder that takes no new files. Without one for another reason (a
+	// full disk) writing in place could cut short the only copy
+	tmp := r.tmp
+	mode := known ? info.mode & os.Permissions_All : os.Permissions_Default_File
+	denied: bool
+	if problem, denied = write_new(tmp, parts, mode, known, record); problem != "" {
+		if !denied || !linked {
+			return
+		}
+		record = record_in_place(record)
+		problem, _ = write_in_place(target, parts)
+		return test_stop == .None ? problem : STOPPED
+	}
+	if test_stop == .Written do return STOPPED
 
 	// In place of the original
 	if test_before_replace != nil do test_before_replace(target)
-	outcome, replace_problem := replace(tmp, target, exists)
+	outcome, replace_problem := Replace_Outcome.Held, ""
+	if !linked {
+		outcome, replace_problem = replace(tmp, target, r.backup, exists, record)
+	}
 	switch outcome {
 	case .Replaced:
 		return ""
 
 	case .Failed:
-		discard(tmp)
+		discard(tmp, record)
 		return replace_problem
 
 	case .Lost:
+		if test_stop != .None do return STOPPED
 		return fmt.tprintf("%s; the new text is in %s", replace_problem, tmp)
 
 	case .Held:
 		// Written where it is; the temporary file goes once that is done, or
 		// stays if the original was cut short
+		record = record_in_place(record)
 		in_place, touched := write_in_place(target, parts)
+		if test_stop != .None do return STOPPED
 		if in_place != "" && touched {
 			return fmt.tprintf("%s; the new text is in %s", in_place, tmp)
 		}
-		discard(tmp)
+		discard(tmp, record)
 
 		if in_place == "" do return ""
+		if linked do replace_problem = in_place
 		if read_only(target) do return "it is read-only"
 		return replace_problem
 	}
@@ -112,6 +151,23 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 temporary_name :: proc(target: string) -> string {
 	n := sync.atomic_add(&counter, 1)
 	return fmt.tprintf("%s.%d-%x-%d.typo.tmp", target, os.get_pid(), run_stamp, n)
+}
+
+
+// The id of the process a temporary file of a save to `target` is from, both
+// names without their folder; false for another file
+temporary_owner :: proc(name, target: string) -> (pid: int, ok: bool) {
+	if !is_temporary(name) do return 0, false
+
+	rest := name
+	for part in ([2]string{target, "."}) {
+		if !strings.has_prefix(rest, part) do return 0, false
+		rest = rest[len(part):]
+	}
+
+	dash := strings.index_byte(rest, '-')
+	if dash < 0 do return 0, false
+	return strconv.parse_int(rest[:dash], 10)
 }
 
 
@@ -143,12 +199,27 @@ resolve_links :: proc(path: string) -> string {
 
 
 // Creates `path` with `parts`, flushed to disk. Nothing of it is left if that
-// fails
+// fails; `denied` when the folder takes no new files
 @(private = "file")
-write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: bool) -> string {
+write_new :: proc(
+	path: string,
+	parts: [][]u8,
+	mode: os.Permissions,
+	keep_mode: bool,
+	record: string,
+) -> (
+	problem: string,
+	denied: bool,
+) {
 	f, err := os.open(longpath.utf8(path), {.Write, .Create, .Trunc, .Excl}, mode)
+	if err == nil && test_full == .Creating {
+		os.close(f)
+		_ = delete_file(path)
+		err = io.Error.Buffer_Full
+	}
 	if err != nil {
-		return fmt.tprintf("it can't be created (%s)", os.error_string(err))
+		why := fmt.tprintf("it can't be created (%s)", os.error_string(err))
+		return why, err == .Permission_Denied
 	}
 
 	// The original's permissions, which the umask may have cut
@@ -156,9 +227,10 @@ write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: 
 		if keep_mode do _ = os.fchmod(f, mode)
 	}
 
-	problem := write_parts(f, parts)
-	if problem != "" do discard(path)
-	return problem
+	problem = write_parts(f, test_stop == .Half_Written ? half(parts) : parts)
+	if test_stop == .Half_Written do return STOPPED, false
+	if problem != "" do discard(path, record)
+	return problem, false
 }
 
 
@@ -176,13 +248,27 @@ write_in_place :: proc(path: string, parts: [][]u8) -> (problem: string, touched
 		os.close(f)
 		return fmt.tprintf("it can't be written (%s)", os.error_string(terr)), false
 	}
-	return write_parts(f, parts), true
+	return write_parts(f, test_stop == .Half_In_Place ? half(parts) : parts), true
+}
+
+
+// The first half of the first part, for tests (temp)
+@(private = "file")
+half :: proc(parts: [][]u8) -> [][]u8 {
+	cut := make([][]u8, 1, context.temp_allocator)
+	cut[0] = parts[0][:len(parts[0]) / 2]
+	return cut
 }
 
 
 // Writes `parts` to `f`, flushes it to disk and closes it
-@(private = "file")
+@(private)
 write_parts :: proc(f: ^os.File, parts: [][]u8) -> string {
+	if test_full == .Writing {
+		os.close(f)
+		return "writing it failed (the disk is full)"
+	}
+
 	for part in parts {
 		if _, err := os.write(f, part); err != nil {
 			os.close(f)

@@ -35,6 +35,7 @@ trace_open :: proc() {
 
 @(private)
 trace_close :: proc() {
+	sync.guard(&tracer.mutex) // a shell let go of may still be read
 	if tracer.file == nil do return
 
 	os.close(tracer.file)
@@ -45,9 +46,9 @@ trace_close :: proc() {
 // `dir` is "<" for shell output, or what kind of write went to the shell
 @(private)
 trace :: proc(dir: string, data: []u8) {
+	sync.guard(&tracer.mutex)
 	if tracer.file == nil do return
 
-	sync.guard(&tracer.mutex)
 	ms := time.duration_milliseconds(time.tick_since(tracer.start))
 	line := fmt.tprintf("%10.3f %-6s %d %q\n", ms, dir, len(data), string(data))
 	_, _ = os.write(tracer.file, transmute([]u8)line)

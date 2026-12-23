@@ -33,6 +33,12 @@ TERMINAL_OTHERS_BUDGET :: 3 * time.Millisecond
 TERMINAL_MIN_SLICE     :: 250 * time.Microsecond
 TERMINAL_PADDING       :: 8 // logical pixels around the cell grid
 
+// How long quitting waits for the shells to end
+SHELLS_END_WAIT :: 3 * time.Second
+
+@(private = "file")
+NOT_STARTED :: "Could not start the shell. Press Enter to try again."
+
 // The terminals' share of the UI thread: parsing output and refreshing rows
 @(thread_local)
 terminal_ui: uitime.Share
@@ -140,6 +146,7 @@ terminal_init :: proc(t: ^Terminal) -> bool {
 // shows it is typo's). terminal_detach before keeps a persistent one running,
 // shown or not
 terminal_destroy :: proc(t: ^Terminal) {
+	uitime.timed(&terminal_ui)
 	if t.initialized {
 		term.session_kill(&t.session)
 		term.session_destroy(&t.session)
@@ -179,8 +186,10 @@ terminal_start_shell :: proc(t: ^Terminal) {
 
 	// The shell with its program's full path, looked up when the setting
 	// changed (settings_resolve): herdr-core and pty_spawn never look for it
-	// in a folder
-	shell := term.shell_resolved(g.settings.terminal_shell)
+	// in a folder. One started here that wasn't found is looked for again on
+	// its thread
+	setting := g.settings.terminal_shell
+	shell := t.persistent ? term.shell_resolved(setting) : term.shell_for_spawn(setting)
 	t.shell_len = copy(t.shell_name[:], term.shell_display_name(shell))
 
 	line := shell
@@ -193,26 +202,28 @@ terminal_start_shell :: proc(t: ^Terminal) {
 		t.run = {}
 	}
 
-	spawned := false
+	started := false
 	local := !t.persistent
 	if local && !t.spawned {
 		persist_note_local(t)
 	}
 	if t.persistent {
-		spawned, local = persist_start(t, line)
+		started, local = persist_start(t, line)
 	}
 	if local {
-		spawned = term.session_spawn(
+		// On a thread: terminal_frame says so if it can't start
+		term.session_spawn(
 			&t.session,
 			line,
 			terminal_cwd(t),
 			g.settings.bundled_conpty,
 			terminal_env(t, ipc_shell_env()),
 		)
+		started = true
 	}
-	if !spawned {
-		notice := "Could not start the shell. Press Enter to try again."
-		term.session_print_notice(&t.session, notice)
+	if !started {
+		term.session_print_notice(&t.session, NOT_STARTED)
+		term.session_not_started(&t.session)
 	}
 	t.spawned = true
 	t.own_command = false // a shell started again is the user's own
@@ -340,8 +351,13 @@ terminals_frame_begin :: proc() {
 
 // Parses pending output, and while visible, sizes the grid to its element,
 // handles the mouse and refreshes the row cache (not while a repaint is half
-// parsed: the screen of before stays until it is whole)
-terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interactive: bool) {
+// parsed: the screen of before stays until it is whole). `wheel` tells whether
+// the wheel can reach it (wheel_takes)
+terminal_frame :: proc(
+	t: ^Terminal,
+	element: clay.ElementId,
+	visible, interactive, wheel: bool,
+) {
 	uitime.timed(&terminal_ui)
 	s := &t.session
 
@@ -359,7 +375,9 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 	}
 
 	t.busy = pump.busy
-	if pump.ended {
+	if pump.failed {
+		term.session_print_notice(s, NOT_STARTED)
+	} else if pump.ended {
 		term.session_print_notice(s, fmt.tprintf("%s Press Enter to restart.", pump.notice))
 	} else if pump.notice != "" {
 		term.session_print_notice(s, pump.notice)
@@ -406,15 +424,17 @@ terminal_frame :: proc(t: ^Terminal, element: clay.ElementId, visible, interacti
 		settled := t.view == t.last_view
 		t.last_view = t.view
 		if !t.spawned {
-			if settled || !t.persistent {
+			looked_up := !term.shell_pending(g.settings.terminal_shell)
+			if looked_up && (settled || !t.persistent) {
 				terminal_start_shell(t)
 			} else {
-				wake_main_loop(nil) // another frame, to see it settled
+				wake_main_loop(nil) // another frame, to see it settled or looked up
 			}
 		}
 	}
 
 	if interactive do terminal_mouse(t, element)
+	terminal_wheel(t, element, wheel)
 	terminal_scroll(t)
 
 	// A repaint shows once whole, all of it

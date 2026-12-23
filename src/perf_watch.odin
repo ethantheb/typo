@@ -52,8 +52,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 			before = strings.clone(e.path)
 		}
 		close_files()
-		workspace_refresh(&g.workspace)
-		workspace_expand(&g.workspace, {dir})
+		perf_refresh_tree({dir})
 		open_loaded(open)
 		e := focused_editor()
 		caret = buffer.line_start(e.buf, 20) + 3
@@ -132,6 +131,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		// Another version just before saving, before the watcher could see it
 		_ = os.write_entire_file(open, transmute([]u8)numbered_lines("racing\n"))
 		run_command(.Save)
+		wait_for_saves()
 		_, overwriting := d.purpose.(Overwriting)
 		check(p, "saving over a newer version on disk asks", d.open && overwriting)
 		perf_press(sdl.K_ESCAPE)

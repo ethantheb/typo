@@ -9,13 +9,13 @@ package editor
 // revert it (what isn't staged of it, to the staged version: one undo step, left
 // unsaved).
 //
-// The diff loader's thread computes them (load_marks) from a snapshot of the
+// A loader thread computes them (load_marks, diff_loader.odin) from a snapshot of the
 // buffer and HEAD's and the staged blob, when the editor opens, once its edits
 // rest (MARKS_EDIT_DELAY) and after each new status, which may have changed
 // either; a job whose blobs and buffer version are the ones shown costs two blob
 // lookups. A file HEAD doesn't have is compared with its staged version.
-// Untracked files have none, nor do files over LARGE_FILE_BYTES. Only the marks
-// of lines in view are drawn. Rendered Markdown doesn't draw them
+// Untracked files have none, nor do files with a version over LARGE_FILE_BYTES.
+// Only the marks of lines in view are drawn. Rendered Markdown doesn't draw them
 
 import "core:math"
 import "core:slice"
@@ -84,6 +84,7 @@ Change_Marks :: struct {
 }
 
 Marks_Job :: struct {
+	lane:    Load_Lane, // the thread it runs on
 	id:      u64,
 	serial:  u64,
 	workdir: string, // owned
@@ -362,8 +363,17 @@ marks_landed :: proc(e: ^Editor, r: ^Marks_Result) {
 // --- The loader thread -------------------------------------------------------------
 
 // An editor's text against HEAD's version of the file and the staged one (on
-// the loader's thread; at once without it). `cached` is a repository the caller keeps open
-load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result) {
+// a loader thread; at once without them). `cached` is a repository the caller
+// keeps open. `large` when a blob is too large for the job's thread, the job
+// one for the thread for large files. `cancel` cuts it short
+load_marks :: proc(
+	job: ^Marks_Job,
+	cached: ^git.Repo = nil,
+	cancel: ^bool = nil,
+) -> (
+	r: Marks_Result,
+	large: bool,
+) {
 	r.id, r.serial = job.id, job.serial
 	r.signature.version = job.snap.version
 	if job.snap.length > LARGE_FILE_BYTES do return
@@ -387,6 +397,15 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 	}
 	if !r.signature.found do return
 
+	// None for a large version; a smaller one may still be for another thread
+	size := git.blob_size(repo, r.signature.base)
+	if in_head do size = max(size, git.blob_size(repo, head_id))
+	if size > LARGE_FILE_BYTES do return
+	if size > MARKS_QUICK_BYTES && job.lane == .Marks {
+		large = true
+		return
+	}
+
 	// The texts, unless one is binary; HEAD's only when it isn't the staged one
 	temp := context.temp_allocator
 	staged_text, _, found, problem := git.read_version(repo, job.rel, .Index, temp)
@@ -405,6 +424,7 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 	if is_binary(head_text) || is_binary(staged_text) || is_binary(text) {
 		return
 	}
+	if load_canceled(cancel) do return
 
 	// The changes
 	staged_buf, head_buf, now: buffer.Buffer
@@ -456,7 +476,7 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 	// The words changed within them
 	lines := make([]diff.Line_Hunk, len(changes), temp)
 	for c, i in changes do lines[i] = c.lines
-	r.removed.words, r.new_words = hunk_words(lines, head, &now)
+	r.removed.words, r.new_words = hunk_words(lines, head, &now, cancel)
 	return
 }
 

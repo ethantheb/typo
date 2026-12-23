@@ -251,12 +251,12 @@ finder_invalidate :: proc() {
 // Frees an index's paths, leaving the list empty. A large one is freed on
 // another thread (a path at a time takes a while; the paths come from the
 // heap, which any thread may free to)
-@(private = "file")
+@(private)
 free_files :: proc(files: ^[dynamic]string) {
 	if len(files) > FREE_ON_THREAD {
 		old := files^
-		files^ = make([dynamic]string, 0, len(old) / 2)
-		thread.create_and_start_with_poly_data(old, free_paths, self_cleanup = true)
+		files^ = make([dynamic]string, 0, len(old) / 2, old.allocator)
+		start_detached(old, free_paths)
 	} else {
 		for path in files do delete(path)
 		clear(files)
@@ -296,7 +296,7 @@ finder_index_release :: proc() {
 
 
 // More indexed paths than this are freed on another thread
-@(private = "file")
+@(private)
 FREE_ON_THREAD :: 20_000
 
 

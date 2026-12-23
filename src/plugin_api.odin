@@ -588,7 +588,8 @@ api_open_file :: proc(p: ^plugins.Plugin, args: string) -> (result, problem: str
 	if e, is_editor := pane.content.(^Editor); is_editor && a.line > 0 {
 		column := a.column > 0 ? a.column : a.col
 		position := lsp.Position{a.line - 1, max(column - 1, 0)}
-		editor_when_ready(e, {target = Lsp_Target{position, .UTF8}})
+		target := Lsp_Target{position = position, encoding = .UTF8}
+		editor_when_ready(e, {target = target})
 	}
 	return fmt.tprintf(`{{"pane":"p%d"}}`, pane.id), ""
 }

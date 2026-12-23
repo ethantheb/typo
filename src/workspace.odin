@@ -2,22 +2,32 @@ package editor
 
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 import sdl "../vendor/sdl3"
 import "listing"
 
 // A lazily loaded directory tree. Directory contents are read the first time a
-// directory is expanded, so opening a large folder (or a drive root) is cheap
+// directory is expanded, so opening a large folder (or a drive root) is cheap.
+//
+// The disk is read on the lister thread (file_io.odin): a folder is asked for
+// (ask_folders) and its rows come when its listing lands (workspace_listed), the
+// folder shown open from then on, so a quick disk shows both at once. Folders to
+// open that the tree doesn't know yet are kept by path until their parents'
+// listings bring them. Without the threads (unit tests) it is read at once
 
 
 Node :: struct {
 	name:     string,
 	path:     string, // full path
 	is_dir:   bool,
-	expanded: bool,
+	expanded: bool,   // as the user has it; shown so once its entries are there (node_open)
 	loaded:   bool,
+	asked:    bool,   // its first listing is on its way
+	listed:   time.Tick, // when its entries were read, or typo changed them itself
 	depth:    int,
 	children: [dynamic]int,
 }
@@ -27,6 +37,23 @@ Workspace :: struct {
 	nodes:          [dynamic]Node, // nodes[0] is the root directory
 	visible:        [dynamic]int,  // flattened, in display order; rebuilt when the tree changes
 	loaded_version: int,           // counts changes to the folders loaded (kept across opens)
+
+	opened:         u64,             // counts opens (kept across them): whose listings these are
+	listing:        int,             // batches of folders asked for, not landed yet
+	asked_at:       time.Tick,       // when the first of them was
+	expand:         [dynamic]string, // owned; folders to open once a listing brings them
+}
+
+// Folders whose entries are asked for, listed in order
+List_Job :: struct {
+	opened: u64,      // Workspace.opened
+	dirs:   []string, // owned
+}
+
+List_Result :: struct {
+	opened:   u64,
+	listings: []Folder_Listing, // owned; of those that could be read
+	failed:   []string,         // owned; the others
 }
 
 
@@ -77,9 +104,14 @@ workspace_destroy :: proc(ws: ^Workspace) {
 	delete(ws.visible)
 	delete(ws.root)
 
-	version := ws.loaded_version
+	expand_clear(ws)
+	delete(ws.expand)
+
+	version, opened := ws.loaded_version, ws.opened
 	ws^ = {}
 	ws.loaded_version = version + 1
+	ws.opened = opened + 1
+	if ws == &g.workspace do io_lists_only(ws.opened)
 }
 
 
@@ -88,42 +120,118 @@ workspace_destroy :: proc(ws: ^Workspace) {
 workspace_refresh :: proc(ws: ^Workspace) {
 	if ws.root == "" do return
 
-	expanded := make([dynamic]string, context.temp_allocator)
-	for n, i in ws.nodes {
-		if i > 0 && n.expanded {
-			append(&expanded, strings.clone(n.path, context.temp_allocator))
-		}
+	// And those on their way, which may have been read before the change
+	dirs := make([dynamic]string, context.temp_allocator)
+	append(&dirs, ..workspace_loaded_dirs(ws))
+	for n in ws.nodes {
+		if n.asked do append(&dirs, n.path)
 	}
-
-	workspace_open(ws, strings.clone(ws.root, context.temp_allocator))
-	workspace_expand(ws, expanded[:])
+	ask_folders(ws, dirs[:])
 }
 
 
 // Expands the folders at `paths`, parents listed before their children
 workspace_expand :: proc(ws: ^Workspace, paths: []string) {
-	// A parent comes before its children, so each is loaded by its turn
+	if len(ws.nodes) == 0 do return
+
+	nodes := make(map[string]int, context.temp_allocator)
+	for n, i in ws.nodes {
+		if n.is_dir do nodes[n.path] = i
+	}
+
+	// One not in the tree comes with its parent's entries, if those are asked for
+	dirs := make([dynamic]string, context.temp_allocator)
+	coming := make(map[string]bool, context.temp_allocator)
 	for path in paths {
-		for n, i in ws.nodes {
-			if n.is_dir && !n.expanded && n.path == path {
-				workspace_toggle(ws, i)
-				break
+		if index, found := nodes[path]; found {
+			if expand_node(ws, index) {
+				append(&dirs, ws.nodes[index].path)
 			}
+			if !ws.nodes[index].loaded do coming[path] = true
+			continue
+		}
+
+		parent := filepath.dir(path)
+		if parent in coming || (ws.nodes[0].asked && same_path(parent, ws.root)) {
+			append(&ws.expand, strings.clone(path))
+			append(&dirs, path)
+			coming[path] = true
 		}
 	}
+
+	rebuild_visible(ws)
+	ask_folders(ws, dirs[:])
 }
 
 
 // Expands or collapses a directory, reading its contents on first expand
 workspace_toggle :: proc(ws: ^Workspace, index: int) {
-	if !ws.nodes[index].is_dir do return
-
-	if !ws.nodes[index].loaded {
-		load_children(ws, index)
+	if index >= len(ws.nodes) || !ws.nodes[index].is_dir {
+		return
 	}
-	ws.nodes[index].expanded = !ws.nodes[index].expanded
-	shown_changed(ws, index)
+
+	if ws.nodes[index].expanded {
+		ws.nodes[index].expanded = false
+		shown_changed(ws, index)
+		rebuild_visible(ws)
+		return
+	}
+
+	asks := expand_node(ws, index)
 	rebuild_visible(ws)
+	if asks do ask_folders(ws, {ws.nodes[index].path})
+}
+
+
+// Expands a folder. Whether its entries are still to be asked for
+@(private = "file")
+expand_node :: proc(ws: ^Workspace, index: int) -> (asks: bool) {
+	n := &ws.nodes[index]
+	if !n.expanded {
+		n.expanded = true
+		shown_changed(ws, index)
+	}
+
+	asks = !n.loaded && !n.asked
+	if asks do n.asked = true
+	return asks
+}
+
+
+// Whether a folder's row shows it open: once its entries are there, or are
+// long in coming
+node_open :: proc(ws: ^Workspace, n: Node) -> bool {
+	return n.expanded && (n.loaded || listing_slow(ws))
+}
+
+
+// Whether folders asked for are still to be listed
+workspace_listing :: proc(ws: ^Workspace) -> bool {
+	return ws.listing > 0
+}
+
+
+// Whether listings are awaited that should be there any moment, which the
+// window's first frame waits for
+workspace_busy :: proc(ws: ^Workspace) -> bool {
+	return ws.listing > 0 && !listing_slow(ws)
+}
+
+
+@(private = "file")
+listing_slow :: proc(ws: ^Workspace) -> bool {
+	wait := time.Duration(EDITOR_SHOW_WAIT)
+	return ws.listing > 0 && time.tick_since(ws.asked_at) > wait
+}
+
+
+// Waits for the tree's folders asked for, applying results meanwhile: for tests
+// and the perf suite
+workspace_wait :: proc() {
+	for workspace_listing(&g.workspace) {
+		file_load_frame()
+		if workspace_listing(&g.workspace) do time.sleep(time.Millisecond)
+	}
 }
 
 
@@ -151,26 +259,36 @@ workspace_is_folder :: proc(ws: ^Workspace, path: string) -> bool {
 workspace_reveal :: proc(ws: ^Workspace, path: string) {
 	if len(ws.nodes) == 0 do return // no project (an empty window)
 
+	// Those the tree has
+	dirs := make([dynamic]string, context.temp_allocator)
 	index := 0
-	outer: for {
+	outer: for ws.nodes[index].loaded {
 		for child in ws.nodes[index].children {
 			node := ws.nodes[child]
 			if !node.is_dir || !is_path_prefix(node.path, path) {
 				continue
 			}
 
-			if !node.loaded do load_children(ws, child)
-			if !node.expanded {
-				ws.nodes[child].expanded = true
-				shown_changed(ws, child)
-			}
+			if expand_node(ws, child) do append(&dirs, node.path)
 			index = child
 			continue outer
 		}
 		break
 	}
 
+	// Those in one not listed yet
+	from := strings.trim_right(ws.nodes[index].path, `/\`)
+	if !ws.nodes[index].loaded && is_path_prefix(from, path) {
+		for i in len(from) + 1 ..< len(path) {
+			if !is_separator(path[i]) do continue
+
+			append(&ws.expand, strings.clone(path[:i]))
+			append(&dirs, path[:i])
+		}
+	}
+
 	rebuild_visible(ws)
+	ask_folders(ws, dirs[:])
 }
 
 
@@ -187,19 +305,96 @@ is_separator :: proc(c: u8) -> bool {
 }
 
 
+// Asks the lister thread for folders' entries, parents before what is in them
 @(private = "file")
-load_children :: proc(ws: ^Workspace, index: int) {
-	ws.nodes[index].loaded = true
-	ws.loaded_version += 1
+ask_folders :: proc(ws: ^Workspace, dirs: []string) {
+	if len(dirs) == 0 do return
 
-	entries, ok := listing.read_tree_folder(ws.nodes[index].path)
-	if !ok do return
+	job := List_Job{opened = ws.opened, dirs = make([]string, len(dirs))}
+	for dir, i in dirs do job.dirs[i] = strings.clone(dir)
 
-	for entry in entries {
-		child := add_node(ws, index, entry)
-		// ws.nodes may have reallocated, so index rather than holding a pointer
-		append(&ws.nodes[index].children, child)
+	if ws.listing == 0 do ws.asked_at = time.tick_now()
+	ws.listing += 1
+	if r, done := io_post_list(job, here = ws != &g.workspace); done {
+		workspace_listed(ws, r)
 	}
+}
+
+
+// Reads the folders of a job (taken), on the lister thread. Ends early, not
+// `whole`, once `wanted` says nobody waits for them
+list_folders :: proc(
+	job: List_Job,
+	wanted: proc(opened: u64) -> bool = nil,
+) -> (
+	r: List_Result,
+	whole: bool,
+) {
+	listings := make([dynamic]Folder_Listing, 0, len(job.dirs))
+	failed := make([dynamic]string)
+	whole = true
+	for dir in job.dirs {
+		whole = whole && (wanted == nil || wanted(job.opened))
+		if !whole {
+			delete(dir)
+			continue
+		}
+
+		if l, ok := folder_listing_read(dir); ok {
+			append(&listings, l)
+			delete(dir)
+		} else {
+			append(&failed, dir)
+		}
+	}
+	delete(job.dirs)
+	return {job.opened, listings[:], failed[:]}, whole
+}
+
+
+list_result_destroy :: proc(r: List_Result) {
+	for l in r.listings do folder_listing_destroy(l)
+	delete(r.listings)
+	for dir in r.failed do delete(dir)
+	delete(r.failed)
+}
+
+
+// Folders asked for were listed (taking the result): their rows show. One that
+// can't be read has none, or keeps those it had
+workspace_listed :: proc(ws: ^Workspace, r: List_Result) {
+	defer list_result_destroy(r)
+	if r.opened != ws.opened do return
+
+	ws.listing -= 1
+	workspace_apply_listings(ws, r.listings, asked = true)
+	for dir in r.failed {
+		for &n in ws.nodes {
+			if n.asked && n.path == dir {
+				node_loaded(ws, &n)
+			}
+		}
+	}
+
+	// What no listing brought isn't there
+	if ws.listing == 0 do expand_clear(ws)
+}
+
+
+@(private = "file")
+expand_clear :: proc(ws: ^Workspace) {
+	for path in ws.expand do delete(path)
+	clear(&ws.expand)
+}
+
+
+@(private = "file")
+node_loaded :: proc(ws: ^Workspace, n: ^Node) {
+	n.asked = false
+	if n.loaded do return
+
+	n.loaded = true
+	ws.loaded_version += 1
 }
 
 
@@ -256,28 +451,55 @@ add_loaded :: proc(ws: ^Workspace, index: int, open: bool, dirs: ^[dynamic]strin
 
 // Brings loaded folders in line with their entries listed again: new entries
 // get rows and gone ones lose theirs, with everything under them. The rest stay
-// as they were, expanded or not, keyed by path as before
-workspace_apply_listings :: proc(ws: ^Workspace, listings: []Folder_Listing) {
+// as they were, expanded or not, keyed by path as before. With `asked` folders
+// not loaded yet get their entries too, and those among them to be open open. A
+// listing read before the entries the tree has is out of date
+workspace_apply_listings :: proc(
+	ws: ^Workspace,
+	listings: []Folder_Listing,
+	asked := false,
+) {
 	if len(ws.nodes) == 0 || len(listings) == 0 {
 		return
 	}
 
-	loaded := make(map[string]int, allocator = context.temp_allocator)
+	folders := make(map[string]int, allocator = context.temp_allocator)
 	for n, i in ws.nodes {
-		if n.is_dir && n.loaded {
-			loaded[path_key(n.path, context.temp_allocator)] = i
-		}
+		if n.is_dir do folders[path_key(n.path, context.temp_allocator)] = i
 	}
 
 	removed := false
 	for l in listings {
-		index, found := loaded[path_key(l.dir, context.temp_allocator)]
+		index, found := folders[path_key(l.dir, context.temp_allocator)]
 		if !found do continue
 
+		n := &ws.nodes[index]
+		newer := time.tick_diff(n.listed, l.at) >= 0
+		if !newer || !(n.loaded || asked) {
+			continue
+		}
+		n.listed = l.at
+		node_loaded(ws, n)
+
+		count := len(ws.nodes)
 		if update_children(ws, index, l.entries) do removed = true
+
+		// The folders new in it, which may have their listing next
+		for i in count ..< len(ws.nodes) {
+			child := &ws.nodes[i]
+			if !child.is_dir do continue
+
+			folders[path_key(child.path, context.temp_allocator)] = i
+			if at, wanted := slice.linear_search(ws.expand[:], child.path); wanted {
+				delete(ws.expand[at])
+				unordered_remove(&ws.expand, at)
+				child.expanded = true
+				child.asked = true
+			}
+		}
 	}
 
-	// New nodes aren't loaded, so only removals change the loaded folders
+	// Those loaded may have gone
 	if removed {
 		drop_unreachable(ws)
 		ws.loaded_version += 1
@@ -310,6 +532,88 @@ update_children :: proc(ws: ^Workspace, index: int, entries: []listing.Dir_Entry
 	delete(old)
 	ws.nodes[index].children = children
 	return len(by_name) > 0
+}
+
+
+// A file or folder has a new name in its folder: its row takes it at once, and
+// what is open in it stays, before the disk is read again
+workspace_renamed :: proc(ws: ^Workspace, from, to: string) {
+	index, parent, found := child_with_path(ws, from)
+	if !found do return
+
+	for &n in ws.nodes {
+		if !path_within(n.path, from) do continue
+
+		path := strings.concatenate({to, n.path[len(from):]})
+		delete(n.path)
+		n.path = path
+	}
+	delete(ws.nodes[index].name)
+	ws.nodes[index].name = strings.clone(filepath.base(to))
+	sort_children(ws, parent)
+
+	// A listing read before this has the old name
+	ws.nodes[parent].listed = time.tick_now()
+	ws.loaded_version += 1
+	rebuild_visible(ws)
+}
+
+
+// A file or folder was deleted: its row goes at once, with those under it
+workspace_removed :: proc(ws: ^Workspace, path: string) {
+	index, parent, found := child_with_path(ws, path)
+	if !found do return
+
+	children := &ws.nodes[parent].children
+	at, _ := slice.linear_search(children[:], index)
+	ordered_remove(children, at)
+
+	ws.nodes[parent].listed = time.tick_now()
+	drop_unreachable(ws)
+	ws.loaded_version += 1
+	rebuild_visible(ws)
+}
+
+
+// Whether the tree has a file or folder at `path` (from its listings: no disk
+// access)
+workspace_has :: proc(ws: ^Workspace, path: string) -> bool {
+	for node in ws.nodes {
+		if same_path(node.path, path) do return true
+	}
+	return false
+}
+
+
+@(private = "file")
+child_with_path :: proc(ws: ^Workspace, path: string) -> (index, parent: int, found: bool) {
+	for n, i in ws.nodes {
+		for child in n.children {
+			if ws.nodes[child].path == path do return child, i, true
+		}
+	}
+	return
+}
+
+
+// Puts a folder's children in the order a listing has them
+@(private = "file")
+sort_children :: proc(ws: ^Workspace, parent: int) {
+	Child :: struct {
+		using entry: listing.Dir_Entry,
+		index:       int,
+	}
+
+	children := ws.nodes[parent].children[:]
+	sorted := make([]Child, len(children), context.temp_allocator)
+	for index, i in children {
+		n := ws.nodes[index]
+		sorted[i] = {{name = n.name, is_dir = n.is_dir}, index}
+	}
+	slice.stable_sort_by(sorted, proc(a, b: Child) -> bool {
+		return listing.dir_entry_less(a, b)
+	})
+	for child, i in sorted do children[i] = child.index
 }
 
 

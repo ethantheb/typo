@@ -245,7 +245,7 @@ replace :: proc(b: ^Buffer, offset, remove_len: int, text: string) {
 	}
 
 	e := Edit{offset = offset, removed_len = remove_len, inserted_len = len(text)}
-	change := begin_change(b, offset, remove_len)
+	change := begin_change(b, offset, remove_len, lf_within(b, offset, remove_len))
 
 	e.removed.lo = len(h.pieces)
 	remove_range(b, offset, remove_len, &h.pieces)
@@ -256,7 +256,7 @@ replace :: proc(b: ^Buffer, offset, remove_len: int, text: string) {
 	e.inserted.hi = len(h.pieces)
 
 	append(&h.edits, e)
-	end_change(b, change, len(text))
+	end_change(b, change, len(text), count_lf(transmute([]u8)text))
 }
 
 
@@ -271,10 +271,12 @@ undo :: proc(b: ^Buffer) -> (sels: []Selection, ok: bool) {
 	g := h.groups[h.applied]
 	for i := g.edits.hi - 1; i >= g.edits.lo; i -= 1 {
 		e := h.edits[i]
-		change := begin_change(b, e.offset, e.inserted_len)
+		inserted := h.pieces[e.inserted.lo:e.inserted.hi]
+		removed := h.pieces[e.removed.lo:e.removed.hi]
+		change := begin_change(b, e.offset, e.inserted_len, pieces_lf(inserted))
 		remove_range(b, e.offset, e.inserted_len, nil)
-		insert_pieces(b, e.offset, h.pieces[e.removed.lo:e.removed.hi])
-		end_change(b, change, e.removed_len)
+		insert_pieces(b, e.offset, removed)
+		end_change(b, change, e.removed_len, pieces_lf(removed))
 	}
 
 	return h.selections[g.before.lo:g.before.hi], true
@@ -292,13 +294,24 @@ redo :: proc(b: ^Buffer) -> (sels: []Selection, ok: bool) {
 	h.applied += 1
 	for i in g.edits.lo ..< g.edits.hi {
 		e := h.edits[i]
-		change := begin_change(b, e.offset, e.removed_len)
+		inserted := h.pieces[e.inserted.lo:e.inserted.hi]
+		removed := h.pieces[e.removed.lo:e.removed.hi]
+		change := begin_change(b, e.offset, e.removed_len, pieces_lf(removed))
 		remove_range(b, e.offset, e.removed_len, nil)
-		insert_pieces(b, e.offset, h.pieces[e.inserted.lo:e.inserted.hi])
-		end_change(b, change, e.inserted_len)
+		insert_pieces(b, e.offset, inserted)
+		end_change(b, change, e.inserted_len, pieces_lf(inserted))
 	}
 
 	return h.selections[g.after.lo:g.after.hi], true
+}
+
+
+// The line feeds in pieces
+@(private = "file")
+pieces_lf :: proc(pieces: []Piece) -> int {
+	lf := 0
+	for p in pieces do lf += p.lf
+	return lf
 }
 
 

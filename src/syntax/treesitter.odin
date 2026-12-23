@@ -402,9 +402,9 @@ ts_highlight_exact :: proc(
 	start: int,
 	out: []Highlight,
 ) {
-	ts_highlight(s, b, start, out)
 	end := start + len(out)
 	if s.dirty >= end || past_cut(b, start, end) {
+		ts_highlight(s, b, start, out)
 		return
 	}
 
@@ -418,23 +418,32 @@ ts_highlight_exact :: proc(
 		x.version = b.version
 		x.valid = true
 	}
-	if start - x.from_at > EXACT_MAX_BYTES do return
+	if start - x.from_at > EXACT_MAX_BYTES {
+		ts_highlight(s, b, start, out)
+		return
+	}
+
+	// The tree's highlights, where some of them stay: above that line, and past
+	// a line's cut, which the range reaches only if its first line's is in it
+	first_line := buffer.offset_to_line(b, start)
+	lexed_whole := start >= x.from_at && end - buffer.line_start(b, first_line) <= LEX_LINE_MAX
+	if !lexed_whole do ts_highlight(s, b, start, out)
 
 	// The state kept at or above the range's first line
-	k := max(buffer.offset_to_line(b, start) - x.from, 0) / EXACT_STEP
+	k := max(first_line - x.from, 0) / EXACT_STEP
 	state := exact_state(x, rules, b, k)
 	line := x.from + k * EXACT_STEP
 
 	// What the lexer redoes: from that line's start (or `start`) on
 	lo := max(start, buffer.line_start(b, line))
 	redone := out[lo - start:]
-	tree := slice.clone(redone, context.temp_allocator)
+	tree := lexed_whole ? nil : slice.clone(redone, context.temp_allocator)
 	for &h in redone do h = .None
 
 	last := buffer.offset_to_line(b, end - 1)
 	lex_lines(rules, state, b, line, last + 1, start, out)
 	x.lexed += last + 1 - line
-	keep_past_cut(b, lo, redone, tree)
+	if !lexed_whole do keep_past_cut(b, lo, redone, tree)
 }
 
 

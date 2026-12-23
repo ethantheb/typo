@@ -415,7 +415,8 @@ window_still :: proc(p: ^Perf) -> bool {
 		return false
 	}
 
-	same := len(p.read_back) > 0 && slice.equal(p.read_back, pg.last) && !g.animating
+	busy := g.animating || gfx.fallbacks_opening(&gfx.text_system)
+	same := !busy && len(p.read_back) > 0 && slice.equal(p.read_back, pg.last)
 	if same {
 		pg.still += 1
 	} else {

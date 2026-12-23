@@ -41,7 +41,7 @@ read_tree_folder :: proc(dir: string) -> (entries: []Dir_Entry, ok: bool) {
 }
 
 
-@(private = "file")
+// Folders first, then by name ignoring case
 dir_entry_less :: proc(a, b: Dir_Entry) -> bool {
 	if a.is_dir != b.is_dir do return a.is_dir
 

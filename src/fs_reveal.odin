@@ -3,7 +3,6 @@ package editor
 import "base:runtime"
 import "core:os"
 import "core:strings"
-import "core:thread"
 
 // "Open in Explorer" (the tree's menu): shows a file or folder in the system's
 // file manager, from a thread of its own, as the shell may take a while to
@@ -33,7 +32,7 @@ reveal_path :: proc(path: string) {
 	heap := runtime.heap_allocator()
 	r := new(Reveal, heap)
 	r.path = strings.clone(path, heap)
-	thread.create_and_start_with_poly_data(r, reveal_proc, self_cleanup = true)
+	start_detached(r, reveal_proc)
 }
 
 

@@ -31,6 +31,8 @@ Git_State :: struct {
 	loaded:  bool,          // a status of this repository arrived
 	problem: string,        // owned; why the folder's repository couldn't open
 	remote:  Maybe(git.Remote_Op), // a command under way
+	left:    Maybe(git.Remote_Op), // one still under way in the repository left
+	left_in: string,        // owned; that repository's folder name
 	since:   u64,           // when it started (SDL ticks, ns)
 	ticker:  sdl.TimerID,   // wakes the loop each second while it runs, for its time
 	note:    Git_Note,      // how the last command went, shown in the pane
@@ -90,6 +92,7 @@ git_destroy :: proc() {
 	delete(gs.note.text)
 	delete(gs.status_problem)
 	delete(gs.draft)
+	delete(gs.left_in)
 	gs^ = {}
 }
 
@@ -112,6 +115,14 @@ git_open_folder :: proc(folder: string) {
 	gs := &g.git
 	if !gs.running do return
 
+	// A command under way goes on in the old repository, holding up others: the
+	// Git pane shows it, and its failure is told
+	if gs.remote != nil {
+		gs.left = gs.remote
+		set_string(&gs.left_in, folder_name(gs.info.workdir))
+	}
+	remote_ended()
+
 	git.repo_info_destroy(&gs.info)
 	git.status_destroy(&gs.status)
 	history_forget()
@@ -119,9 +130,6 @@ git_open_folder :: proc(folder: string) {
 	git_set_note("", false)
 	set_string(&gs.status_problem, "")
 	git.worker_set_folder(&gs.worker, folder)
-
-	// A command under way is the old repository's: its result is dropped
-	remote_ended()
 
 	// Diffs of the repository before close
 	for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
@@ -484,7 +492,7 @@ git_commit :: proc(message: string) -> bool {
 // Whether a commit could start: a message, something staged, no command running
 git_can_commit :: proc(message: string) -> bool {
 	gs := &g.git
-	return gs.remote == nil &&
+	return !git_command_running() &&
 	       gs.status.counts[.Staged] > 0 &&
 	       strings.trim_space(message) != ""
 }
@@ -494,7 +502,7 @@ git_can_commit :: proc(message: string) -> bool {
 git_remote :: proc(op: git.Remote_Op) -> bool {
 	uitime.timed(&git_ui)
 	gs := &g.git
-	if gs.remote != nil || !git_available() {
+	if git_command_running() || !git_available() {
 		return false
 	}
 
@@ -506,11 +514,49 @@ git_remote :: proc(op: git.Remote_Op) -> bool {
 }
 
 
+// Whether a commit, push, pull or fetch runs, in this repository or the one
+// left. Quitting ends it (the unsaved-changes flow waits for it first)
+git_command_running :: proc() -> bool {
+	return g.git.remote != nil || g.git.left != nil
+}
+
+
+// What runs, in words ("commit")
+git_command_name :: proc() -> string {
+	running := g.git.remote != nil ? g.git.remote : g.git.left
+	name := remote_name(running.? or_else .Commit)
+	return strings.to_lower(name, context.temp_allocator)
+}
+
+
+// Whether the command's process still runs, whatever frames have seen of it
+// (as the session ends, when none come)
+git_process_running :: proc() -> bool {
+	return g.git.running && git.worker_running(&g.git.worker)
+}
+
+
 // Ends the push, pull or fetch under way. A commit isn't ended: killed in its
 // middle, git can leave the index locked
 git_remote_cancel :: proc() {
 	if !git_can_cancel() do return
 	git.worker_cancel(&g.git.worker)
+}
+
+
+// Ends the command of the repository left, a commit too: nothing else stops a
+// hook that never ends from holding up this repository's commands
+git_left_cancel :: proc() {
+	if g.git.left != nil do git.worker_cancel(&g.git.worker)
+}
+
+
+// What the repository left still runs, holding up commands here ("Push still
+// runs in <folder>"), else "" (temp)
+git_left_running :: proc() -> string {
+	op, running := g.git.left.?
+	if !running do return ""
+	return fmt.tprintf("%s still runs in %s", remote_name(op), g.git.left_in)
 }
 
 
@@ -563,7 +609,19 @@ remote_ended :: proc() {
 // push, pull or fetch that failed can run in a terminal instead
 @(private = "file")
 remote_done :: proc(d: ^git.Remote_Done) {
-	remote_ended()
+	if d.left {
+		g.git.left = nil
+	} else {
+		remote_ended()
+	}
+
+	// What waited for it (quitting) goes on, or stops for its failure to show
+	unsaved_git_ended(failed = !d.ok && !d.cancelled, left = d.left)
+
+	if d.left {
+		left_done(d)
+		return
+	}
 
 	if d.cancelled {
 		git_set_note(fmt.tprintf("%s cancelled", remote_name(d.op)), false)
@@ -577,8 +635,7 @@ remote_done :: proc(d: ^git.Remote_Done) {
 	}
 
 	git_set_note(fmt.tprintf("%s failed", remote_name(d.op)), true)
-	output := last_lines(d.output, GIT_OUTPUT_LINES)
-	if output == "" do output = "git gave no reason."
+	output := failure_words(d)
 
 	title := fmt.tprintf("%s failed", remote_name(d.op))
 	if d.op == .Commit {
@@ -607,6 +664,26 @@ remote_done :: proc(d: ^git.Remote_Done) {
 	}
 	buttons := []Dialog_Button{{"Run in terminal", .Primary}, {"Close", .Normal}}
 	dialog_show(title, message, .Alert, buttons, 0, 1, purpose)
+}
+
+
+// A command of the repository left finished: only a failure shows, saying where
+@(private = "file")
+left_done :: proc(d: ^git.Remote_Done) {
+	if d.ok || d.cancelled {
+		return
+	}
+
+	title := fmt.tprintf("%s failed in %s", remote_name(d.op), folder_name(d.cwd))
+	show_notice(title, failure_words(d))
+}
+
+
+// The end of what git said of a failure (temp)
+@(private = "file")
+failure_words :: proc(d: ^git.Remote_Done) -> string {
+	output := last_lines(d.output, GIT_OUTPUT_LINES)
+	return output != "" ? output : "git gave no reason."
 }
 
 

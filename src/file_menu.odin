@@ -119,5 +119,10 @@ file_folder_in_tree :: proc(ws: ^Workspace, file: string) -> (path: string, ok: 
 			return node.path, true
 		}
 	}
+
+	// Its row comes with the folders asked for
+	if workspace_listing(ws) && folder != ws.root {
+		return folder, true
+	}
 	return
 }

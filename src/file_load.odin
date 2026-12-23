@@ -68,6 +68,16 @@ Save_State :: struct {
 	failed:   bool, // the last write failed
 	trimming: bool, // the spaces to trim are being found first (trim_landed)
 	trims:    int,  // searches for them, one more for each time the text changed meanwhile
+	exact:    bool, // the text is written as it is
+	over:     Save_Over,
+}
+
+// What a save does with a version of the file on disk typo hasn't read, which
+// the writer thread finds as it is about to write
+Save_Over :: enum {
+	Replace,     // writes over it
+	Ask,         // asks first
+	Ask_In_Flow, // asks as the unsaved-changes flow, which goes on with the answer
 }
 
 // Documents with a load or a write under way
@@ -252,6 +262,7 @@ editor_wire :: proc(e: ^Editor, r: ^Load_Result) {
 	e.doc.text = r.buf
 	e.hl = r.hl
 	e.new_file = r.status == .New_File
+	e.bom = r.bom
 	e.large = buffer.length(e.buf) > LARGE_FILE_BYTES
 	e.status = .Text
 	disk_opened(e, r.hash, r.stamp, exists = !e.new_file)
@@ -481,10 +492,11 @@ loads_busy :: proc() -> bool {
 // if there is nothing to write. A save asked for while one is under way is
 // written once that one lands. `exact` writes the text as it is, nothing
 // trimmed or added (what a plugin wrote)
-editor_save :: proc(e: ^Editor, exact := false) -> bool {
+editor_save :: proc(e: ^Editor, exact := false, over := Save_Over.Replace) -> bool {
 	if e.status != .Text do return false
 	if e.save.id != 0 {
 		e.save.again = true
+		e.save.over = over
 		return true
 	}
 
@@ -492,14 +504,14 @@ editor_save :: proc(e: ^Editor, exact := false) -> bool {
 	defer io_timed_end(start)
 
 	next_job += 1
-	e.save = {id = next_job}
+	e.save = {id = next_job, exact = exact, over = over}
 	if !slice.contains(waiting[:], e.doc) do append(&waiting, e.doc)
 
 	// With the spaces at lines' ends to trim, the writer thread finds them first
 	if !exact && trims_on_save(e) {
 		trim_start(e)
 	} else {
-		save_write(e, exact)
+		save_write(e)
 	}
 	return !e.save.failed
 }
@@ -603,10 +615,10 @@ saves_write_trimming :: proc(path: string) {
 
 
 // Ends the text with the line break the settings may ask for (unless it is
-// written `exact`), then hands a snapshot of it to the writer thread
+// written as it is), then hands a snapshot of it to the writer thread
 @(private = "file")
-save_write :: proc(e: ^Editor, exact := false) {
-	if g.settings.final_newline && !exact {
+save_write :: proc(e: ^Editor) {
+	if g.settings.final_newline && !e.save.exact {
 		textedit.add_final_newline(e)
 	}
 
@@ -615,7 +627,11 @@ save_write :: proc(e: ^Editor, exact := false) {
 		id        = e.save.id,
 		path      = strings.clone(e.path),
 		text      = buffer.snapshot(e.buf),
+		bom       = e.bom,
 		make_dirs = e.new_file || e.disk.missing,
+	}
+	if e.save.over != .Replace || rename_under_way(e.path) {
+		job.seen = disk_seen(e)
 	}
 	if r, done := io_post_write(job); done {
 		save_landed(e, r)
@@ -623,17 +639,19 @@ save_write :: proc(e: ^Editor, exact := false) {
 }
 
 
-// Whether files are being written, or will be once a write under way lands
+// Whether files are being written or renamed, or will be once a write under way
+// lands
 saves_pending :: proc() -> bool {
 	for d in waiting {
 		if d.save.id != 0 do return true
 	}
-	return io_writing()
+	return io_writing() || len(io_renaming()) > 0
 }
 
 
 // The writer's result for an editor (taken). Written at the editor's path, the
-// text written is the saved state; a failure is shown
+// text written is the saved state; a failure is shown, and so is the question
+// about a version on disk it would have gone over
 @(private = "file")
 save_landed :: proc(e: ^Editor, r: Write_Result) {
 	defer delete(r.path)
@@ -652,11 +670,27 @@ save_landed :: proc(e: ^Editor, r: Write_Result) {
 		save_failed(e, r.problem)
 	}
 
-	if e.save.again {
+	exact, over := e.save.exact, e.save.over
+	switch {
+	case e.save.again:
 		e.save.again = false
-		editor_save(e)
+		editor_save(e, over = over)
+	case r.doubt != .None:
+		ask_overwrite(e, r.doubt, over == .Ask_In_Flow, exact)
 	}
 	stop_waiting(e)
+}
+
+
+// A save finishing without its editor isn't written over a version typo hasn't
+// read, with nobody left to ask
+@(private = "file")
+save_refused :: proc(path: string) {
+	message := fmt.tprintf(
+		"%s changed on disk before it was saved, so its last changes were not written.",
+		relative_to_root(path),
+	)
+	show_notice("Not saved", message)
 }
 
 
@@ -706,6 +740,7 @@ file_load_frame :: proc() {
 		case Write_Result:
 			e := editor_saving(r.id)
 			if e == nil {
+				if r.doubt != .None do save_refused(r.path)
 				io_result_destroy(r)
 				continue
 			}
@@ -729,6 +764,20 @@ file_load_frame :: proc() {
 
 		case Rename_Result:
 			rename_landed(r)
+			io_result_destroy(r)
+
+		case Create_Result:
+			create_landed(r)
+			io_result_destroy(r)
+
+		case List_Result:
+			workspace_listed(&g.workspace, r)
+
+		case Recover_Result:
+			purpose := Saves_Cut_Short{r.records}
+			buttons := []Dialog_Button{{"OK", .Primary}}
+			dialog_show("A save was cut short", r.told, .Alert, buttons, 0, 0, purpose)
+			r.records = nil
 			io_result_destroy(r)
 		}
 	}

@@ -112,4 +112,15 @@ test_temporary_names :: proc(t: ^testing.T) {
 	testing.expect(t, is_temporary("C:/a/b.txt.1234-5.typo.tmp"))
 	testing.expect(t, !is_temporary("C:/a/b.txt"))
 	testing.expect(t, !strings.has_suffix(resolve_links("plain.txt"), ".tmp"))
+
+	// Whose they are
+	pid, ok := temporary_owner(temporary_name("b.txt"), "b.txt")
+	testing.expect(t, ok && pid == os.get_pid(), "its own name isn't told")
+	pid, ok = temporary_owner("b.txt.1234-5.typo.tmp", "b.txt")
+	testing.expect(t, ok && pid == 1234, "an older typo's name isn't told")
+
+	for other in ([]string{"b.txt", "a.b.txt.12-5.typo.tmp", "b.txt.x-5.typo.tmp"}) {
+		_, ok = temporary_owner(other, "b.txt")
+		testing.expectf(t, !ok, "%s passes for one", other)
+	}
 }

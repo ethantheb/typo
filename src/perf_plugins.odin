@@ -55,13 +55,18 @@ typo.ui.open_pane("storm", { focus = true })
 @(private = "file")
 SPIN :: `typo.on("spin", function() local n = 0 while true do n = n + 1 end end)`
 
-// Frames measured once the pane shows
+// Measured once the pane shows: this many frames, and until it took this many
+// renders, however long the plugin's thread waits for a processor
 @(private = "file")
 STORM_FRAMES :: 150
-
-// The fewest renders a second the pane takes (one a frame at 60 Hz would be 60)
 @(private = "file")
-STORM_RATE :: 30
+STORM_TREES :: 30
+@(private = "file")
+STORM_WAIT :: 20 * time.Second
+
+// The longest a render takes on average, in ms: 30 a second
+@(private = "file")
+STORM_RENDER_LIMIT :: 1000.0 / 30
 
 @(private = "file")
 plugin_perf: struct {
@@ -116,10 +121,15 @@ phase_plugins :: proc(p: ^Perf, frame: int) -> bool {
 
 	// The results
 	if !pp.measured {
+		measured_for := time.tick_since(pp.shown_t)
+		if pp.trees < STORM_TREES && measured_for < STORM_WAIT {
+			return false
+		}
+
 		check(p, "a plugin's pane opens with its tree", v != nil && len(v.tree.nodes) > 800)
-		rate := f64(pp.trees) / time.duration_seconds(time.tick_since(pp.shown_t))
-		result(p, "trees taken a second", rate, "/s")
-		check(p, "it renders again and again", rate >= STORM_RATE)
+		check(p, "it renders again and again", pp.trees >= STORM_TREES)
+		each := time.duration_milliseconds(measured_for) / f64(max(pp.trees, 1))
+		result(p, "a render, asked for to taken, average", each, "ms", STORM_RENDER_LIMIT)
 		pp.measured = true
 		pp.scrolled_at = frame
 		pp.mouse = g.mouse_pos
@@ -541,12 +551,15 @@ phase_plugin_resize :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		return false
 	case 13:
-		if shots_dir() != "" do save_shot(p, rp.step)
+		if shots_dir() != "" do save_shot(p, fmt.tprintf("resize_%02d", rp.step + 1))
 		if rp.step < 0 {
 			g.mouse_pressed = false
-			followed := rp.followed == "https://example.com/docs"
-			check(p, "a click on a styled text's link follows it", followed)
+			return false
 		}
+	case 14:
+		// Followed once released, a frame after the press
+		followed := rp.followed == "https://example.com/docs"
+		check(p, "a click on a styled text's link follows it", followed)
 	case:
 		return false
 	}
@@ -727,6 +740,7 @@ click_first_link :: proc(v: ^Plugin_View) {
 		for span, j in n.spans {
 			if span.url == "" do continue
 
+			g.mouse_clicks = 1
 			if click_element(piece_id(v, &n, j, 0)) do return
 		}
 	}
@@ -782,15 +796,15 @@ pane_of_view :: proc(v: ^Plugin_View) -> ^Pane {
 
 
 // Where pictures of the pane go while debugging (TYPO_PERF_SHOTS), "" for none
-@(private = "file")
+@(private)
 shots_dir :: proc() -> string {
 	return os.get_env("TYPO_PERF_SHOTS", context.temp_allocator)
 }
 
 
 // Writes the pane's picture read back last frame as a PNG
-@(private = "file")
-save_shot :: proc(p: ^Perf, step: int) {
+@(private)
+save_shot :: proc(p: ^Perf, name: string) {
 	if len(p.read_back) == 0 do return
 
 	w := p.read_area.w
@@ -800,7 +814,7 @@ save_shot :: proc(p: ^Perf, step: int) {
 	if surface == nil do return
 	defer sdl.DestroySurface(surface)
 
-	path := fmt.tprintf("%s/resize_%02d.png", shots_dir(), step + 1)
+	path := fmt.tprintf("%s/%s.png", shots_dir(), name)
 	_ = sdl.SavePNG(surface, strings.clone_to_cstring(path, context.temp_allocator))
 }
 
@@ -813,6 +827,65 @@ resize_stop :: proc() {
 	plugin_stop(resize_perf.plugin)
 	resize_perf.plugin = nil
 	resize_for_check(resize_perf.size)
+}
+
+
+// --- A deep tree -------------------------------------------------------------------
+
+// Scrolls inside scrolls, as deep as a tree goes, each clipping what it holds
+@(private = "file")
+DEEP :: `
+typo.ui.register_pane("deep", {
+	title = "Deep",
+	render = function(view)
+		local node = ui.text("the innermost")
+		for i = 1, 62 do
+			node = ui.scroll({ id = "s" .. i }, { ui.text("level " .. i), node })
+		end
+		return node
+	end,
+})
+typo.ui.open_pane("deep", { focus = true })
+`
+
+@(private = "file")
+DEEP_FRAMES :: 30
+
+@(private = "file")
+deep_perf: struct {
+	plugin:   ^plugins.Plugin,
+	shown_at: int, // the frame its tree showed, or 0
+}
+
+
+// The pane is drawn, its scrolls clipping as deep as the frame's budget lets
+// them. The phase's own checks see to it that Clay had no error
+phase_plugin_deep :: proc(p: ^Perf, frame: int) -> bool {
+	dp := &deep_perf
+	if frame == 0 {
+		dp^ = {}
+		dp.plugin = plugins.start_source("deep", DEEP)
+		append(&plugin_host.list, dp.plugin)
+		return false
+	}
+
+	v := plugin_view_of(dp.plugin)
+	shown := v != nil && v.tree != nil
+	if !shown {
+		if frame < 600 do return false
+		check(p, "the deep pane opens with its tree", false)
+		plugin_stop(dp.plugin)
+		return true
+	}
+
+	if dp.shown_at == 0 do dp.shown_at = frame
+	if frame - dp.shown_at < DEEP_FRAMES do return false
+
+	check(p, "the deep pane opens with its tree", len(v.tree.nodes) > 120)
+	check(p, "its scrolls clip as deep as the budget goes", g.row_clips >= ROW_CLIP_BUDGET)
+	plugin_stop(dp.plugin)
+	dp.plugin = nil
+	return true
 }
 
 
@@ -1031,12 +1104,12 @@ phase_plugin_select_big :: proc(p: ^Perf, frame: int) -> bool {
 	switch since {
 	case SELECT_BIG_FRAMES:
 		_, drawn := element_rect(node_id(v, "plain"))
-		check(p, "the plain block is drawn selected", drawn && v.select.node == "plain")
+		check(p, "the plain block is drawn selected", drawn && block_selected(v, "plain"))
 		select_all_of(v, "diff")
 		return false
 	case 2 * SELECT_BIG_FRAMES:
 		_, drawn := element_rect(node_id(v, "diff"))
-		check(p, "the diff is drawn selected", drawn && v.select.node == "diff")
+		check(p, "the diff is drawn selected", drawn && block_selected(v, "diff"))
 		select_big_stop()
 		return true
 	}
@@ -1047,10 +1120,23 @@ phase_plugin_select_big :: proc(p: ^Perf, frame: int) -> bool {
 // Selects a block of the view from its first line to its last
 @(private = "file")
 select_all_of :: proc(v: ^Plugin_View, id: string) {
-	set_string(&v.select.node, id)
-	v.select.anchor = {0, 0}
-	v.select.caret = {1_000_000, 0}
-	v.select.unit = .Char
+	for _, i in v.tree.texts {
+		n := text_node(v.tree, i)
+		if n.id != id do continue
+
+		select_clear(v)
+		v.select.on = true
+		v.select.anchor = {i, 0}
+		v.select.caret = {i, plugins.text_end(n)}
+	}
+}
+
+
+// Whether the view's selection is within a block
+@(private = "file")
+block_selected :: proc(v: ^Plugin_View, id: string) -> bool {
+	from, to, ok := select_range(v)
+	return ok && from.text == to.text && text_node(v.tree, from.text).id == id
 }
 
 
@@ -1076,6 +1162,7 @@ typo.ui.register_pane("snips", {
 		local log = {
 			ui.code("alpha beta\ngamma delta\nlast line", { id = "py", lang = "python" }),
 			ui.code("plain one\nplain two", { id = "plain" }),
+			ui.code("if x:\n\tpass\t# done", { id = "tabbed" }),
 			ui.markdown("The result: " .. long .. " and after it"),
 			ui.row({ gap = 8 }, {
 				ui.text(long, { style = "bold" }),
@@ -1109,7 +1196,7 @@ phase_plugin_code_select :: proc(p: ^Perf, frame: int) -> bool {
 		sp^ = {}
 		sp.plugin = plugins.start_source("snips", SNIPPETS)
 		append(&plugin_host.list, sp.plugin)
-		code_copy_hook = record_copy
+		plugin_copy_hook = record_copy
 		return false
 	}
 
@@ -1198,9 +1285,35 @@ snip_step :: proc(p: ^Perf, v: ^Plugin_View, since: int) -> bool {
 		}
 	case 22:
 		snip_wrap_checks(p, v)
+
+		// The Copy button of code with tabs: typo ctl's press, then the user's
+		tabbed, _ := element_rect(node_id(v, "tabbed"))
+		g.mouse_pos = {tabbed.x + tabbed.w / 2, tabbed.y + tabbed.h / 2}
+	case 24:
+		record_copy("")
+		g.control_input = true
+		press_copy_button(v, "tabbed")
+	case 25:
+		g.mouse_down = false
+	case 26:
+		check(p, "typo ctl's press on a Copy button copies nothing", sp.copied == "")
+		press_copy_button(v, "tabbed")
+	case 27:
+		g.mouse_down = false
+	case 28:
+		tabs := sp.copied == "if x:\n\tpass\t# done"
+		check(p, "copied code has the tabs it was given with", tabs)
 		return false
 	}
 	return true
+}
+
+
+@(private = "file")
+press_copy_button :: proc(v: ^Plugin_View, block: string) {
+	r, shown := element_rect(copy_button_id(v, block))
+	g.mouse_pos = {r.x + r.w / 2, r.y + r.h / 2}
+	g.mouse_pressed, g.mouse_down, g.mouse_clicks = shown, shown, 1
 }
 
 
@@ -1250,14 +1363,14 @@ record_copy :: proc(text: string) {
 @(private = "file")
 snip_stop :: proc() {
 	plugin_stop(snip_perf.plugin)
-	code_copy_hook = nil
+	plugin_copy_hook = nil
 	delete(snip_perf.copied)
 	snip_perf = {}
 }
 
 
 // The pane of a plugin's view, if one is open
-@(private = "file")
+@(private)
 plugin_view_of :: proc(p: ^plugins.Plugin) -> ^Plugin_View {
 	for pane in g.panes.open {
 		v, is_view := pane.content.(^Plugin_View)

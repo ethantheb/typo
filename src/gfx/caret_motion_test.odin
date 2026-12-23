@@ -1,6 +1,7 @@
 package gfx
 
 import "core:math"
+import "core:math/rand"
 import "core:testing"
 import "core:time"
 
@@ -690,6 +691,46 @@ test_hull_batch :: proc(t: ^testing.T) {
 		p := v.position
 		inside := p.x >= -2.51 && p.x <= 22.51 && p.y >= -2.51 && p.y <= 12.51
 		testing.expectf(t, inside, "a point outside the rounded box: %v", p)
+	}
+}
+
+
+// Any shape a moving caret stretches to, slivers and folded ones too, takes no
+// more room than it is given, and each point written is on its hull's edge
+@(test)
+test_hull_batch_any_shape :: proc(t: ^testing.T) {
+	b: Hull_Batch
+	defer hull_batch_destroy(&b)
+	rand.reset(4242)
+
+	for _ in 0 ..< 20_000 {
+		// Corners near each other or near a line, by more or less than rounding
+		points: [4][2]f32
+		spread := [2]f32{math.pow(10, rand.float32_range(-5, 3)), rand.float32_range(0, 40)}
+		if rand.int_max(3) == 0 do spread.y = spread.x * 1e-4
+		for &p in points {
+			off := [2]f32{rand.float32_range(-1, 1), rand.float32_range(-1, 1)}
+			p = {1000, 500} + off * spread
+		}
+		radius := rand.float32_range(0.5, 8)
+
+		verts, indices := len(b.verts), len(b.indices)
+		hull_batch_add(&b, points[:], radius, {255, 255, 255, 255})
+		ring := (len(b.verts) - verts - 1) / 2
+		testing.expect_value(t, len(b.verts), verts + 1 + 2 * ring)
+		testing.expect_value(t, len(b.indices), indices + 9 * ring)
+
+		for v, j in b.verts[verts + 1:] {
+			want := j % 2 == 0 ? radius - 0.5 : radius + 0.5
+			nearest := max(f32)
+			for p in points {
+				d := [2]f32{v.position.x, v.position.y} - p
+				nearest = min(nearest, abs(math.sqrt(d.x * d.x + d.y * d.y) - want))
+			}
+			testing.expectf(t, nearest < 0.01, "%v: a point off its arc by %v", points, nearest)
+		}
+		clear(&b.verts)
+		clear(&b.indices)
 	}
 }
 
