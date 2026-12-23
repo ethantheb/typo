@@ -19,6 +19,7 @@ import "core:unicode/utf8"
 import "../buffer"
 import "../owned"
 import "../process"
+import "../safejson"
 
 
 @(private)
@@ -42,6 +43,10 @@ Worker :: struct {
 	bodies:      [dynamic][]u8,
 	events:      [dynamic]Event,   // for the UI thread
 }
+
+// typo's version, sent in clientInfo; the app sets it (cli.VERSION) before
+// any client starts
+client_version := ""
 
 // A document open on the server, with its text as the server has it
 @(private)
@@ -70,6 +75,8 @@ INIT_TIMEOUT :: 60 * time.Second
 // Error codes of responses
 @(private = "file")
 METHOD_NOT_FOUND :: -32601
+@(private = "file")
+PARSE_ERROR :: -32700
 
 // For a list of places, the files that aren't open read for preview lines (at
 // most this many per answer, none larger than MAX_PREVIEW_FILE_SIZE)
@@ -124,7 +131,7 @@ start :: proc(c: ^Client) {
 	root_uri := uri_from_path(c.root, context.temp_allocator)
 	params := Initialize_Params {
 		process_id   = os.get_pid(),
-		client_info  = {"typo", "0.1"},
+		client_info  = {"typo", client_version},
 		root_uri     = root_uri,
 		root_path    = c.root,
 		folders      = {{root_uri, base_name(c.root)}},
@@ -240,11 +247,12 @@ step :: proc(c: ^Client) {
 	// the rest goes unread
 	clear(&w.bodies)
 	conn_take(&w.conn, &w.bodies)
+	allocator := w.conn.allocator // a message that fails the client clears conn
 	for body in w.bodies {
 		text := string(body)
 		unread := w.state == .Stopping && (w.exit_sent || strings.contains(text, `"method"`))
 		if !unread do receive(c, text)
-		delete(body, w.conn.allocator)
+		delete(body, allocator)
 	}
 
 	for &cmd in w.commands do run_command(c, &cmd)
@@ -732,10 +740,9 @@ doc_destroy :: proc(doc: ^Doc) {
 
 @(private = "file")
 receive :: proc(c: ^Client, text: string) {
-	w := &c.worker
-	v, err := json.parse_string(text, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil {
-		log_line(c, "<-- unreadable message: %v", err)
+	v, problem := safejson.parse(text)
+	if problem != .None {
+		receive_unreadable(c, text, problem)
 		return
 	}
 
@@ -745,18 +752,7 @@ receive :: proc(c: ^Client, text: string) {
 	case method == "":
 		// A response to a request
 		n, _ := get_int(id)
-		error := get_string(v, "error", "message")
-		log_line(c, "<-- response %d%s", n, error != "" ? " (error)" : "")
-		if error != "" do log_line(c, "    %s", error)
-
-		result := get(v, "result")
-		if n == w.init_id {
-			initialized(c, result, error)
-		} else if w.shutdown_id > 0 && n == w.shutdown_id {
-			send_exit(c)
-		} else {
-			answer_ui(c, n, result, error)
-		}
+		response(c, n, get(v, "result"), get_string(v, "error", "message"))
 
 	case id != nil:
 		log_line(c, "<-- request %s", method)
@@ -765,6 +761,45 @@ receive :: proc(c: ^Client, text: string) {
 	case:
 		log_line(c, "<-- %s", method)
 		notification(c, method, get(v, "params"))
+	}
+}
+
+
+// A response to one of typo's requests: its result, or an error
+@(private = "file")
+response :: proc(c: ^Client, id: int, result: json.Value, error: string) {
+	w := &c.worker
+	log_line(c, "<-- response %d%s", id, error != "" ? " (error)" : "")
+	if error != "" do log_line(c, "    %s", error)
+
+	if id == w.init_id {
+		initialized(c, result, error)
+	} else if w.shutdown_id > 0 && id == w.shutdown_id {
+		send_exit(c)
+	} else {
+		answer_ui(c, id, result, error)
+	}
+}
+
+
+// A message that can't be parsed, or nests too deep to be. What waits for it
+// isn't left waiting: a response counts as an error, and a request from the
+// server is answered with one. Anything else is dropped
+@(private = "file")
+receive_unreadable :: proc(c: ^Client, text: string, problem: safejson.Problem) {
+	why := problem == .Too_Deep ? "its JSON is nested too deep" : "its JSON isn't valid"
+	log_line(c, "<-- unreadable message (%d bytes): %s", len(text), why)
+
+	raw_id, _ := safejson.member(text, "id")
+	id, _ := safejson.parse(raw_id)
+	if id == nil do return
+
+	if _, is_request := safejson.member(text, "method"); is_request {
+		respond_error(c, id, PARSE_ERROR, why)
+		return
+	}
+	if n, is_number := get_int(id); is_number {
+		response(c, n, nil, fmt.tprintf("the server's answer can't be read: %s", why))
 	}
 }
 

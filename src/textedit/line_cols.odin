@@ -487,8 +487,8 @@ key_line :: proc(t: ^Col_Table, v: ^View, line: int) -> ^Long_Line {
 		}
 	}
 
-	start := buffer.line_start(&v.buf, line)
-	end := min(buffer.line_end(&v.buf, line), start + MAX_LINE_SCAN)
+	start := buffer.line_start(v.buf, line)
+	end := min(buffer.line_end(v.buf, line), start + MAX_LINE_SCAN)
 	if end - start < COL_LONG_LINE do return nil
 
 	ll := table_line(t, v.buf.version, start, end - start)
@@ -516,7 +516,7 @@ key_text :: proc(t: ^Col_Table, v: ^View, ll: ^Long_Line) {
 	t.next = (t.next + 1) % COL_KEY_TEXTS
 
 	resize(&ll.text, ll.length)
-	buffer.read(&v.buf, ll.start, ll.start + ll.length, ll.text[:])
+	buffer.read(v.buf, ll.start, ll.start + ll.length, ll.text[:])
 	ll.by_byte = {text = string(ll.text[:]), marks = &ll.marks}
 	ll.by_col = ll.by_byte
 }
@@ -529,7 +529,7 @@ read_indent :: proc(v: ^View, start, length: int) -> int {
 	n := 0
 	for n < length {
 		part := piece[:min(len(piece), length - n)]
-		buffer.read(&v.buf, start + n, start + n + len(part), part)
+		buffer.read(v.buf, start + n, start + n + len(part), part)
 		blank := indent_len(string(part))
 		n += blank
 		if blank < len(part) do break

@@ -139,3 +139,33 @@ test_settings_grouped_by_section :: proc(t: ^testing.T) {
 		last = info.section
 	}
 }
+
+
+// A repository's settings nested deep enough to overflow the stack are a
+// problem naming the line, as any file that doesn't parse, and none are taken
+@(test)
+test_settings_nested_too_deep :: proc(t: ^testing.T) {
+	arrays := strings.repeat("[", 100_000, context.temp_allocator)
+	text := strings.concatenate(
+		{"[appearance]\neditor_font_size = 20\nx = ", arrays},
+		context.temp_allocator,
+	)
+	l := settings_parse(text, .Project)
+	defer loaded_settings_destroy(&l)
+	testing.expect(t, strings.contains(l.problems, "line 3"), l.problems)
+	testing.expect(t, strings.contains(l.problems, "nested too deep"), l.problems)
+	testing.expect(t, .Font_Size not_in l.set)
+}
+
+
+// Every setting shown says what it does in a line or two of its row
+@(test)
+test_setting_descriptions_are_short :: proc(t: ^testing.T) {
+	LONGEST :: 110
+	for info, x in SETTINGS {
+		if info.name == "" do continue
+
+		n := len(info.description)
+		testing.expectf(t, n > 0 && n <= LONGEST, "%v's description has %d characters", x, n)
+	}
+}

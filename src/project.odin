@@ -2,6 +2,7 @@ package editor
 
 import "core:path/filepath"
 import "core:strings"
+import "core:time"
 
 // The project: the folder open as the workspace, with its own data in a .typo
 // folder inside it (as Zed's .zed): .typo/settings.toml holds its settings,
@@ -33,6 +34,9 @@ Project :: struct {
 	serial:         u64,
 	restored:       bool,            // a session was restored this run: the window keeps its size
 	restore_forced: bool,            // restored whatever restore_session says (a restart)
+	session_held:   bool,            // its session.json is neither read nor kept: not written over
+	marked:         bool,            // state.json says its session is being restored
+	settling:       time.Tick,       // since when the restored window runs (restore_mark.odin)
 }
 
 
@@ -57,6 +61,9 @@ project_open :: proc(root: string, as_folder: bool) {
 	p.keeps = as_folder
 	p.has_dir = false
 	p.has_file = false
+	p.session_held = false
+	p.marked = false
+	p.settling = {}
 	pins_clear()
 	recent_clear(&g.recent)
 
@@ -70,7 +77,11 @@ project_open :: proc(root: string, as_folder: bool) {
 	config_watch(.Project_Settings, "", {})
 	p.serial += 1
 	p.loading = p.serial
-	config_post(Config_Read_Project{strings.clone(root), p.serial})
+	config_post(Config_Read_Project {
+		root       = strings.clone(root),
+		serial     = p.serial,
+		state_path = strings.clone(state_marks_file()),
+	})
 }
 
 
@@ -94,6 +105,8 @@ project_read :: proc(r: ^Project_Read) -> (taken: bool) {
 	p.has_dir = r.has_dir
 	p.has_file = !r.settings.missing
 	p.keeps ||= r.has_dir
+	p.session_held = r.session_held
+	p.marked = r.marked
 	set_string(&p.real_root, r.real_root)
 
 	// Its settings, watched from here on
@@ -105,18 +118,25 @@ project_read :: proc(r: ^Project_Read) -> (taken: bool) {
 	if readable do project_settings_taken()
 	apply_settings()
 
+	// Not a session that ended typo each time it was restored
+	if r.skipped {
+		restore_skipped_notice(kept = !r.session_held)
+		return
+	}
+
 	// Its last state, or what an older typo kept for it
 	s, has_session := r.session.?
 	if !has_session {
 		s, has_session = state_take_imported(p.root)
 	}
-	if !has_session do return
+	if has_session do recent_load(&g.recent, session_paths(s.recent_files))
 
-	recent_load(&g.recent, session_paths(s.recent_files))
-	if p.keeps && (g.settings.restore_session || forced) {
-		session_restore(s, window = !p.restored)
-		p.restored = true
+	if !has_session || !p.keeps || !(g.settings.restore_session || forced) {
+		restore_over()
+		return
 	}
+	session_restore(s, window = !p.restored)
+	p.restored = true
 	return
 }
 

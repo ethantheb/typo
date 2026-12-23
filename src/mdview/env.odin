@@ -34,6 +34,12 @@ Env :: struct {
 	// The text view's row height at the view's zoom, kept when switching views
 	text_line_height: proc(v: ^textedit.View) -> int,
 
+	// Where a line's top is in the text view, and the line at a place there
+	// (logical pixels from the text's top), with the rows it shows between
+	// lines (an expanded change's removed lines)
+	text_line_top:    proc(v: ^textedit.View, line: int) -> f64,
+	text_line_at:     proc(v: ^textedit.View, y: f64) -> int,
+
 	// Makes an idle main loop run a frame; called from the media threads
 	wake:         proc "contextless" (userdata: rawptr),
 

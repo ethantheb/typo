@@ -6,13 +6,15 @@ import "core:os"
 import "core:strings"
 import win "core:sys/windows"
 import "core:testing"
+import "core:time"
 
 import "../longpath"
 
 // Saving on Windows: a file past MAX_PATH saves as any other, an original
 // still there that can't be replaced is written in place, a replace that
 // fails half way is finished or says where the texts are, a new file never
-// replaces one made meanwhile, and one that can't be looked at is left alone
+// replaces one made meanwhile, one that can't be looked at is left alone, and
+// a file of save's own another program holds is deleted later
 
 
 // A fresh folder for a test (temp)
@@ -249,6 +251,70 @@ test_read_only_says_so :: proc(t: ^testing.T) {
 	testing.expect_value(t, save(path, bytes("the new text")), "it is read-only")
 	testing.expect_value(t, read(path), "the original")
 	expect_no_temporaries(t, dir)
+}
+
+
+// --- Files of save's own that can't be deleted at once -----------------------------
+
+@(private = "file", thread_local)
+held_backup: win.HANDLE // the original moved aside, held open by "another program"
+
+
+// Replaces as the system does, then another program (a sync client, an
+// antivirus) opens the original moved aside without letting it be deleted
+@(private = "file")
+replace_and_hold :: proc(target, tmp, backup: win.wstring) -> bool {
+	backup_seen, _ = win.wstring_to_utf8(backup, -1, context.temp_allocator)
+	if !ReplaceFileW(target, tmp, backup, 0, nil, nil) do return false
+
+	share := win.FILE_SHARE_READ | win.FILE_SHARE_WRITE
+	held_backup = win.CreateFileW(backup, win.GENERIC_READ, share, nil, win.OPEN_EXISTING, 0, nil)
+	return true
+}
+
+
+// The original moved aside is deleted once the program holding it lets go: on
+// a later try, or as the process ends. One held to the end stays, and nothing
+// else save didn't make is touched. (One test, as the leftovers are the
+// process's)
+@(test)
+test_held_backup_goes_later :: proc(t: ^testing.T) {
+	dir := test_dir(t, "typo-save-left")
+	defer os.remove_all(dir)
+	path := fmt.tprintf(`%s\file.txt`, dir)
+	_ = os.write_entire_file(path, "the original")
+	test_replace_file = replace_and_hold
+	defer test_replace_file = nil
+
+	// Files that only look like save's or the system's own
+	lookalikes := []string {
+		fmt.tprintf(`%s.1-2-3.typo.tmp`, path),
+		fmt.tprintf(`%s~RF1ab49b.TMP`, path),
+	}
+	for other in lookalikes do _ = os.write_entire_file(other, "the user's")
+
+	// Saved all the same, the original left while it is held
+	testing.expect_value(t, save(path, bytes("the new text")), "")
+	testing.expect_value(t, read(path), "the new text")
+	testing.expect_value(t, len(leftovers_delete(all = true)), 0)
+	testing.expect_value(t, read(backup_seen), "the original")
+
+	// Let go of: not before its turn comes, then deleted and named
+	win.CloseHandle(held_backup)
+	testing.expect_value(t, len(leftovers_delete()), 0)
+	deleted := leftovers_delete(all = true)
+	testing.expect_value(t, len(deleted), 1)
+	if len(deleted) == 1 do testing.expect_value(t, deleted[0], backup_seen)
+	testing.expect(t, !os.exists(backup_seen), "the original is still there")
+
+	// Held to the end: it stays, after the wait and no longer
+	testing.expect_value(t, save(path, bytes("again")), "")
+	testing.expect_value(t, leftovers_finish(120 * time.Millisecond), 1)
+	testing.expect(t, os.exists(backup_seen), "the held one is gone")
+	win.CloseHandle(held_backup)
+	testing.expect_value(t, len(leftovers_delete(all = true)), 0)
+
+	for other in lookalikes do testing.expect_value(t, read(other), "the user's")
 }
 
 

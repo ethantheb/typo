@@ -156,6 +156,7 @@ kind_page_height :: proc(v: ^textedit.View) -> f64 {
 
 @(private = "file")
 kind_snap :: proc(v: ^textedit.View) {
+	textedit.keep_lines(v)
 	snap_carets(md(v))
 }
 
@@ -164,12 +165,14 @@ kind_snap :: proc(v: ^textedit.View) {
 
 @(private = "file")
 kind_edit_key :: proc(v: ^textedit.View, key: sdl.KeyboardEvent) -> bool {
+	textedit.keep_lines(v)
 	return handle_key(md(v), key)
 }
 
 
 @(private = "file")
 kind_text_input :: proc(v: ^textedit.View, text: string) {
+	textedit.keep_lines(v)
 	e := md(v)
 	text := typed_text(e, text)
 
@@ -189,12 +192,15 @@ kind_copy_range :: proc(v: ^textedit.View, lo, hi: int) -> (from, to: int, befor
 @(private = "file")
 kind_replace :: proc(v: ^textedit.View, text: string) -> bool {
 	if strings.index_any(text, "\r\n|") >= 0 do return false
+
+	textedit.keep_lines(v)
 	return replace_cells(md(v), text, .Other)
 }
 
 
 @(private = "file")
 kind_edited :: proc(v: ^textedit.View) {
+	textedit.keep_lines(v)
 	renumber(md(v))
 }
 
@@ -244,7 +250,7 @@ kind_press :: proc(v: ^textedit.View, p: [2]f32, mods: sdl.Keymod, clicks: int) 
 	// A plain click on a task box
 	if mods & (sdl.KMOD_SHIFT | sdl.KMOD_ALT | sdl.KMOD_CTRL) == {} && clicks == 1 {
 		if lo, hi, ok := checkbox_at(e, p.x, p.y); ok {
-			box := string(buffer.read_alloc(&e.buf, lo, hi))
+			box := string(buffer.read_alloc(e.buf, lo, hi))
 			textedit.replace_in_place(e, lo, hi, box == "[ ]" ? "[x]" : "[ ]")
 			return true
 		}
@@ -293,8 +299,8 @@ kind_drag :: proc(v: ^textedit.View, origin: Selection, offset: int, block: bool
 	if e.mdv.cell_drag do return true
 
 	// Keep the cell while the drag stays in its table
-	t := table_at(e, buffer.offset_to_line(&e.buf, origin.anchor))
-	if t == nil || table_at(e, buffer.offset_to_line(&e.buf, offset)) != t {
+	t := table_at(e, buffer.offset_to_line(e.buf, origin.anchor))
+	if t == nil || table_at(e, buffer.offset_to_line(e.buf, offset)) != t {
 		return false
 	}
 

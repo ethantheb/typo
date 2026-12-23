@@ -164,7 +164,9 @@ Move :: enum {
 
 // Moves every selection's head (and its anchor too unless `extend`)
 move :: proc(v: ^View, m: Move, extend: bool) {
+	keep_lines(v)
 	forget_closers(v)
+	walk := word_walk(v)
 	for &s in v.sels {
 		// Left/Right on a selection without Shift collapses it to that side
 		if !extend && s.anchor != s.head && (m == .Left || m == .Right) {
@@ -176,12 +178,12 @@ move :: proc(v: ^View, m: Move, extend: bool) {
 		col := -1
 		head := s.head
 		switch m {
-		case .Word_Left:  head = word_boundary(v, head, -1)
-		case .Word_Right: head = word_boundary(v, head, +1)
-		case .Subword_Left:  head = subword_boundary(v, head, -1)
-		case .Subword_Right: head = subword_boundary(v, head, +1)
+		case .Word_Left:  head = word_boundary(v, head, -1, &walk)
+		case .Word_Right: head = word_boundary(v, head, +1, &walk)
+		case .Subword_Left:  head = subword_boundary(v, head, -1, &walk)
+		case .Subword_Right: head = subword_boundary(v, head, +1, &walk)
 		case .Doc_Start:  head = 0
-		case .Doc_End:    head = buffer.length(&v.buf)
+		case .Doc_End:    head = buffer.length(v.buf)
 		case .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Home, .End:
 			head, col = v.kind.move(v, m, s)
 		}
@@ -258,7 +260,7 @@ single_cursor :: proc(v: ^View) {
 
 
 select_all :: proc(v: ^View) {
-	set_single_selection(v, {0, buffer.length(&v.buf), -1})
+	set_single_selection(v, {0, buffer.length(v.buf), -1})
 }
 
 
@@ -308,7 +310,7 @@ line_blocks :: proc(v: ^View) -> (blocks: []Line_Block, block_of: []int) {
 // lines move as one block. Nothing moves if a block is already at the top or
 // bottom
 move_lines :: proc(v: ^View, dir: int) {
-	b := &v.buf
+	b := v.buf
 	blocks, block_of := line_blocks(v)
 
 	at_top := dir < 0 && blocks[0].first == 0
@@ -336,6 +338,7 @@ move_lines :: proc(v: ^View, dir: int) {
 	append(&v.sels, ..moved)
 	normalize(v)
 	v.reveal = true
+	take_changes(v)
 }
 
 
@@ -343,10 +346,10 @@ move_lines :: proc(v: ^View, dir: int) {
 // that line
 selected_lines :: proc(v: ^View, s: Selection) -> (first, last: int) {
 	lo, hi := sel_lo(s), sel_hi(s)
-	first = buffer.offset_to_line(&v.buf, lo)
-	last = buffer.offset_to_line(&v.buf, hi)
+	first = buffer.offset_to_line(v.buf, lo)
+	last = buffer.offset_to_line(v.buf, hi)
 
-	if last > first && hi == buffer.line_start(&v.buf, last) {
+	if last > first && hi == buffer.line_start(v.buf, last) {
 		last -= 1
 	}
 	return
@@ -394,8 +397,8 @@ swap_with_neighbor :: proc(b: ^buffer.Buffer, block: Line_Block, dir: int) -> in
 // counts)
 selection_spans_lines :: proc(v: ^View) -> bool {
 	for s in v.sels {
-		lo_line := buffer.offset_to_line(&v.buf, sel_lo(s))
-		if buffer.offset_to_line(&v.buf, sel_hi(s)) != lo_line do return true
+		lo_line := buffer.offset_to_line(v.buf, sel_lo(s))
+		if buffer.offset_to_line(v.buf, sel_hi(s)) != lo_line do return true
 	}
 	return false
 }
@@ -459,15 +462,17 @@ outdent_keep :: proc(text: string, width: int) -> (keep, pad, n: int) {
 // --- Undo --------------------------------------------------------------------------
 
 undo :: proc(v: ^View) {
-	if sels, ok := buffer.undo(&v.buf); ok {
+	if sels, ok := buffer.undo(v.buf); ok {
 		restore_selections(v, sels)
+		take_changes(v)
 	}
 }
 
 
 redo :: proc(v: ^View) {
-	if sels, ok := buffer.redo(&v.buf); ok {
+	if sels, ok := buffer.redo(v.buf); ok {
 		restore_selections(v, sels)
+		take_changes(v)
 	}
 }
 
@@ -487,19 +492,24 @@ restore_selections :: proc(v: ^View, sels: []Selection) {
 // The text copying the selections takes (carets without a selection copy their
 // whole line), and with `cut` removes it
 copy_text :: proc(v: ^View, cut: bool) -> string {
+	keep_lines(v)
 	sb := strings.builder_make(context.temp_allocator)
 	whole_lines := true
 	for s in v.sels {
 		if s.anchor != s.head do whole_lines = false
 	}
 
-	// Each selection's text, a line apart
+	// Each selection's text, a line apart; a line with several carets once
 	ranges := make([][2]int, len(v.sels), context.temp_allocator)
 	for s, i in v.sels {
 		lo, hi := sel_lo(s), sel_hi(s)
 		before, after: string
 		if whole_lines {
-			lo, hi = line_span(v, buffer.offset_to_line(&v.buf, lo))
+			lo, hi = line_span(v, buffer.offset_to_line(v.buf, lo))
+			if i > 0 && lo == ranges[i - 1][0] {
+				ranges[i] = ranges[i - 1]
+				continue
+			}
 		} else if v.kind.copy_range != nil {
 			lo, hi, before, after = v.kind.copy_range(v, lo, hi)
 			// Grown ranges can overlap: start each after the previous one
@@ -508,10 +518,10 @@ copy_text :: proc(v: ^View, cut: bool) -> string {
 		ranges[i] = {lo, hi}
 
 		if i > 0 && !whole_lines {
-			strings.write_string(&sb, buffer.newline(&v.buf))
+			strings.write_string(&sb, buffer.newline(v.buf))
 		}
 		strings.write_string(&sb, before)
-		strings.write_bytes(&sb, buffer.read_alloc(&v.buf, lo, hi))
+		strings.write_bytes(&sb, buffer.read_alloc(v.buf, lo, hi))
 		strings.write_string(&sb, after)
 	}
 
@@ -545,7 +555,7 @@ paste :: proc(v: ^View, text: string) {
 	}
 
 	// One line per caret, or the whole text at each
-	parts := strings.split(text, buffer.newline(&v.buf), context.temp_allocator)
+	parts := strings.split(text, buffer.newline(v.buf), context.temp_allocator)
 	if len(v.sels) > 1 && len(parts) == len(v.sels) {
 		apply(v, .Other, selection_ranges(v), parts)
 	} else {
@@ -559,7 +569,8 @@ paste :: proc(v: ^View, text: string) {
 replace_in_place :: proc(v: ^View, lo, hi: int, text: string) {
 	assert(hi - lo == len(text))
 
-	buffer.begin(&v.buf, .Other, now(), v.sels[:])
-	buffer.replace(&v.buf, lo, hi - lo, text)
-	buffer.end(&v.buf, v.sels[:])
+	buffer.begin(v.buf, .Other, now(), v.sels[:])
+	buffer.replace(v.buf, lo, hi - lo, text)
+	buffer.end(v.buf, v.sels[:])
+	take_changes(v)
 }

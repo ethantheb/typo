@@ -159,7 +159,7 @@ set_mode :: proc(e: ^View, mode: Mode) {
 	mv := &e.mdv
 	top: int
 	if mode == .Rendered {
-		top = int(e.scroll_y) / env.text_line_height(e)
+		top = env.text_line_at(e, e.scroll_y)
 	} else {
 		top, _ = hm_find(&mv.heights, e.scroll_y)
 	}
@@ -178,7 +178,7 @@ set_mode :: proc(e: ^View, mode: Mode) {
 		check_heights(e)
 		textedit.scroll_to(e, top == 0 ? 0 : hm_y(&mv.heights, top))
 	} else {
-		textedit.scroll_to(e, f64(top * env.text_line_height(e)))
+		textedit.scroll_to(e, env.text_line_top(e, top))
 	}
 	e.reveal = true
 }
@@ -332,7 +332,7 @@ column :: proc(e: ^View) {
 check_heights :: proc(e: ^View) {
 	mv := &e.mdv
 	m := &mv.measured
-	n := buffer.line_count(&e.buf)
+	n := buffer.line_count(e.buf)
 
 	size := int(font_size(e))
 	line_height := env.config().line_height
@@ -476,7 +476,7 @@ frame_begin :: proc(e: ^View) {
 	// Parse up to a little past the view
 	last, _ := hm_find(&e.mdv.heights, e.scroll_y + f64(e.view.h))
 	parse_to := last + markdown.LOOKAHEAD_LINES
-	markdown.doc_update(e.md, &e.buf, parse_to, markdown.PARSE_BUDGET)
+	markdown.doc_update(e.md, e.buf, parse_to, markdown.PARSE_BUDGET)
 }
 
 
@@ -534,7 +534,7 @@ anchor_line :: proc(e: ^View) -> textedit.Anchor {
 	if hm.lines == 0 do return {}
 
 	if !e.mdv.caretless {
-		line := buffer.offset_to_line(&e.buf, e.sels[e.primary].head)
+		line := buffer.offset_to_line(e.buf, e.sels[e.primary].head)
 		y := hm_y(hm, line) - e.scroll_y
 		if y >= 0 && y + f64(hm_get(hm, line)) <= f64(e.view.h) {
 			return {line, y}
@@ -591,7 +591,7 @@ Caret :: struct {
 
 
 caret_at :: proc(e: ^View, offset: int) -> (c: Caret) {
-	c.line = buffer.offset_to_line(&e.buf, offset)
+	c.line = buffer.offset_to_line(e.buf, offset)
 	c.L = line_layout(e, c.line)
 	c.text, c.start = line_text(e, c.line)
 	c.row, c.x = caret_row_x(c.L, c.text, offset - c.start)
@@ -623,7 +623,7 @@ move_vertical :: proc(e: ^View, s: Selection, rows: int) -> (head, col: int) {
 	c := caret_at(e, s.head)
 	goal := goal_x(s, c.x)
 	line, L, row := c.line, c.L, c.row
-	n := buffer.line_count(&e.buf)
+	n := buffer.line_count(e.buf)
 
 	cl := 0 // the line of a table row's cell
 	if L.kind == .Table {
@@ -668,7 +668,7 @@ move_vertical :: proc(e: ^View, s: Selection, rows: int) -> (head, col: int) {
 				row = 0
 				cl = 0
 			case:
-				return buffer.length(&e.buf), goal_col(goal)
+				return buffer.length(e.buf), goal_col(goal)
 			}
 		}
 	}
@@ -700,7 +700,7 @@ move_page :: proc(e: ^View, s: Selection, dir: int) -> (head, col: int) {
 	r := c.L.rows[c.row]
 	y := hm_y(hm, c.line) + f64(r.y + r.h / 2) + f64(dir) * page_height(e)
 	if y < 0 do return 0, goal_col(goal)
-	if y >= hm.total do return buffer.length(&e.buf), goal_col(goal)
+	if y >= hm.total do return buffer.length(e.buf), goal_col(goal)
 
 	line, top := hm_find(hm, y)
 	L := line_layout(e, line)
@@ -721,7 +721,7 @@ page_height :: proc(e: ^View) -> f64 {
 // (or of the row above); over a line break in a cell, whole
 @(private)
 move_left :: proc(e: ^View, offset: int) -> int {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 
 	// In a table row
 	if cells, start, ok := md_row_cells(e, line); ok {
@@ -746,7 +746,7 @@ move_left :: proc(e: ^View, offset: int) -> int {
 	}
 
 	if offset == item_text(e, line) {
-		return textedit.prev_boundary(e, buffer.line_start(&e.buf, line))
+		return textedit.prev_boundary(e, buffer.line_start(e.buf, line))
 	}
 	return textedit.prev_boundary(e, offset)
 }
@@ -757,7 +757,7 @@ move_left :: proc(e: ^View, offset: int) -> int {
 // below); over a line break in a cell, whole
 @(private)
 move_right :: proc(e: ^View, offset: int) -> int {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 
 	// In a table row
 	if cells, start, ok := md_row_cells(e, line); ok {
@@ -775,12 +775,12 @@ move_right :: proc(e: ^View, offset: int) -> int {
 			if next, next_start, next_ok := md_row_cells(e, below); next_ok {
 				return next_start + next[0].text_lo
 			}
-			return textedit.next_boundary(e, buffer.line_end(&e.buf, line))
+			return textedit.next_boundary(e, buffer.line_end(e.buf, line))
 		}
 	}
 
 	// From a line's end to the text of a list item on the next
-	if line + 1 < buffer.line_count(&e.buf) && offset == buffer.line_end(&e.buf, line) {
+	if line + 1 < buffer.line_count(e.buf) && offset == buffer.line_end(e.buf, line) {
 		if at := item_text(e, line + 1); at >= 0 {
 			return at
 		}
@@ -811,7 +811,7 @@ item_text :: proc(e: ^View, line: int) -> int {
 // of the cell's text
 @(private)
 move_home :: proc(e: ^View, offset: int) -> int {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 	if cells, start, ok := md_row_cells(e, line); ok {
 		return start + cells[cell_index(cells, offset - start)].text_lo
 	}
@@ -827,7 +827,7 @@ move_home :: proc(e: ^View, offset: int) -> int {
 // End: the end of the caret's visual row; in a table, of the cell's text
 @(private)
 move_end :: proc(e: ^View, offset: int) -> int {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 	if cells, start, ok := md_row_cells(e, line); ok {
 		return start + cells[cell_index(cells, offset - start)].text_hi
 	}
@@ -903,7 +903,7 @@ offset_at_point :: proc(e: ^View, x, y: f32) -> int {
 	hm := &e.mdv.heights
 	doc_y := f64(y - e.view.y) + e.scroll_y
 	if doc_y < 0 do return 0
-	if doc_y >= hm.total do return buffer.length(&e.buf)
+	if doc_y >= hm.total do return buffer.length(e.buf)
 
 	line, top := hm_find(hm, doc_y)
 	L := line_layout(e, line)
@@ -938,7 +938,7 @@ show_caret :: proc(e: ^View) {
 
 	// Where the caret's line is
 	head := e.sels[e.primary].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 	top := hm_y(&mv.heights, line)
 	bottom := top + f64(hm_get(&mv.heights, line))
 
@@ -948,7 +948,7 @@ show_caret :: proc(e: ^View) {
 		if first_top < e.scroll_y && first + 1 < mv.heights.lines {
 			first += 1
 		}
-		at := buffer.line_start(&e.buf, first)
+		at := buffer.line_start(e.buf, first)
 		textedit.set_single_selection(e, {at, at, -1})
 	}
 }
@@ -988,7 +988,7 @@ caretless_key :: proc(e: ^View, key: sdl.KeyboardEvent) -> bool {
 checkbox_at :: proc(e: ^View, x, y: f32) -> (lo, hi: int, ok: bool) {
 	line, ly := line_at_y(e, y) or_return
 	L := line_layout(e, line)
-	start := buffer.line_start(&e.buf, line)
+	start := buffer.line_start(e.buf, line)
 	lx := x - e.view.x - e.mdv.col_x
 
 	for run in L.runs {

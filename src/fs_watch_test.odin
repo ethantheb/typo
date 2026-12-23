@@ -202,8 +202,8 @@ test_reload_keeps_carets :: proc(t: ^testing.T) {
 	new := "zeroth\nfirst\nsecond\nTHIRD\nfourth\nfifth\n"
 
 	e: Editor
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone(old))
-	defer buffer.buffer_destroy(&e.buf)
+	editor_init_text(&e, transmute([]u8)strings.clone(old))
+	defer editor_free_text(&e)
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	defer delete(e.sels)
@@ -216,15 +216,15 @@ test_reload_keeps_carets :: proc(t: ^testing.T) {
 	hunks := diff.lines(transmute([]u8)old, transmute([]u8)new, context.temp_allocator)
 	reload_apply(&e, hunks, transmute([]u8)new)
 
-	testing.expect_value(t, buffer.text(&e.buf), new)
+	testing.expect_value(t, buffer.text(e.buf), new)
 	testing.expect_value(t, e.sels[0].head, strings.index(new, "second") + 3)
 	testing.expect_value(t, e.sels[1].head, strings.index(new, "fifth") + 2)
-	testing.expect(t, !buffer.is_modified(&e.buf), "the text is the file's")
+	testing.expect(t, !buffer.is_modified(e.buf), "the text is the file's")
 
 	// One undo step back to the text before
 	textedit.undo(&e)
-	testing.expect_value(t, buffer.text(&e.buf), old)
-	testing.expect(t, buffer.is_modified(&e.buf), "the text before isn't the file's")
+	testing.expect_value(t, buffer.text(e.buf), old)
+	testing.expect(t, buffer.is_modified(e.buf), "the text before isn't the file's")
 }
 
 
@@ -239,8 +239,8 @@ test_save_records_what_it_wrote :: proc(t: ^testing.T) {
 	defer os.remove(path)
 
 	e: Editor
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone("hello\n"))
-	defer buffer.buffer_destroy(&e.buf)
+	editor_init_text(&e, transmute([]u8)strings.clone("hello\n"))
+	defer editor_free_text(&e)
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.path = path

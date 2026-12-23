@@ -4,7 +4,8 @@ package editor
 // (docs/agent_control.md). A request is answered on its connection's thread
 // (ipc.Control_Handler): it is refused unless the caller runs under one of the
 // window's terminals or a process a plugin pane started with `control` (the
-// Agent pane's agent), which the UI thread publishes (`roots`); else it is
+// Agent pane's agent), which the UI thread publishes (`roots`), and the
+// settings let that caller do it (control_permissions.odin); else it is
 // decoded there and queued for the UI thread, which applies it at the start of
 // a frame and fills its slot
 
@@ -14,6 +15,7 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -22,6 +24,7 @@ import "core:time"
 
 import "ipc"
 import "plugins"
+import "safejson"
 import "term"
 import "uitime"
 
@@ -35,10 +38,15 @@ control_ui: uitime.Share
 // A request waiting for the UI thread, or in the flow it started
 Control_Job :: struct {
 	args:  ipc.Control_Args, // its strings in `arena`
-	self:  u32,              // the caller's pane
+	using caller: Control_Caller,
 	slot:  ^ipc.Slot,
 	exe:   string,           // restart: what to start, in `arena`
 	arena: virtual.Arena,
+
+	// Once the user allowed it (the "ask" permission), and the panes they were
+	// told of
+	approved: bool,
+	asked:    Asked_About,
 
 	// Requests that take frames (click, wait, screenshot)
 	step:  int,
@@ -48,11 +56,17 @@ Control_Job :: struct {
 	to:    [2]f32,    // drag: to
 }
 
+// Who sent a request: the pane it runs under, and whose that is
+Control_Caller :: struct {
+	self:   u32,
+	origin: Control_Origin,
+}
+
 // The terminals whose shells may control the window, by their shell's process
 @(private)
 Control_Root :: struct {
-	pane: u32,
-	pid:  int,
+	using caller: Control_Caller,
+	pid:          int,
 }
 
 @(private)
@@ -90,27 +104,38 @@ RESTART_RUN_DIR :: "run"
 // Answers a control request (ipc.Control_Handler)
 control_answer :: proc(call: ipc.Control_Call, userdata: rawptr) -> ipc.Control_Reply {
 	// Who is calling
-	self, mine := caller_pane(call.caller)
+	caller, mine := find_caller(call.caller)
 	if !mine {
 		return {.Not_Mine, ipc.error_json("not run in one of this window's terminals")}
 	}
 
 	// The request
 	job := new(Control_Job)
-	job.self = self
+	job.caller = caller
 	arena := virtual.arena_allocator(&job.arena)
-	err := json.unmarshal_string(call.json, &job.args, allocator = arena)
-	if err != nil {
+	if safejson.unmarshal(call.json, &job.args, arena) != .None {
 		job_free(job)
 		return {.Error, ipc.error_json("typo could not read the request")}
+	}
+	if job.args.cmd == "permissions" {
+		job_free(job)
+		return permissions_reply(caller.origin)
+	}
+
+	// Refused before anything is done for it, if the settings say so
+	kind := control_permission(&job.args)
+	access := published_access(caller.origin, kind)
+	if _, known := control_command(job.args.cmd); known && access == .Deny {
+		job_free(job)
+		return denied_reply(caller.origin, kind)
 	}
 	if problem := job_prepare(job); problem != "" {
 		job_free(job)
 		return {.Error, ipc.error_json(problem)}
 	}
 
-	// The log needs nothing of the UI thread
-	if job.args.cmd == "log" {
+	// The log needs nothing of the UI thread, unless the user is asked first
+	if job.args.cmd == "log" && access == .Allow {
 		reply := ipc.Control_Reply{.Ok, log_json(job.args.lines)}
 		job_free(job)
 		return reply
@@ -119,6 +144,7 @@ control_answer :: proc(call: ipc.Control_Call, userdata: rawptr) -> ipc.Control_
 	// The UI thread takes it next frame (and frees it)
 	cmd := strings.clone(job.args.cmd, context.temp_allocator)
 	out := strings.clone(job.args.out, context.temp_allocator)
+	lines := job.args.lines
 	job.start = time.tick_now()
 	job.slot = ipc.slot_new()
 	slot := job.slot
@@ -146,22 +172,69 @@ control_answer :: proc(call: ipc.Control_Call, userdata: rawptr) -> ipc.Control_
 			return restart_launch(call, (^Restart_Plan)(data))
 		}
 	}
+
+	// The log, once the user allowed it
+	if cmd == "log" && reply.status == .Ok {
+		return {.Ok, log_json(lines)}
+	}
 	return reply
 }
 
 
-// The pane whose shell the process `pid` runs under, if one of this window's
-@(private = "file")
-caller_pane :: proc(pid: int) -> (pane: u32, mine: bool) {
-	chain := term.process_ancestors(pid, CONTROL_MAX_ANCESTORS, context.temp_allocator)
+// Who the process `pid` is to this window: the pane whose shell (or process
+// started with `control`) it runs under, and whose that is. Asks the system
+// about every process: off the UI thread
+find_caller :: proc(pid: int) -> (caller: Control_Caller, mine: bool) {
+	chain := term.process_ancestors(pid, CONTROL_MAX_ANCESTORS, CORE_NAMES, context.temp_allocator)
+	windows, listed := ipc.window_processes()
+	if !listed do return {}, false
 
 	sync.guard(&roots.mutex)
-	for p in chain {
-		for r in roots.list {
-			if r.pid == p do return r.pane, true
+	return caller_in_chain(chain, windows, roots.list[:])
+}
+
+// herdr-core's program. It is started by whatever needed it first, a program
+// in one of this window's terminals too, but what it runs isn't that
+// terminal's: the walk up from a caller ends there
+@(private = "file")
+CORE_NAMES := []string{"hc", "herdr-core"}
+
+
+// The nearest root on the way up from a caller. The walk ends at a typo
+// window (`windows`), as what runs in it is its own to answer: a window
+// started in a terminal here isn't that terminal's program, nor is its agent
+@(private)
+caller_in_chain :: proc(
+	chain, windows: []int,
+	list: []Control_Root,
+) -> (
+	caller: Control_Caller,
+	mine: bool,
+) {
+	for p, i in chain {
+		if i > 0 && slice.contains(windows, p) {
+			break
+		}
+		for r in list {
+			if r.pid == p do return r.caller, true
 		}
 	}
-	return 0, false
+	return {}, false
+}
+
+
+// What the caller may do, by kind: "allow", "ask" or "deny" (temp)
+@(private = "file")
+permissions_reply :: proc(origin: Control_Origin) -> ipc.Control_Reply {
+	Reply :: struct {
+		caller:      string,
+		permissions: Permission_List,
+	}
+	reply := Reply{ORIGIN_NAMES[origin], permission_list(origin)}
+
+	data, err := json.marshal(reply, allocator = context.temp_allocator)
+	if err != nil do return {.Error, ipc.error_json("typo couldn't encode the permissions")}
+	return {.Ok, string(data)}
 }
 
 
@@ -169,6 +242,13 @@ caller_pane :: proc(pid: int) -> (pane: u32, mine: bool) {
 // thread; returns why it can't go, or ""
 @(private = "file")
 job_prepare :: proc(job: ^Control_Job) -> string {
+	if job.origin == .Agent {
+		for path in ([]string{job.args.path, job.args.out, job.args.exe}) {
+			problem := agent_path_problem(path)
+			if problem != "" do return problem
+		}
+	}
+
 	switch job.args.cmd {
 	case "ls", "keys", "type", "click", "drag", "hover", "wait", "ui", "log":
 		return ""
@@ -179,7 +259,7 @@ job_prepare :: proc(job: ^Control_Job) -> string {
 
 	case "screenshot":
 		if !filepath.is_abs(job.args.out) do return "screenshot needs --out <file.png>"
-		return ""
+		return screenshot_out_problem(job.args.out)
 
 	case "plugin":
 		if job.args.pane == "" do return "plugin needs a plugin's pane"
@@ -206,9 +286,11 @@ job_free :: proc(job: ^Control_Job) {
 // unless the user is being asked something
 control_frame :: proc() {
 	uitime.timed(&control_ui)
+	permissions_publish()
 	publish_roots()
 	restart_frame()
 	plugin_control_frame()
+	control_ask_frame()
 
 	// One that takes frames comes first, and holds up the rest
 	if jobs.active != nil {
@@ -237,7 +319,11 @@ control_frame :: proc() {
 		return
 	}
 
+	// Not allowed, or the user is asked first
+	if !control_gate(job) do return
+
 	job.frame = g.frame
+	control_feed(job)
 	switch job.args.cmd {
 	case "ls":
 		ls_reply(job)
@@ -253,12 +339,22 @@ control_frame :: proc() {
 		job_reply(job, .Ok, ui_json(job.args.ids))
 	case "plugin":
 		plugin_control_begin(job)
+	case "log":
+		job_reply(job, .Ok, "{}") // its lines are added on the connection's thread
 	case "click", "drag", "wait", "screenshot":
 		jobs.active = job
 		active_frame()
 	case:
 		panes_apply(job)
 	}
+}
+
+
+// Puts a request the user allowed back at the front of the queue
+control_requeue :: proc(job: ^Control_Job) {
+	sync.guard(&jobs.mutex)
+	inject_at(&jobs.queue, 0, job)
+	wake_main_loop(nil)
 }
 
 
@@ -322,10 +418,10 @@ control_waits :: proc() -> bool {
 }
 
 
-// Whether the user is being asked something (a dialog, the unsaved-changes
-// flow)
+// Whether the user is being asked something (a dialog, up or about to show, the
+// unsaved-changes flow)
 user_asked :: proc() -> bool {
-	return g.unsaved.then != nil || g.dialog.open
+	return g.unsaved.then != nil || g.dialog.open || len(g.dialogs) > 0
 }
 
 
@@ -356,6 +452,7 @@ control_destroy :: proc() {
 	if jobs.active != nil do job_done(jobs.active)
 	jobs.active = nil
 	plugin_control_destroy()
+	permissions_destroy()
 
 	// A restart still in the unsaved-changes flow (typo quit meanwhile)
 	if r, restarting := g.unsaved.then.(Restarting); restarting {
@@ -400,7 +497,9 @@ publish_roots :: proc() {
 
 		t := p.content.(^Terminal)
 		pid := term.session_pid(&t.session)
-		if pid > 0 do append(&list, Control_Root{p.id, pid})
+		if pid <= 0 do continue
+		origin, _ := terminal_origin(t)
+		append(&list, Control_Root{{p.id, origin}, pid})
 	}
 	plugin_roots(&list)
 
@@ -426,7 +525,7 @@ plugin_roots :: proc(list: ^[dynamic]Control_Root) {
 
 		for r in started {
 			if r.plugin == v.plugin && r.view == v.id {
-				append(list, Control_Root{p.id, r.pid})
+				append(list, Control_Root{{p.id, .Agent}, r.pid})
 			}
 		}
 	}
@@ -473,6 +572,11 @@ Ls :: struct {
 	project: string,
 	window:  int, // typo's process
 	self:    string,
+
+	// Whose permissions the caller has ("terminal" or "agent"), and them
+	caller:      string,
+	permissions: Permission_List,
+
 	focused: string,
 	panes:   []Ls_Pane,
 	layout:  Ls_Tile, // empty when nothing is shown
@@ -492,6 +596,7 @@ Ls_Pane :: struct {
 	modified:  bool `json:",omitempty"`,
 	pinned:    bool `json:",omitempty"`,   // a terminal in herdr-core
 	address:   string `json:",omitempty"`, // its herdr-core terminal
+	origin:    string `json:",omitempty"`, // "agent" for a terminal an agent opened
 	message:   string `json:",omitempty"`, // the Git pane's commit message
 }
 
@@ -524,6 +629,9 @@ ls_reply :: proc(job: ^Control_Job) {
 		project = strings.clone(g.workspace.root, a),
 		window  = os.get_pid(),
 		self    = pane_ref(job.self, a),
+		caller  = ORIGIN_NAMES[job.origin],
+
+		permissions = permission_list(job.origin),
 	}
 	if ps.focused != nil do data.ls.focused = pane_ref(ps.focused.id, a)
 
@@ -582,12 +690,16 @@ ls_pane :: proc(p: ^Pane, a: runtime.Allocator) -> Ls_Pane {
 		out.kind = "terminal"
 		out.pinned = c.persistent
 		out.address = strings.clone(c.address, a)
+		if origin, known := terminal_origin(c); known && origin == .Agent {
+			out.origin = ORIGIN_NAMES[.Agent]
+		}
 	case ^Git_View:
 		out.kind = "git"
 		out.message = strings.clone(text_area_string(&c.message), a)
 	case ^Diff_View:
 		out.kind = "diff"
 		out.path = strings.clone(c.path, a)
+		out.modified = pane_modified(p)
 	case ^Plugin_View:
 		out.kind = strings.concatenate({"plugin:", c.name, "/", c.kind}, a)
 	}
@@ -629,8 +741,8 @@ pane_ref :: proc(id: u32, a: runtime.Allocator) -> string {
 restart_prepare :: proc(job: ^Control_Job) -> string {
 	arena := virtual.arena_allocator(&job.arena)
 	if job.args.exe == "" {
-		own, err := os.get_executable_path(arena)
-		if err != nil do return "typo can't find its own executable"
+		own, ok := restart_own_program(arena)
+		if !ok do return "typo can't find its own executable"
 		job.exe = own
 		return ""
 	}
@@ -647,6 +759,39 @@ restart_prepare :: proc(job: ^Control_Job) -> string {
 	}
 	job.exe = copy_path
 	return ""
+}
+
+
+// The program a restart starts when none is given: this one, or the typo
+// installed (build.py's default folder) if this is a copy in the run folder and
+// that is newer. Looks at the disk, so not on the UI thread
+@(private = "file")
+restart_own_program :: proc(allocator := context.allocator) -> (exe: string, ok: bool) {
+	own, own_err := os.get_executable_path(context.temp_allocator)
+	if own_err != nil do return "", false
+
+	base, base_err := os.user_data_dir(context.temp_allocator)
+	if base_err != nil do return strings.clone(own, allocator), true
+
+	run_dir, _ := filepath.join({base, "typo", RESTART_RUN_DIR}, context.temp_allocator)
+	place := "Programs/typo/typo.exe" when ODIN_OS == .Windows else "typo/typo"
+	installed, _ := filepath.join({base, place}, context.temp_allocator)
+	return strings.clone(newer_program(own, run_dir, installed), allocator), true
+}
+
+
+// `installed` if `own` is a copy in `run_dir` made before it was, else `own`: a
+// build copied there since the install, to try it, starts again as it is
+@(private)
+newer_program :: proc(own, run_dir, installed: string) -> string {
+	if !same_path(filepath.dir(own), run_dir) do return own
+
+	own_time, own_err := os.last_write_time_by_name(own)
+	installed_time, installed_err := os.last_write_time_by_name(installed)
+	if own_err != nil || installed_err != nil {
+		return own
+	}
+	return installed if time.diff(own_time, installed_time) > 0 else own
 }
 
 
@@ -825,16 +970,17 @@ restart_app_launch :: proc() {
 }
 
 
-// On the restart's thread: this same program, waiting for this typo to end
+// On the restart's thread: this same program (or the one installed since),
+// waiting for this typo to end
 @(private = "file")
 restart_app_proc :: proc(plan: ^Restart_Plan) {
 	defer restart_plan_free(plan)
 
 	heap := runtime.heap_allocator()
-	exe, exe_err := os.get_executable_path(heap)
+	exe, found := restart_own_program(heap)
 	defer delete(exe, heap)
 
-	ok := exe_err == nil && restart_start(plan, exe)
+	ok := found && restart_start(plan, exe)
 	restart_result(.Launched if ok else .Failed)
 }
 

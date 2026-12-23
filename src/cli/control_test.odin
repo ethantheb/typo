@@ -26,6 +26,19 @@ test_piped_text_drops_a_byte_order_mark :: proc(t: ^testing.T) {
 }
 
 
+// A refusal the user's settings made is told from other problems (exit code 5)
+@(test)
+test_reply_problem_tells_a_denied_request :: proc(t: ^testing.T) {
+	message, denied := reply_problem(`{"message":"not allowed","denied":"permissions.agent_run"}`)
+	testing.expect(t, message == "not allowed" && denied)
+	message, denied = reply_problem(`{"message":"no pane"}`)
+	testing.expect(t, message == "no pane" && !denied)
+	message, denied = reply_problem(`broken`)
+	testing.expect(t, message == "broken" && !denied)
+	free_all(context.temp_allocator)
+}
+
+
 // `typo ctl plugin`: every "-" is the text piped in, read once; a --timeout
 // without seconds says so
 @(test)

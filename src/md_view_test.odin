@@ -18,15 +18,11 @@ import "mdview"
 // are in package mdview
 
 
-// Held by tests that set the global mouse state (tests run on several threads)
-@(private = "file")
-mouse_lock: sync.Mutex
-
-
 // An editor on a Markdown document, shown rendered, with the caret at the "|"
 // in `text`
 @(private = "file")
-md_editor_at :: proc(text: string) -> ^Editor {
+md_editor_at :: proc(text: string, loc := #caller_location) -> ^Editor {
+	expect_app_state_held(loc)
 	g.settings.font_size = 15
 	g.settings.line_height = 1.35
 	g.settings.markdown_font_size = 16
@@ -39,14 +35,14 @@ md_editor_at :: proc(text: string) -> ^Editor {
 	e := new(Editor)
 	editor_attach(e)
 	doc := strings.concatenate({text[:at], text[at + 1:]})
-	buffer.buffer_init(&e.buf, transmute([]u8)doc)
+	editor_init_text(e, transmute([]u8)doc)
 	e.status = .Text
 	append(&e.sels, Selection{at, at, -1})
 
 	// Parsed, and shown rendered
 	e.md = new(markdown.Doc)
-	markdown.doc_open(e.md, &e.buf)
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_open(e.md, e.buf)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 	mdview.attach(&e.md_view, e, e.md, &TEXT_KIND, .Rendered)
 	e.md_view.mdv.caretless = false
 	e.view = {0, 0, 400 + 2 * mdview.COLUMN_PAD, 300}
@@ -63,7 +59,7 @@ destroy_md_editor :: proc(e: ^Editor) {
 
 @(private = "file")
 expect_after :: proc(t: ^testing.T, e: ^Editor, want: string, loc := #caller_location) {
-	got := buffer.text(&e.buf)
+	got := buffer.text(e.buf)
 	at := e.sels[0].head
 	with_caret := strings.concatenate({got[:at], "|", got[at:]}, context.temp_allocator)
 	testing.expect_value(t, with_caret, want, loc = loc)
@@ -73,6 +69,7 @@ expect_after :: proc(t: ^testing.T, e: ^Editor, want: string, loc := #caller_loc
 // Switching to the text view makes it edit like any other file
 @(test)
 test_md_text_view_plain_keys :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := md_editor_at("- a\n  - |")
 	defer destroy_md_editor(e)
 
@@ -100,9 +97,9 @@ test_md_text_view_plain_keys :: proc(t: ^testing.T) {
 // button is still down after a press that hasn't moved
 @(test)
 test_md_no_caret_while_dragging :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := md_editor_at("Some **bold** |text.")
 	defer destroy_md_editor(e)
-	sync.guard(&mouse_lock)
 
 	// The editor focused in a pane
 	pane := Pane{content = e}
@@ -125,6 +122,7 @@ test_md_no_caret_while_dragging :: proc(t: ^testing.T) {
 // shows the caret, and typing shows it and types there
 @(test)
 test_md_hidden_caret_commands :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := md_editor_at("# Title\n\nSome |text.")
 	defer destroy_md_editor(e)
 
@@ -135,7 +133,7 @@ test_md_hidden_caret_commands :: proc(t: ^testing.T) {
 	testing.expect(t, textedit.caret_hidden(e))
 	testing.expect(t, editor_run_command(e, .Select_All))
 	testing.expect(t, !textedit.caret_hidden(e))
-	testing.expect_value(t, e.sels[0], Selection{0, buffer.length(&e.buf), -1})
+	testing.expect_value(t, e.sels[0], Selection{0, buffer.length(e.buf), -1})
 
 	// Typing
 	e.md_view.mdv.caretless = true
@@ -144,7 +142,7 @@ test_md_hidden_caret_commands :: proc(t: ^testing.T) {
 	expect_after(t, e, "x|")
 
 	editor_run_command(e, .Undo)
-	got := buffer.text(&e.buf)
+	got := buffer.text(e.buf)
 	testing.expect_value(t, got, "# Title\n\nSome text.")
 }
 
@@ -152,6 +150,7 @@ test_md_hidden_caret_commands :: proc(t: ^testing.T) {
 // Keys and typing through the app's handlers reach the rendered view's editing
 @(test)
 test_md_app_typing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := md_editor_at("- a|")
 	defer destroy_md_editor(e)
 
@@ -191,7 +190,7 @@ test_md_commands :: proc(t: ^testing.T) {
 		append(&e.sels, Selection{7, 7, -1})
 		visible := g.sidebar_visible
 		testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
-		testing.expect_value(t, buffer.text(&e.buf), "**one** **two**\n\nthree")
+		testing.expect_value(t, buffer.text(e.buf), "**one** **two**\n\nthree")
 		testing.expect_value(t, len(e.sels), 2)
 		testing.expect_value(t, g.sidebar_visible, visible)
 
@@ -200,29 +199,29 @@ test_md_commands :: proc(t: ^testing.T) {
 		textedit.set_single_selection(e, {0, 0, -1})
 		testing.expect(t, run_command(.Markdown_Table))
 		want := "**one** **two**\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n\nthree"
-		testing.expect_value(t, buffer.text(&e.buf), want)
+		testing.expect_value(t, buffer.text(e.buf), want)
 		testing.expect_value(t, e.sels[0].head, len("**one** **two**\n\n| "))
 
 		// Heading level up by its key
-		textedit.set_single_selection(e, {buffer.length(&e.buf), buffer.length(&e.buf), -1})
+		textedit.set_single_selection(e, {buffer.length(e.buf), buffer.length(e.buf), -1})
 		testing.expect(t, press_chord_now(.RIGHTBRACKET, sdl.KMOD_LCTRL | sdl.KMOD_LSHIFT))
 		heading := strings.concatenate({want[:len(want) - 5], "# three|"}, context.temp_allocator)
 		expect_after(t, e, heading)
 
 		// Each undone in turn
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, buffer.text(&e.buf), want)
+		testing.expect_value(t, buffer.text(e.buf), want)
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, buffer.text(&e.buf), "**one** **two**\n\nthree")
+		testing.expect_value(t, buffer.text(e.buf), "**one** **two**\n\nthree")
 		editor_run_command(e, .Undo)
-		testing.expect_value(t, buffer.text(&e.buf), "one two\n\nthree")
+		testing.expect_value(t, buffer.text(e.buf), "one two\n\nthree")
 	}
 
 	// In a code file, Ctrl+B toggles the sidebar and the palette leaves them out
 	code := new(Editor)
 	defer destroy_md_editor(code)
 	editor_attach(code)
-	buffer.buffer_init(&code.buf, transmute([]u8)strings.clone("x := 1"))
+	editor_init_text(code, transmute([]u8)strings.clone("x := 1"))
 	code.status = .Text
 	append(&code.sels, Selection{0, 0, -1})
 	pane := Pane{content = code}
@@ -231,7 +230,7 @@ test_md_commands :: proc(t: ^testing.T) {
 	visible := g.sidebar_visible
 	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL))
 	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
-	testing.expect_value(t, buffer.text(&code.buf), "x := 1")
+	testing.expect_value(t, buffer.text(code.buf), "x := 1")
 	testing.expect(t, !command_applies(.Markdown_Table))
 	testing.expect(t, !command_applies(.Markdown_Bold))
 }
@@ -262,9 +261,9 @@ test_md_bold_over_cells :: proc(t: ^testing.T) {
 	testing.expect(t, e.kind.drag(e, origin, strings.index(TABLE, "two") + 1, false))
 
 	testing.expect(t, press_chord_now(.B, sdl.KMOD_LCTRL), "Ctrl+B didn't run")
-	testing.expect_value(t, buffer.text(&e.buf), "| a | b |\n| --- | --- |\n| **one** | **two** |")
+	testing.expect_value(t, buffer.text(e.buf), "| a | b |\n| --- | --- |\n| **one** | **two** |")
 	editor_run_command(e, .Undo)
-	testing.expect_value(t, buffer.text(&e.buf), TABLE)
+	testing.expect_value(t, buffer.text(e.buf), TABLE)
 }
 
 
@@ -273,6 +272,7 @@ test_md_bold_over_cells :: proc(t: ^testing.T) {
 // while the button is held, the drag leaves the selections as they are
 @(test)
 test_md_column_drag_across_view_switch :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := md_editor_at("|abc\ndef\nghi")
 	defer destroy_md_editor(e)
 	mdview.set_mode(&e.md_view, .Text)
@@ -345,10 +345,10 @@ test_md_insert_line_in_table :: proc(t: ^testing.T) {
 
 		// Still one table
 		textedit.take_changes(e)
-		markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+		markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 		is_header := markdown.is_table_header(e.md, c.header)
 		testing.expectf(t, is_header, "%v after %q: no table", c.cmd, c.at)
-		last := buffer.line_count(&e.buf) - 1
+		last := buffer.line_count(e.buf) - 1
 		testing.expect_value(t, e.md.lines[last].kind, markdown.Line_Kind.Table_Row)
 	}
 }
@@ -408,7 +408,7 @@ test_md_commands_behind_fields :: proc(t: ^testing.T) {
 
 	visible := g.sidebar_visible
 	handle_key_event(&event)
-	testing.expect_value(t, buffer.text(&e.buf), "one two")
+	testing.expect_value(t, buffer.text(e.buf), "one two")
 	testing.expect(t, g.sidebar_visible != visible, "Ctrl+B didn't toggle the sidebar")
 	g.find.open, g.find.pane, g.find.typing = false, nil, false
 
@@ -417,7 +417,8 @@ test_md_commands_behind_fields :: proc(t: ^testing.T) {
 	mouse4, _ := parse_chord("Mouse4")
 	bindings_add(&g.settings.bindings, .Markdown_Bold, mouse4)
 	code := new(Editor)
-	defer free(code)
+	defer destroy_md_editor(code)
+	editor_init_text(code, transmute([]u8)strings.clone("x := 1"))
 	code_pane := Pane{content = code}
 	g.panes.focused = &code_pane
 
@@ -469,7 +470,6 @@ test_md_shared_chords_shown :: proc(t: ^testing.T) {
 
 // A shortcut through the key path: the scancode the chords match on, the
 // command it is bound to run
-@(private = "file")
 press_chord_now :: proc(scancode: sdl.Scancode, mod: sdl.Keymod) -> bool {
 	key: sdl.KeyboardEvent
 	key.scancode = scancode
@@ -516,7 +516,7 @@ test_md_wikilinks_while_indexing :: proc(t: ^testing.T) {
 
 	e := md_editor_at("|[[Near]]\n\n[[Far]]")
 	defer destroy_md_editor(e)
-	e.path = strings.clone(in_dir(root, "index.md"))
+	document_set_path(e.doc, in_dir(root, "index.md"))
 
 	// Ready once the first answers land, and from then on
 	start := time.tick_now()

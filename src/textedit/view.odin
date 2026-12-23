@@ -21,7 +21,7 @@ Selection :: buffer.Selection
 // One view of a document. Its kind (the plain text view, the rendered Markdown
 // view) decides how it is drawn and how its keys and mouse edit
 View :: struct {
-	buf:       buffer.Buffer,
+	buf:       ^buffer.Buffer, // the document's text, not owned
 	sels:      [dynamic]Selection, // sorted, non-overlapping
 	primary:   int,                // index into sels of the main caret
 	path:      string,             // full path; "" when nothing is open
@@ -66,6 +66,8 @@ View :: struct {
 	expanded:  Expanded,
 	// The rectangle of a column selection, while the selections are its rows
 	box:       Box,
+	// The long lines read so far, only while a command runs (keep_lines). Temp
+	kept:      ^Kept_Lines,
 }
 
 
@@ -122,7 +124,7 @@ first_problem_at :: proc(v: ^View, offset: int) -> int {
 
 // Passes the buffer's edits since the last call to the view's on_edit hook
 take_changes :: proc(v: ^View) {
-	changes := buffer.take_changes(&v.buf)
+	changes := buffer.take_changes(v.buf)
 	if v.on_edit != nil do v.on_edit(v, changes)
 }
 
@@ -207,7 +209,7 @@ set_zoom :: proc(v: ^View, step: int) {
 		a := v.kind.anchor(v)
 		v.anchor = a
 
-		caret := buffer.offset_to_line(&v.buf, v.sels[v.primary].head)
+		caret := buffer.offset_to_line(v.buf, v.sels[v.primary].head)
 		v.reveal = a.line == caret && !caret_hidden(v)
 	}
 

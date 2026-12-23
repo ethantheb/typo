@@ -385,12 +385,12 @@ test_plugin_files :: proc(t: ^testing.T) {
 	testing.expect_value(t, edits_problem, "")
 	ok, result = api_run(p, "files.apply", fmt.tprintf(`{{"edits":%d}}`, edits))
 	testing.expectf(t, ok, "%s", result)
-	testing.expect_value(t, buffer.text(&e.buf), "zero\nONE\ntwo\n")
+	testing.expect_value(t, buffer.text(e.buf), "zero\nONE\ntwo\n")
 	wait_for_saves()
 	on_disk, _ := os.read_entire_file(a, context.temp_allocator)
 	testing.expect_value(t, string(on_disk), "zero\nONE\ntwo\n")
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "zero\none\ntwo\n")
+	testing.expect_value(t, buffer.text(e.buf), "zero\none\ntwo\n")
 	editor_save(e)
 	wait_for_saves()
 
@@ -538,7 +538,7 @@ test_plugin_files_reopened :: proc(t: ^testing.T) {
 
 	ok, result := api_run(p, "files.apply", fmt.tprintf(`{{"edits":%d}}`, edits))
 	testing.expectf(t, !ok && strings.contains(result, "changed"), "%s", result)
-	testing.expect_value(t, buffer.text(&again.buf), "a different file\n")
+	testing.expect_value(t, buffer.text(again.buf), "a different file\n")
 }
 
 
@@ -579,14 +579,14 @@ test_plugin_commands_reach :: proc(t: ^testing.T) {
 		ok, result = prepared_call(bare, "commands.run", fmt.tprintf(`{{"command":%q}}`, c[0]))
 		testing.expectf(t, !ok && strings.contains(result, c[1]), "%s: %s", c[0], result)
 	}
-	testing.expect_value(t, buffer.text(&e.buf), "one\ntwo\n")
+	testing.expect_value(t, buffer.text(e.buf), "one\ntwo\n")
 
 	// With fs = "project", the project's file changes
 	writer := fake_plugin("writer", {fs = .Project})
 	defer plugins.destroy(writer)
 	ok, result = prepared_call(writer, "commands.run", `{"command":"delete_line"}`)
 	testing.expectf(t, ok, "%s", result)
-	testing.expect(t, buffer.text(&e.buf) != "one\ntwo\n", "the file didn't change")
+	testing.expect(t, buffer.text(e.buf) != "one\ntwo\n", "the file didn't change")
 
 	// Not a file whose path leads out of the project
 	saved_real := e.real

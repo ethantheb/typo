@@ -29,8 +29,10 @@ Server :: struct {
 	thread:    ^thread.Thread,
 	stopping:  bool, // atomic
 
-	// Connections being answered, each on its own thread
+	// Connections being answered, each on its own thread; those of them held
+	// until files close (`typo --wait`)
 	active:       int,
+	waiting:      int,
 	active_mutex: sync.Mutex,
 	active_done:  sync.Cond,
 
@@ -39,6 +41,9 @@ Server :: struct {
 
 // Connections answered at once; more are turned away
 MAX_CLIENTS :: 8
+
+// Connections held until files close, besides those
+MAX_WAITING :: 64
 
 Send_Error :: enum {
 	None,
@@ -109,11 +114,12 @@ server_stopping :: proc(s: ^Server) -> bool {
 }
 
 
-// Counts a connection starting to be answered; false if MAX_CLIENTS are
+// Counts a connection starting to be answered; false if MAX_CLIENTS are,
+// besides those waiting for files to close
 @(private)
 connection_begin :: proc(s: ^Server) -> bool {
 	sync.guard(&s.active_mutex)
-	if s.active >= MAX_CLIENTS do return false
+	if s.active - s.waiting >= MAX_CLIENTS do return false
 
 	s.active += 1
 	return true
@@ -138,14 +144,23 @@ serve_connection :: proc(s: ^Server, c: ^Conn) -> bool {
 		return serve_control(s, c, payload)
 	}
 
-	// The reply, or why the request was refused
+	// The reply, or why the request was refused. An open that waits holds the
+	// connection, if it can
 	reply: Reply
 	req, err := decode_request(payload, context.temp_allocator)
-	if err == .None {
-		reply = s.handler(req, s.userdata)
-	} else {
+	req.caller = conn_client_pid(c)
+	waits := err == .None && req.wait && wait_begin(s)
+	defer if waits do wait_end(s)
+	switch {
+	case err != .None:
 		reason := fmt.tprintf("typo could not read the request (%v)", err)
 		reply = {ok = false, messages = []string{reason}}
+	case req.wait && !waits:
+		reason := "this typo window can't wait for more files to close"
+		if !HOLDS_CONNECTIONS do reason = "typo can't wait for files to close here yet"
+		reply = {ok = false, messages = []string{reason}}
+	case:
+		reply = s.handler(req, s.userdata)
 	}
 
 	frame, fits := encode_reply(reply, context.temp_allocator)
@@ -153,7 +168,41 @@ serve_connection :: proc(s: ^Server, c: ^Conn) -> bool {
 		too_long := []string{"the reply was too long"}
 		frame, _ = encode_reply({ok = false, messages = too_long}, context.temp_allocator)
 	}
-	return conn_write(c, frame, IO_TIMEOUT_MS)
+	sent := conn_write(c, frame, IO_TIMEOUT_MS)
+	if reply.wait == nil do return sent
+
+	// The second reply once the files have closed, unless the client went
+	// away or the server stops first
+	defer slot_release(reply.wait)
+	if !sent || !conn_wait(c, reply.wait) {
+		return false
+	}
+	if server_stopping(s) do return false
+
+	closed, _ := encode_reply({ok = true}, context.temp_allocator)
+	return conn_write(c, closed, IO_TIMEOUT_MS)
+}
+
+
+// Counts a connection that will wait for files to close; false if it can't
+// (MAX_WAITING do, or connections aren't held here). Waiting connections
+// don't count against MAX_CLIENTS
+@(private = "file")
+wait_begin :: proc(s: ^Server) -> bool {
+	if !HOLDS_CONNECTIONS do return false
+
+	sync.guard(&s.active_mutex)
+	if s.waiting >= MAX_WAITING do return false
+
+	s.waiting += 1
+	return true
+}
+
+
+@(private = "file")
+wait_end :: proc(s: ^Server) {
+	sync.guard(&s.active_mutex)
+	s.waiting -= 1
 }
 
 
@@ -200,7 +249,8 @@ json_string :: proc(s: string) -> string {
 
 
 // Sends a request to the endpoint and waits for the reply, which is in the
-// temp allocator
+// temp allocator. An open that waits, once answered "ok", then waits without
+// a limit until the window says its files closed, or goes away
 send :: proc(
 	endpoint: string,
 	req: Request,
@@ -223,6 +273,10 @@ send :: proc(
 	decoded, decode_err := decode_reply(payload, context.temp_allocator)
 	if decode_err != .None do return {}, .Failed
 
+	// Whatever ends the wait (the window closing too) is the files closing
+	if req.wait && decoded.ok {
+		_, _ = read_frame(&c, WAIT_FOREVER)
+	}
 	return decoded, .None
 }
 

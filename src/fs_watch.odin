@@ -8,6 +8,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+import sdl "../vendor/sdl3"
 import "buffer"
 import "diff"
 import "listing"
@@ -22,7 +23,16 @@ import "savefile"
 // a reload is a few line edits. The UI thread applies results (file_sync.odin).
 //
 // Open files are known by the text typo last read or wrote (its hash) and the
-// file's size and write time then, so typo's own saves are never reported
+// file's size and write time then, so typo's own saves are never reported.
+//
+// The watch can end or go blind (keep_watching): the folder deleted, renamed or
+// replaced, its drive gone, the machine asleep. It is opened again, waiting
+// longer between tries, and everything is then looked at again.
+//
+// What happens inside the folders the finder ignores (builds, installs) is
+// dropped as it comes in, but for open files and folders shown open in the tree
+// there (Watch_Inside). Those never make the finder's index or the Git status
+// stale
 
 
 WATCH_QUIET      :: 100 * time.Millisecond // a burst is handed over once quiet this long
@@ -32,6 +42,21 @@ WATCH_SETTLE_MAX :: 5 * time.Second        // a file that never holds still is r
 WATCH_MISSING    :: 300 * time.Millisecond // a vanished file is gone if still missing then
 WATCH_BUSY_MAX   :: 30 * time.Second       // a file others keep locked is retried this long
 WATCH_POLL       :: time.Second            // files no notification covers are looked at
+WATCH_CHECK      :: 5 * time.Second        // how often the folder watched is told from its path's
+WATCH_REOPEN_MIN :: time.Second            // before a watch that ended is opened again,
+WATCH_REOPEN_MAX :: 30 * time.Second       // twice as long each time, up to this
+WATCH_SLEPT      :: 5 * time.Second        // a wait late by this: the machine was asleep
+
+// How often the thread looks at what doesn't tell it, shorter in tests
+Watch_Pace :: struct {
+	poll:       time.Duration,
+	check:      time.Duration,
+	reopen_min: time.Duration,
+}
+
+WATCH_PACE :: Watch_Pace{WATCH_POLL, WATCH_CHECK, WATCH_REOPEN_MIN}
+
+watch_pace := WATCH_PACE
 
 // A file's size and last write time (in the system's units); {} when unknown
 File_Stamp :: struct {
@@ -72,10 +97,18 @@ Watch_Pending :: struct {
 	dirs:      map[string]string,   // folders whose entries changed: key -> path (owned)
 	paths:     map[string]struct{}, // keys (owned) of every path changed in any way
 	structure: bool,                // files or folders were added, removed or renamed
+	outside:   bool,                // something changed outside ignored folders
 	overflow:  bool,                // events were lost: everything is looked at again
 	count:     int,                 // events gathered
 	first:     time.Tick,
 	last:      time.Tick,
+}
+
+// What typo shows from inside ignored folders: what happens to it counts there,
+// and nothing else. Keys are path_key's, owned
+Watch_Inside :: struct {
+	files: map[string]bool,     // open files, true, and the folders they are in, false
+	dirs:  map[string]struct{}, // folders the tree shows open
 }
 
 // --- Results, handed to the UI thread ---
@@ -85,13 +118,14 @@ Folder_Listing :: struct {
 	entries: []listing.Dir_Entry, // owned, names too; in tree order
 }
 
-// A burst of changes in the workspace (handed over for any, so the Git status
-// follows files written in place): folders of the tree listed again, and
+// A burst of changes in the workspace: folders of the tree listed again,
 // `structure` when files were added, removed or renamed (the finder's index is
-// stale)
+// stale), and `outside` when anything changed outside ignored folders, files
+// written in place included (the Git status is stale)
 Watch_Batch :: struct {
 	listings:  []Folder_Listing,
 	structure: bool,
+	outside:   bool,
 }
 
 // An open file has a version typo doesn't have. `same`: it is the text typo
@@ -163,12 +197,29 @@ File_Check :: struct {
 Watch_Thread :: struct {
 	root:      string, // owned; "" for none
 	root_gen:  int,
-	watching:  bool, // notifications cover the root
 	pending:   Watch_Pending,
 	checks:    [dynamic]File_Check,
 	events:    [dynamic]Watch_Event,
 	next_poll: time.Tick,
+
+	// The watch on the root (keep_watching)
+	watching:    bool, // notifications cover the root
+	since:       time.Tick,     // when it was opened
+	next_check:  time.Tick,     // while watching: when the root is looked at
+	reopen_at:   time.Tick,     // while not: when it is opened again
+	reopen_wait: time.Duration, // before the try after a failed one
+	gap:         bool,          // changes went unseen since the watch ended
+
+	// Ignored folders
+	inside:       Watch_Inside,
+	shown_gen:    int,            // watch.shown_gen as `inside` was made
+	name_folders: map[string]bool, // paths (owned) with an ignored folder's name: folders?
 }
+
+// How long the end of the program waits for files of save's own that another
+// program holds (savefile.leftovers_finish)
+@(private = "file")
+LEFTOVERS_PATIENCE :: time.Second
 
 @(private = "file")
 watch: struct {
@@ -177,14 +228,15 @@ watch: struct {
 	running:  bool, // UI thread only
 
 	// Set by the UI thread, under the mutex
-	mutex:    sync.Mutex,
-	stop:     bool,
-	root:     string,                  // owned
-	root_gen: int,                     // counts root changes
-	dirs:     map[string]string,       // the tree's loaded folders: key -> path (owned)
-	files:    map[string]Watched_File, // open files, by key (owned)
-	opened:   [dynamic]string,         // keys (owned) of files registered since the thread looked
-	jobs:     [dynamic]Reload_Job,
+	mutex:     sync.Mutex,
+	stop:      bool,
+	root:      string,                  // owned
+	root_gen:  int,                     // counts root changes
+	dirs:      map[string]string,       // the tree's loaded folders: key -> path (owned)
+	files:     map[string]Watched_File, // open files, by key (owned)
+	shown_gen: int,                     // counts changes to which folders and files these are
+	opened:    [dynamic]string,         // keys (owned) of files registered since the thread looked
+	jobs:      [dynamic]Reload_Job,
 
 	// Handed to the UI thread, under the mutex
 	results:  [dynamic]Watch_Result,
@@ -213,9 +265,12 @@ watch_destroy :: proc() {
 		watch.stop = true
 	}
 	platform_wake(&watch.platform)
-	thread.join(watch.thread)
+	platform_join(watch.thread)
 	thread.destroy(watch.thread)
 	platform_destroy(&watch.platform)
+
+	// The thread deleted these as they were let go of; now or never
+	savefile.leftovers_finish(LEFTOVERS_PATIENCE)
 
 	// What was left
 	delete(watch.root)
@@ -245,6 +300,10 @@ watch_set_root :: proc(root: string) {
 	if !watch.running do return
 
 	if sync.guard(&watch.mutex) {
+		// The thread may be blocked in a look at the old root. Under the mutex,
+		// as past it the thread is at the new one
+		platform_interrupt(watch.thread)
+
 		delete(watch.root)
 		watch.root = strings.clone(root)
 		watch.root_gen += 1
@@ -266,6 +325,7 @@ watch_set_dirs :: proc(dirs: []string) {
 	for dir in dirs {
 		watch.dirs[path_key(dir)] = strings.clone(dir)
 	}
+	watch.shown_gen += 1
 }
 
 
@@ -284,6 +344,7 @@ watch_file_open :: proc(path: string, hash: u64, stamp: File_Stamp, exists: bool
 		} else {
 			watch.files[key] = {path = strings.clone(path)}
 			f = &watch.files[key]
+			watch.shown_gen += 1
 		}
 
 		f.users += 1
@@ -352,6 +413,7 @@ unwatch_file :: proc(path: string) {
 	delete(f.path)
 	stored, _ := delete_key(&watch.files, key)
 	delete(stored)
+	watch.shown_gen += 1
 }
 
 
@@ -494,43 +556,155 @@ parent_dir :: proc(path: string) -> string {
 }
 
 
-// Whether an event is inside a folder the finder ignores (.git, node_modules,
-// build outputs), or is typo's own project state being saved (.typo's
+// Whether an event is typo's own project state being saved (.typo's
 // session.json and its temp file, written as the user works: no reason to
-// list the tree or refresh Git). The ignored folder itself still counts, as
-// the tree shows it
-watch_ignored :: proc(root, path: string) -> bool {
-	rel := path
-	if len(path) > len(root) && strings.has_prefix(path, root) {
-		rel = strings.trim_left(path[len(root):], "/\\")
-	}
-
-	slashed, _ := strings.replace_all(rel, "\\", "/", context.temp_allocator)
-	if strings.has_prefix(slashed, PROJECT_DIR + "/" + PROJECT_SESSION) do return true
-
-	// A save's temporary file comes and goes within the save
+// list the tree or refresh Git), or a save's temporary file, which comes and
+// goes within the save
+watch_is_own :: proc(root, path: string) -> bool {
 	if savefile.is_temporary(path) do return true
 
-	// Every part but the last
-	start := 0
-	for i in 0 ..< len(rel) {
-		if !is_separator(rel[i]) do continue
+	rel := path[root_length(root, path):]
+	if !strings.has_prefix(rel, PROJECT_DIR) do return false
 
-		part := rel[start:i]
-		if slice.contains(FINDER_IGNORED_DIRS[:], part) do return true
+	rel = rel[len(PROJECT_DIR):]
+	return len(rel) > 0 && is_separator(rel[0]) && strings.has_prefix(rel[1:], PROJECT_SESSION)
+}
+
+
+// Whether a path is inside a folder the finder ignores (.git, node_modules,
+// build outputs). The ignored folder itself isn't, as the tree shows it
+watch_ignored :: proc(root, path: string) -> bool {
+	end, found := ignored_folder(root, path)
+	return found && end < len(path)
+}
+
+
+// Where the name of the first ignored folder on a path ends, below the root.
+// The path itself may be that folder
+ignored_folder :: proc(root, path: string) -> (end: int, found: bool) {
+	start := root_length(root, path)
+	for i in start ..= len(path) {
+		if i < len(path) && !is_separator(path[i]) {
+			continue
+		}
+
+		if slice.contains(FINDER_IGNORED_DIRS[:], path[start:i]) do return i, true
 		start = i + 1
 	}
-	return false
+	return 0, false
+}
+
+
+// How much of a path is the root and the separators after it: 0 outside it
+@(private = "file")
+root_length :: proc(root, path: string) -> int {
+	if len(path) <= len(root) || !strings.has_prefix(path, root) {
+		return 0
+	}
+
+	n := len(root)
+	for n < len(path) && is_separator(path[n]) {
+		n += 1
+	}
+	return n
+}
+
+
+// --- What is shown from inside ignored folders -------------------------------------
+
+// Adds an open file, by key, if it is in an ignored folder
+inside_add_file :: proc(inside: ^Watch_Inside, root_key, key: string) {
+	end, found := ignored_folder(root_key, key)
+	if !found || end == len(key) {
+		return
+	}
+
+	// The folders it is in, from the ignored one down: moving one moves it
+	for i in end ..< len(key) {
+		if is_separator(key[i]) && key[:i] not_in inside.files {
+			inside.files[strings.clone(key[:i])] = false
+		}
+	}
+
+	if key not_in inside.files do inside.files[strings.clone(key)] = true
+}
+
+
+// Adds a folder the tree shows open, by key, if it is an ignored one or in one
+inside_add_folder :: proc(inside: ^Watch_Inside, root_key, key: string) -> (added: bool) {
+	_, found := ignored_folder(root_key, key)
+	if !found || key in inside.dirs {
+		return false
+	}
+
+	inside.dirs[strings.clone(key)] = {}
+	return true
+}
+
+
+// Whether what happened to a path in an ignored folder concerns something
+// shown: an open file or a folder it is in, or an entry of a folder shown
+// open, where writing a file changes nothing
+@(private = "file")
+inside_counts :: proc(inside: ^Watch_Inside, key: string, action: Watch_Action) -> bool {
+	is_file := inside.files[key] or_else false
+	if is_file do return true
+	if action == .Modified do return false
+
+	return key in inside.files || parent_dir(key) in inside.dirs
+}
+
+
+// Whether a folder in an ignored one holds an open file or is shown open.
+// `path` as the disk has it
+inside_folder :: proc(inside: ^Watch_Inside, path: string) -> bool {
+	if inside == nil || inside_empty(inside) {
+		return false
+	}
+
+	key := path_key(path, context.temp_allocator)
+	return key in inside.files || key in inside.dirs
+}
+
+
+@(private = "file")
+inside_empty :: proc(inside: ^Watch_Inside) -> bool {
+	return len(inside.files) == 0 && len(inside.dirs) == 0
+}
+
+
+inside_destroy :: proc(inside: ^Watch_Inside) {
+	for key in inside.files do delete(key)
+	delete(inside.files)
+	for key in inside.dirs do delete(key)
+	delete(inside.dirs)
+	inside^ = {}
 }
 
 
 // --- Gathering events --------------------------------------------------------------
 
-// Adds an event to the burst
-pending_add :: proc(p: ^Watch_Pending, root: string, e: Watch_Event, now: time.Tick) {
-	if watch_ignored(root, e.path) do return
+// Adds an event to the burst. One inside an ignored folder only if it concerns
+// what is shown from there (`inside`)
+pending_add :: proc(
+	p: ^Watch_Pending,
+	root: string,
+	e: Watch_Event,
+	now: time.Tick,
+	inside: ^Watch_Inside = nil,
+) {
+	ignored := watch_ignored(root, e.path)
+	if ignored && (inside == nil || inside_empty(inside)) {
+		return
+	}
+	if watch_is_own(root, e.path) do return
 
 	key := path_key(e.path)
+	if ignored && !inside_counts(inside, key, e.action) {
+		delete(key)
+		return
+	}
+
 	if key in p.paths {
 		delete(key)
 	} else {
@@ -539,16 +713,33 @@ pending_add :: proc(p: ^Watch_Pending, root: string, e: Watch_Event, now: time.T
 
 	// Anything but a write changes its folder's entries
 	if e.action != .Modified {
-		parent := parent_dir(e.path)
-		parent_key := path_key(parent)
-		if parent_key in p.dirs {
-			delete(parent_key)
-		} else {
-			p.dirs[parent_key] = strings.clone(parent)
-		}
-		p.structure = true
+		pending_add_folder(p, parent_dir(e.path))
+		if !ignored do p.structure = true
 	}
 
+	if !ignored do p.outside = true
+	pending_touch(p, now)
+}
+
+
+// Adds a folder whose entries changed
+@(private = "file")
+pending_add_folder :: proc(p: ^Watch_Pending, dir: string) {
+	key := path_key(dir)
+	if key in p.dirs {
+		delete(key)
+	} else {
+		p.dirs[key] = strings.clone(dir)
+	}
+}
+
+
+// Has everything looked at again, as events were lost
+@(private = "file")
+pending_add_all :: proc(p: ^Watch_Pending, now: time.Tick) {
+	p.overflow = true
+	p.structure = true
+	p.outside = true
 	pending_touch(p, now)
 }
 
@@ -616,6 +807,9 @@ watch_thread_proc :: proc() {
 		delete(t.checks)
 		delete(t.events)
 		delete(t.root)
+		inside_destroy(&t.inside)
+		name_folders_forget(&t)
+		delete(t.name_folders)
 	}
 
 	for {
@@ -640,46 +834,221 @@ watch_thread_proc :: proc() {
 			clear(&watch.opened)
 		}
 
-		if root_changed {
-			platform_close(&watch.platform)
-			pending_reset(&t.pending)
-			t.watching = t.root != "" && platform_open(&watch.platform, t.root)
-		}
+		if root_changed do watch_new_root(&t)
 		for job in jobs do run_job(job)
 		look_at_opened(&t, opened)
 
 		// Wait for notifications, or the next thing due
 		clear(&t.events)
 		timeout := next_wait(&t)
-		overflow := platform_wait(&watch.platform, t.root, timeout, &t.events)
-		t.watching = t.watching && platform_active(&watch.platform)
-
+		before := time.tick_now()
+		overflow := platform_wait(&watch.platform, t.root, timeout, &t.inside, &t.events)
 		now := time.tick_now()
-		for e in t.events do pending_add(&t.pending, t.root, e, now)
-		if overflow {
-			t.pending.overflow = true
-			t.pending.structure = true
-			pending_touch(&t.pending, now)
+
+		// Gather what came
+		follow_shown(&t, now)
+		for e in t.events {
+			if !written_folder(&t, e) do pending_add(&t.pending, t.root, e, now, &t.inside)
 		}
+		if overflow do pending_add_all(&t.pending, now)
+		keep_watching(&t, slept = wait_overslept(timeout, time.tick_diff(before, now)))
 
 		// Hand over a settled burst; look at files
 		if at, ok := pending_due_at(&t.pending); ok && time.tick_diff(at, now) >= 0 {
 			hand_over_burst(&t, now)
 		}
 		if time.tick_diff(t.next_poll, now) >= 0 {
+			delete_leftovers(&t, now)
 			poll_files(&t, now)
-			t.next_poll = time.tick_add(now, WATCH_POLL)
+			t.next_poll = time.tick_add(now, watch_pace.poll)
 		}
 		run_checks(&t, now)
 	}
 }
 
 
+// --- The watch on the root ---
+
+// Starts on another root, forgetting the last one
+@(private = "file")
+watch_new_root :: proc(t: ^Watch_Thread) {
+	platform_close(&watch.platform)
+	pending_reset(&t.pending)
+	name_folders_forget(t)
+	inside_destroy(&t.inside)
+	t.shown_gen = -1
+
+	t.watching = false
+	t.gap = false
+	t.reopen_wait = 0
+	if t.root != "" do open_watch(t)
+}
+
+
+// Opens the watch again once it ended, after a wait that doubles with each try
+// that fails or doesn't last. It ends when the system says so (the folder
+// deleted, its drive gone), when the path leads elsewhere (the folder renamed
+// or replaced: the system goes on watching the one it was) or nowhere, asked
+// every WATCH_CHECK, and when the machine slept, as a network drive's
+// notifications can be gone without a word
+@(private = "file")
+keep_watching :: proc(t: ^Watch_Thread, slept: bool) {
+	if t.root == "" do return
+
+	now := time.tick_now()
+	if t.watching {
+		alive := platform_active(&watch.platform) && !slept
+		if alive && time.tick_diff(t.next_check, now) >= 0 {
+			alive = platform_still_there(&watch.platform, t.root)
+			t.next_check = time.tick_add(now, watch_pace.check)
+		}
+		if alive do return
+
+		// Closed at once: a deleted folder's name isn't free while it is open
+		platform_close(&watch.platform)
+		t.watching = false
+		lasted := time.tick_diff(t.since, now) >= WATCH_REOPEN_MAX
+		t.reopen_wait = lasted ? 0 : t.reopen_wait
+		watch_ended(t, now)
+	}
+
+	if slept {
+		t.reopen_wait = 0
+		t.reopen_at = now
+	}
+	if time.tick_diff(t.reopen_at, now) >= 0 do open_watch(t)
+}
+
+
+// Opens the watch on the root. What changed while there was none is looked at
+// once there is one, so nothing falls in between
+@(private = "file")
+open_watch :: proc(t: ^Watch_Thread) {
+	opened := platform_open(&watch.platform, t.root)
+	now := time.tick_now()
+	if !opened {
+		watch_ended(t, now)
+		return
+	}
+
+	t.watching = true
+	t.since = now
+	t.next_check = time.tick_add(now, watch_pace.check)
+	if !t.gap do return
+
+	t.gap = false
+	name_folders_forget(t)
+	pending_add_all(&t.pending, now)
+	sdl.Log("Watching %.*s again", i32(len(t.root)), raw_data(t.root))
+}
+
+
+// Notes that the root isn't watched, and when to try again
+@(private = "file")
+watch_ended :: proc(t: ^Watch_Thread, now: time.Tick) {
+	t.reopen_wait = clamp(t.reopen_wait * 2, watch_pace.reopen_min, WATCH_REOPEN_MAX)
+	t.reopen_at = time.tick_add(now, t.reopen_wait)
+	if t.gap do return
+
+	t.gap = true
+	sdl.Log("Not watching %.*s: trying again", i32(len(t.root)), raw_data(t.root))
+}
+
+
+// Whether a wait took so much longer than asked that the machine slept
+wait_overslept :: proc(asked, took: time.Duration) -> bool {
+	return took > asked + WATCH_SLEPT
+}
+
+
+// Whether the thread is to stop, or go to another root
+@(private = "file")
+leaving :: proc(t: ^Watch_Thread) -> bool {
+	sync.guard(&watch.mutex)
+	return watch.stop || watch.root_gen != t.root_gen
+}
+
+
+// --- Ignored folders ---
+
+// Brings `inside` up to date with the open files and the tree's folders. A
+// folder newly shown is listed again, as what happened there before wasn't
+// followed (one shown again may have been listed long ago)
+@(private = "file")
+follow_shown :: proc(t: ^Watch_Thread, now: time.Tick) {
+	next: Watch_Inside
+	root_key := path_key(t.root, context.temp_allocator)
+	if sync.guard(&watch.mutex) {
+		if watch.shown_gen == t.shown_gen do return
+		t.shown_gen = watch.shown_gen
+
+		for key in watch.files {
+			if under_root(key, root_key) do inside_add_file(&next, root_key, key)
+		}
+		for key, dir in watch.dirs {
+			if !under_root(key, root_key) do continue
+			if !inside_add_folder(&next, root_key, key) || key in t.inside.dirs {
+				continue
+			}
+
+			pending_add_folder(&t.pending, dir)
+			pending_touch(&t.pending, now)
+		}
+	}
+
+	inside_destroy(&t.inside)
+	t.inside = next
+}
+
+
+// Whether an event only says that an ignored folder (or .typo) was written to,
+// as Windows does for a folder whose entries change. What happens in it counts
+// or not by its own events. A file can have such a name (.git in a work tree),
+// so the first one on a path costs a lookup, remembered until it is replaced
+@(private = "file")
+written_folder :: proc(t: ^Watch_Thread, e: Watch_Event) -> bool {
+	name := e.path[len(parent_dir(e.path)):]
+	name = strings.trim_left(name, "/\\")
+	if name != PROJECT_DIR && !slice.contains(FINDER_IGNORED_DIRS[:], name) {
+		return false
+	}
+	if watch_ignored(t.root, e.path) do return false
+
+	// Came, gone or replaced: it may be something else now
+	if e.action != .Modified {
+		if e.path in t.name_folders {
+			stored, _ := delete_key(&t.name_folders, e.path)
+			delete(stored)
+		}
+		return false
+	}
+
+	is_folder, known := t.name_folders[e.path]
+	if !known {
+		is_folder = platform_is_folder(e.path)
+		t.name_folders[strings.clone(e.path)] = is_folder
+	}
+	return is_folder
+}
+
+
+@(private = "file")
+name_folders_forget :: proc(t: ^Watch_Thread) {
+	for path in t.name_folders do delete(path)
+	clear(&t.name_folders)
+}
+
+
+// --- Bursts and files ---
+
 // How long to wait for notifications before something is due
 @(private = "file")
 next_wait :: proc(t: ^Watch_Thread) -> time.Duration {
 	now := time.tick_now()
 	at := t.next_poll
+	if t.root != "" && !t.watching {
+		at = tick_min(at, t.reopen_at)
+	}
 	if due, ok := pending_due_at(&t.pending); ok {
 		at = tick_min(at, due)
 	}
@@ -712,15 +1081,49 @@ hand_over_burst :: proc(t: ^Watch_Thread, now: time.Tick) {
 	}
 
 	// The folders' entries, as the tree shows them
+	batch := Watch_Batch {
+		structure = p.structure,
+		outside   = p.outside,
+	}
 	listings := make([dynamic]Folder_Listing)
 	for dir in dirs {
+		// Reading many on a slow drive takes a while
+		if leaving(t) {
+			batch.listings = listings[:]
+			watch_result_destroy(batch)
+			return
+		}
+
 		if l, ok := folder_listing_read(dir); ok {
 			append(&listings, l)
 		}
 	}
+	batch.listings = listings[:]
 
-	hand_over(Watch_Batch{listings[:], p.structure})
+	// Only an open file in an ignored folder: its check is all there is to do
+	if batch.outside || len(batch.listings) > 0 {
+		hand_over(batch)
+	} else {
+		watch_result_destroy(batch)
+	}
 	pending_reset(p)
+}
+
+
+// Tries again to delete the files of save's own that another program held when
+// a save was done with them (savefile.leftovers_delete). Their folder is
+// listed again, and Git asked, as they may have been seen there meanwhile
+@(private = "file")
+delete_leftovers :: proc(t: ^Watch_Thread, now: time.Tick) {
+	root_key := path_key(t.root, context.temp_allocator)
+	for path in savefile.leftovers_delete() {
+		if !under_root(path_key(path, context.temp_allocator), root_key) do continue
+
+		pending_add_folder(&t.pending, parent_dir(path))
+		t.pending.structure = true
+		t.pending.outside = true
+		pending_touch(&t.pending, now)
+	}
 }
 
 
@@ -783,6 +1186,8 @@ look_at_opened :: proc(t: ^Watch_Thread, keys: []string) {
 @(private = "file")
 look_at :: proc(t: ^Watch_Thread, candidates: []Poll_Candidate, now: time.Tick) {
 	for c in candidates {
+		if !still_open(c.key) do continue
+
 		stamp, err := file_stamp(c.path)
 		if err == .Busy || err == .Failed {
 			continue
@@ -795,6 +1200,15 @@ look_at :: proc(t: ^Watch_Thread, candidates: []Poll_Candidate, now: time.Tick) 
 			add_check(t, c.key, c.path, now)
 		}
 	}
+}
+
+
+// Whether an open file is still to be looked at: each look can take long on a
+// drive that went away, and its editor may close or typo quit meanwhile
+@(private = "file")
+still_open :: proc(key: string) -> bool {
+	sync.guard(&watch.mutex)
+	return key in watch.files && !watch.stop
 }
 
 
@@ -868,6 +1282,7 @@ check_file :: proc(c: ^File_Check, now: time.Tick) -> bool {
 	registered: bool
 	if sync.guard(&watch.mutex) {
 		f, registered = watch.files[c.key]
+		if watch.stop do return true
 	}
 	if !registered do return true
 

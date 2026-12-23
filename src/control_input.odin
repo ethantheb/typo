@@ -7,6 +7,8 @@ package editor
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -15,6 +17,7 @@ import "core:time"
 import clay "../vendor/clay-odin"
 import "gfx"
 import "ipc"
+import "longpath"
 import sdl "../vendor/sdl3"
 import "uitime"
 
@@ -104,6 +107,7 @@ hover_apply :: proc(job: ^Control_Job) {
 		job_reply(job, .Error, ipc.error_json(problem))
 		return
 	}
+
 	g.mouse_pos = pos
 	g.control_input = true
 	job_reply(job, .Ok, fmt.tprintf(`{{"hovering":[%.1f,%.1f]}}`, pos.x, pos.y))
@@ -121,6 +125,7 @@ active_frame :: proc() {
 		return
 	}
 
+	control_feed(job)
 	switch job.args.cmd {
 	case "click":
 		click_step(job)
@@ -309,6 +314,32 @@ control_frame_end :: proc() {
 }
 
 
+// On the connection's thread: why a screenshot can't be written there, or "". It
+// makes a .png file or replaces one, never another file: a request that only
+// looks must not destroy anything
+@(private)
+screenshot_out_problem :: proc(out: string) -> string {
+	if !strings.equal_fold(filepath.ext(out), ".png") {
+		return fmt.tprintf("%s isn't a .png file", out)
+	}
+
+	f, err := os.open(longpath.utf8(out))
+	if err == .Not_Exist do return ""
+	if err != nil do return fmt.tprintf("typo couldn't look at %s", out)
+	defer os.close(f)
+
+	head: [len(PNG_SIGNATURE)]u8
+	n, _ := os.read_full(f, head[:])
+	if n == 0 || string(head[:n]) == PNG_SIGNATURE {
+		return ""
+	}
+	return fmt.tprintf("%s is there and isn't a PNG: it wasn't replaced", out)
+}
+
+@(private = "file")
+PNG_SIGNATURE :: "\x89PNG\r\n\x1a\n"
+
+
 // On the connection's thread: writes a screenshot's pixels as a PNG; the reply
 screenshot_save :: proc(data: rawptr, out: string) -> ipc.Control_Reply {
 	surface := (^sdl.Surface)(data)
@@ -392,6 +423,9 @@ log_output :: proc "c" (
 ) {
 	context = runtime.default_context()
 	control_log(string(message))
+
+	// The perf suite keeps it with the phase that logged it
+	if report_app_log(string(message)) do return
 	if log_ring.previous != nil {
 		log_ring.previous(log_ring.prev_ud, category, priority, message)
 	}

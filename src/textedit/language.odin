@@ -319,12 +319,12 @@ scopes_at :: proc(v: ^View, offset: int) -> Scopes {
 
 	// The characters on both sides of the caret
 	hl: [2]syntax.Highlight
-	n := offset < buffer.length(&v.buf) ? 2 : 1
+	n := offset < buffer.length(v.buf) ? 2 : 1
 	v.highlight(v, offset - 1, hl[:n])
 	before, after := hl[0], hl[1]
 	if n == 1 do after = .None
 
-	prev := buffer.byte_at(&v.buf, offset - 1)
+	prev := buffer.byte_at(v.buf, offset - 1)
 	switch before {
 	case .Comment:
 		// Just after a block comment's end
@@ -365,6 +365,6 @@ ends_with :: proc(v: ^View, offset: int, s: string) -> bool {
 	if offset < len(s) do return false
 
 	buf: [8]u8
-	got := buffer.read(&v.buf, offset - len(s), offset, buf[:])
+	got := buffer.read(v.buf, offset - len(s), offset, buf[:])
 	return string(got) == s
 }

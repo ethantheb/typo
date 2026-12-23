@@ -39,6 +39,10 @@ Git_State :: struct {
 	// trying; `status` is the last one read
 	status_problem: string,
 
+	// The commit message waiting while the Git pane is closed (owned), kept
+	// with the project's state as the pane's is
+	draft: string,
+
 	// History (the Git pane's HISTORY section)
 	log:       git.Log,           // the branch's commits, as of `log_head`
 	log_head:  string,            // owned; HEAD and the upstream when last asked for
@@ -85,6 +89,7 @@ git_destroy :: proc() {
 	delete(gs.problem)
 	delete(gs.note.text)
 	delete(gs.status_problem)
+	delete(gs.draft)
 	gs^ = {}
 }
 
@@ -190,9 +195,7 @@ git_frame :: proc() {
 			// The note is one line; the dialog shows a line per reason
 			note, _ := strings.replace_all(x.message, "\n", "; ", context.temp_allocator)
 			git_set_note(note, true)
-			if x.title != "" && !g.dialog.open {
-				show_notice(x.title, x.message)
-			}
+			if x.title != "" do show_notice(x.title, x.message)
 
 		case git.Remote_Done:
 			remote_done(&x)
@@ -576,7 +579,6 @@ remote_done :: proc(d: ^git.Remote_Done) {
 	git_set_note(fmt.tprintf("%s failed", remote_name(d.op)), true)
 	output := last_lines(d.output, GIT_OUTPUT_LINES)
 	if output == "" do output = "git gave no reason."
-	if g.dialog.open do return
 
 	title := fmt.tprintf("%s failed", remote_name(d.op))
 	if d.op == .Commit {
@@ -715,6 +717,7 @@ clone_bytes :: proc(b: []u8) -> []u8 {
 
 // The branch and how many files changed, at the left of the status bar while
 // the workspace is in a repository; a click opens the Git pane
+// A click opens the Git pane, or closes it while it is in view
 git_status_item :: proc() {
 	gs := &g.git
 	if !git_available() do return
@@ -744,5 +747,12 @@ git_status_item :: proc() {
 	tip := changed == 1 ? "1 change" : fmt.tprintf("%d changes", changed)
 	if changed == 0 do tip = "No changes"
 	tooltip(id, fmt.tprintf("Git: %s", tip), first_chord_label(.Open_Git))
-	if clicked(id) do defer_action(Run_Command(.Open_Git))
+	if !clicked(id) do return
+
+	p := git_pane()
+	if p != nil && pane_live(p) {
+		defer_action(Pane_Op{p, .Close})
+	} else {
+		defer_action(Run_Command(.Open_Git))
+	}
 }

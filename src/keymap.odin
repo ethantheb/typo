@@ -88,6 +88,8 @@ Command :: enum {
 	Zoom_Out,
 	Reset_Zoom,
 	Open_Git,
+	Toggle_Inline_Diff,
+	Toggle_All_Inline_Diffs,
 	Open_Project,
 	Open_Folder,
 	New_File,
@@ -219,6 +221,12 @@ COMMANDS := [Command]Command_Info {
 	.Zoom_Out             = {"zoom_out", "Zoom out", {"Ctrl+-", "Ctrl+Keypad -"}},
 	.Reset_Zoom           = {"reset_zoom", "Reset zoom", {"Ctrl+0", "Ctrl+Keypad 0"}},
 	.Open_Git             = {"open_git", "Open Git pane", {"Ctrl+Shift+G"}},
+	.Toggle_Inline_Diff   = {"toggle_inline_diff", "Show or hide change", {"Ctrl+'"}},
+	.Toggle_All_Inline_Diffs = {
+		"toggle_all_inline_diffs",
+		"Show or hide all changes",
+		{"Ctrl+Shift+'"},
+	},
 	.Open_Project         = {"open_project", "Open project", {"Ctrl+R"}},
 	.Open_Folder          = {"open_folder", "Open folder…", {}},
 	.New_File             = {"new_file", "New file", {"Ctrl+N"}},
@@ -325,6 +333,8 @@ EDITOR_COMMANDS :: bit_set[Command]{
 	.Add_Cursor_Below,
 	.Move_Line_Up,
 	.Move_Line_Down,
+	.Toggle_Inline_Diff,
+	.Toggle_All_Inline_Diffs,
 	.Trigger_Completion,
 	.Show_Signature_Help,
 } | TEXT_COMMANDS | MARKDOWN_COMMANDS
@@ -466,10 +476,7 @@ command_for_chord_on :: proc(pressed: Chord, p: ^Pane) -> (cmd: Command, ok: boo
 
 // Whether a pane shows a Markdown file
 is_markdown_pane :: proc(p: ^Pane) -> bool {
-	if p == nil do return false
-
-	e, is_editor := p.content.(^Editor)
-	return is_editor && e.md != nil
+	return p != nil && renders_markdown(pane_editor(p))
 }
 
 
@@ -548,6 +555,11 @@ parse_chord :: proc(s: string) -> (c: Chord, ok: bool) {
 		}
 	}
 
+	// SDL's names, and what these keys are called elsewhere
+	switch strings.to_lower(name, context.temp_allocator) {
+	case "enter": name = "Return"
+	case "esc":   name = "Escape"
+	}
 	cname := strings.clone_to_cstring(name, context.temp_allocator)
 	c.key = normalize_key(sdl.GetKeyFromName(cname))
 	return c, c.key != sdl.K_UNKNOWN

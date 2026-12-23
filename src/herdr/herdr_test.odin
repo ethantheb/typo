@@ -113,6 +113,28 @@ test_decode_messages :: proc(t: ^testing.T) {
 }
 
 
+// A message nested too deep to parse is refused; a reply is an error of what it
+// answers, so the stream that asked isn't left starting
+@(test)
+test_decode_deep_messages :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	deep := strings.concatenate({strings.repeat("[", 100_000), strings.repeat("]", 100_000)})
+
+	reply := strings.concatenate({`{"result":`, deep, `,"id":5}`})
+	m, ok := decode_message(transmute([]u8)reply)
+	testing.expect(t, ok)
+	testing.expect_value(t, m.id, 5)
+	testing.expect_value(t, m.error.kind, "unreadable")
+
+	note := strings.concatenate({`{"method":"event","params":`, deep, `,"id":5}`})
+	_, ok = decode_message(transmute([]u8)note)
+	testing.expect(t, !ok)
+
+	closed := strings.concatenate({`{"reason":`, deep, `}`})
+	testing.expect_value(t, decode_close(transmute([]u8)closed), Ended{})
+}
+
+
 // Close frames and events as the core sends them (captured)
 @(test)
 test_decode_ends_and_events :: proc(t: ^testing.T) {

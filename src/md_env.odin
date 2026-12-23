@@ -15,6 +15,8 @@ md_env_init :: proc() {
 		config           = md_config,
 		input            = md_input,
 		text_line_height = text_line_height,
+		text_line_top    = md_text_line_top,
+		text_line_at     = md_text_line_at,
 		wake             = wake_main_loop,
 		index_generation = md_index_generation,
 		index_hold       = finder_index_hold,
@@ -24,6 +26,19 @@ md_env_init :: proc() {
 		open_url         = md_open_url,
 		table_menu       = md_table_menu,
 	}
+}
+
+
+@(private = "file")
+md_text_line_top :: proc(v: ^textedit.View, line: int) -> f64 {
+	return text_line_top(editor_of(v), line)
+}
+
+
+@(private = "file")
+md_text_line_at :: proc(v: ^textedit.View, y: f64) -> int {
+	line, _ := text_line_at(editor_of(v), y)
+	return line
 }
 
 

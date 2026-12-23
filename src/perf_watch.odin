@@ -56,7 +56,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		workspace_expand(&g.workspace, {dir})
 		open_loaded(open)
 		e := focused_editor()
-		caret = buffer.line_start(&e.buf, 20) + 3
+		caret = buffer.line_start(e.buf, 20) + 3
 		textedit.set_single_selection(e, {caret, caret, -1})
 
 		_ = os.write_entire_file(added, transmute([]u8)string("new"))
@@ -95,14 +95,14 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 3: // the unedited open file reloads, the caret on its text
 		want := numbered_lines("inserted\n")
-		reloaded := buffer.text(&e.buf) == want
+		reloaded := buffer.text(e.buf) == want
 		if waiting(reloaded, since) do return false
 
 		check(p, "an unedited open file reloads", reloaded)
 		check(p, "the caret stays on its text", e.sels[e.primary].head == caret + len("inserted\n"))
 		check(p, "and the file isn't unsaved", !editor_is_modified(e))
 		textedit.undo(e)
-		undone := buffer.text(&e.buf) == numbered_lines("")
+		undone := buffer.text(e.buf) == numbered_lines("")
 		textedit.redo(e)
 		check(p, "the reload is one undo step", undone && !editor_is_modified(e))
 
@@ -121,13 +121,13 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(&step, &since)
 
 	case 5: // kept: saving doesn't ask again
-		kept := !d.open && strings.contains(buffer.text(&e.buf), "x") && editor_is_modified(e)
+		kept := !d.open && strings.contains(buffer.text(e.buf), "x") && editor_is_modified(e)
 		check(p, "\"Keep my version\" keeps the edits", kept)
 
 		run_command(.Save)
 		wait_for_saves()
 		data, _ := os.read_entire_file(open, context.temp_allocator)
-		check(p, "then saving doesn't ask", !d.open && string(data) == buffer.text(&e.buf))
+		check(p, "then saving doesn't ask", !d.open && string(data) == buffer.text(e.buf))
 
 		// Another version just before saving, before the watcher could see it
 		_ = os.write_entire_file(open, transmute([]u8)numbered_lines("racing\n"))
@@ -138,7 +138,7 @@ phase_disk_changes :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(&step, &since)
 
 	case 6: // that version reloads, as the file has no unsaved edits
-		reloaded := buffer.text(&e.buf) == numbered_lines("racing\n")
+		reloaded := buffer.text(e.buf) == numbered_lines("racing\n")
 		if waiting(reloaded, since) do return false
 
 		check(p, "and then reloads", reloaded && !editor_is_modified(e))

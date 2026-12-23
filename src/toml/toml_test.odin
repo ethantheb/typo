@@ -2,6 +2,7 @@ package toml
 
 import "core:strings"
 import "core:testing"
+import "core:thread"
 
 @(test)
 test_settings_like :: proc(t: ^testing.T) {
@@ -146,4 +147,79 @@ pane = "agent"
 	// A [table] after an array of tables goes in its last table
 	pane, _ := get(second, "when.pane")
 	testing.expect_value(t, pane.(string), "agent")
+}
+
+
+// Text to `levels` arrays or tables deep, the root the first, in each way a
+// file nests them (temp)
+@(private = "file")
+nested :: proc(levels: int) -> [6]string {
+	context.allocator = context.temp_allocator
+	n := levels - 1
+	arrays := strings.concatenate({"v = ", strings.repeat("[", n), strings.repeat("]", n)})
+	tables := strings.concatenate({"v = ", strings.repeat("{a=", n), "1", strings.repeat("}", n)})
+	dotted := strings.concatenate({strings.repeat("a.", n), "b = 1"})
+	header := strings.concatenate({"[", strings.repeat("a.", n - 1), "b]"})
+	array := strings.concatenate({"[[", strings.repeat("a.", n - 2), "b]]"})
+	inner := strings.concatenate({strings.repeat("[", n - 4), "1", strings.repeat("]", n - 4)})
+	mixed := strings.concatenate({"[[a]]\n[a.b]\nc.d = ", inner})
+	return {arrays, tables, dotted, header, array, mixed}
+}
+
+
+// Reads each text at the depth limit, writes its values and edits it
+@(private = "file")
+read_at_limit :: proc(ok: ^bool) {
+	ok^ = true
+	for text in nested(MAX_DEPTH) {
+		doc, err := parse(text, context.temp_allocator)
+		if err.line != 0 {
+			ok^ = false
+			continue
+		}
+
+		inline := from_json(to_json(doc.root, context.temp_allocator))
+		if inline == `""` do ok^ = false
+		added := []Edit{{path = {"other"}, value = "[[1]]"}}
+		_, failures, edit_err := edit(text, added, context.temp_allocator)
+		if len(failures) > 0 || edit_err.line != 0 do ok^ = false
+		destroy(doc, context.temp_allocator)
+	}
+	free_all(context.temp_allocator)
+}
+
+
+// Text at the depth limit is read, and its values written as JSON and back,
+// on a thread with an ordinary stack; a level more is an error on its line,
+// and so is text nested so deep that reading it would overflow the stack
+@(test)
+test_nesting_limit :: proc(t: ^testing.T) {
+	ok: bool
+	worker := thread.create_and_start_with_poly_data(&ok, read_at_limit)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, ok, "text at the limit wasn't read or written")
+
+	for levels in ([]int{MAX_DEPTH + 1, 200_000}) {
+		for text, i in nested(levels) {
+			lines := strings.concatenate({"ok = 1\n\n", text, "\n"}, context.temp_allocator)
+			doc, err := parse(lines, context.temp_allocator)
+			testing.expect(t, doc == nil)
+			testing.expect_value(t, err.line, i == 5 ? 5 : 3)
+			testing.expectf(t, strings.contains(err.msg, "nested too deep"), "%d: %s", i, err.msg)
+		}
+	}
+}
+
+
+// An array of many tables takes room for them, not for a copy per table
+@(test)
+test_many_tables_in_an_array :: proc(t: ^testing.T) {
+	COUNT :: 20_000
+	doc, err := parse(strings.repeat("[[a]]\n", COUNT, context.temp_allocator))
+	defer destroy(doc)
+	if !testing.expect_value(t, err.line, 0) do return
+
+	testing.expect_value(t, len(doc.root["a"].([]Value)), COUNT)
+	testing.expect(t, doc.arena.total_used < 64 << 20, "the arena grew too large")
 }

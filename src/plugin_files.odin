@@ -109,19 +109,48 @@ prepare_files_open :: proc(p: ^plugins.Plugin, args: string) -> (out: string, pr
 }
 
 
-// Where a plugin's path really leads (temp), or why the plugin can't reach it.
-// Reads the disk: on the plugin's thread
+// Where a plugin's path really leads (temp), or why the plugin can't reach it:
+// anywhere on this computer with fs = "any", else inside the project. One
+// outside it as written is refused before the disk is asked about it, so the
+// answer never says what is there. Reads the disk: on the plugin's thread
 plugin_real_path :: proc(p: ^plugins.Plugin, path: string) -> (real: string, problem: string) {
 	root := plugin_api_root()
-	full, why := plugin_full_path(root, path)
+	full, why := plugin_local_path(root, path)
+	if why != "" do return "", why
+
+	if p.manifest.caps.fs == .Any {
+		why = plugin_links_problem(root, full, path)
+		if why != "" do return "", why
+		return resolved_path(full), ""
+	}
+
+	// As written: under the project's folder as it was opened, or as it leads
+	outside := fmt.tprintf(`%s is outside the project, which needs fs = "any"`, path)
+	if root == "" do return "", outside
+	real_root := resolved_path(root)
+	if !written_within(full, root) && !written_within(full, real_root) {
+		return "", outside
+	}
+
+	// Where it really is
+	why = plugin_links_problem(root, full, path)
 	if why != "" do return "", why
 
 	real = resolved_path(full)
-	if p.manifest.caps.fs == .Any do return real, ""
-
-	inside := root != "" && path_within(real, resolved_path(root))
-	if !inside do return "", fmt.tprintf(`%s is outside the project (fs = "project")`, path)
+	if !path_within(real, real_root) do return "", outside
 	return real, ""
+}
+
+
+// Whether a full path is `dir`'s or below it as both are written, in any case
+// on Windows
+@(private = "file")
+written_within :: proc(path, dir: string) -> bool {
+	dir, _ := filepath.clean(dir, context.temp_allocator)
+	if len(path) < len(dir) || !same_path(path[:len(dir)], dir) {
+		return false
+	}
+	return len(path) == len(dir) || is_separator(path[len(dir)])
 }
 
 
@@ -134,6 +163,17 @@ plugin_real_path :: proc(p: ^plugins.Plugin, path: string) -> (real: string, pro
 // with the user's credentials (localpath). Reads the disk (the links on the
 // path's way): on the plugin's thread
 plugin_full_path :: proc(root, path: string) -> (full: string, problem: string) {
+	why: string
+	full, why = plugin_local_path(root, path)
+	if why == "" do why = plugin_links_problem(root, full, path)
+	if why != "" do return "", why
+	return full, ""
+}
+
+
+// plugin_full_path's first step, on the path as written: the disk isn't asked
+@(private = "file")
+plugin_local_path :: proc(root, path: string) -> (full: string, problem: string) {
 	if root == "" && localpath.needs_base(path) {
 		return "", "a relative path needs a project open"
 	}
@@ -141,11 +181,16 @@ plugin_full_path :: proc(root, path: string) -> (full: string, problem: string) 
 	local: bool
 	full, local = localpath.resolve(root, path)
 	if !local do return "", fmt.tprintf("%s isn't a path to a file on this computer", path)
-
-	if !localpath.links_stay_local(root, full) {
-		return "", fmt.tprintf("%s leads through a link to another computer", path)
-	}
 	return full, ""
+}
+
+
+// plugin_full_path's second: why the links on the way of `full`, given as
+// `path`, rule it out, or "". Reads the disk
+@(private = "file")
+plugin_links_problem :: proc(root, full, path: string) -> string {
+	if localpath.links_stay_local(root, full) do return ""
+	return fmt.tprintf("%s leads through a link to another computer", path)
 }
 
 
@@ -181,7 +226,7 @@ api_files_open :: proc(p: ^plugins.Plugin, args: string) -> (result: string, pro
 	t.path = strings.clone(e != nil ? e.path : a.path, runtime.heap_allocator())
 	if e != nil && e.status == .Text {
 		t.kind = .Snapshot
-		t.snap = buffer.snapshot(&e.buf, runtime.heap_allocator())
+		t.snap = buffer.snapshot(e.buf, runtime.heap_allocator())
 		t.version = e.buf.version
 	}
 
@@ -225,7 +270,7 @@ api_files_apply :: proc(p: ^plugins.Plugin, args: string) -> (result: string, pr
 	// The same buffer, unchanged: an editor opened again has a new one
 	e := editor_for_file(t.path)
 	current := e != nil && e.status == .Text && e.buf.version == t.version
-	if !current || !snapshot_of(&t.snap, &e.buf) {
+	if !current || !snapshot_of(&t.snap, e.buf) {
 		return "", "the file changed since it was read"
 	}
 	if why := open_file_unwritable(e); why != "" {
@@ -252,10 +297,15 @@ snapshot_of :: proc(snap: ^buffer.Snapshot, b: ^buffer.Buffer) -> bool {
 // The editor showing a file, if any (by its path or where that leads)
 @(private = "file")
 editor_for_file :: proc(path: string) -> ^Editor {
-	pane := pane_with_real_file(path)
-	if pane == nil do return nil
-	e, _ := pane.content.(^Editor)
-	return e
+	for d in all_documents() {
+		if same_path(d.file, path) do return d.views[0]
+	}
+	for d in all_documents() {
+		if d.real != "" && same_path(d.real, path) {
+			return d.views[0]
+		}
+	}
+	return nil
 }
 
 

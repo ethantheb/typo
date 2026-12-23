@@ -214,6 +214,9 @@ case_diff :: proc(t: ^testing.T, pane: ^Pane, c: Endings_Case, area: git.Area) -
 	diff_view_open(dv, git_full_path(c.name), area)
 	pane^ = {id = 900, content = dv}
 	append(&g.panes.open, pane)
+
+	// Loaded, then again with the text of its editor on the right
+	diff_views_frame()
 	diff_views_frame()
 
 	ready := dv.status == .Ready && len(dv.rows.hunks) == 1
@@ -311,7 +314,7 @@ test_hunk_endings_revert_in_an_editor :: proc(t: ^testing.T) {
 				press_case_hunk(dv, .Revert)
 			}
 
-			text := buffer.text(&e.buf)
+			text := buffer.text(e.buf)
 			testing.expectf(t, text == c.base, "%s (mark %v): %q", c.name, from_mark, text)
 			write_in(dir, c.name, text)
 		}
@@ -455,7 +458,7 @@ test_hunk_endings_of_each_side :: proc(t: ^testing.T) {
 		e := case_editor(t, &editor_pane, c, c.changed)
 		if e != nil {
 			git_change_revert(e, {0, e.changes.generation})
-			text := buffer.text(&e.buf)
+			text := buffer.text(e.buf)
 			testing.expectf(t, text == converted[i], "%s in an editor: %q", c.name, text)
 		}
 		close_test_panes()

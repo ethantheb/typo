@@ -404,7 +404,9 @@ ts_highlight_exact :: proc(
 ) {
 	ts_highlight(s, b, start, out)
 	end := start + len(out)
-	if s.dirty >= end do return
+	if s.dirty >= end || past_cut(b, start, end) {
+		return
+	}
 
 	// The lexer's states from the clean line, kept for this text and tree
 	x := &s.exact

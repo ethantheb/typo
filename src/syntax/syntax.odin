@@ -1,5 +1,6 @@
 package syntax
 
+import "base:runtime"
 import "core:path/filepath"
 import "core:strings"
 
@@ -201,6 +202,8 @@ highlight_range :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []H
 // re-parse is under way on another thread (see ts_highlight_exact)
 highlight_exact :: proc(h: ^Highlighter, b: ^buffer.Buffer, start: int, out: []Highlight) {
 	uitime.timed(&ui_share)
+	// Asked at every caret a key types at: what each reads is let go
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	for &x in out do x = .None
 	if len(out) == 0 do return
 

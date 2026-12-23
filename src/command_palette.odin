@@ -149,8 +149,8 @@ command_applies :: proc(cmd: Command) -> bool {
 	switch {
 	case cmd == .Command_Palette:      return false
 	case cmd == .Maximize_Pane:        return p != nil && pane_fill(p) != .Alone
-	case cmd == .Toggle_Markdown_View: return e != nil && e.md != nil
-	case cmd in MARKDOWN_COMMANDS:     return e != nil && e.md != nil && e.status == .Text
+	case cmd == .Toggle_Markdown_View: return renders_markdown(e)
+	case cmd in MARKDOWN_COMMANDS:     return renders_markdown(e) && e.status == .Text
 	case cmd in EDITOR_COMMANDS:       return e != nil && e.status == .Text
 	case cmd in PANE_COMMANDS:         return p != nil
 	case cmd in PROJECT_COMMANDS:      return g.workspace.root != ""

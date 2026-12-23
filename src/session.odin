@@ -1,6 +1,7 @@
 package editor
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:io"
 import "core:math"
 import "core:mem"
@@ -16,7 +17,9 @@ import sdl "../vendor/sdl3"
 import "git"
 import "herdr"
 import "localpath"
+import "longpath"
 import "mdview"
+import "safejson"
 import "textedit"
 
 // A project's last state: the window, the panes and where they are, the
@@ -48,6 +51,8 @@ Session :: struct {
 	focused:      int,            // index into panes, or -1
 	maximized:    int,
 	recent_files: []string,       // most recent first
+	message:      string,         // the commit message, while the Git pane is closed
+	unread:       []string `json:"-"`, // fields the file had that couldn't be read
 }
 
 Session_Pane :: struct {
@@ -61,6 +66,7 @@ Session_Pane :: struct {
 	plugin:     string, // a plugin pane's plugin
 	kind:       string, // a plugin pane's kind
 	state:      string, // what a plugin pane's plugin keeps with it (JSON)
+	origin:     string, // "agent" for a terminal an agent opened, "" for the user's
 	herdr:      string, // a persistent terminal's herdr-core address
 	herdr_core: string, // the core that address is on
 	herdr_size: [2]u16, // that terminal's columns and rows when typo let go of it
@@ -88,6 +94,7 @@ App_State :: struct {
 	commands:        []string,           // run from the palette, most recent first, by key
 	plugin_commands: []string,           // plugins' commands run from it, as "<plugin>/<id>"
 	sidebar_width:   f32,                // as last dragged (Sidebar_Size); 0 for the default
+	restoring:       []Restoring,        // the config thread's alone (restore_mark.odin)
 }
 
 // Projects state.json keeps, at most
@@ -118,6 +125,7 @@ state: struct {
 	recent:          [dynamic]string, // owned; projects opened, most recent first
 	commands:        [dynamic]Command, // run from the palette, most recent first
 	plugin_commands: [dynamic]string, // owned; plugins' run from it, "<plugin>/<id>"
+	unread:          bool, // the file is there but couldn't be read: it isn't written over
 	arena:           virtual.Arena,
 }
 
@@ -154,7 +162,9 @@ session_save :: proc(leaving := true) {
 		set_string(&state.project, p.root)
 		state_save()
 	}
-	if !p.keeps do return
+	if !p.keeps || p.session_held {
+		return
+	}
 
 	s := session_build()
 	if !p.has_dir && session_empty(s) {
@@ -260,6 +270,7 @@ session_build :: proc() -> Session {
 
 	s := Session {
 		sidebar   = g.sidebar_visible,
+		message   = g.git.draft,
 		focused   = -1,
 		maximized = -1,
 	}
@@ -314,6 +325,7 @@ session_build :: proc() -> Session {
 // recent files or open folders
 @(private = "file")
 session_empty :: proc(s: Session) -> bool {
+	if s.message != "" do return false
 	return len(s.panes) == 0 && len(s.recent_files) == 0 && len(s.expanded) == 0
 }
 
@@ -339,7 +351,7 @@ session_pane :: proc(p: ^Pane) -> (sp: Session_Pane, kept: bool) {
 
 		// Still loading: as restored, and in the Markdown view it opens in
 		if c.status == .Loading {
-			if view, ok := c.load.ready.restore.?; ok {
+			if view, ok := c.ready.restore.?; ok {
 				sp.caret, sp.scroll_y, sp.scroll_x = view.caret, view.scroll_y, view.scroll_x
 			}
 
@@ -350,6 +362,7 @@ session_pane :: proc(p: ^Pane) -> (sp: Session_Pane, kept: bool) {
 
 	case ^Terminal:
 		sp = {name = p.name}
+		if c.origin == .Agent do sp.origin = ORIGIN_NAMES[.Agent]
 		sp.herdr, sp.herdr_core = persist_ids(c)
 		if sp.herdr != "" do sp.herdr_size = persist_size(c)
 
@@ -395,23 +408,57 @@ save_tile :: proc(t: ^Tile, index: map[^Pane]int) -> Session_Tile {
 // Parses a session.json (on any thread), in `allocator`. The file is the
 // project's and may have come with its repository, so it is read as
 // untrusted: past what typo writes it is refused, and what it holds is kept
-// to what typo could have written (session_sanitize)
+// to what typo could have written (session_sanitize). What can't be read of
+// it (a newer typo's field of another type) is left out, named in `unread`
 session_parse :: proc(data: []u8, allocator: mem.Allocator) -> (s: Session, ok: bool) {
 	// The parser goes down a level per array or object, and makes a pane or a
 	// tile of each object
 	if len(data) > SESSION_MAX_BYTES do return {}, false
-	shape := json_shape(data)
-	if shape.depth > SESSION_MAX_DEPTH || shape.objects > SESSION_MAX_OBJECTS {
+	shape, too_deep := safejson.scan(string(data), SESSION_MAX_DEPTH)
+	if too_deep || shape.objects > SESSION_MAX_OBJECTS {
 		return {}, false
 	}
-	if shape.values > SESSION_MAX_VALUES do return {}, false
+	if shape.keys + shape.values > SESSION_MAX_VALUES do return {}, false
 
-	s = {focused = -1, maximized = -1} // if the file leaves them out
-	if json.unmarshal(data, &s, allocator = allocator) != nil {
-		return {}, false
+	EMPTY :: Session{focused = -1, maximized = -1} // if the file leaves them out
+	s = EMPTY
+	if safejson.unmarshal(string(data), &s, allocator) != .None {
+		s = EMPTY
+		session_read_fields(&s, string(data), allocator) or_return
 	}
 	session_sanitize(&s)
 	return s, true
+}
+
+
+// Reads what can be read of a session that can't be as a whole: a field, or a
+// pane, at a time. A pane that can't be is dropped, its place in the list kept
+// for the layout's indices; the layout and the panes go together
+@(private = "file")
+session_read_fields :: proc(s: ^Session, text: string, allocator: mem.Allocator) -> (ok: bool) {
+	unread := safejson.unmarshal_fields(text, s, allocator) or_return
+
+	if slice.contains(unread, "panes") {
+		value, _ := safejson.member(text, "panes")
+		panes := make([dynamic]Session_Pane, allocator)
+		it := safejson.items(value)
+		for _, pane in safejson.next(&it) {
+			sp: Session_Pane
+			if safejson.unmarshal(pane, &sp, allocator) != .None {
+				sp = {dropped = true}
+			}
+			append(&panes, sp)
+		}
+		s.panes = panes[:]
+	}
+	if slice.contains(unread, "layout") {
+		s.panes = nil
+		s.layout = nil
+	}
+
+	s.unread = make([]string, len(unread), allocator)
+	for name, i in unread do s.unread[i] = strings.clone(name, allocator)
+	return true
 }
 
 
@@ -419,6 +466,7 @@ session_parse :: proc(data: []u8, allocator: mem.Allocator) -> (s: Session, ok: 
 // folders, the window's size if `window`, and the panes where they were
 session_restore :: proc(s: Session, window: bool) {
 	g.sidebar_visible = s.sidebar
+	set_string(&g.git.draft, s.message)
 	workspace_expand(&g.workspace, session_paths(s.expanded))
 	if window {
 		restore_window(s.window.w, s.window.h, s.window.maximized)
@@ -511,8 +559,10 @@ restore_panes :: proc(saved: []Session_Pane) -> []^Pane {
 			if sp.name != "" {
 				p.name = strings.clone(sp.name)
 			}
+
+			t := p.content.(^Terminal)
+			t.origin = session_origin(sp.origin)
 			if sp.herdr != "" {
-				t := p.content.(^Terminal)
 				persist_restore(t, sp.herdr, sp.herdr_core, sp.herdr_size)
 			}
 			panes[i] = p
@@ -621,14 +671,37 @@ SESSION_ID_MAX      :: 128 // a herdr-core core's id
 SESSION_WINDOW_MAX  :: 32767
 
 
-// Reads a project's session.json as far as SESSION_MAX_BYTES and a byte more
-// (temp): false if it isn't there, can't be read or is longer
-session_read :: proc(path: string) -> (data: []u8, ok: bool) {
-	f, err := os.open(path)
-	if err != nil do return nil, false
+// How reading a file that may be too large went
+Bounded_Read :: enum {
+	None,
+	Missing,
+	Too_Large,
+	Failed, // held by another program, or the system won't say
+}
+
+
+// Reads a project's session.json (temp). One another program holds is tried
+// again a few times
+session_read :: proc(path: string) -> (data: []u8, err: Bounded_Read) {
+	for _ in 0 ..< FILE_READ_TRIES {
+		data, err = read_bounded(path, SESSION_MAX_BYTES)
+		if err != .Failed do return
+		time.sleep(FILE_READ_WAIT)
+	}
+	return
+}
+
+
+// Reads a file of at most `most` bytes, and no further than a byte more (temp)
+read_bounded :: proc(path: string, most: int) -> (data: []u8, err: Bounded_Read) {
+	f, open_err := os.open(longpath.utf8(path))
+	if open_err != nil {
+		_, stamp_err := file_stamp(path)
+		return nil, stamp_err == .Missing ? .Missing : .Failed
+	}
 	defer os.close(f)
 
-	buf := make([]u8, SESSION_MAX_BYTES + 1, context.temp_allocator)
+	buf := make([]u8, most + 1, context.temp_allocator)
 	n := 0
 	for n < len(buf) {
 		got, read_err := os.read(f, buf[n:])
@@ -636,46 +709,10 @@ session_read :: proc(path: string) -> (data: []u8, ok: bool) {
 		if read_err == io.Error.EOF || (read_err == nil && got == 0) {
 			break
 		}
-		if read_err != nil do return nil, false
+		if read_err != nil do return nil, .Failed
 	}
-	if n > SESSION_MAX_BYTES do return nil, false
-	return buf[:n], true
-}
-
-
-// What a JSON5 document holds, read with the parser's own tokenizer without
-// building anything
-@(private = "file")
-Json_Shape :: struct {
-	depth:   int, // how deep arrays and objects go
-	objects: int,
-	values:  int, // keys and values, arrays and objects
-}
-
-
-@(private = "file")
-json_shape :: proc(data: []u8) -> (shape: Json_Shape) {
-	t := json.make_tokenizer(string(data), .JSON5)
-	depth := 0
-	for {
-		token, err := json.get_token(&t)
-		if err != nil || token.kind == .EOF {
-			return
-		}
-
-		#partial switch token.kind {
-		case .Open_Brace, .Open_Bracket:
-			depth += 1
-			shape.depth = max(shape.depth, depth)
-			shape.values += 1
-			if token.kind == .Open_Brace do shape.objects += 1
-		case .Close_Brace, .Close_Bracket:
-			depth -= 1
-		case .Colon, .Comma:
-		case:
-			shape.values += 1
-		}
-	}
+	if n > most do return nil, .Too_Large
+	return buf[:n], .None
 }
 
 
@@ -691,6 +728,7 @@ session_sanitize :: proc(s: ^Session) {
 	s.recent_files = local_paths(s.recent_files[:min(len(s.recent_files), RECENT_MAX_FILES)])
 	for &tile in s.layout do tile_sanitize(&tile)
 
+	s.message = cut_text(s.message, SESSION_MESSAGE_MAX)
 	s.panes = s.panes[:min(len(s.panes), SESSION_PANES_MAX)]
 	for &sp, i in s.panes {
 		pane_sanitize(&sp)
@@ -703,6 +741,14 @@ session_sanitize :: proc(s: ^Session) {
 			}
 		}
 	}
+}
+
+
+// Whose a terminal from a session is: any origin named is an agent's, as typo
+// writes no other
+@(private)
+session_origin :: proc(name: string) -> Control_Origin {
+	return name == "" ? .Terminal : .Agent
 }
 
 
@@ -812,41 +858,74 @@ state_init :: proc() {
 
 	// state.json
 	path := state_file("state.json")
-	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-		saved: App_State
-		if json.unmarshal(data, &saved, allocator = arena) == nil {
-			state.project = strings.clone(saved.project)
-			append(&state.imported, ..saved.imported)
-			g.sidebar_size.width = saved.sidebar_width
-
-			// Folders still there (read once, at startup, as settings.toml)
-			for root in saved.recent {
-				if os.is_dir(root) do append(&state.recent, strings.clone(root))
-			}
-
-			// Commands this typo still has; plugins' as they were, as a
-			// plugin may be gone for a while
-			for key in saved.commands {
-				cmd, known := command_from_key(key)
-				if known do append(&state.commands, cmd)
-			}
-			for key in saved.plugin_commands {
-				append(&state.plugin_commands, strings.clone(key))
-			}
-		}
+	data, err := read_file_waiting(path, context.temp_allocator)
+	switch err {
+	case .None:
+		state_load(path, string(data), arena)
 		return
+	case .Busy, .Failed:
+		state.unread = true
+		log_text(fmt.tprintf("%s couldn't be read; this window doesn't write it", path))
+		return
+	case .Missing:
 	}
 
 	// An older typo's session.json
-	data, err := os.read_entire_file(state_file("session.json"), context.temp_allocator)
-	if err != nil do return
+	old, old_err := os.read_entire_file(state_file("session.json"), context.temp_allocator)
+	if old_err != nil do return
 
 	legacy: Legacy_Session
-	session, ok := session_parse(data, arena)
-	if !ok || json.unmarshal(data, &legacy, allocator = arena) != nil {
+	session, ok := session_parse(old, arena)
+	if !ok || safejson.unmarshal(string(old), &legacy, arena) != .None {
 		return
 	}
 	state_import(legacy, session)
+}
+
+
+// Takes in what state.json says. What can't be read of it (it isn't JSON, or
+// has a newer typo's field of another type) is left out, the file as it was
+// kept beside it, as this typo's next write leaves that out too
+@(private = "file")
+state_load :: proc(path, text: string, arena: mem.Allocator) {
+	saved: App_State
+	unread, ok := safejson.unmarshal_fields(text, &saved, arena)
+	if (!ok || len(unread) > 0) && strings.trim_space(text) != "" {
+		fields := strings.join(unread, ", ", context.temp_allocator)
+		what := ok ? fields : "all of it"
+		aside := strings.concatenate({path, KEPT_ASIDE})
+		log_text(fmt.tprintf("%s: can't read %s; kept as %s", path, what, aside))
+		config_post(Config_Write{path = aside, text = strings.clone(text)})
+	}
+
+	state.project = strings.clone(saved.project)
+	append(&state.imported, ..saved.imported)
+	g.sidebar_size.width = saved.sidebar_width
+
+	// Folders still there (read once, at startup, as settings.toml)
+	for root in saved.recent {
+		if os.is_dir(root) do append(&state.recent, strings.clone(root))
+	}
+
+	// Commands this typo still has; plugins' as they were, as a plugin may be
+	// gone for a while
+	for key in saved.commands {
+		cmd, known := command_from_key(key)
+		if known do append(&state.commands, cmd)
+	}
+	for key in saved.plugin_commands {
+		append(&state.plugin_commands, strings.clone(key))
+	}
+}
+
+
+// state.json's path (temp), for the config thread's marks (restore_mark.odin):
+// "" when this window doesn't write it
+state_marks_file :: proc() -> string {
+	if g.settings.path == "" || g.perf != nil || state.unread {
+		return ""
+	}
+	return state_file("state.json")
 }
 
 
@@ -984,10 +1063,13 @@ state_save_sidebar :: proc() {
 }
 
 
-// Writes state.json (on the config thread)
+// Writes state.json (on the config thread, which keeps what isn't this
+// window's in the file: state_file_write)
 @(private = "file")
 state_save :: proc() {
-	if g.settings.path == "" do return
+	if g.settings.path == "" || state.unread {
+		return
+	}
 
 	commands := make([]string, len(state.commands), context.temp_allocator)
 	for cmd, i in state.commands do commands[i] = COMMANDS[cmd].key
@@ -1004,7 +1086,7 @@ state_save :: proc() {
 	if err != nil do return
 
 	path := strings.clone(state_file("state.json"))
-	config_post(Config_Write{path = path, text = strings.clone(string(data))})
+	config_post(Config_Write{path = path, text = strings.clone(string(data)), state = true})
 }
 
 

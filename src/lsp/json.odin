@@ -4,6 +4,8 @@ package lsp
 
 import "core:encoding/json"
 
+import "../safejson"
+
 
 // The value at a path of object keys, or nil if any step is missing
 get :: proc(v: json.Value, keys: ..string) -> json.Value {
@@ -59,8 +61,7 @@ has :: proc(v: json.Value, keys: ..string) -> bool {
 parse_json :: proc(text: string) -> json.Value {
 	if text == "" do return nil
 
-	v, err := json.parse_string(text, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil do return nil
+	v, _ := safejson.parse(text)
 	return v
 }
 

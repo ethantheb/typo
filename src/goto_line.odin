@@ -65,13 +65,27 @@ goto_line_close :: proc(restore := true, scroll := false) {
 	gl := &g.goto_line
 	if !gl.open do return
 
-	e, is_editor := gl.pane.content.(^Editor)
-	if restore && is_editor && e.status == .Text {
+	e := pane_editor(gl.pane)
+	if restore && e != nil && e.status == .Text {
 		put_back(gl, e, scroll)
 	}
 
 	gl.open = false
 	gl.pane = nil
+}
+
+
+// The text of the bar's editor changed (a reload, a server's edit): the carets
+// to put back move with it
+goto_line_edited :: proc(e: ^Editor, changes: []buffer.Change) {
+	gl := &g.goto_line
+	if !gl.open || pane_editor(gl.pane) != e {
+		return
+	}
+
+	for &s in gl.sels {
+		for c in changes do s = textedit.selection_through(s, c)
+	}
 }
 
 
@@ -215,7 +229,10 @@ goto_offset :: proc(b: ^buffer.Buffer, line, column: int) -> int {
 @(private = "file")
 preview :: proc() {
 	gl := &g.goto_line
-	e := gl.pane.content.(^Editor)
+	e := pane_editor(gl.pane)
+	if e == nil || e.status != .Text {
+		return
+	}
 
 	text := line_edit_string(&gl.edit)
 	line, column, ok := goto_parse(text)
@@ -225,7 +242,7 @@ preview :: proc() {
 		return
 	}
 
-	at := goto_offset(&e.buf, line, column)
+	at := goto_offset(e.buf, line, column)
 	textedit.show_caret(e, false)
 	textedit.set_single_selection(e, {at, at, -1})
 	e.reveal = true
@@ -237,7 +254,11 @@ preview :: proc() {
 @(private = "file")
 accept :: proc() {
 	gl := &g.goto_line
-	e := gl.pane.content.(^Editor)
+	e := pane_editor(gl.pane)
+	if e == nil || e.status != .Text {
+		goto_line_close(restore = false)
+		return
+	}
 
 	line, column, ok := goto_parse(line_edit_string(&gl.edit))
 	if !ok {
@@ -246,9 +267,17 @@ accept :: proc() {
 	}
 
 	// The caret back where it was for the jump list; the view stays
-	at := goto_offset(&e.buf, line, column)
+	at := goto_offset(e.buf, line, column)
 	goto_line_close(restore = true)
-	jump_to(e.path, at)
+	if e.diff_side == nil {
+		jump_to(e.path, at)
+		return
+	}
+
+	// A diff's side has no place in the jump list, which opens files
+	textedit.set_single_selection(e, {at, at, -1})
+	e.reveal = true
+	e.center = true
 }
 
 
@@ -272,10 +301,10 @@ put_back :: proc(gl: ^Goto_Line, e: ^Editor, scroll: bool) {
 // The bar, as a floating child of the pane element being declared
 goto_line_ui :: proc(p: ^Pane) {
 	gl := &g.goto_line
-	if !gl.open || gl.pane != p {
+	e := pane_editor(p)
+	if !gl.open || gl.pane != p || e == nil {
 		return
 	}
-	e := p.content.(^Editor)
 
 	g.in_goto_bar = true
 	defer g.in_goto_bar = false
@@ -308,8 +337,8 @@ goto_line_ui :: proc(p: ^Pane) {
 goto_placeholder :: proc(e: ^Editor) -> string {
 	gl := &g.goto_line
 	head := gl.sels[gl.primary].head
-	line := buffer.offset_to_line(&e.buf, head) + 1
-	count := buffer.line_count(&e.buf)
+	line := buffer.offset_to_line(e.buf, head) + 1
+	count := buffer.line_count(e.buf)
 	return fmt.tprintf("Line %s of %s", grouped(line), grouped(count))
 }
 

@@ -17,14 +17,15 @@ import sdl "../vendor/sdl3"
 
 // An editor on `text`, its caret at the "|"
 @(private = "file")
-text_editor_at :: proc(text: string) -> ^Editor {
+text_editor_at :: proc(text: string, loc := #caller_location) -> ^Editor {
+	expect_app_state_held(loc)
 	g.settings.font_size = 15
 
 	at := strings.index_byte(text, '|')
 	doc := strings.concatenate({text[:at], text[at + 1:]})
 
 	e := new(Editor)
-	buffer.buffer_init(&e.buf, transmute([]u8)doc)
+	editor_init_text(e, transmute([]u8)doc)
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	append(&e.sels, Selection{at, at, -1})
@@ -35,7 +36,8 @@ text_editor_at :: proc(text: string) -> ^Editor {
 // An editor on `text` with a caret at each "|" and a selection over each
 // "[...]", as tv_shown writes them ("]...[" for a selection whose head is at
 // its start)
-text_editor_marked :: proc(text: string) -> ^Editor {
+text_editor_marked :: proc(text: string, loc := #caller_location) -> ^Editor {
+	expect_app_state_held(loc)
 	g.settings.font_size = 15
 
 	// The text without the marks, and the selections they make
@@ -61,7 +63,7 @@ text_editor_marked :: proc(text: string) -> ^Editor {
 	}
 
 	e := new(Editor)
-	buffer.buffer_init(&e.buf, doc.buf[:])
+	editor_init_text(e, doc.buf[:])
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.sels = sels
@@ -71,7 +73,7 @@ text_editor_marked :: proc(text: string) -> ^Editor {
 
 destroy_text_editor :: proc(e: ^Editor) {
 	syntax.highlighter_close(&e.hl)
-	buffer.buffer_destroy(&e.buf)
+	editor_free_text(e)
 	textedit.col_table_destroy(&e.col_table)
 	delete(e.sels)
 	delete(e.path)
@@ -82,7 +84,7 @@ destroy_text_editor :: proc(e: ^Editor) {
 // The text with "|" at each caret, "[...]" around each selection ("]...[" when
 // its head is at its start)
 tv_shown :: proc(e: ^Editor) -> string {
-	text := buffer.text(&e.buf)
+	text := buffer.text(e.buf)
 	sb := strings.builder_make(context.temp_allocator)
 	at := 0
 	for s in e.sels {
@@ -118,6 +120,7 @@ tv_type :: proc(e: ^Editor, text: string) {
 // Letters, spaces and Tab on an empty, an indented and the last line
 @(test)
 test_text_typing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		before, typed, after: string,
 	}
@@ -150,6 +153,7 @@ test_text_typing :: proc(t: ^testing.T) {
 // text
 @(test)
 test_text_shift_tab :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		before, after: string,
 	}
@@ -201,6 +205,7 @@ test_text_shift_tab :: proc(t: ^testing.T) {
 // instead of replacing the selection; on one line it still replaces it
 @(test)
 test_text_tab_indents_lines :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		before, after: string,
 	}
@@ -225,6 +230,7 @@ test_text_tab_indents_lines :: proc(t: ^testing.T) {
 // the selections back too
 @(test)
 test_text_indent_undo :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	before := "[\tone\n  two\nthree]\n\tfour|"
 	e := text_editor_marked(before)
 	defer destroy_text_editor(e)
@@ -247,6 +253,7 @@ test_text_indent_undo :: proc(t: ^testing.T) {
 // Enter keeps the line's indentation and its line ending
 @(test)
 test_text_enter :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		before, after: string,
 	}
@@ -276,6 +283,7 @@ test_text_enter :: proc(t: ^testing.T) {
 // file do nothing
 @(test)
 test_text_deleting :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		before: string,
 		k:      sdl.Keycode,
@@ -308,6 +316,7 @@ test_text_deleting :: proc(t: ^testing.T) {
 // it deletes all of both
 @(test)
 test_text_word_delete_over_selection :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := text_editor_at("abcdefghijkl|")
 	defer destroy_text_editor(e)
 
@@ -321,11 +330,12 @@ test_text_word_delete_over_selection :: proc(t: ^testing.T) {
 // Word keys on a line longer than MAX_LINE_SCAN, at its end and in its middle
 @(test)
 test_text_word_keys_on_long_line :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	n := textedit.MAX_LINE_SCAN + 1000
 	long := strings.repeat("word ", n / 5, context.temp_allocator)
 	e := text_editor_at(strings.concatenate({long, "end|"}, context.temp_allocator))
 	defer destroy_text_editor(e)
-	length := buffer.length(&e.buf)
+	length := buffer.length(e.buf)
 
 	// At the end: Ctrl+Left goes to the last word's start, Ctrl+Backspace
 	// deletes it
@@ -333,7 +343,7 @@ test_text_word_keys_on_long_line :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.sels[0].head, length - 3)
 	tv_key(e, sdl.K_END)
 	tv_key(e, sdl.K_BACKSPACE, sdl.KMOD_CTRL)
-	testing.expect_value(t, buffer.length(&e.buf), length - 3)
+	testing.expect_value(t, buffer.length(e.buf), length - 3)
 
 	// In the middle, past the first MAX_LINE_SCAN bytes: a word at a time. The
 	// last "word " is [l - 5, l), the one before it [l - 10, l - 5)
@@ -356,6 +366,7 @@ test_text_word_keys_on_long_line :: proc(t: ^testing.T) {
 // A key that changes nothing after an undo keeps what can be redone
 @(test)
 test_text_redo_survives_no_op :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e := text_editor_at("|")
 	defer destroy_text_editor(e)
 
@@ -380,6 +391,7 @@ test_text_redo_survives_no_op :: proc(t: ^testing.T) {
 // pair, whose brackets are in plain sight; typed brackets too
 @(test)
 test_text_bracket_marks :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	g.settings.highlight_brackets = true
 
 	Case :: struct {
@@ -488,6 +500,7 @@ test_occurrences_marked :: proc(t: ^testing.T) {
 // pressed again keeping the column wanted, with Shift too
 @(test)
 test_text_keys_at_many_carets_on_long_lines :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	doc := long_lines_doc()
 	e := text_editor_at(strings.concatenate({"|", doc}, context.temp_allocator))
 	defer destroy_text_editor(e)
@@ -586,7 +599,7 @@ long_lines_doc :: proc() -> string {
 @(private = "file")
 carets_along :: proc(e: ^Editor, every: int) {
 	clear(&e.sels)
-	for line in 0 ..< buffer.line_count(&e.buf) {
+	for line in 0 ..< buffer.line_count(e.buf) {
 		text, start := textedit.line_text(e, line)
 		k := 0
 		for _, i in text {
@@ -604,14 +617,14 @@ carets_along :: proc(e: ^Editor, every: int) {
 // the start of each line it reads, as the text view did before its table
 @(private = "file")
 counted_move :: proc(e: ^Editor, key: sdl.Keycode, s: Selection) -> (head, col: int) {
-	line := buffer.offset_to_line(&e.buf, s.head)
+	line := buffer.offset_to_line(e.buf, s.head)
 	switch key {
 	case sdl.K_HOME:
 		text, start := textedit.line_text(e, line)
 		indent := textedit.indent_len(text)
 		return s.head == start + indent ? start : start + indent, -1
 	case sdl.K_END:
-		return buffer.line_end(&e.buf, line), -1
+		return buffer.line_end(e.buf, line), -1
 	}
 
 	col = s.col
@@ -621,7 +634,7 @@ counted_move :: proc(e: ^Editor, key: sdl.Keycode, s: Selection) -> (head, col: 
 	}
 	target := line + (key == sdl.K_UP ? -1 : 1)
 	if target < 0 do return 0, col
-	if target >= buffer.line_count(&e.buf) do return buffer.length(&e.buf), col
+	if target >= buffer.line_count(e.buf) do return buffer.length(e.buf), col
 
 	text, start := textedit.line_text(e, target)
 	return start + textedit.byte_at_col(text, col), col

@@ -75,21 +75,31 @@ programs_under :: proc(pid: int, allocator := context.allocator) -> []string {
 
 // The process `pid` and those it runs under: its parent, the parent's parent,
 // up to `limit` of them. The chain ends where a parent can't be asked or
-// started after its child (its id was reused). Takes a snapshot of every
-// process, so call it off the UI thread
-process_ancestors :: proc(pid: int, limit: int, allocator := context.allocator) -> []int {
+// started after its child (its id was reused), and below a parent named one
+// of `ends` (without ".exe"). Takes a snapshot of every process, so call it off
+// the UI thread
+process_ancestors :: proc(
+	pid: int,
+	limit: int,
+	ends: []string = nil,
+	allocator := context.allocator,
+) -> []int {
 	if pid <= 0 do return nil
 
 	snapshot := win.CreateToolhelp32Snapshot(win.TH32CS_SNAPPROCESS, 0)
 	if snapshot == win.INVALID_HANDLE_VALUE do return nil
 	defer win.CloseHandle(snapshot)
 
-	// Every process's parent
+	// Every process's parent, and those that end the chain
 	parents := make(map[u32]u32, context.temp_allocator)
+	ending := make(map[u32]bool, context.temp_allocator)
 	entry := win.PROCESSENTRY32W{dwSize = size_of(win.PROCESSENTRY32W)}
 	more := win.Process32FirstW(snapshot, &entry)
 	for more {
 		parents[entry.th32ProcessID] = entry.th32ParentProcessID
+		if len(ends) > 0 && is_named(&entry, ends) {
+			ending[entry.th32ProcessID] = true
+		}
 		more = win.Process32NextW(snapshot, &entry)
 	}
 
@@ -102,7 +112,7 @@ process_ancestors :: proc(pid: int, limit: int, allocator := context.allocator) 
 	append(&chain, pid)
 	for len(chain) < limit {
 		parent, listed := parents[child]
-		if !listed || parent == 0 || parent == child {
+		if !listed || parent == 0 || parent == child || ending[parent] {
 			break
 		}
 		at, ok := started_at(parent)
@@ -114,6 +124,17 @@ process_ancestors :: proc(pid: int, limit: int, allocator := context.allocator) 
 		child, born = parent, at
 	}
 	return chain[:]
+}
+
+
+// Whether a process of a snapshot has one of the names (without ".exe")
+@(private = "file")
+is_named :: proc(entry: ^win.PROCESSENTRY32W, names: []string) -> bool {
+	exe, _ := win.wstring_to_utf8(cstring16(&entry.szExeFile[0]), -1, context.temp_allocator)
+	for name in names {
+		if strings.equal_fold(trim_exe(exe), name) do return true
+	}
+	return false
 }
 
 

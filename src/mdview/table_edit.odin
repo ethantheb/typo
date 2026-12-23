@@ -94,7 +94,7 @@ table_insert_line :: proc(e: ^View, dir: int) -> bool {
 	tables := make([]^Table, len(e.sels), context.temp_allocator)
 	in_table := false
 	for s, i in e.sels {
-		line := buffer.offset_to_line(&e.buf, s.head)
+		line := buffer.offset_to_line(e.buf, s.head)
 		if line < len(e.md.lines) do tables[i] = table_at(e, line)
 		if tables[i] != nil do in_table = true
 	}
@@ -221,7 +221,7 @@ rewrite_table :: proc(e: ^View, t: ^Table, axis: Table_Axis, order: []int, targe
 	place := row == 0 ? 0 : row + 1
 
 	// Its offset in the new text
-	nl := buffer.newline(&e.buf)
+	nl := buffer.newline(e.buf)
 	at := 0
 	for line in lines[:place] do at += len(line) + len(nl)
 	prefix_len := len(place_prefix(src, place))
@@ -231,8 +231,8 @@ rewrite_table :: proc(e: ^View, t: ^Table, axis: Table_Axis, order: []int, targe
 	}
 
 	// One edit over the table's lines
-	lo := buffer.line_start(&e.buf, t.first)
-	hi := buffer.line_end(&e.buf, t.last)
+	lo := buffer.line_start(e.buf, t.first)
+	hi := buffer.line_end(e.buf, t.last)
 	text := strings.join(lines, nl, context.temp_allocator)
 	edit := textedit.Text_Edit{lo, hi, text, true, {at, at}, true}
 	textedit.apply_edits(e, .Other, {edit})
@@ -275,7 +275,7 @@ read_lines :: proc(e: ^View, t: ^Table) -> []Source_Line {
 @(private)
 caret_cell :: proc(e: ^View, t: ^Table) -> (row, col: int) {
 	head := e.sels[e.primary].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 	if line < t.first || line > t.last {
 		return 0, 0
 	}

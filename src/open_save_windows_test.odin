@@ -95,7 +95,7 @@ test_long_path_opens_and_saves :: proc(t: ^testing.T) {
 	editor_wait_loaded(e)
 	testing.expect_value(t, e.status, File_Status.Text)
 	testing.expect(t, !e.new_file, "it opened as a new file")
-	testing.expect_value(t, buffer.text(&e.buf), "the real text\n")
+	testing.expect_value(t, buffer.text(e.buf), "the real text\n")
 
 	// Typed at the start and saved
 	focus: Key_Focus

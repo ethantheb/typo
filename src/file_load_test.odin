@@ -60,7 +60,7 @@ test_load_lands_once :: proc(t: ^testing.T) {
 	editor_wait_loaded(e)
 
 	testing.expect_value(t, e.status, File_Status.Text)
-	testing.expect_value(t, buffer.text(&e.buf), "one\ntwo\nthree\n")
+	testing.expect_value(t, buffer.text(e.buf), "one\ntwo\nthree\n")
 	testing.expect_value(t, e.sels[0].head, target)
 	testing.expect(t, e.load == {}, "nothing waits anymore")
 
@@ -69,7 +69,7 @@ test_load_lands_once :: proc(t: ^testing.T) {
 	textedit.set_single_selection(e, {0, 0, -1})
 	for _ in 0 ..< 20 do file_load_frame()
 	testing.expect_value(t, e.sels[0].head, 0)
-	testing.expect_value(t, buffer.text(&e.buf), "one\ntwo\nthree\n")
+	testing.expect_value(t, buffer.text(e.buf), "one\ntwo\nthree\n")
 }
 
 
@@ -138,7 +138,7 @@ test_large_file_asks_first :: proc(t: ^testing.T) {
 	large_file_answer(asking.id, open = true)
 	editor_wait_loaded(e)
 	testing.expect_value(t, e.status, File_Status.Text)
-	testing.expect_value(t, buffer.length(&e.buf), len(text))
+	testing.expect_value(t, buffer.length(e.buf), len(text))
 }
 
 
@@ -253,7 +253,7 @@ test_save_marks_what_it_wrote :: proc(t: ^testing.T) {
 	testing.expect(t, editor_is_modified(e), "typed during the write")
 
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "hello!\n")
+	testing.expect_value(t, buffer.text(e.buf), "hello!\n")
 	testing.expect(t, !editor_is_modified(e), "back to the written text")
 }
 
@@ -297,7 +297,7 @@ test_save_tidies :: proc(t: ^testing.T) {
 
 		data, _ := os.read_entire_file(path, context.temp_allocator)
 		testing.expectf(t, string(data) == c.written, "%s: wrote %q", c.ext, string(data))
-		testing.expect_value(t, buffer.text(&e.buf), c.written)
+		testing.expect_value(t, buffer.text(e.buf), c.written)
 	}
 }
 
@@ -329,23 +329,23 @@ test_save_trims_off_the_ui_thread :: proc(t: ^testing.T) {
 	// Saved with the caret after "b\t": nothing trimmed yet
 	textedit.set_single_selection(e, {6, 6, -1})
 	testing.expect(t, editor_save(e))
-	testing.expect_value(t, buffer.text(&e.buf), "a  \nb\t\n")
+	testing.expect_value(t, buffer.text(e.buf), "a  \nb\t\n")
 	testing.expect(t, e.save.trimming, "the spaces aren't being found on the writer thread")
 
 	// Typed before they land, the caret after spaces on the new line
-	end := buffer.length(&e.buf)
+	end := buffer.length(e.buf)
 	textedit.set_single_selection(e, {end, end, -1})
 	textedit.insert(e, "c  ")
 	wait_for_saves()
 
 	data, _ := os.read_entire_file(path, context.temp_allocator)
 	testing.expect_value(t, string(data), "a\nb\nc  ")
-	testing.expect_value(t, buffer.text(&e.buf), "a\nb\nc  ")
+	testing.expect_value(t, buffer.text(e.buf), "a\nb\nc  ")
 	testing.expect(t, !editor_is_modified(e), "the text written isn't the editor's")
 
 	// The trim is an undo step of its own
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "a  \nb\t\nc  ")
+	testing.expect_value(t, buffer.text(e.buf), "a  \nb\t\nc  ")
 }
 
 

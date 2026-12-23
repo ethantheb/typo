@@ -88,7 +88,7 @@ select_all_occurrences :: proc(v: ^View) {
 	if needle == "" do return
 
 	// The text around it, centred on it unless an end of the text is near
-	length := buffer.length(&v.buf)
+	length := buffer.length(v.buf)
 	from := max(sel_lo(s) - OCCURRENCE_SCAN / 2, 0)
 	to := min(from + OCCURRENCE_SCAN, length)
 	from = max(to - OCCURRENCE_SCAN, 0)
@@ -148,7 +148,7 @@ selection_needle :: proc(v: ^View, s: Selection) -> (needle: string, whole: bool
 		return "", false
 	}
 
-	needle = string(buffer.read_alloc(&v.buf, lo, hi))
+	needle = string(buffer.read_alloc(v.buf, lo, hi))
 	whole = whole_word_at(v, lo, hi)
 	for c in transmute([]u8)needle {
 		if !is_word_byte(c) do whole = false
@@ -163,7 +163,7 @@ selection_needle :: proc(v: ^View, s: Selection) -> (needle: string, whole: bool
 // most cover one each
 @(private = "file")
 find_from :: proc(v: ^View, needle: string, from: int, whole: bool) -> (lo: int, ok: bool) {
-	length := buffer.length(&v.buf)
+	length := buffer.length(v.buf)
 	ahead := min(from + OCCURRENCE_SCAN, length)
 	round := min(from, OCCURRENCE_SCAN - (ahead - from))
 	ranges := [2][2]int{{from, ahead}, {0, round}}
@@ -196,13 +196,13 @@ find_all :: proc(
 	apart := false,
 ) -> []int {
 	found := make([dynamic]int, context.temp_allocator)
-	length := buffer.length(&v.buf)
+	length := buffer.length(v.buf)
 	next := from // where the next occurrence may start
 	chunk := from
 	for chunk < to && len(found) < limit {
 		// Read a little past the chunk so an occurrence across its end is found
 		end := min(chunk + SEARCH_CHUNK, to)
-		text := string(buffer.read_alloc(&v.buf, chunk, min(end + len(needle) - 1, length)))
+		text := string(buffer.read_alloc(v.buf, chunk, min(end + len(needle) - 1, length)))
 
 		i := max(next - chunk, 0)
 		for len(found) < limit && i < len(text) {
@@ -230,8 +230,8 @@ find_all :: proc(
 
 @(private = "file")
 whole_word_at :: proc(v: ^View, lo, hi: int) -> bool {
-	word_before := lo > 0 && is_word_byte(buffer.byte_at(&v.buf, lo - 1))
-	word_after := hi < buffer.length(&v.buf) && is_word_byte(buffer.byte_at(&v.buf, hi))
+	word_before := lo > 0 && is_word_byte(buffer.byte_at(v.buf, lo - 1))
+	word_after := hi < buffer.length(v.buf) && is_word_byte(buffer.byte_at(v.buf, hi))
 	return !word_before && !word_after
 }
 
@@ -250,12 +250,12 @@ selected :: proc(v: ^View, lo, hi: int) -> bool {
 // of its kind), if it is one of the language's brackets and the match is within
 // `scan` bytes
 match_bracket :: proc(v: ^View, offset: int, scan := MATCH_SCAN) -> (other: int, ok: bool) {
-	if offset < 0 || offset >= buffer.length(&v.buf) {
+	if offset < 0 || offset >= buffer.length(v.buf) {
 		return
 	}
 
 	lang := editing(v)
-	c := buffer.byte_at(&v.buf, offset)
+	c := buffer.byte_at(v.buf, offset)
 	if !is_bracket(lang, c) do return
 
 	// Only brackets in the same scope count: a ")" in a string doesn't close
@@ -275,6 +275,38 @@ match_bracket :: proc(v: ^View, offset: int, scan := MATCH_SCAN) -> (other: int,
 BRACKET_CHUNK_FIRST :: 256
 @(private = "file")
 BRACKET_CHUNK :: 4096
+
+// A chunk of the text looked through for brackets. Not in the temp allocator:
+// a command looks from every caret, through as much as MATCH_SCAN bytes
+@(private = "file")
+Bracket_Text :: struct {
+	lo:          int,
+	text:        []u8,
+	highlighted: bool, // `highlights` are the chunk's: once it has a bracket
+	bytes:       [BRACKET_CHUNK]u8,
+	highlights:  [BRACKET_CHUNK]syntax.Highlight,
+}
+
+
+@(private = "file")
+read_chunk :: proc(c: ^Bracket_Text, v: ^View, lo, hi: int) {
+	c.lo = lo
+	c.text = buffer.read(v.buf, lo, hi, c.bytes[:])
+	c.highlighted = false
+}
+
+
+// Whether the chunk's byte i is in `scope` (all are, in a view without highlights)
+@(private = "file")
+in_scope :: proc(c: ^Bracket_Text, v: ^View, i: int, scope: Scopes) -> bool {
+	if v.highlight == nil do return true
+
+	if !c.highlighted {
+		v.highlight(v, c.lo, c.highlights[:len(c.text)])
+		c.highlighted = true
+	}
+	return byte_scope(c.highlights[i]) == scope
+}
 
 
 // The scope of the byte at `offset`, from the view's highlights
@@ -303,10 +335,11 @@ scan_for :: proc(
 	ok: bool,
 ) {
 	same, want := pair[0], pair[1]
-	length := buffer.length(&v.buf)
+	length := buffer.length(v.buf)
 	limit := dir > 0 ? min(length, from + scan) : max(0, from - scan)
 	depth := 0
 
+	chunk: Bracket_Text = ---
 	pos := from
 	size := BRACKET_CHUNK_FIRST
 	for (dir > 0 && pos < limit) || (dir < 0 && pos >= limit) {
@@ -318,20 +351,13 @@ scan_for :: proc(
 			lo, hi = max(pos + 1 - size, limit), pos + 1
 		}
 		size = min(size * 2, BRACKET_CHUNK)
-		text := buffer.read_alloc(&v.buf, lo, hi)
-		hl: []syntax.Highlight // the chunk's, once it has a bracket
+		read_chunk(&chunk, v, lo, hi)
 
-		for k in 0 ..< len(text) {
-			i := dir > 0 ? k : len(text) - 1 - k
-			c := text[i]
+		for k in 0 ..< len(chunk.text) {
+			i := dir > 0 ? k : len(chunk.text) - 1 - k
+			c := chunk.text[i]
 			bracket := c == same || c == want
-			if !bracket do continue
-
-			if hl == nil && v.highlight != nil {
-				hl = make([]syntax.Highlight, len(text), context.temp_allocator)
-				v.highlight(v, lo, hl)
-			}
-			if hl != nil && byte_scope(hl[i]) != scope {
+			if !bracket || !in_scope(&chunk, v, i, scope) {
 				continue
 			}
 
@@ -351,41 +377,86 @@ scan_for :: proc(
 
 // The innermost bracket pair around [lo, hi): its opener's and closer's offsets.
 // Brackets count only in what lo is in (a ")" in a string doesn't close code's
-// "("); in a string or comment without a pair, code's pair around it
-enclosing_brackets :: proc(v: ^View, lo, hi: int) -> (open, close: int, ok: bool) {
+// "("); in a string or comment without a pair, code's pair around it. A command
+// asking for many selections, in order, passes the same `walk` for all of them
+enclosing_brackets :: proc(
+	v: ^View,
+	lo, hi: int,
+	walk: ^Bracket_Walk = nil,
+) -> (
+	open, close: int,
+	ok: bool,
+) {
+	own: Bracket_Walk
+	w := walk != nil ? walk : &own
+
 	scope := scopes_at(v, lo)
-	open, close, ok = enclosing_in(v, lo, hi, scope)
-	if !ok && scope != {} {
-		open, close, ok = enclosing_in(v, lo, hi, {})
+	last := scope == {} ? &w.code : &w.other
+	last^ = enclosing_in(v, lo, hi, scope, last^)
+	if !last.ok && scope != {} {
+		last = &w.code
+		last^ = enclosing_in(v, lo, hi, {}, last^)
 	}
-	return
+	return last.open, last.close, last.ok
 }
 
 
-// The innermost pair around [lo, hi) of brackets in `scope`
+// The brackets last found around a selection in code, and in a string or
+// comment: a later selection from which the way back comes to that one, outside
+// any pair, has the same around it, so many selections between two brackets far
+// apart cost one look for them
+Bracket_Walk :: struct {
+	code, other: Enclosing,
+}
+
 @(private = "file")
-enclosing_in :: proc(v: ^View, lo, hi: int, scope: Scopes) -> (open, close: int, ok: bool) {
+Enclosing :: struct {
+	asked:       bool,
+	lo, hi:      int, // the selection
+	scope:       Scopes,
+	open, close: int, // the pair around it, if ok
+	ok:          bool,
+}
+
+
+// The innermost pair around [lo, hi) of brackets in `scope`; `last` is what was
+// found around another selection
+@(private = "file")
+enclosing_in :: proc(v: ^View, lo, hi: int, scope: Scopes, last: Enclosing) -> Enclosing {
 	lang := editing(v)
 	limit := max(0, lo - MATCH_SCAN)
+	found := Enclosing{asked = true, lo = lo, hi = hi, scope = scope}
+	shares := last.asked && last.scope == scope && last.lo <= lo && last.hi <= hi
 
 	// Back from lo, past pairs closed before it, in chunks growing as scan_for's
 	depth: [16]int // per pair, by its index in the language's pairs
+	chunk: Bracket_Text = ---
 	pos := lo - 1
 	size := BRACKET_CHUNK_FIRST
 	for pos >= limit {
-		start := max(pos + 1 - size, limit)
-		size = min(size * 2, BRACKET_CHUNK)
-		text := buffer.read_alloc(&v.buf, start, pos + 1)
-		hl: []syntax.Highlight // the chunk's, once it has a bracket
-		for k := len(text) - 1; k >= 0; k -= 1 {
-			c := text[k]
-			if !is_bracket(lang, c) do continue
-
-			if hl == nil && v.highlight != nil {
-				hl = make([]syntax.Highlight, len(text), context.temp_allocator)
-				v.highlight(v, start, hl)
+		// At the other selection, outside any pair: what is around that one is
+		// around this one too, unless it ends before this one does
+		if shares && pos == last.lo - 1 && depth == {} {
+			if !last.ok || last.open < limit {
+				return found
 			}
-			if hl != nil && byte_scope(hl[k]) != scope {
+			if last.close >= hi {
+				found.open, found.close, found.ok = last.open, last.close, true
+				return found
+			}
+		}
+
+		// A chunk, stopping at the other selection
+		start := max(pos + 1 - size, limit)
+		if shares && pos >= last.lo {
+			start = max(start, last.lo)
+		}
+		size = min(size * 2, BRACKET_CHUNK)
+		read_chunk(&chunk, v, start, pos + 1)
+
+		for k := len(chunk.text) - 1; k >= 0; k -= 1 {
+			c := chunk.text[k]
+			if !is_bracket(lang, c) || !in_scope(&chunk, v, k, scope) {
 				continue
 			}
 
@@ -404,20 +475,22 @@ enclosing_in :: proc(v: ^View, lo, hi: int, scope: Scopes) -> (open, close: int,
 					at := start + k
 					m, matched := match_bracket(v, at)
 					if matched && m >= hi {
-						return at, m, true
+						found.open, found.close, found.ok = at, m, true
+						return found
 					}
 				}
 			}
 		}
 		pos = start - 1
 	}
-	return 0, 0, false
+	return found
 }
 
 
 // Go to bracket: each caret beside a bracket (on it, else just after it) goes
 // to its match; elsewhere to the opener of the brackets around it
 go_to_bracket :: proc(v: ^View) {
+	walk: Bracket_Walk
 	for &s in v.sels {
 		h := s.head
 		target := -1
@@ -425,7 +498,7 @@ go_to_bracket :: proc(v: ^View) {
 			target = m
 		} else if m2, ok2 := match_bracket(v, h - 1); ok2 {
 			target = m2
-		} else if open, _, ok3 := enclosing_brackets(v, h, h); ok3 {
+		} else if open, _, ok3 := enclosing_brackets(v, h, h, &walk); ok3 {
 			target = open
 		}
 		if target >= 0 do s = {target, target, -1}
@@ -459,9 +532,10 @@ expand_selection :: proc(v: ^View) {
 		ex.count = 0
 	}
 
+	walk: Grow_Walk
 	for &s in v.sels {
 		lo, hi := sel_lo(s), sel_hi(s)
-		nlo, nhi := grow(v, lo, hi)
+		nlo, nhi := grow(v, lo, hi, &walk)
 		if nlo == lo && nhi == hi {
 			continue
 		}
@@ -510,29 +584,39 @@ expanded_current :: proc(v: ^View) -> bool {
 }
 
 
+// What growing one selection found that the next goes on from: the strings of
+// its line, the brackets around it and those around these
+@(private = "file")
+Grow_Walk :: struct {
+	quotes: Quote_Walk,
+	inside: Bracket_Walk,
+	around: Bracket_Walk,
+}
+
+
 // The smallest piece of syntax strictly larger than [lo, hi) that holds it
 @(private = "file")
-grow :: proc(v: ^View, lo, hi: int) -> (nlo, nhi: int) {
-	best := [2]int{0, buffer.length(&v.buf)}
+grow :: proc(v: ^View, lo, hi: int, walk: ^Grow_Walk) -> (nlo, nhi: int) {
+	best := [2]int{0, buffer.length(v.buf)}
 
 	// The word
 	wlo, whi := word_span(v, lo)
 	if whi >= hi do consider(&best, lo, hi, wlo, whi)
 
 	// A string on the line, its text and then itself
-	qlo, qhi, quoted := quotes_around(v, lo, hi)
+	qlo, qhi, quoted := quotes_around(&walk.quotes, v, lo, hi)
 	if quoted {
 		consider(&best, lo, hi, qlo + 1, qhi)
 		consider(&best, lo, hi, qlo, qhi + 1)
 	}
 
 	// Brackets: their contents, then with them; the pair around those next
-	open, close, ok := enclosing_brackets(v, lo, hi)
+	open, close, ok := enclosing_brackets(v, lo, hi, &walk.inside)
 	if ok {
 		consider(&best, lo, hi, open + 1, close)
 		consider(&best, lo, hi, open, close + 1)
 		if open + 1 == lo && close == hi || open == lo && close + 1 == hi {
-			if o2, c2, ok2 := enclosing_brackets(v, open, close + 1); ok2 {
+			if o2, c2, ok2 := enclosing_brackets(v, open, close + 1, &walk.around); ok2 {
 				consider(&best, lo, hi, o2 + 1, c2)
 			}
 		}
@@ -540,10 +624,9 @@ grow :: proc(v: ^View, lo, hi: int) -> (nlo, nhi: int) {
 
 	// The lines: their text, then whole
 	first, last := selected_lines(v, {lo, hi, -1})
-	text, start := line_text(v, first)
-	consider(&best, lo, hi, start + indent_len(text), buffer.line_end(&v.buf, last))
 	whole_lo, _ := line_span(v, first)
 	_, whole_hi := line_span(v, last)
+	consider(&best, lo, hi, text_start(v, first), buffer.line_end(v.buf, last))
 	consider(&best, lo, hi, whole_lo, whole_hi)
 
 	return best[0], best[1]
@@ -558,34 +641,6 @@ consider :: proc(best: ^[2]int, lo, hi, a, b: int) {
 	if holds && b - a < best[1] - best[0] {
 		best^ = {a, b}
 	}
-}
-
-
-// The quotes of a string on one line around [lo, hi), counting quotes from the
-// line's start (an escaped one doesn't count)
-@(private = "file")
-quotes_around :: proc(v: ^View, lo, hi: int) -> (open, close: int, ok: bool) {
-	text, start := line_text_at(v, lo)
-	if hi > start + len(text) do return
-
-	quote: u8
-	at := -1
-	for i := 0; i < len(text); i += 1 {
-		c := text[i]
-		if c == '\\' {
-			i += 1
-			continue
-		}
-		if quote == 0 && (c == '"' || c == '\'' || c == '`') {
-			quote, at = c, i
-		} else if quote != 0 && c == quote {
-			if start + at < lo && start + i >= hi {
-				return start + at, start + i, true
-			}
-			quote = 0
-		}
-	}
-	return
 }
 
 
@@ -664,7 +719,7 @@ box_move :: proc(v: ^View, m: Move) {
 		b.head = line_col(v, s.head)
 	}
 
-	last := buffer.line_count(&v.buf) - 1
+	last := buffer.line_count(v.buf) - 1
 	#partial switch m {
 	case .Up:    b.head[0] = max(b.head[0] - 1, 0)
 	case .Down:  b.head[0] = min(b.head[0] + 1, last)
@@ -678,7 +733,7 @@ box_move :: proc(v: ^View, m: Move) {
 // The line and visual column of an offset
 line_col :: proc(v: ^View, offset: int) -> [2]int {
 	text, start := line_text_at(v, offset)
-	return {buffer.offset_to_line(&v.buf, offset), visual_col(text, offset - start)}
+	return {buffer.offset_to_line(v.buf, offset), visual_col(text, offset - start)}
 }
 
 
@@ -695,7 +750,7 @@ carets_at_line_ends :: proc(v: ^View) {
 		for line in first ..= last {
 			if len(v.sels) == MAX_LINE_CARETS do break lines
 
-			end := buffer.line_end(&v.buf, line)
+			end := buffer.line_end(v.buf, line)
 			append(&v.sels, Selection{end, end, -1})
 		}
 	}
@@ -709,39 +764,66 @@ carets_at_line_ends :: proc(v: ^View) {
 
 // The boundary of the next part of a word left (dir = -1) or right of `offset`:
 // parts are split at case changes (camelCase, HTTPServer), underscores and
-// digits. Off a word, as word_boundary
-subword_boundary :: proc(v: ^View, offset: int, dir: int) -> int {
-	text, start := line_text_at(v, offset)
-	i := clamp(offset - start, 0, len(text))
-	inside := dir > 0 ? i < len(text) && is_word_byte(text[i]) : i > 0 && is_word_byte(text[i - 1])
-	if !inside do return word_boundary(v, offset, dir)
+// digits. Off a word, as word_boundary (with its `walk`)
+subword_boundary :: proc(v: ^View, offset: int, dir: int, walk: ^Word_Walk) -> int {
+	n := &walk.near
+	i, first, last := line_around(v, offset)
+	inside: bool
+	if dir > 0 {
+		inside = i < last && is_word_byte(near_byte(n, i))
+	} else {
+		inside = i > first && is_word_byte(near_byte(n, i - 1))
+	}
+	if !inside do return word_boundary(v, offset, dir, walk)
 
 	if dir > 0 {
-		for i < len(text) && text[i] == '_' {
+		for i < last && near_byte(n, i) == '_' {
 			i += 1
 		}
-		if i < len(text) do i += 1
-		for i < len(text) && is_word_byte(text[i]) && !part_starts(text, i) {
-			i += 1
-		}
-	} else {
-		for i > 0 && text[i - 1] == '_' {
-			i -= 1
-		}
-		if i > 0 do i -= 1
-		for i > 0 && is_word_byte(text[i - 1]) && !part_starts(text, i) {
-			i -= 1
-		}
+		if i < last do i += 1
+		return part_edge(n, i, last, +1, &walk.part)
 	}
-	return start + i
+
+	for i > first && near_byte(n, i - 1) == '_' {
+		i -= 1
+	}
+	if i > first do i -= 1
+	return part_edge(n, i, first, -1, &walk.part)
 }
 
 
-// Whether a part of a word starts at text[i] (text[i - 1] is in the word)
+// Where the part of a word at `at`, gone into by a character, ends going by
+// `dir`, not past `limit`. No part starts between the ends of `known`, gone
+// over before going the same way; it becomes what is gone over now
 @(private = "file")
-part_starts :: proc(text: string, i: int) -> bool {
-	a, b := text[i - 1], text[i]
-	next: u8 = i + 1 < len(text) ? text[i + 1] : 0
+part_edge :: proc(n: ^Near_Text, at, limit, dir: int, known: ^[2]int) -> int {
+	i := at
+	for i != limit {
+		c := near_byte(n, dir < 0 ? i - 1 : i)
+		if !is_word_byte(c) || part_starts(n, i) {
+			break
+		}
+
+		switch {
+		case known[0] >= i || i >= known[1]:
+			i += dir
+		case dir < 0:
+			i = max(known[0], limit)
+		case:
+			i = min(known[1], limit)
+		}
+	}
+
+	known^ = dir < 0 ? {i, at + 1} : {at - 1, i}
+	return i
+}
+
+
+// Whether a part of a word starts at `i` (the byte before is in the word)
+@(private = "file")
+part_starts :: proc(n: ^Near_Text, i: int) -> bool {
+	a, b := near_byte(n, i - 1), near_byte(n, i)
+	next := near_byte(n, i + 1)
 	switch {
 	case b == '_' || a == '_':          return true
 	case is_lower(a) && is_upper(b):    return true

@@ -395,7 +395,7 @@ ask_completions :: proc(
 	// Where the word starts, for a new list
 	if !cs.open {
 		start, _ := textedit.word_span(e, caret, MAX_WORD)
-		word := string(buffer.read_alloc(&e.buf, start, caret))
+		word := string(buffer.read_alloc(e.buf, start, caret))
 		number := len(word) > 0 && word[0] >= '0' && word[0] <= '9'
 		no_word := reason == .Invoked && word == ""
 
@@ -409,7 +409,7 @@ ask_completions :: proc(
 		// Past what the highlighter colors, a comment or a string can't be told
 		// from code: only a trigger character asks there, the server alone
 		// answering
-		unknown := !invoked && caret > 0 && !syntax.highlight_covers(&e.hl, &e.buf, caret - 1)
+		unknown := !invoked && caret > 0 && !syntax.highlight_covers(&e.hl, e.buf, caret - 1)
 		if unknown && (reason != .Character || c == nil) {
 			return
 		}
@@ -449,7 +449,7 @@ in_word :: proc(e: ^Editor, start, caret: int) -> bool {
 		return false
 	}
 
-	text := buffer.read_alloc(&e.buf, start, caret)
+	text := buffer.read_alloc(e.buf, start, caret)
 	for c in text {
 		if !textedit.is_word_byte(c) do return false
 	}
@@ -465,7 +465,7 @@ scope_before :: proc(e: ^Editor, caret: int) -> syntax.Highlight {
 	if caret == 0 do return .None
 
 	hl: [1]syntax.Highlight
-	syntax.highlight_exact(&e.hl, &e.buf, caret - 1, hl[:])
+	syntax.highlight_exact(&e.hl, e.buf, caret - 1, hl[:])
 	#partial switch hl[0] {
 	case .Comment:         return .Comment
 	case .String, .Escape: return .String
@@ -482,7 +482,7 @@ filter_completions :: proc(e: ^Editor, caret: int) {
 	cs := &g.lsp.completion
 	cs.version = e.buf.version
 	cs.caret = caret
-	word := string(buffer.read_alloc(&e.buf, cs.start, caret))
+	word := string(buffer.read_alloc(e.buf, cs.start, caret))
 
 	// The word only grew since this list was last filtered: its matches are
 	// among the last ones (a longer query matches a subset), so only those are
@@ -648,7 +648,7 @@ lsp_completion_response :: proc(r: langs.Request, resp: lsp.Response) {
 		resolve_response(r, resp)
 		return
 	}
-	if r.id != cs.request || r.client != cs.client || request_editor(r) != cs.editor {
+	if r.id != cs.request || r.client != cs.client || !request_of(r, cs.editor) {
 		return
 	}
 	cs.request = 0
@@ -749,7 +749,7 @@ accept_completion :: proc(pick: Shown_Completion) {
 	}
 
 	// The same span around every caret
-	length := buffer.length(&e.buf)
+	length := buffer.length(e.buf)
 	edits := make([dynamic]textedit.Text_Edit, context.temp_allocator)
 	for s, i in e.sels {
 		edit := textedit.Text_Edit {
@@ -1049,7 +1049,7 @@ completion_list :: proc(e: ^Editor, rows: int) {
 	}
 	last := min(first + LIST_ROWS + 1, len(cs.shown))
 
-	word := string(buffer.read_alloc(&e.buf, cs.start, cs.caret))
+	word := string(buffer.read_alloc(e.buf, cs.start, cs.caret))
 	wheel_scroll_list(list)
 	if clay.UI()({
 		layout = {padding = clay.PaddingAll(4)},

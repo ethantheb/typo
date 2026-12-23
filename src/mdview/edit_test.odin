@@ -1,5 +1,6 @@
 package mdview
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -154,7 +155,7 @@ test_md_toggle_keeps_top_line :: proc(t: ^testing.T) {
 	textedit.set_single_selection(e, {0, 0, -1})
 	textedit.scroll_to(e, 0)
 	textedit.move(e, .Page_Down, false)
-	moved := hm_y(&e.mdv.heights, buffer.offset_to_line(&e.buf, e.sels[0].head))
+	moved := hm_y(&e.mdv.heights, buffer.offset_to_line(e.buf, e.sels[0].head))
 	testing.expect(t, moved > page_height(e) - 60 && moved < page_height(e) + 60)
 }
 
@@ -166,8 +167,8 @@ test_md_hold_reveal :: proc(t: ^testing.T) {
 	defer destroy_view(e)
 
 	hold_reveal(e)
-	at := buffer.line_start(&e.buf, 2) + 7
-	textedit.set_single_selection(e, {at, buffer.line_end(&e.buf, 2), -1})
+	at := buffer.line_start(e.buf, 2) + 7
+	textedit.set_single_selection(e, {at, buffer.line_end(e.buf, 2), -1})
 	testing.expect_value(t, shown(e, 0), "# Title")
 	testing.expect_value(t, shown(e, 2), "Some bold text.")
 
@@ -196,13 +197,13 @@ test_md_checkbox_and_links :: proc(t: ^testing.T) {
 	lo, hi, ok := checkbox_at(e, e.mdv.col_x + box.x + box.w / 2, y)
 	testing.expect(t, ok)
 	textedit.replace_in_place(e, lo, hi, "[x]")
-	testing.expect_value(t, string(buffer.read_alloc(&e.buf, lo, hi)), "[x]")
+	testing.expect_value(t, string(buffer.read_alloc(e.buf, lo, hi)), "[x]")
 	testing.expect_value(t, e.sels[0].head, 0)
 	textedit.undo(e)
-	testing.expect_value(t, string(buffer.read_alloc(&e.buf, lo, hi)), "[ ]")
+	testing.expect_value(t, string(buffer.read_alloc(e.buf, lo, hi)), "[ ]")
 
 	// Links resolve under their text, references through the definition
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 	L = line_layout(e, 3)
 	text, _ := line_text(e, 3)
 	targets := make([dynamic]string, context.temp_allocator)
@@ -240,7 +241,7 @@ caret_view :: proc(text: string) -> ^View {
 expect_cell_keys :: proc(t: ^testing.T, e: ^View, keys, want: string, loc := #caller_location) {
 	play(t, e, keys, loc = loc)
 
-	got := buffer.text(&e.buf)
+	got := buffer.text(e.buf)
 	h := e.sels[0].head
 	with_caret := strings.concatenate({got[:h], "‸", got[h:]}, context.temp_allocator)
 	testing.expect_value(t, with_caret, want, loc = loc)
@@ -298,7 +299,7 @@ test_md_table_editing :: proc(t: ^testing.T) {
 	expect_cell_keys(t, s, "⇤", "| a‸ | b |\n|---|---|\n| 1 |  |")
 
 	// A caret put on the delimiter row or a pipe moves into a cell
-	on_delim := buffer.line_start(&v.buf, 1) + 2
+	on_delim := buffer.line_start(v.buf, 1) + 2
 	textedit.set_single_selection(v, {on_delim, on_delim, -1})
 	testing.expect_value(t, v.sels[0].head, 7)
 	textedit.set_single_selection(v, {0, 0, -1})
@@ -348,7 +349,7 @@ test_md_table_line_breaks :: proc(t: ^testing.T) {
 	defer destroy_view(s)
 	textedit.set_single_selection(s, {2, 4, -1})
 	expect_cell_keys(t, s, "↵", "| <br>‸ | cd |\n|---|---|")
-	cell_drag(s, {2, 2, -1}, strings.index(buffer.text(&s.buf), "cd") + 1)
+	cell_drag(s, {2, 2, -1}, strings.index(buffer.text(s.buf), "cd") + 1)
 	expect_cell_keys(t, s, "↵", "| <br>‸ | |\n|---|---|")
 }
 
@@ -372,17 +373,17 @@ test_md_table_cell_selection :: proc(t: ^testing.T) {
 	defer destroy_view(e)
 
 	// A triple click selects the text of its cell
-	at := strings.index(buffer.text(&e.buf), "22")
+	at := strings.index(buffer.text(e.buf), "22")
 	lo, hi, ok := cell_text_at(e, at + 1)
 	testing.expect(t, ok)
 	testing.expect_value(t, [2]int{lo, hi}, [2]int{at, at + 2})
-	_, _, ok = cell_text_at(e, strings.index(buffer.text(&e.buf), "---"))
+	_, _, ok = cell_text_at(e, strings.index(buffer.text(e.buf), "---"))
 	testing.expect(t, !ok)
 
 	// Into another cell: a selection per row
 	origin := Selection{2, 2, -1}
 	textedit.set_single_selection(e, origin)
-	testing.expect(t, cell_drag(e, origin, strings.index(buffer.text(&e.buf), "44") + 1))
+	testing.expect(t, cell_drag(e, origin, strings.index(buffer.text(e.buf), "44") + 1))
 	testing.expect_value(t, len(e.sels), 3)
 	testing.expect_value(t, selected_text(e, e.sels[0]), "a | bb ")
 	testing.expect_value(t, selected_text(e, e.sels[2]), "3 | 44 ")
@@ -415,18 +416,18 @@ test_md_table_cell_selection :: proc(t: ^testing.T) {
 
 	// Typing over them is one undo step, the first character (which empties
 	// the cells) and the rest
-	cell_drag(e, origin, strings.index(buffer.text(&e.buf), "44") + 1)
+	cell_drag(e, origin, strings.index(buffer.text(e.buf), "44") + 1)
 	play(t, e, "xy")
-	testing.expect_value(t, buffer.text(&e.buf), "| xy | |\n|---|---|\n| xy | |\n| xy | |")
+	testing.expect_value(t, buffer.text(e.buf), "| xy | |\n|---|---|\n| xy | |\n| xy | |")
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "| a | bb |\n|---|---|\n| 1 | 22 |\n| 3 | 44 |")
+	testing.expect_value(t, buffer.text(e.buf), "| a | bb |\n|---|---|\n| 1 | 22 |\n| 3 | 44 |")
 
 	// Deleting over them
 	e.mdv.cell_drag = false
 	textedit.set_single_selection(e, {2, 2, -1})
-	cell_drag(e, {2, 2, -1}, strings.index(buffer.text(&e.buf), "22") + 1)
+	cell_drag(e, {2, 2, -1}, strings.index(buffer.text(e.buf), "22") + 1)
 	play(t, e, "⌫")
-	testing.expect_value(t, buffer.text(&e.buf), "|  | |\n|---|---|\n|  | |\n| 3 | 44 |")
+	testing.expect_value(t, buffer.text(e.buf), "|  | |\n|---|---|\n|  | |\n| 3 | 44 |")
 	testing.expect_value(t, line_layout(e, 0).kind, Line_Kind.Table)
 }
 
@@ -468,7 +469,7 @@ test_md_new_table_typing :: proc(t: ^testing.T) {
 // Where a caret at an offset is drawn: its line, row and x
 @(private = "file")
 caret_place_at :: proc(e: ^View, offset: int) -> [3]f32 {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 	text, start := line_text(e, line)
 	row, x := caret_row_x(line_layout(e, line), text, offset - start)
 	return {f32(line), f32(row), x}
@@ -477,13 +478,13 @@ caret_place_at :: proc(e: ^View, offset: int) -> [3]f32 {
 
 @(private = "file")
 selected_text :: proc(e: ^View, s: Selection) -> string {
-	return string(buffer.read_alloc(&e.buf, textedit.sel_lo(s), textedit.sel_hi(s)))
+	return string(buffer.read_alloc(e.buf, textedit.sel_lo(s), textedit.sel_hi(s)))
 }
 
 
 @(private = "file")
 expect_after :: proc(t: ^testing.T, e: ^View, want: string, loc := #caller_location) {
-	got := buffer.text(&e.buf)
+	got := buffer.text(e.buf)
 	at := e.sels[0].head
 	got = strings.concatenate({got[:at], "|", got[at:]}, context.temp_allocator)
 	testing.expect_value(t, got, want, loc = loc)
@@ -584,9 +585,9 @@ test_md_wiki_links :: proc(t: ^testing.T) {
 	}
 	test_opened = ""
 	for c in headings {
-		textedit.set_single_selection(e, {buffer.length(&e.buf), buffer.length(&e.buf), -1})
+		textedit.set_single_selection(e, {buffer.length(e.buf), buffer.length(e.buf), -1})
 		open_link(e, c[0], true)
-		line := buffer.offset_to_line(&e.buf, e.sels[0].head)
+		line := buffer.offset_to_line(e.buf, e.sels[0].head)
 		text, _ := line_text(e, line)
 		testing.expectf(t, text == c[1], "%q goes to %q", c[0], text)
 	}
@@ -689,7 +690,7 @@ test_md_copy_takes_markers :: proc(t: ^testing.T) {
 		e := md_editor_selecting(c[0])
 		s := e.sels[0]
 		lo, hi, before, after := copy_range(e, textedit.sel_lo(s), textedit.sel_hi(s))
-		copied := string(buffer.read_alloc(&e.buf, lo, hi))
+		copied := string(buffer.read_alloc(e.buf, lo, hi))
 		got := strings.concatenate({before, copied, after}, context.temp_allocator)
 		testing.expectf(t, got == c[1], "%q copies %q, want %q", c[0], got, c[1])
 		destroy_view(e)
@@ -704,7 +705,7 @@ test_md_copy_takes_markers :: proc(t: ^testing.T) {
 	for c in cuts {
 		e := md_editor_selecting(c[0])
 		_ = textedit.copy_text(e, true)
-		testing.expect_value(t, buffer.text(&e.buf), c[1])
+		testing.expect_value(t, buffer.text(e.buf), c[1])
 		destroy_view(e)
 	}
 
@@ -782,12 +783,12 @@ test_md_caretless :: proc(t: ^testing.T) {
 	e.mdv.caretless = true
 	type_text(e, "x")
 	testing.expect(t, !e.mdv.caretless)
-	testing.expect_value(t, buffer.text(&e.buf), "x# Title\n\nSome **bold** text.")
+	testing.expect_value(t, buffer.text(e.buf), "x# Title\n\nSome **bold** text.")
 	e.mdv.caretless = true
 	key.key = sdl.K_BACKSPACE
 	testing.expect(t, textedit.key(e, key))
 	testing.expect(t, !e.mdv.caretless)
-	testing.expect_value(t, buffer.text(&e.buf), "# Title\n\nSome **bold** text.")
+	testing.expect_value(t, buffer.text(e.buf), "# Title\n\nSome **bold** text.")
 }
 
 
@@ -876,8 +877,8 @@ rendered :: proc(e: ^View) -> string {
 // entity) has no inner positions
 @(private = "file")
 shown_at :: proc(e: ^View, k: int, n := 0) -> bool {
-	line := buffer.offset_to_line(&e.buf, k)
-	at := k - buffer.line_start(&e.buf, line)
+	line := buffer.offset_to_line(e.buf, k)
+	at := k - buffer.line_start(e.buf, line)
 	for run in line_layout(e, line).runs {
 		if run.kind != .Text && run.kind != .Mono {
 			continue
@@ -903,7 +904,7 @@ shown_at :: proc(e: ^View, k: int, n := 0) -> bool {
 // marker, only its first space)
 @(private = "file")
 before_shown :: proc(e: ^View, k: int) -> bool {
-	line := buffer.offset_to_line(&e.buf, k)
+	line := buffer.offset_to_line(e.buf, k)
 	text, start := line_text(e, line)
 	at := k - start
 
@@ -935,7 +936,7 @@ before_shown :: proc(e: ^View, k: int) -> bool {
 // after a list marker or a task box
 @(private = "file")
 space_shown :: proc(e: ^View, k: int) -> bool {
-	line := buffer.offset_to_line(&e.buf, k)
+	line := buffer.offset_to_line(e.buf, k)
 	text, start := line_text(e, line)
 	at := k - start
 
@@ -978,7 +979,7 @@ caret_shown :: proc(e: ^View, k: int) -> bool {
 @(private = "file")
 caret_in_column :: proc(e: ^View) -> bool {
 	head := e.sels[e.primary].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 	text, start := line_text(e, line)
 	L := line_layout(e, line)
 	at := head - start
@@ -1008,7 +1009,7 @@ caret_in_column :: proc(e: ^View) -> bool {
 @(private = "file")
 caret_place :: proc(e: ^View) -> [3]f32 {
 	head := e.sels[e.primary].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 	text, start := line_text(e, line)
 	row, x := caret_row_x(line_layout(e, line), text, head - start)
 	return {f32(line), f32(row), x}
@@ -1047,15 +1048,15 @@ play :: proc(t: ^testing.T, e: ^View, keys: string, label := "", loc := #caller_
 			type_text(e, string(buf[:n]))
 		}
 		textedit.take_changes(e)
-		markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+		markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 		check_heights(e)
 		played := keys[:i + utf8.rune_size(r)]
 
 		// The incremental parse matches a full parse
 		full: markdown.Doc
 		defer markdown.doc_destroy(&full)
-		markdown.doc_open(&full, &e.buf)
-		markdown.doc_update(&full, &e.buf, max(int), time.Hour)
+		markdown.doc_open(&full, e.buf)
+		markdown.doc_update(&full, e.buf, max(int), time.Hour)
 		for l, k in full.lines {
 			a := e.md.lines[k]
 			same := a.kind == l.kind &&
@@ -1123,7 +1124,7 @@ typed_before :: proc(e: ^View, head: int, typed: rune) -> bool {
 	n := utf8.rune_size(typed)
 	if head < n do return false
 
-	text := string(buffer.read_alloc(&e.buf, head - n, head))
+	text := string(buffer.read_alloc(e.buf, head - n, head))
 	return text == utf8.runes_to_string({typed}, context.temp_allocator)
 }
 
@@ -1214,9 +1215,9 @@ test_md_typing_lists :: proc(t: ^testing.T) {
 		} else {
 			press(e, sdl.K_BACKSPACE)
 		}
-		testing.expect_value(t, buffer.text(&e.buf), "1. a\n2. c")
+		testing.expect_value(t, buffer.text(e.buf), "1. a\n2. c")
 		textedit.undo(e)
-		testing.expect_value(t, buffer.text(&e.buf), "1. a\n2. b\n3. c")
+		testing.expect_value(t, buffer.text(e.buf), "1. a\n2. b\n3. c")
 	}
 	{
 		e := view_at("1. a|\n2. b")
@@ -1419,21 +1420,21 @@ test_md_typing_like_obsidian :: proc(t: ^testing.T) {
 	{
 		e := view_at("- a|\n- b")
 		defer destroy_view(e)
-		end := buffer.length(&e.buf)
+		end := buffer.length(e.buf)
 		append(&e.sels, Selection{end, end, -1})
 		play(t, e, "⏎x")
-		testing.expect_value(t, buffer.text(&e.buf), "- a\n- x\n- b\n- x")
+		testing.expect_value(t, buffer.text(e.buf), "- a\n- x\n- b\n- x")
 	}
 
 	// Tab on several selected items indents each under the one before
 	{
 		e := view_at("- a\n- b\n- c|")
 		defer destroy_view(e)
-		textedit.set_single_selection(e, {buffer.line_start(&e.buf, 1), buffer.length(&e.buf), -1})
+		textedit.set_single_selection(e, {buffer.line_start(e.buf, 1), buffer.length(e.buf), -1})
 		play(t, e, "⇥")
-		testing.expect_value(t, buffer.text(&e.buf), "- a\n  - b\n  - c")
+		testing.expect_value(t, buffer.text(e.buf), "- a\n  - b\n  - c")
 		play(t, e, "⇤")
-		testing.expect_value(t, buffer.text(&e.buf), "- a\n- b\n- c")
+		testing.expect_value(t, buffer.text(e.buf), "- a\n- b\n- c")
 	}
 }
 
@@ -1512,4 +1513,58 @@ test_md_marker_steps :: proc(t: ^testing.T) {
 
 	// From the line start, where the marker shows, it is stepped through
 	expect_typing(t, "Para\n|- one", {{"→", "Para\n-| one", ""}})
+}
+
+
+// A key or a command at many carets, and the carets left after it
+@(private = "file")
+Many_Carets_Case :: struct {
+	key:     sdl.Keycode,
+	command: Maybe(Command),
+	carets:  int,
+}
+
+
+// Keys and commands at carets all along a paragraph and a list item of a
+// megabyte: the line is read for all of them, not once for each
+@(test)
+test_md_many_carets_on_a_long_line :: proc(t: ^testing.T) {
+	CARETS :: 100
+	cases := []Many_Carets_Case {
+		{key = sdl.K_LEFT, carets = CARETS},
+		{key = sdl.K_RIGHT, carets = CARETS},
+		{key = sdl.K_RETURN, carets = CARETS},
+		{key = sdl.K_BACKSPACE, carets = CARETS},
+		{command = .Bold, carets = CARETS},
+		{command = .Link, carets = CARETS},
+		{command = .Code_Block, carets = 1},
+		{command = .Rule, carets = 1},
+	}
+
+	words := strings.repeat("some words ", textedit.MAX_LINE_SCAN / 11)
+	defer delete(words)
+	for marker in ([]string{"", "- "}) {
+		for c in cases {
+			free_all(context.temp_allocator)
+			e := make_view(strings.concatenate({marker, words}, context.temp_allocator))
+			defer destroy_view(e)
+			clear(&e.sels)
+			for i in 0 ..< CARETS {
+				at := len(marker) + 7 + 110 * i
+				append(&e.sels, Selection{at, at, -1})
+			}
+
+			// The first layout reads the text for itself
+			_ = line_layout(e, 0)
+			before := runtime.global_default_temp_allocator_data.arena.total_used
+			if cmd, is_command := c.command.?; is_command {
+				run_command(e, cmd)
+			} else {
+				press(e, c.key)
+			}
+			used := runtime.global_default_temp_allocator_data.arena.total_used - before
+			testing.expectf(t, used < 32 << 20, "%q %v used %d MB", marker, c, used >> 20)
+			testing.expectf(t, len(e.sels) == c.carets, "%q %v left %d", marker, c, len(e.sels))
+		}
+	}
 }

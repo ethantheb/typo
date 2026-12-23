@@ -12,6 +12,7 @@ import "core:time"
 import "core:unicode/utf8"
 
 import "../buffer"
+import "../safejson"
 
 
 // --- Framing -----------------------------------------------------------------------
@@ -1392,6 +1393,47 @@ test_client_apply_edit_keeps_bytes :: proc(t: ^testing.T) {
 		testing.expect_value(t, after, "caf\xe9 FIXED \xff\xe2\x82\nok FIXED\n")
 		reply_apply_edit(&c, apply.id, true)
 	}
+}
+
+
+// A server's message nested too deep to parse is refused, and what waits for it
+// isn't left waiting: a request gets an error, the server's own request is
+// answered with one, and a server whose initialize can't be read has failed.
+// One nested as deep as allowed is read
+@(test)
+test_client_deep_messages :: proc(t: ^testing.T) {
+	c: Client
+	defer client_destroy(&c)
+	if !start_fake(t, &c) do testing.fail_now(t, "the server never initialized")
+
+	// The message itself is a level
+	for levels in ([]int{safejson.MAX_DEPTH - 1, 100_000}) {
+		id := request_json(&c, "fake/deep", fmt.tprintf(`{{"levels":%d}}`, levels))
+		got: [dynamic]Event
+		defer free_events(&got)
+		if !poll_until(&c, &got, has_response) do testing.fail_now(t, "no answer")
+
+		r, _ := find_event(got[:], Response)
+		testing.expect_value(t, r.id, id)
+		answer := last_message(t, &c, "fake/deep-answer")
+		if levels < safejson.MAX_DEPTH {
+			testing.expect_value(t, r.error, "")
+			raw, _ := r.result.(Raw_Result)
+			testing.expect_value(t, len(raw), 2 * levels)
+			testing.expect(t, strings.contains(answer, `"result"`), answer)
+		} else {
+			testing.expect(t, strings.contains(r.error, "nested too deep"), r.error)
+			testing.expect(t, strings.contains(answer, `"error"`), answer)
+		}
+	}
+	testing.expect_value(t, c.state, State.Running)
+
+	failing: Client
+	defer client_destroy(&failing)
+	started := start_fake(t, &failing, "--deep-init")
+	testing.expect(t, started, "still waiting for initialize")
+	testing.expect_value(t, failing.state, State.Crashed)
+	testing.expect(t, strings.contains(failing.reason, "nested too deep"), failing.reason)
 }
 
 

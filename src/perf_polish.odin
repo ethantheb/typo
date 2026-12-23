@@ -17,7 +17,7 @@ import "textedit"
 //  - A dialog's focused button's border and the finder's field ring are the
 //    same at their top and bottom, left and right: their boxes sit on whole
 //    pixels, so no side is cut short or smeared.
-// Each state stays up for a moment (POLISH_SHOW) so the window can be looked at
+// Each state stays up for a moment (POLISH_SHOW), and while anything animates
 
 
 @(private = "file")
@@ -40,9 +40,11 @@ POLISH_FILE :: "polish_brackets.odin"
 @(private = "file")
 POLISH_TEXT :: "a := {x}\nb := {}\n"
 
-// How long each state stays up
+// How long each state stays up at least, and at most while anything animates
 @(private = "file")
-POLISH_SHOW :: 400 * time.Millisecond
+POLISH_SHOW :: 150 * time.Millisecond
+@(private = "file")
+POLISH_SHOW_MAX :: 2 * time.Second
 
 // Pixels around an element read back with it
 @(private = "file")
@@ -154,10 +156,11 @@ polish_next :: proc(step: Polish_Step) {
 }
 
 
-// Whether the step's state has been up long enough to be looked at
+// Whether the step's state has been up long enough, and come to rest
 @(private = "file")
 polish_shown :: proc() -> bool {
-	return time.tick_since(po.since) >= POLISH_SHOW
+	shown := time.tick_since(po.since)
+	return shown >= POLISH_SHOW && (!g.animating || shown >= POLISH_SHOW_MAX)
 }
 
 

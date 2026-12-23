@@ -19,24 +19,20 @@ import "mdview"
 
 Selection :: buffer.Selection
 
+// A view of a document (document.odin): an editor pane's, or a diff pane's
+// work tree side. The document's fields read as the editor's own
 Editor :: struct {
-	// The document, its selections and scroll position, and the kind of view
-	// it is shown in: TEXT_KIND, or mdview.KIND for a rendered Markdown file
-	using tv: textedit.View,
-	hl:       syntax.Highlighter,
-	md:       ^markdown.Doc, // block structure of a Markdown file, else nil
-	md_view:  mdview.View,   // the rendered view of a Markdown file
-	new_file: bool,          // path doesn't exist yet; the first save creates it
-	large:    bool,          // over LARGE_FILE_BYTES: not sent to language servers
-	status:   File_Status,
-	load:     Load_State,      // while Loading (file_load.odin)
-	save:     Save_State,      // a write under way
-	lsp:      langs.Doc,       // the document on its language servers
-	disk:     Disk_State,      // the file on disk, as the watcher sees it (file_sync.odin)
-	words:    Word_State,      // its words, for word completions (word_completion.odin)
-	changes:  Change_Marks,    // its lines against the staged version (git_marks.odin)
-	real:     string,          // owned; where path really leads (links, junctions,
-	                           // subst drives), as the loader found it; "" until then
+	// The document's text (buf, path), its selections and scroll position, and
+	// the kind of view it is shown in: TEXT_KIND, or mdview.KIND for a rendered
+	// Markdown file
+	using tv:  textedit.View,
+	using doc: ^Document,
+	md_view:   mdview.View, // the rendered view of a Markdown file
+	ready:     When_Ready,  // what waits for the document's text (editor_when_ready)
+	plain:     bool,        // always the text view (a diff's side): Markdown isn't rendered
+	diff_side: ^Diff_View,  // the diff whose right side it is, if it is one
+	gaps:      Text_Gaps,   // rows between its lines that aren't text (text_gaps.odin)
+	inline:    Inline_Diff, // the changes it shows expanded (git_inline.odin)
 
 	// View state, in logical pixels. The scroll position is in tv; it eases
 	// toward its target (see editor_animate)
@@ -65,10 +61,6 @@ Editor :: struct {
 	drag_head:   [2]int,    // and the pointer's, as last selected to
 	drag_from:   [2]f32,    // where the press was; the drag starts once the pointer leaves it
 	drag_moved:  bool,      // the pointer has left drag_from since the press
-
-	// How the file indents, found when it loaded or set by converting it (none:
-	// the settings decide, editor_apply_indent)
-	own_indent: Maybe(textedit.Indent),
 
 	// The bracket beside the primary caret and its match, as last looked for
 	brackets: struct {
@@ -121,29 +113,25 @@ editor_highlight :: proc(v: ^textedit.View, start: int, out: []syntax.Highlight)
 	}
 
 	textedit.take_changes(e)
-	syntax.highlight_exact(&e.hl, &e.buf, start, out)
+	syntax.highlight_exact(&e.hl, e.buf, start, out)
 }
 
 
-// Passes the buffer's edits to the highlighter, the text view's widest line,
-// the Markdown structure and the language servers
+// Passes the edits made through this view on to its document (document_edited)
 @(private = "file")
 editor_on_edit :: proc(v: ^textedit.View, changes: []buffer.Change) {
-	e := editor_of(v)
-	syntax.highlighter_update(&e.hl, &e.buf, changes)
-	widest_line_edited(e, changes)
-
-	if e.md != nil {
-		markdown.doc_edit(e.md, changes)
-		mdview.edit(&e.md_view, changes)
-	}
-
-	langs.doc_changed(&e.lsp, changes)
-	if len(changes) > 0 do words_edited(e)
+	document_edited(editor_of(v), changes)
 }
 
 
 // --- Open / save (file_load.odin opens and saves) -----------------------------------
+
+// Whether a view can show its document as rendered Markdown: a Markdown file's,
+// but a diff's side, which shows the text only
+renders_markdown :: proc(e: ^Editor) -> bool {
+	return e != nil && e.md != nil && !e.plain
+}
+
 
 // Whether a Markdown file is shown rendered
 md_rendered :: proc(e: ^Editor) -> bool {
@@ -156,7 +144,7 @@ md_initial_mode :: proc(e: ^Editor) -> mdview.Mode {
 	if mode, ok := g.md_modes[e.path]; ok {
 		return mode
 	}
-	return mdview.default_mode(buffer.length(&e.buf))
+	return mdview.default_mode(buffer.length(e.buf))
 }
 
 
@@ -173,8 +161,9 @@ md_toggle_view :: proc(e: ^Editor) {
 
 
 // After the file was renamed to e.path: highlighting and language servers
-// follow the new name, and the editor gains or drops its Markdown structure and
-// rendered view. A file still loading is read again from its new path
+// follow the new name, and the document gains or drops its Markdown structure,
+// its views their rendered view. A file still loading is read again from its
+// new path
 editor_path_changed :: proc(e: ^Editor) {
 	if e.status == .Loading {
 		editor_load_moved(e)
@@ -183,7 +172,7 @@ editor_path_changed :: proc(e: ^Editor) {
 	if e.status != .Text do return
 
 	disk_path_changed(e)
-	syntax.highlighter_open(&e.hl, &e.buf, e.path)
+	syntax.highlighter_open(&e.hl, e.buf, e.path)
 	langs.doc_close(&e.lsp)
 	lsp_doc_open(e)
 
@@ -192,12 +181,27 @@ editor_path_changed :: proc(e: ^Editor) {
 
 	if markdown_now {
 		e.md = new(markdown.Doc)
-		markdown.doc_open(e.md, &e.buf)
-		mdview.attach(&e.md_view, e, e.md, &TEXT_KIND, md_initial_mode(e))
+		markdown.doc_open(e.md, e.buf)
 	} else {
 		markdown.doc_destroy(e.md)
 		free(e.md)
 		e.md = nil
+	}
+	for v in e.views do view_follow_markdown(v)
+}
+
+
+// Gives a view of a Markdown document its rendered view, or takes it from a
+// view of another file. A plain view (a diff's side) always shows the text
+@(private)
+view_follow_markdown :: proc(e: ^Editor) {
+	has := e.md_view.md != nil
+	wants := e.md != nil && !e.plain
+	if has == wants do return
+
+	if wants {
+		mdview.attach(&e.md_view, e, e.md, &TEXT_KIND, md_initial_mode(e))
+	} else {
 		mdview.destroy(&e.md_view.mdv)
 		e.md_view = {}
 		editor_attach(e)
@@ -215,7 +219,32 @@ is_markdown_path :: proc(path: string) -> bool {
 }
 
 
+// The view closes; its document too if it was the last view
 editor_close :: proc(e: ^Editor) {
+	if d := e.doc; d != nil {
+		if len(d.views) == 1 do document_close(e)
+		lsp_view_closing(e)
+		if view_leave(e) do document_free(d)
+	}
+
+	mdview.destroy(&e.md_view.mdv)
+	textedit.col_table_destroy(&e.col_table)
+	inline_destroy(e)
+	delete(e.ready.heading)
+
+	// The selections' array is kept for the next file, and what the view is
+	clear(&e.sels)
+	sels := e.sels
+	plain, diff_side := e.plain, e.diff_side
+	e^ = {}
+	e.sels = sels
+	e.plain, e.diff_side = plain, diff_side
+}
+
+
+// Closes what follows the document's text, through its last view
+@(private = "file")
+document_close :: proc(e: ^Editor) {
 	editor_io_close(e)
 	langs.doc_close(&e.lsp)
 	words_close(e)
@@ -223,23 +252,13 @@ editor_close :: proc(e: ^Editor) {
 	change_marks_destroy(&e.changes)
 	if e.status == .Text {
 		syntax.highlighter_close(&e.hl)
-		buffer.buffer_destroy(&e.buf)
+		buffer.buffer_destroy(e.buf)
 	}
 	if e.md != nil {
 		markdown.doc_destroy(e.md)
 		free(e.md)
+		e.md = nil
 	}
-	mdview.destroy(&e.md_view.mdv)
-	textedit.col_table_destroy(&e.col_table)
-	delete(e.path)
-	delete(e.real)
-	e.real = ""
-
-	// The selections' array is kept for the next file
-	clear(&e.sels)
-	sels := e.sels
-	e^ = {}
-	e.sels = sels
 }
 
 
@@ -251,7 +270,7 @@ editor_destroy :: proc(e: ^Editor) {
 
 // Unsaved: edited since read or written, or the file was deleted meanwhile
 editor_is_modified :: proc(e: ^Editor) -> bool {
-	return e.status == .Text && (buffer.is_modified(&e.buf) || e.disk.missing)
+	return e.status == .Text && (buffer.is_modified(e.buf) || e.disk.missing)
 }
 
 
@@ -264,7 +283,7 @@ caret_line_col :: proc(e: ^Editor) -> (line, col: int) {
 
 	// The zero value is right for a new file: head 0 is line 0, column 0
 	if c.head != head || c.version != e.buf.version {
-		line = buffer.offset_to_line(&e.buf, head)
+		line = buffer.offset_to_line(e.buf, head)
 		text, start := textedit.line_text(e, line)
 		c^ = {head, line, textedit.visual_col(text, head - start), e.buf.version}
 	}
@@ -296,7 +315,7 @@ editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 
 	// Markdown commands edit as typing does, so they show a hidden caret
 	if cmd in MARKDOWN_COMMANDS {
-		if e.md == nil do return false
+		if !renders_markdown(e) do return false
 		textedit.show_caret(e, true)
 		return mdview.run_command(&e.md_view, MARKDOWN_COMMAND[cmd])
 	}
@@ -330,8 +349,16 @@ editor_run_command :: proc(e: ^Editor, cmd: Command) -> bool {
 	case .Add_Cursor_Below: textedit.add_cursor_vertical(e, +1)
 	case .Move_Line_Up:     textedit.move_lines(e, -1)
 	case .Move_Line_Down:   textedit.move_lines(e, +1)
+	case .Toggle_Inline_Diff:
+		if !inline_shown(e) do return false
+		return inline_toggle_at_caret(e)
+	case .Toggle_All_Inline_Diffs:
+		if !inline_shown(e) || len(e.changes.hunks) == 0 {
+			return false
+		}
+		inline_toggle_all(e)
 	case .Toggle_Markdown_View:
-		if e.md == nil do return false
+		if !renders_markdown(e) do return false
 		md_toggle_view(e)
 	case .Go_To_Definition: return lsp_go_to_definition(e, e.sels[e.primary].head)
 	case .Find_References:  return lsp_find_references(e, e.sels[e.primary].head)
@@ -465,9 +492,11 @@ editor_text_command :: proc(e: ^Editor, cmd: Command) -> bool {
 		if spaces <= 0 do spaces = textedit.TAB_WIDTH
 		textedit.convert_indentation(e, true, spaces)
 		e.own_indent = e.indent
+		for v in e.views do v.indent = e.indent
 	case .Indent_With_Tabs:
 		textedit.convert_indentation(e, false, 0)
 		e.own_indent = e.indent
+		for v in e.views do v.indent = e.indent
 	}
 	return true
 }

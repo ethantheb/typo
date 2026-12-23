@@ -334,6 +334,15 @@ session_remote_ids :: proc(s: ^Session) -> (address, core: string) {
 }
 
 
+// A label of its herdr-core terminal by its key, "" without one (temp). Not
+// known for a local one, nor before herdr-core said what the terminal is
+session_remote_label :: proc(s: ^Session, key: string) -> (value: string, known: bool) {
+	r, is_remote := s.backend.(Remote)
+	if !is_remote do return "", false
+	return herdr.stream_label(r.stream, r.client, key)
+}
+
+
 // The process of the program it runs (the shell), on this machine: a local
 // shell's, or a remote terminal's as of its last attach. 0 when none runs or
 // it isn't known yet

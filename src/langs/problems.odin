@@ -44,6 +44,14 @@ problems_set :: proc(d: ^Doc, c: ^Client, problems: []lsp.Problem, version: u64)
 		return
 	}
 
+	// About a text older than the edits kept (doc_changed), they can't be
+	// brought up to date and would be anywhere, past the end too: none then,
+	// as the server publishes again for the new text
+	problems := problems
+	if len(d.edits) > 0 && d.edits[0].version > version + 1 {
+		lsp.problems_destroy(problems)
+		problems = nil
+	}
 	for edit in d.edits {
 		if edit.version <= version do continue
 		lsp.shift_problems(problems, edit.offset, edit.old_len, edit.new_len)

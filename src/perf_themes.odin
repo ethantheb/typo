@@ -174,7 +174,6 @@ phase_theme_switch :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		differ := pixels_differ(s.switched, p.read_back, theme_areas())
-		if differ > 0 do fmt.printfln("  %d pixels differ", differ)
 		name := fmt.tprintf("%s: drawn as a fresh start", ROUND_NAMES[s.round])
 		check(p, name, len(s.switched) > 0 && differ == 0)
 
@@ -276,7 +275,8 @@ theme_areas :: proc() -> []gfx.Rect {
 }
 
 
-// How many pixels of two read backs of the whole window differ in the areas
+// How many pixels of two read backs of the whole window differ in the areas, the
+// first few noted
 @(private = "file")
 pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 	width := int(f32(g.window_w) * gfx.scale)
@@ -285,6 +285,7 @@ pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 		return max(len(a), len(b), 1)
 	}
 
+	NOTED :: 4
 	differ := 0
 	for r in areas {
 		x0 := clamp(int(r.x * gfx.scale), 0, width)
@@ -293,10 +294,17 @@ pixels_differ :: proc(a, b: [][4]u8, areas: []gfx.Rect) -> int {
 		y1 := clamp(int((r.y + r.h) * gfx.scale), 0, height)
 		for y in y0 ..< y1 {
 			for x in x0 ..< x1 {
-				if a[y * width + x] != b[y * width + x] do differ += 1
+				was, now := a[y * width + x], b[y * width + x]
+				if was == now do continue
+
+				differ += 1
+				if differ <= NOTED {
+					report_note("at %d, %d: %v, then %v", x, y, was, now)
+				}
 			}
 		}
 	}
+	if differ > 0 do report_note("%d pixels differ", differ)
 	return differ
 }
 

@@ -57,8 +57,8 @@ Icon :: enum u8 {
 	Palette,
 	Mouse,
 	Text_Cursor,
-	Server,
 	Puzzle,
+	Shield,
 	Keyboard,
 	Sliders,
 	Menu,
@@ -142,8 +142,8 @@ ICON_GLYPHS := [Icon]string {
 	.Palette         = "\ue1dd", // palette
 	.Mouse           = "\ue28e", // mouse
 	.Text_Cursor     = "\ue265", // text-cursor-input
-	.Server          = "\ue153", // server
 	.Puzzle          = "\ue29c", // puzzle
+	.Shield          = "\ue158", // shield
 	.Keyboard        = "\ue284", // keyboard
 	.Sliders         = "\ue29a", // sliders-horizontal
 	.Menu            = "\ue115", // menu

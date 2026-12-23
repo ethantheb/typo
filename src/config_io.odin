@@ -52,6 +52,7 @@ Config_Write :: struct {
 	watched:  Maybe(Watched_File), // its new write time isn't a change
 	typo_dir: bool,   // in a project's .typo folder: made, with its .gitignore, if missing
 	open:     bool,   // opened in an editor once written
+	state:    bool,   // state.json: what isn't this window's in it stays (state_file_write)
 }
 
 // Edits a settings file in place: the keys a change in typo set or removed,
@@ -75,15 +76,20 @@ Config_Read :: struct {
 
 // Reads a project's settings and its last state
 Config_Read_Project :: struct {
-	root:   string, // owned
-	serial: u64,
+	root:       string, // owned
+	serial:     u64,
+	state_path: string, // owned; the state.json marked while restoring it, or ""
 }
+
+// The session being restored was: its mark goes (restore_mark.odin)
+Config_Restored :: struct {}
 
 Config_Job :: union {
 	Config_Write,
 	Config_Edit,
 	Config_Read,
 	Config_Read_Project,
+	Config_Restored,
 }
 
 Settings_Read :: struct {
@@ -103,6 +109,9 @@ Project_Read :: struct {
 	session:        Maybe(Session), // in `arena`; none without a readable session.json
 	arena:          ^virtual.Arena, // owned
 	has_dir:        bool,           // it has a .typo folder
+	marked:         bool,           // state.json is marked until it is restored
+	skipped:        bool,           // restoring it ended typo each time: it wasn't read
+	session_held:   bool,           // it can't be read, nor kept aside: not to be written over
 }
 
 Config_Written :: struct {
@@ -158,7 +167,8 @@ config: struct {
 	mutex:    sync.Mutex,
 	cond:     sync.Cond,
 	stop:     bool,
-	jobs:     [dynamic]Config_Job,
+	jobs:     [dynamic]Config_Job, // waiting
+	working:  bool,                // one is under way
 	results:  [dynamic]Config_Result,
 	watched:  [Watched_File]Watch,
 	retrying: [dynamic]Retry, // at most one per file, as edits join it
@@ -193,6 +203,8 @@ config_destroy :: proc() {
 		sync.cond_signal(&config.cond)
 		thread.join(config.worker)
 		thread.destroy(config.worker)
+	} else {
+		restore_end()
 	}
 
 	for &job in config.jobs do job_destroy(&job)
@@ -220,7 +232,7 @@ config_post :: proc(job: Config_Job) {
 	case Config_Edit:
 		x.writes = note_write(scope_file(x.scope))
 		x.counted = true
-	case Config_Read, Config_Read_Project:
+	case Config_Read, Config_Read_Project, Config_Restored:
 	}
 
 	if !config.running {
@@ -288,6 +300,14 @@ config_watched_time :: proc(file: Watched_File) -> time.Time {
 config_writing :: proc(file: Watched_File) -> int {
 	sync.guard(&config.mutex)
 	return config.watched[file].writing
+}
+
+
+// Whether jobs wait or one is under way (edits kept to be tried again don't
+// count)
+config_busy :: proc() -> bool {
+	sync.guard(&config.mutex)
+	return config.working || len(config.jobs) > 0
 }
 
 
@@ -489,6 +509,8 @@ job_destroy :: proc(job: ^Config_Job) {
 		delete(x.path)
 	case Config_Read_Project:
 		delete(x.root)
+		delete(x.state_path)
+	case Config_Restored:
 	}
 	job^ = nil
 }
@@ -500,13 +522,18 @@ job_destroy :: proc(job: ^Config_Job) {
 config_proc :: proc() {
 	for {
 		job, ok := next_job()
-		if !ok do return
+		if !ok {
+			// Quitting: a session still being restored didn't end typo
+			restore_end()
+			return
+		}
 
 		result := run_job(&job)
 		if sync.guard(&config.mutex) {
-			append(&config.results, result)
+			if result != nil do append(&config.results, result)
+			config.working = false
 		}
-		wake_main_loop(nil)
+		if result != nil do wake_main_loop(nil)
 		free_all(context.temp_allocator)
 	}
 }
@@ -523,6 +550,7 @@ next_job :: proc() -> (job: Config_Job, ok: bool) {
 
 	job = config.jobs[0]
 	ordered_remove(&config.jobs, 0)
+	config.working = true
 	return job, true
 }
 
@@ -549,7 +577,10 @@ run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 		result = Settings_Read{x.file, strings.clone(x.path), x.writes, loaded}
 
 	case Config_Read_Project:
-		result = read_project(x.root, x.serial)
+		result = read_project(x.root, x.serial, x.state_path)
+
+	case Config_Restored:
+		restore_end()
 	}
 	return
 }
@@ -559,6 +590,11 @@ run_job :: proc(job: ^Config_Job) -> (result: Config_Result) {
 // there is none, with a .gitignore keeping the personal state out of git
 @(private = "file")
 write_config :: proc(job: Config_Write) -> Config_Written {
+	if job.state {
+		ok := state_file_write(job.path, job.text)
+		return {path = strings.clone(job.path), ok = ok}
+	}
+
 	if job.typo_dir do make_typo_dir(job.path)
 	mtime, ok := write_file_atomic(job.path, job.text)
 
@@ -589,17 +625,32 @@ make_typo_dir :: proc(path: string) {
 }
 
 
-// What a new .typo folder's .gitignore says: the personal state stays out,
-// the settings are shared
-TYPO_GITIGNORE :: "session.json\n"
+// What a new .typo folder's .gitignore says: the personal state (and a copy
+// of it kept aside) stays out, the settings are shared
+TYPO_GITIGNORE :: "session.json*\n"
 
 
-// Tries at reading a settings file another program holds locked, and the wait
-// between them
-@(private = "file")
-EDIT_READ_TRIES :: 5
-@(private = "file")
-EDIT_READ_WAIT :: 50 * time.Millisecond
+// Tries at reading a file another program holds locked, and the wait between
+// them
+FILE_READ_TRIES :: 5
+FILE_READ_WAIT  :: 50 * time.Millisecond
+
+
+// Reads a file, waiting a moment for another program that holds it
+read_file_waiting :: proc(
+	path: string,
+	allocator := context.allocator,
+) -> (
+	data: []u8,
+	err: Read_Error,
+) {
+	for _ in 0 ..< FILE_READ_TRIES {
+		data, err = read_file_shared(path, allocator)
+		if err != .Busy do return
+		time.sleep(FILE_READ_WAIT)
+	}
+	return
+}
 
 
 // What an edit of a settings file did, for its watch
@@ -634,14 +685,8 @@ edit_config :: proc(job: Config_Edit) -> (r: Config_Edited, o: Edit_Outcome) {
 	before, stat_err := os.last_write_time_by_name(job.path)
 	if stat_err == nil do o.before = before
 
-	// Its text now: another program may hold it a moment
-	data: []u8
-	read_err: Read_Error
-	for _ in 0 ..< EDIT_READ_TRIES {
-		data, read_err = read_file_shared(job.path, context.temp_allocator)
-		if read_err != .Busy do break
-		time.sleep(EDIT_READ_WAIT)
-	}
+	// Its text now
+	data, read_err := read_file_waiting(job.path, context.temp_allocator)
 	missing := read_err == .Missing
 	if read_err != .None && !missing {
 		o.failed = true
@@ -763,7 +808,7 @@ retry_wait :: proc(failures: int) -> time.Duration {
 // Reads a project's .typo/settings.toml and .typo/session.json, and finds
 // where its folder leads (its terminals' labels may name it another way)
 @(private = "file")
-read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
+read_project :: proc(root: string, serial: u64, state_path: string) -> (r: Project_Read) {
 	r.root = strings.clone(root)
 	r.real_root = strings.clone(resolved_path(root))
 	r.serial = serial
@@ -775,9 +820,39 @@ read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
 	r.settings = settings_read_file(settings_path, .Project)
 	if r.settings.unread do r.settings_mtime = CONFIG_READ_AGAIN // once watched
 
-	// The session, in an arena of its own that goes with the result
-	data, read := session_read(project_file(root, PROJECT_SESSION))
-	if !read do return
+	read_project_session(&r, state_path)
+	return
+}
+
+
+// Reads a project's session into an arena of its own that goes with the
+// result. While it is read and restored state.json is marked, and one whose
+// restore ended typo each time is moved aside unread (restore_mark.odin). One
+// that can't be read, or not all of it, is kept aside, as the window's own
+// state is saved over it
+@(private = "file")
+read_project_session :: proc(r: ^Project_Read, state_path: string) {
+	restore_end() // the last project's
+	path := project_file(r.root, PROJECT_SESSION)
+	data, err := session_read(path)
+	#partial switch err {
+	case .Missing:
+		return
+	case .Too_Large:
+		r.session_held = !keep_aside(path, nil, true, "it is longer than any session")
+		return
+	case .Failed:
+		r.session_held = true
+		log_text(fmt.tprintf("%s couldn't be read; this window's isn't saved", path))
+		return
+	}
+	if len(strings.trim_space(string(data))) == 0 do return
+
+	r.skipped, r.marked = restore_begin(state_path, r.root)
+	if r.skipped {
+		r.session_held = !keep_aside(path, data, true, "restoring it ended typo each time")
+		return
+	}
 
 	r.arena = new(virtual.Arena)
 	if virtual.arena_init_growing(r.arena) != nil {
@@ -785,11 +860,18 @@ read_project :: proc(root: string, serial: u64) -> (r: Project_Read) {
 		r.arena = nil
 		return
 	}
-	if s, ok := session_parse(data, virtual.arena_allocator(r.arena)); ok {
-		session_mark_gone(&s, root)
-		r.session = s
+
+	s, ok := session_parse(data, virtual.arena_allocator(r.arena))
+	if !ok {
+		r.session_held = !keep_aside(path, data, false, "it can't be read as a session")
+		return
 	}
-	return
+	if len(s.unread) > 0 {
+		fields := strings.join(s.unread, ", ", context.temp_allocator)
+		r.session_held = !keep_aside(path, data, false, fmt.tprintf("can't read its %s", fields))
+	}
+	session_mark_gone(&s, r.root)
+	r.session = s
 }
 
 

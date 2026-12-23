@@ -124,9 +124,9 @@ words_frame :: proc() {
 	last_job += 1
 	job := words.Job {
 		id         = last_job,
-		text       = buffer.snapshot(&e.buf),
+		text       = buffer.snapshot(e.buf),
 		caret      = caret,
-		caret_line = buffer.offset_to_line(&e.buf, caret),
+		caret_line = buffer.offset_to_line(e.buf, caret),
 	}
 	words.indexer_post(&indexer, job)
 	e.words.pending = last_job
@@ -174,11 +174,8 @@ words_stale :: proc(e: ^Editor) -> bool {
 
 @(private = "file")
 editor_waiting_for :: proc(job: u64) -> ^Editor {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.words.pending == job {
-			return e
-		}
+	for d in all_documents() {
+		if d.words.pending == job do return d.views[0]
 	}
 	return nil
 }

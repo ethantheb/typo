@@ -11,6 +11,8 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
+import "../safejson"
+
 
 // A TOML value as JSON text (owned; keys of tables sorted). JSON has no inf or
 // nan: they go as null, so a table written back leaves them out
@@ -24,8 +26,8 @@ to_json :: proc(value: Value, allocator := context.allocator) -> string {
 // JSON text as a TOML inline value (temp). Null values are left out, in tables
 // and lists; text that isn't JSON is an empty string
 from_json :: proc(text: string) -> string {
-	value, err := json.parse_string(text, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil do value = nil
+	value, problem := safejson.parse(text)
+	if problem != .None do value = nil
 
 	sb := strings.builder_make(context.temp_allocator)
 	write_toml(&sb, value)

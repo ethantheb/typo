@@ -5,6 +5,7 @@ import "core:mem/virtual"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 
 import sdl "../vendor/sdl3"
 import "plugins"
@@ -268,6 +269,62 @@ test_plugin_area_value_and_keys :: proc(t: ^testing.T) {
 	set_string(&f.view.typing, "box")
 	type_text(&f, "x")
 	frame(&f)
+	expect_sent(t, &f)
+}
+
+
+// A message sent with a double Enter, or a held one, doesn't answer the prompt
+// that comes up: a decision's button takes no key as it shows, nor just after
+// typing; a held key presses no button at all. The user's Enter after that does
+@(test)
+test_plugin_decision_takes_no_stray_enter :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	f: Area_Fixture
+	fixture_begin(&f)
+	defer fixture_end(&f)
+	v := f.view
+
+	// Sent with Enter, the prompt shows at once, and Enter again
+	v.tree.nodes[2].flags += {.Disabled}
+	frame(&f)
+	type_text(&f, "hi")
+	press(&f, sdl.K_RETURN)
+	prompt := chat_tree()
+	prompt.nodes[2].flags += {.Decision}
+	plugin_view_set_tree(v, prompt)
+	frame(&f)
+	_ = sent(&f)
+	testing.expect(t, press(&f, sdl.K_RETURN), "the key wasn't taken")
+	expect_sent(t, &f)
+
+	// Nothing typed lately, but it shows only now
+	v.typed = time.tick_add(time.tick_now(), -time.Second)
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f)
+
+	// Shown a while, but typed into just now
+	v.asked = v.typed
+	v.typed = time.tick_now()
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f)
+
+	// Rested, but the key is held
+	v.typed = v.asked
+	held := key_event(sdl.K_RETURN)
+	held.key.repeat = true
+	testing.expect(t, plugin_view_handle_event(f.pane, v, &held))
+	expect_sent(t, &f)
+
+	// The same tree again isn't a new question; the user's Enter answers it
+	again := chat_tree()
+	again.nodes[2].flags += {.Decision}
+	plugin_view_set_tree(v, again)
+	press(&f, sdl.K_RETURN)
+	expect_sent(t, &f, "click ok ")
+
+	// A held key presses no other button either
+	v.tree.nodes[2].flags -= {.Decision}
+	_ = plugin_view_handle_event(f.pane, v, &held)
 	expect_sent(t, &f)
 }
 

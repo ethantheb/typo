@@ -116,7 +116,7 @@ type_and_take_back :: proc(
 		close_files()
 		e = open_loaded(path_in_dir(p, name)).content.(^Editor)
 
-		at := buffer.line_start(&e.buf, TYPED_LINE)
+		at := buffer.line_start(e.buf, TYPED_LINE)
 		textedit.show_caret(e, true)
 		textedit.set_single_selection(e, {at, at, -1})
 		e.reveal = true
@@ -149,20 +149,20 @@ type_and_take_back :: proc(
 	case 1:
 		clear(&e.sels)
 		for line in 0 ..< COMMENT_CARETS {
-			at := buffer.line_start(&e.buf, line)
+			at := buffer.line_start(e.buf, line)
 			append(&e.sels, textedit.Selection{at, at, -1})
 		}
 		e.primary = 0
 		textedit.normalize(e)
 
-		length := buffer.length(&e.buf)
+		length := buffer.length(e.buf)
 		t := time.tick_now()
 		editor_text_input(e, comment)
 		textedit.take_changes(e)
 		label := fmt.tprintf("typing at %d carets", COMMENT_CARETS)
 		result(p, label, ms_since(t), "ms", 16)
 
-		grown := buffer.length(&e.buf) - length
+		grown := buffer.length(e.buf) - length
 		check(p, "every caret types", grown == COMMENT_CARETS * len(comment))
 		return false
 
@@ -172,7 +172,7 @@ type_and_take_back :: proc(
 		textedit.take_changes(e)
 		result(p, "one undo takes it back", ms_since(t), "ms", 16)
 
-		at := buffer.line_start(&e.buf, TYPED_LINE)
+		at := buffer.line_start(e.buf, TYPED_LINE)
 		textedit.set_single_selection(e, {at, at, -1})
 		return false
 	}
@@ -188,7 +188,7 @@ check_below :: proc(p: ^Perf, e: ^Editor, hl: syntax.Highlight, want: bool, prin
 	text, start := textedit.line_text(e, TYPED_LINE + 1)
 	at := start + textedit.indent_len(text)
 	out: [1]syntax.Highlight
-	syntax.highlight_range(&e.hl, &e.buf, at, out[:])
+	syntax.highlight_range(&e.hl, e.buf, at, out[:])
 
 	ok := (out[0] == hl) == want
 	if ok && !print {

@@ -1,6 +1,8 @@
 package editor
 
+import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -15,20 +17,32 @@ import sdl "../vendor/sdl3"
 // without a window. Run with: python build.py --test
 
 
-// Tests run on several threads; those that change the app's state in `g`
-// (settings, find, language servers, the workspace) take turns with this
+// Tests run on several threads; those that use the app's state in `g`
+// (settings, find, language servers, the workspace) take turns with this. A
+// recursive one, as it knows the thread that holds it
 @(private)
-app_state_lock: sync.Mutex
+app_state_lock: sync.Recursive_Mutex
+
+
+// Fails the test if it doesn't hold app_state_lock. Called by the helpers that
+// change `g`
+@(private)
+expect_app_state_held :: proc(loc: runtime.Source_Code_Location) {
+	owner := sync.atomic_load(&app_state_lock.impl.owner)
+	if int(owner) != sync.current_thread_id() {
+		log.error("the test uses g without app_state_lock", location = loc)
+	}
+}
 
 
 @(private = "file")
-make_editor :: proc(text: string) -> (e: Editor) {
+make_editor :: proc(e: ^Editor, text: string, loc := #caller_location) {
+	expect_app_state_held(loc)
 	g.settings.font_size = 15
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone(text))
+	editor_init_text(e, transmute([]u8)strings.clone(text))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	append(&e.sels, Selection{0, 0, -1})
-	return
 }
 
 
@@ -37,7 +51,7 @@ destroy_editor :: proc(e: ^Editor) {
 	// Typing in it made a completion due, which g keeps
 	lsp_completion_forget(e)
 
-	buffer.buffer_destroy(&e.buf)
+	editor_free_text(e)
 	delete(e.sels)
 }
 
@@ -52,7 +66,9 @@ temp_test_path :: proc(name: string) -> string {
 
 @(test)
 test_multi_cursor_edits :: proc(t: ^testing.T) {
-	e := make_editor("one\ntwo\nthree")
+	sync.guard(&app_state_lock)
+	e: Editor
+	make_editor(&e, "one\ntwo\nthree")
 	defer destroy_editor(&e)
 
 	textedit.add_cursor_vertical(&e, +1)
@@ -60,13 +76,13 @@ test_multi_cursor_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(e.sels), 3)
 
 	textedit.insert(&e, "> ")
-	testing.expect_value(t, buffer.text(&e.buf), "> one\n> two\n> three")
+	testing.expect_value(t, buffer.text(e.buf), "> one\n> two\n> three")
 
 	textedit.delete_text(&e, -1, word = false)
-	testing.expect_value(t, buffer.text(&e.buf), ">one\n>two\n>three")
+	testing.expect_value(t, buffer.text(e.buf), ">one\n>two\n>three")
 
 	textedit.undo(&e)
-	testing.expect_value(t, buffer.text(&e.buf), "> one\n> two\n> three")
+	testing.expect_value(t, buffer.text(e.buf), "> one\n> two\n> three")
 
 	textedit.single_cursor(&e)
 	testing.expect_value(t, len(e.sels), 1)
@@ -76,7 +92,9 @@ test_multi_cursor_edits :: proc(t: ^testing.T) {
 // Enter keeps the line's indentation, and adds a level after an opening bracket
 @(test)
 test_newline_keeps_indent :: proc(t: ^testing.T) {
-	e := make_editor("\tx = 1")
+	sync.guard(&app_state_lock)
+	e: Editor
+	make_editor(&e, "\tx = 1")
 	defer destroy_editor(&e)
 
 	textedit.move(&e, .Doc_End, false)
@@ -84,13 +102,15 @@ test_newline_keeps_indent :: proc(t: ^testing.T) {
 	textedit.insert(&e, "if x {")
 	editor_handle_key(&e, {key = sdl.K_RETURN})
 	textedit.insert(&e, "y")
-	testing.expect_value(t, buffer.text(&e.buf), "\tx = 1\n\tif x {\n\t\ty")
+	testing.expect_value(t, buffer.text(e.buf), "\tx = 1\n\tif x {\n\t\ty")
 }
 
 
 @(test)
 test_movement :: proc(t: ^testing.T) {
-	e := make_editor("    foo_bar(baz)\r\nnext")
+	sync.guard(&app_state_lock)
+	e: Editor
+	make_editor(&e, "    foo_bar(baz)\r\nnext")
 	defer destroy_editor(&e)
 	testing.expect(t, e.buf.crlf)
 
@@ -119,7 +139,8 @@ test_sideways_scrolling :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
 	long := strings.repeat("x", 200, context.temp_allocator)
 	short := strings.repeat("s\n", 10, context.temp_allocator)
-	e := make_editor(strings.concatenate({short, long, "\nend"}, context.temp_allocator))
+	e: Editor
+	make_editor(&e, strings.concatenate({short, long, "\nend"}, context.temp_allocator))
 	defer destroy_editor(&e)
 	editor_attach(&e)
 
@@ -132,7 +153,7 @@ test_sideways_scrolling :: proc(t: ^testing.T) {
 	testing.expect_value(t, sideways(&e), 0)
 
 	// The caret goes to its end
-	end := buffer.line_end(&e.buf, 10)
+	end := buffer.line_end(e.buf, 10)
 	textedit.set_single_selection(&e, {end, end, -1})
 	e.kind.reveal(&e)
 	text_w := e.view.w - e.gutter_w - TEXT_MARGIN - 2 * e.char_w
@@ -145,7 +166,7 @@ test_sideways_scrolling :: proc(t: ^testing.T) {
 	testing.expect_value(t, sideways(&e), 201 * e.char_w - text_w)
 
 	// Deleting its text narrows it
-	start := buffer.line_start(&e.buf, 10)
+	start := buffer.line_start(e.buf, 10)
 	textedit.set_single_selection(&e, {start, end + 1, -1})
 	editor_handle_key(&e, {key = sdl.K_BACKSPACE})
 	next_frame(&e)
@@ -164,7 +185,7 @@ test_sideways_scrolling :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.widest.cols, 201)
 
 	// A tab and wide characters count as columns, not bytes
-	end = buffer.line_end(&e.buf, 12)
+	end = buffer.line_end(e.buf, 12)
 	textedit.set_single_selection(&e, {end, end, -1})
 	editor_text_input(&e, "\té")
 	next_frame(&e)
@@ -367,6 +388,17 @@ test_chords_with_plus :: proc(t: ^testing.T) {
 		_, ok := parse_chord(text)
 		testing.expect(t, !ok, text)
 	}
+}
+
+
+// Enter and Esc are taken by those names too, as typo ctl's manual writes them
+@(test)
+test_chords_by_common_names :: proc(t: ^testing.T) {
+	enter, enter_ok := parse_chord("Ctrl+Enter")
+	testing.expect(t, enter_ok && enter == Chord{key = sdl.K_RETURN, ctrl = true})
+
+	esc, esc_ok := parse_chord("esc")
+	testing.expect(t, esc_ok && esc == Chord{key = sdl.K_ESCAPE})
 }
 
 

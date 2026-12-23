@@ -160,11 +160,11 @@ editor_status :: proc(e: ^Editor) {
 	if !textedit.caret_hidden(e) {
 		label(cursor_status(e), gfx.theme.text_dim, FONT_SIZE_SMALL)
 	}
-	lines := fmt.tprintf("%d lines", buffer.line_count(&e.buf))
+	lines := fmt.tprintf("%d lines", buffer.line_count(e.buf))
 	label(lines, gfx.theme.text_dim, FONT_SIZE_SMALL)
 	label(e.buf.crlf ? "CRLF" : "LF", gfx.theme.text_dim, FONT_SIZE_SMALL)
 
-	if e.md != nil {
+	if renders_markdown(e) {
 		rendered := md_rendered(e)
 		if icon_button(
 			clay.ID("MarkdownView"),
@@ -273,16 +273,20 @@ update_mouse_cursor :: proc() {
 editor_cursor :: proc() -> sdl.SystemCursor {
 	// Drag-selecting
 	for p in g.panes.open {
-		e, ok := p.content.(^Editor)
-		if ok && pane_live(p) && e.status == .Text && e.dragging && g.mouse_down {
+		e := pane_editor(p)
+		if e == nil || !pane_live(p) || e.status != .Text {
+			continue
+		}
+		if e.dragging && g.mouse_down {
 			return .TEXT
 		}
 	}
 
-	// The view under the pointer, in the pane drawn on top there
+	// The view under the pointer, in the pane drawn on top there (a diff's
+	// editor too)
 	for p in g.panes.open {
-		e, ok := p.content.(^Editor)
-		if !ok || !pane_live(p) || e.status != .Text {
+		e := pane_editor(p)
+		if e == nil || !pane_live(p) || e.status != .Text {
 			continue
 		}
 		if !gfx.rect_contains(e.view, g.mouse_pos) do continue

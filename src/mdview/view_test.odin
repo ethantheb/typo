@@ -38,6 +38,8 @@ test_env :: proc() {
 		config           = env_config,
 		input            = env_input,
 		text_line_height = env_text_line_height,
+		text_line_top    = env_text_line_top,
+		text_line_at     = env_text_line_at,
 		index_generation = env_index_generation,
 		index_hold       = env_index_hold,
 		index_release    = env_index_release,
@@ -70,6 +72,18 @@ env_config :: proc() -> Config {
 @(private = "file")
 env_text_line_height :: proc(v: ^textedit.View) -> int {
 	return int(20 * textedit.zoom(v))
+}
+
+
+@(private = "file")
+env_text_line_top :: proc(v: ^textedit.View, line: int) -> f64 {
+	return f64(line * env_text_line_height(v))
+}
+
+
+@(private = "file")
+env_text_line_at :: proc(v: ^textedit.View, y: f64) -> int {
+	return int(y) / env_text_line_height(v)
 }
 
 
@@ -115,13 +129,14 @@ make_view :: proc(text: string, width: f32 = 400) -> ^View {
 	e := new(View)
 	tv := new(textedit.View)
 	tv.on_edit = view_on_edit
-	buffer.buffer_init(&tv.buf, transmute([]u8)strings.clone(text))
+	tv.buf = new(buffer.Buffer)
+	buffer.buffer_init(tv.buf, transmute([]u8)strings.clone(text))
 	append(&tv.sels, textedit.Selection{0, 0, -1})
 
 	// Its Markdown, parsed whole, rendered
 	doc := new(markdown.Doc)
-	markdown.doc_open(doc, &tv.buf)
-	markdown.doc_update(doc, &tv.buf, max(int), time.Hour)
+	markdown.doc_open(doc, tv.buf)
+	markdown.doc_update(doc, tv.buf, max(int), time.Hour)
 	attach(e, tv, doc, nil, .Rendered)
 	e.mdv.caretless = false
 	e.view = {0, 0, width + 2 * COLUMN_PAD, 300}
@@ -141,7 +156,8 @@ view_on_edit :: proc(v: ^textedit.View, changes: []buffer.Change) {
 
 @(private)
 destroy_view :: proc(e: ^View) {
-	buffer.buffer_destroy(&e.buf)
+	buffer.buffer_destroy(e.buf)
+	free(e.buf)
 	markdown.doc_destroy(e.md)
 	free(e.md)
 	destroy(&e.mdv)
@@ -271,7 +287,7 @@ test_spans_past_the_layout_cap :: proc(t: ^testing.T) {
 		e := make_view(text)
 		defer destroy_view(e)
 
-		last := buffer.line_count(&e.buf) - 1
+		last := buffer.line_count(e.buf) - 1
 		L := line_layout(e, last)
 		testing.expect(t, L != nil)
 	}
@@ -328,11 +344,11 @@ test_md_hides_syntax :: proc(t: ^testing.T) {
 	testing.expect_value(t, shown(e, 4), "quote & more")
 
 	// A caret in a span shows its markers; on a line, the line's markers
-	in_bold := buffer.line_start(&e.buf, 2) + 7
+	in_bold := buffer.line_start(e.buf, 2) + 7
 	textedit.set_single_selection(e, {in_bold, in_bold, -1})
 	testing.expect_value(t, shown(e, 2), "Some **bold** and code, x = 0.")
 
-	in_title := buffer.line_start(&e.buf, 1) + 3
+	in_title := buffer.line_start(e.buf, 1) + 3
 	textedit.set_single_selection(e, {in_title, in_title, -1})
 	testing.expect_value(t, shown(e, 1), "# Title #")
 }
@@ -363,7 +379,7 @@ test_md_ordered_markers :: proc(t: ^testing.T) {
 
 	// With the caret on line 4 its number shows as syntax, in the same place
 	hidden := number_layout(e, 4)
-	at := buffer.line_start(&e.buf, 4) + 1
+	at := buffer.line_start(e.buf, 4) + 1
 	textedit.set_single_selection(e, {at, at, -1})
 	shown := number_layout(e, 4)
 	testing.expect_value(t, shown.dot_end, hidden.dot_end)
@@ -511,7 +527,7 @@ test_md_tables :: proc(t: ^testing.T) {
 
 	// With the caret in it, the table stays rendered; the caret's cell shows its
 	// syntax and its spaces but the one after its pipe
-	at := buffer.line_start(&e.buf, 4) + 3
+	at := buffer.line_start(e.buf, 4) + 3
 	textedit.set_single_selection(e, {at, at, -1})
 	testing.expect_value(t, shown(e, 4), "*one* 1")
 	testing.expect_value(t, line_layout(e, 4).kind, Line_Kind.Table)
@@ -583,7 +599,7 @@ test_md_footnote_link :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, refs, 1)
-	testing.expect_value(t, buffer.offset_to_line(&e.buf, e.sels[0].head), 4)
+	testing.expect_value(t, buffer.offset_to_line(e.buf, e.sels[0].head), 4)
 }
 
 
@@ -649,7 +665,7 @@ test_md_table_width :: proc(t: ^testing.T) {
 	textedit.set_single_selection(w, {0, 0, -1})
 	textedit.insert(w, "\n")
 	textedit.take_changes(w)
-	markdown.doc_update(w.md, &w.buf, max(int), time.Hour)
+	markdown.doc_update(w.md, w.buf, max(int), time.Hour)
 	testing.expect(t, w.mdv.wide_tables[3])
 	begin_caches(w)
 	tbl = table_at(w, 3)
@@ -734,7 +750,7 @@ test_md_code_blocks :: proc(t: ^testing.T) {
 	testing.expect(t, !scroll_code_at(e, f32(hm_y(&e.mdv.heights, 8)) + 2, 10))
 
 	// Moving the caret to the start of the line scrolls back to it
-	at := buffer.line_start(&e.buf, 3)
+	at := buffer.line_start(e.buf, 3)
 	textedit.set_single_selection(e, {at, at, -1})
 	reveal_caret(e)
 	testing.expect_value(t, e.mdv.code_scroll[2], 0)
@@ -758,7 +774,7 @@ test_md_code_empty_line_caret :: proc(t: ^testing.T) {
 // Places the caret at the start of a line and returns its x
 @(private = "file")
 caret_start_x :: proc(e: ^View, line: int) -> f32 {
-	at := buffer.line_start(&e.buf, line)
+	at := buffer.line_start(e.buf, line)
 	textedit.set_single_selection(e, {at, at, -1})
 	text, _ := line_text(e, line)
 	_, x, _, _ := caret_box(line_layout(e, line), text, 0)
@@ -774,7 +790,7 @@ test_md_fences_keep_height :: proc(t: ^testing.T) {
 	open_h, close_h := line_layout(e, 2).height, line_layout(e, 4).height
 	testing.expect_value(t, shown(e, 2), "odin") // the language, as a label
 
-	at := buffer.line_start(&e.buf, 3)
+	at := buffer.line_start(e.buf, 3)
 	textedit.set_single_selection(e, {at, at, -1})
 	testing.expect_value(t, shown(e, 2), "```odin")
 	testing.expect_value(t, line_layout(e, 2).height, open_h)
@@ -821,7 +837,7 @@ test_md_line_indent :: proc(t: ^testing.T) {
 	defer destroy_view(e)
 	insert_newline(e)
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 	testing.expect_value(t, line_indent_x(e, 1), 0)
 }
 

@@ -1,6 +1,7 @@
 package editor
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -81,11 +82,11 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 	for i in 1 ..= 200 do fmt.sbprintf(&sb, "line %d\n", i)
 
 	e := new(Editor)
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone(strings.to_string(sb)))
+	editor_init_text(e, transmute([]u8)strings.clone(strings.to_string(sb)))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.path = "/w/lines.txt"
-	line_10 := buffer.line_start(&e.buf, 9)
+	line_10 := buffer.line_start(e.buf, 9)
 	append(&e.sels, Selection{line_10, line_10, -1})
 	e.target_y = 123
 
@@ -102,7 +103,7 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 		}
 		g.pending = nil
 		g.open_target = nil
-		buffer.buffer_destroy(&e.buf)
+		editor_free_text(e)
 		delete(e.sels)
 		free(e)
 	}
@@ -110,7 +111,7 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 	// Typing previews: the caret on the line, to be shown in the middle
 	testing.expect(t, run_command(.Go_To_Line), "no bar on the focused editor")
 	type_goto("50")
-	line_50 := buffer.line_start(&e.buf, 49)
+	line_50 := buffer.line_start(e.buf, 49)
 	testing.expect_value(t, e.sels[e.primary], Selection{line_50, line_50, -1})
 	testing.expect(t, e.reveal && e.center, "the line isn't revealed in the middle")
 
@@ -119,7 +120,7 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 	press_goto(sdl.K_BACKSPACE)
 	testing.expect_value(t, e.sels[e.primary].head, line_10)
 	type_goto("9000")
-	last := buffer.line_start(&e.buf, buffer.line_count(&e.buf) - 1)
+	last := buffer.line_start(e.buf, buffer.line_count(e.buf) - 1)
 	testing.expect_value(t, e.sels[e.primary].head, last)
 
 	// Esc: where it was, scroll too
@@ -140,7 +141,7 @@ test_goto_line_keys :: proc(t: ^testing.T) {
 	}
 	target, has_target := g.open_target.?
 	testing.expect(t, has_target, "no place to open at")
-	want := buffer.line_start(&e.buf, 69) + 2
+	want := buffer.line_start(e.buf, 69) + 2
 	testing.expect_value(t, target.(int) or_else -1, want)
 }
 
@@ -156,4 +157,42 @@ type_goto :: proc(text: string) {
 press_goto :: proc(key: sdl.Keycode) {
 	event := key_event(key)
 	goto_line_handle_event(&event)
+}
+
+
+// Go to line in a diff's editor: typing a line number previews it there, and
+// Enter leaves the caret there
+@(test)
+test_goto_line_in_a_diff :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved := g.panes.focused
+	defer {
+		goto_line_destroy()
+		g.goto_line = {}
+		g.panes.focused = saved
+	}
+	dir := temp_repo(t, "goto-diff", "a.txt", "one\ntwo\nthree\n")
+	if dir == "" do return
+	defer os.remove_all(dir)
+	open_repo(t, dir)
+	defer close_repo_panes()
+
+	write_in(dir, "a.txt", "one\nTWO\nthree\n")
+	dv := new(Diff_View)
+	diff_view_open(dv, git_full_path("a.txt"), .Changes)
+	pane := Pane{id = 900, content = dv}
+	append(&g.panes.open, &pane)
+	diff_views_frame()
+	diff_views_frame()
+	testing.expect(t, diff_editing(dv))
+	if !diff_editing(dv) do return
+
+	g.panes.focused = &pane
+	testing.expect(t, run_command(.Go_To_Line), "no bar")
+	type_goto("3")
+	testing.expect_value(t, dv.editor.sels[0].head, len("one\nTWO\n"))
+	press_goto(sdl.K_RETURN)
+	testing.expect(t, !g.goto_line.open, "still open")
+	testing.expect_value(t, dv.editor.sels[0].head, len("one\nTWO\n"))
+	testing.expect(t, g.pending == nil, "opens the file elsewhere")
 }

@@ -466,6 +466,33 @@ process_close :: proc(p: ^Process) {
 }
 
 
+// Whether a process `pid` (not one started here) runs, and when it started
+// (FILETIME ticks; 0 if it can't be asked), which tells it from a later one
+// given the same id
+process_running :: proc(pid: int) -> (started: u64, running: bool) {
+	STILL_ACTIVE :: 259
+
+	if pid <= 0 do return 0, false
+	handle := win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, false, win.DWORD(pid))
+	if handle == nil {
+		return 0, win.GetLastError() != win.ERROR_INVALID_PARAMETER
+	}
+	defer win.CloseHandle(handle)
+
+	// One that ended stays known while another program holds a handle to it
+	code: win.DWORD
+	if win.GetExitCodeProcess(handle, &code) && code != STILL_ACTIVE {
+		return 0, false
+	}
+
+	created, exited, kernel, user: win.FILETIME
+	if !win.GetProcessTimes(handle, &created, &exited, &kernel, &user) {
+		return 0, true
+	}
+	return u64(created.dwHighDateTime) << 32 | u64(created.dwLowDateTime), true
+}
+
+
 // Waits up to `ms` milliseconds for any process `pid` (not one started here)
 // to end; true if it has or there is none
 wait_for_exit :: proc(pid: int, ms: int) -> bool {

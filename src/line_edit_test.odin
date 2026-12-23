@@ -72,6 +72,7 @@ field_at :: proc(text: string, caret: int) -> (le: Line_Edit) {
 
 @(test)
 test_field_typing :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		caret: int,
 		typed: string,
@@ -103,6 +104,7 @@ test_field_typing :: proc(t: ^testing.T) {
 
 @(test)
 test_field_deleting :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		caret: int,
 		key:   sdl.Keycode,
@@ -147,6 +149,7 @@ test_field_deleting :: proc(t: ^testing.T) {
 
 @(test)
 test_field_moving :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	Case :: struct {
 		caret: int,
 		key:   sdl.Keycode,

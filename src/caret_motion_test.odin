@@ -93,8 +93,8 @@ caret_frame :: proc(
 	// The editor
 	gfx.carets_begin(editor_carets(e, EDITOR_BOX, 1, !caret_away()))
 	for s, i in e.sels {
-		line := buffer.offset_to_line(&e.buf, s.head)
-		col := s.head - buffer.line_start(&e.buf, line)
+		line := buffer.offset_to_line(e.buf, s.head)
+		col := s.head - buffer.line_start(e.buf, line)
 		y := f32(line * 20) - f32(e.scroll_y)
 		box, radius := gfx.caret_bar(f32(col * 8), y, 20, 1)
 		moved := gfx.caret_moves({index = i, at = s.head, box = box, radius = radius})
@@ -255,7 +255,7 @@ test_caret_hidden_markdown :: proc(t: ^testing.T) {
 
 	// Shown again further down
 	e.md_view.mdv.caretless = false
-	far := buffer.length(&e.buf) - 1
+	far := buffer.length(e.buf) - 1
 	textedit.set_single_selection(e, {far, far, -1})
 	moved, _ := caret_frame(e)
 	testing.expect(t, !moved, "a hidden caret shown again came from where it was")
@@ -277,14 +277,14 @@ caret_md_editor :: proc(text: string) -> ^Editor {
 	e := new(Editor)
 	editor_attach(e)
 	doc := strings.concatenate({text[:at], text[at + 1:]})
-	buffer.buffer_init(&e.buf, transmute([]u8)doc)
+	editor_init_text(e, transmute([]u8)doc)
 	e.status = .Text
 	append(&e.sels, Selection{at, at, -1})
 
 	// Parsed, and shown rendered
 	e.md = new(markdown.Doc)
-	markdown.doc_open(e.md, &e.buf)
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_open(e.md, e.buf)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 	mdview.attach(&e.md_view, e, e.md, &TEXT_KIND, .Rendered)
 	e.md_view.mdv.caretless = false
 	e.view = {0, 0, 400 + 2 * mdview.COLUMN_PAD, 300}
@@ -378,8 +378,8 @@ area_frame :: proc(ta: ^Text_Area, box: gfx.Rect) -> bool {
 
 	moved := false
 	for s, i in ta.sels {
-		line := buffer.offset_to_line(&ta.buf, s.head)
-		col := s.head - buffer.line_start(&ta.buf, line)
+		line := buffer.offset_to_line(ta.buf, s.head)
+		col := s.head - buffer.line_start(ta.buf, line)
 		at := [2]f32{box.x + f32(col * 7), box.y + f32(line * 18)}
 		bar, radius := gfx.caret_bar(at.x, at.y, 18, 1)
 		gone := gfx.caret_moves({index = i, at = s.head, box = bar, radius = radius})

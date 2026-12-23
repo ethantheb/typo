@@ -122,7 +122,7 @@ code_colors :: proc(e: ^View, i: int, text: string) -> []syntax.Highlight {
 	if prev, ok := mv.code_hl[i - 1]; ok && e.md.lines[i - 1].kind == .Fence_Body {
 		state = prev.state
 	} else {
-		state = markdown.fence_state_before(e.md, &e.buf, rules, i)
+		state = markdown.fence_state_before(e.md, e.buf, rules, i)
 	}
 
 	// Lex the code, after the line's indentation

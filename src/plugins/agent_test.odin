@@ -646,8 +646,8 @@ test_agent_prompts_and_status :: proc(t: ^testing.T) {
 	agent_update(p, "s1", `"sessionUpdate":"tool_call","toolCallId":"c1",` +
 		`"title":"make","kind":"execute","status":"in_progress"`)
 	agent_update(p, "s1", `"sessionUpdate":"tool_call_update","toolCallId":"e1",` +
-		`"status":"in_progress"`)
-	texts, named := wait_texts(t, p, "Running a command… ")
+		`"title":"Edit b.py","status":"in_progress"`)
+	texts, named := wait_texts(t, p, "Edit b.py", "Running a command… ")
 	testing.expectf(t, named && !has_all(texts, {"Editing…"}), "%v", texts)
 
 	// Paged back, then two prompts: the latest entries again, the keys on the newest
@@ -675,26 +675,30 @@ test_agent_prompts_and_status :: proc(t: ^testing.T) {
 		agent_says(p, fmt.tprintf(
 			`"id":%d,"method":"session/request_permission","params":{{` +
 			`"sessionId":"s1","toolCall":{{"toolCallId":"%s"}},"options":[` +
-			`{{"optionId":"allow","name":"Allow","kind":"allow_once"}},` +
+			`{{"optionId":"allow","name":"Allow %s","kind":"allow_once"}},` +
 			`{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}`,
 			id == "p1" ? 10 : 11,
 			id,
+			id,
 		))
 	}
-	tree := wait_tree(t, p, "Run p2")
+
+	// The second prompt's own button: its tool call shows before it asks
+	tree := wait_tree(t, p, "Allow p2")
 	if testing.expect(t, tree != nil, "the prompts aren't shown") {
 		testing.expect(t, node_with(tree, "latest") == nil, "still an older page")
 		older := 0
 		newer := 0
 		for n in tree.nodes {
-			if n.kind != .Button || n.text != "Allow" {
-				continue
-			}
+			if n.kind != .Button do continue
 
-			switch n.key {
-			case .Enter:  newer += 1
-			case .None:   older += 1
-			case .Escape:
+			switch n.text {
+			case "Allow p1":
+				testing.expect(t, n.key == .None, "the older prompt has a key")
+				older += 1
+			case "Allow p2":
+				testing.expect(t, n.key == .Enter, "Enter isn't on the newest")
+				newer += 1
 			}
 		}
 		testing.expect_value(t, newer, 1)

@@ -60,7 +60,7 @@ doc_open :: proc(d: ^Doc) {
 		return
 	}
 	v := d.view
-	if buffer.length(&v.buf) > MAX_DOC_BYTES do return
+	if buffer.length(v.buf) > MAX_DOC_BYTES do return
 
 	language := lsp.language_for_path(v.path, state.languages[:])
 	if language == "" do return
@@ -145,7 +145,7 @@ doc_changed :: proc(d: ^Doc, changes: []buffer.Change) {
 	}
 
 	uitime.timed(&ui_share)
-	buf := &d.view.buf
+	buf := d.view.buf
 
 	// Each with the version it made
 	first := buf.version - u64(len(changes))
@@ -228,7 +228,7 @@ doc_open_pending :: proc(d: ^Doc) {
 			continue
 		}
 
-		text := buffer.snapshot(&d.view.buf)
+		text := buffer.snapshot(d.view.buf)
 		lsp.client_open(dc.client.client, d.uri, d.language, text)
 		dc.opened = true
 		dc.open_version = text.version

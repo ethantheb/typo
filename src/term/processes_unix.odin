@@ -13,6 +13,11 @@ programs_under :: proc(pid: int, allocator := context.allocator) -> []string {
 
 
 // The process `pid` and those it runs under: not looked up here yet
-process_ancestors :: proc(pid: int, limit: int, allocator := context.allocator) -> []int {
+process_ancestors :: proc(
+	pid: int,
+	limit: int,
+	ends: []string = nil,
+	allocator := context.allocator,
+) -> []int {
 	return nil
 }

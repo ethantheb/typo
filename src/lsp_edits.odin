@@ -133,10 +133,7 @@ lsp_edits_frame :: proc() {
 	if !ed.active do return
 
 	if ed.writer == nil {
-		_, asking := g.dialog.purpose.(Applying_Edit)
-		if !g.dialog.open || !asking {
-			finish(false, "the user declined")
-		}
+		if !dialog_asks(Applying_Edit) do finish(false, "the user declined")
 		return
 	}
 
@@ -231,7 +228,7 @@ check_edit :: proc(edit: ^lsp.Workspace_Edit) -> string {
 			if e.status != .Text || editor_is_modified(e) {
 				return fmt.tprintf("%s has unsaved changes", name)
 			}
-			if buffer.length(&e.buf) != fe.size {
+			if buffer.length(e.buf) != fe.size {
 				return fmt.tprintf("%s isn't as the server read it", name)
 			}
 		}
@@ -261,7 +258,7 @@ edit_open_files :: proc(edit: ^lsp.Workspace_Edit) {
 		e := editor_with_path(fe.path)
 		if e == nil do continue
 
-		length := buffer.length(&e.buf)
+		length := buffer.length(e.buf)
 		edits := make([]textedit.Text_Edit, len(fe.edits), context.temp_allocator)
 		for x, i in fe.edits {
 			lo := clamp(x.offset, 0, length)

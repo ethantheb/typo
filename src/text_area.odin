@@ -85,14 +85,18 @@ AREA_KIND := textedit.Kind {
 
 
 text_area_init :: proc(ta: ^Text_Area) {
-	buffer.buffer_init(&ta.buf, nil)
+	ta.buf = new(buffer.Buffer)
+	buffer.buffer_init(ta.buf, nil)
 	append(&ta.sels, Selection{0, 0, -1})
 	ta.kind = &AREA_KIND
 }
 
 
 text_area_destroy :: proc(ta: ^Text_Area) {
-	buffer.buffer_destroy(&ta.buf)
+	if ta.buf != nil {
+		buffer.buffer_destroy(ta.buf)
+		free(ta.buf)
+	}
 	delete(ta.sels)
 	delete(ta.rows)
 	ta^ = {}
@@ -101,7 +105,7 @@ text_area_destroy :: proc(ta: ^Text_Area) {
 
 // The text (temp)
 text_area_string :: proc(ta: ^Text_Area) -> string {
-	return buffer.text(&ta.buf)
+	return buffer.text(ta.buf)
 }
 
 
@@ -125,7 +129,7 @@ text_area_set :: proc(ta: ^Text_Area, text: string) {
 // The widest line's width, to its end's caret
 text_area_widest :: proc(ta: ^Text_Area) -> f32 {
 	widest: f32
-	for line in 0 ..< buffer.line_count(&ta.buf) {
+	for line in 0 ..< buffer.line_count(ta.buf) {
 		text, _ := textedit.line_text(ta, line)
 		widest = max(widest, area_x(text, len(text)))
 	}
@@ -156,7 +160,7 @@ area_rows :: proc(ta: ^Text_Area) -> []Area_Row {
 
 	ta.rows_key = key
 	clear(&ta.rows)
-	for line in 0 ..< buffer.line_count(&ta.buf) {
+	for line in 0 ..< buffer.line_count(ta.buf) {
 		text, start := textedit.line_text(ta, line)
 		wrap_line(&ta.rows, line, text, start, width)
 	}
@@ -394,7 +398,7 @@ area_mouse :: proc(id: clay.ElementId, ta: ^Text_Area) {
 
 		switch {
 		case g.mouse_clicks >= 3:
-			lo, hi := textedit.line_span(ta, buffer.offset_to_line(&ta.buf, at))
+			lo, hi := textedit.line_span(ta, buffer.offset_to_line(ta.buf, at))
 			textedit.set_single_selection(ta, {lo, hi, -1})
 			ta.drag_mode = .Line
 		case g.mouse_clicks == 2:
@@ -440,7 +444,7 @@ area_mouse :: proc(id: clay.ElementId, ta: ^Text_Area) {
 @(private = "file")
 area_unit_at :: proc(ta: ^Text_Area, offset: int) -> (lo, hi: int) {
 	if ta.drag_mode == .Word do return textedit.word_at(ta, offset)
-	return textedit.line_span(ta, buffer.offset_to_line(&ta.buf, offset))
+	return textedit.line_span(ta, buffer.offset_to_line(ta.buf, offset))
 }
 
 
@@ -538,14 +542,14 @@ area_page_height :: proc(v: ^textedit.View) -> f64 {
 // selection's goal, in pixels), Home and End to the row's ends, then the line's
 @(private = "file")
 area_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, col: int) {
-	line := buffer.offset_to_line(&v.buf, s.head)
+	line := buffer.offset_to_line(v.buf, s.head)
 	step := 0
 
 	#partial switch m {
 	case .Left:      return textedit.prev_boundary(v, s.head), -1
 	case .Right:     return textedit.next_boundary(v, s.head), -1
-	case .Home:      return row_home(v, s.head, buffer.line_start(&v.buf, line)), -1
-	case .End:       return row_end(v, s.head, buffer.line_end(&v.buf, line)), -1
+	case .Home:      return row_home(v, s.head, buffer.line_start(v.buf, line)), -1
+	case .End:       return row_end(v, s.head, buffer.line_end(v.buf, line)), -1
 	case .Up:        step = -1
 	case .Down:      step = 1
 	case .Page_Up:   step = -page_rows(v)
@@ -564,7 +568,7 @@ area_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, c
 
 	target := row + step
 	if target < 0 do return 0, goal
-	if target >= len(rows) do return buffer.length(&v.buf), goal
+	if target >= len(rows) do return buffer.length(v.buf), goal
 
 	r := rows[target]
 	return r.start + row_caret_at(r, row_text(v, r), f32(goal)), goal
@@ -615,7 +619,7 @@ area_edit_key :: proc(v: ^textedit.View, key: sdl.KeyboardEvent) -> bool {
 	switch key.key {
 	case sdl.K_BACKSPACE:              textedit.delete_text(v, -1, ctrl)
 	case sdl.K_DELETE:                 textedit.delete_text(v, +1, ctrl)
-	case sdl.K_RETURN, sdl.K_KP_ENTER: textedit.insert(v, buffer.newline(&v.buf), .Other)
+	case sdl.K_RETURN, sdl.K_KP_ENTER: textedit.insert(v, buffer.newline(v.buf), .Other)
 	case:
 		return false
 	}
@@ -657,7 +661,7 @@ draw_area :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: bool) {
 	x0 := b.x - ta.scroll_x * scale
 
 	// The placeholder while empty
-	if buffer.length(&ta.buf) == 0 {
+	if buffer.length(ta.buf) == 0 {
 		text := gfx.text_get(ts, font, ta.placeholder)
 		gfx.draw_text(text, math.round(x0), math.round(b.y + text_dy), gfx.theme.text_faint)
 		if caret_on {

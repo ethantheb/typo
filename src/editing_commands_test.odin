@@ -1,5 +1,6 @@
 package editor
 
+import "base:runtime"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -429,27 +430,27 @@ test_line_commands_on_long_lines :: proc(t: ^testing.T) {
 	defer destroy_text_editor(e)
 	editor_run_command(e, .Join_Lines)
 	joined := strings.concatenate({long, " y"}, context.temp_allocator)
-	testing.expect(t, buffer.text(&e.buf) == joined)
+	testing.expect(t, buffer.text(e.buf) == joined)
 
 	// Sorted after a shorter line
 	e2 := pair_editor("a.txt", strings.concatenate({"|b", long, "\na"}, context.temp_allocator))
 	defer destroy_text_editor(e2)
 	editor_run_command(e2, .Sort_Lines)
 	want := strings.concatenate({"a\nb", long}, context.temp_allocator)
-	testing.expect(t, buffer.text(&e2.buf) == want)
+	testing.expect(t, buffer.text(e2.buf) == want)
 
 	// Its trailing spaces trimmed
 	e3 := pair_editor("a.txt", strings.concatenate({"|", long, "  \ny"}, context.temp_allocator))
 	defer destroy_text_editor(e3)
 	editor_run_command(e3, .Trim_Trailing_Whitespace)
 	trimmed := strings.concatenate({long, "\ny"}, context.temp_allocator)
-	testing.expect(t, buffer.text(&e3.buf) == trimmed)
+	testing.expect(t, buffer.text(e3.buf) == trimmed)
 
 	// The last line deleted after it: the long line stays whole
 	e4 := pair_editor("a.txt", strings.concatenate({long, "\ny|"}, context.temp_allocator))
 	defer destroy_text_editor(e4)
 	editor_run_command(e4, .Delete_Line)
-	testing.expect(t, buffer.text(&e4.buf) == long, "the line before was cut")
+	testing.expect(t, buffer.text(e4.buf) == long, "the line before was cut")
 }
 
 
@@ -487,7 +488,7 @@ test_indentation_by_levels_and_settings :: proc(t: ^testing.T) {
 	// Tabs become the indentation size's spaces each
 	e.indent = {}
 	editor_run_command(e, .Indent_With_Spaces)
-	testing.expect_value(t, buffer.text(&e.buf), "    a\n        b\n         c")
+	testing.expect_value(t, buffer.text(e.buf), "    a\n        b\n         c")
 
 	// A settings change reaches an open editor
 	saved := g.settings.values
@@ -513,4 +514,150 @@ test_indentation_by_levels_and_settings :: proc(t: ^testing.T) {
 	g.settings.insert_spaces = false
 	apply_editing_settings()
 	testing.expect_value(t, f.indent, textedit.Indent{})
+}
+
+
+// Carets on a long line in test_many_carets_on_a_long_line, and the temp memory
+// a key at them may use
+@(private = "file")
+LINE_CARETS :: 2000
+@(private = "file")
+KEY_TEMP_MAX :: 64 << 20
+
+
+// A key pressed at many carets: a chord bound to a command, a key the editor
+// takes, or text typed
+@(private = "file")
+Many_Carets_Key :: struct {
+	chord: string,
+	key:   sdl.Keycode,
+	mod:   sdl.Keymod,
+	typed: string,
+}
+
+
+// Keys at thousands of carets on one line of a megabyte, in a file the lexer
+// highlights: each caret reads what is near it, not the line, which took
+// gigabytes for one key
+@(test)
+test_many_carets_on_a_long_line :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	ITEM :: `{"someKey": {1, "two words", (a + b)}}, `
+	line := strings.repeat(ITEM, textedit.MAX_LINE_SCAN / len(ITEM), context.temp_allocator)
+	line = strings.clone(line)
+	defer delete(line)
+
+	keys := []Many_Carets_Key {
+		{key = sdl.K_LEFT, mod = sdl.KMOD_CTRL},
+		{key = sdl.K_RIGHT, mod = sdl.KMOD_CTRL},
+		{key = sdl.K_BACKSPACE, mod = sdl.KMOD_CTRL},
+		{key = sdl.K_DELETE, mod = sdl.KMOD_CTRL},
+		{key = sdl.K_RETURN},
+		{key = sdl.K_TAB},
+		{typed = "("},
+		{chord = "Ctrl+Alt+Left"},
+		{chord = "Ctrl+Alt+Right"},
+		{chord = "Shift+Alt+Right"},
+		{chord = "Ctrl+M"},
+		{chord = "Shift+Alt+A"},
+	}
+	for k in keys {
+		free_all(context.temp_allocator)
+		e := pair_editor("a.js", line)
+		defer destroy_text_editor(e)
+		focus: Focus
+		focus_editor(&focus, e)
+		defer restore_focus(&focus)
+		e.indent = {spaces = 4}
+
+		// Inside an item's brackets, on a word
+		clear(&e.sels)
+		step := len(line) / len(ITEM) / LINE_CARETS * len(ITEM)
+		for i in 0 ..< LINE_CARETS {
+			at := i * step + len(`{"someKey": {1, "two wo`)
+			append(&e.sels, textedit.Selection{at, at, -1})
+		}
+
+		before := runtime.global_default_temp_allocator_data.arena.total_used
+		switch {
+		case k.chord != "": press(t, k.chord)
+		case k.typed != "": tv_type(e, k.typed)
+		case:               tv_key(e, k.key, k.mod)
+		}
+		used := runtime.global_default_temp_allocator_data.arena.total_used - before
+		testing.expectf(t, used < KEY_TEMP_MAX, "%v used %d MB", k, used >> 20)
+		testing.expectf(t, len(e.sels) == LINE_CARETS, "%v left %d carets", k, len(e.sels))
+	}
+}
+
+
+// The parts one after the other (temp)
+@(private = "file")
+join :: proc(parts: ..string) -> string {
+	return strings.concatenate(parts, context.temp_allocator)
+}
+
+
+// Enter and a block comment where the indentation, the blanks before the
+// caret and those before a marker are longer than what is read at a time
+@(test)
+test_edits_past_a_piece :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	pad := strings.repeat(" ", 700, context.temp_allocator)
+	text := strings.repeat("x", 700, context.temp_allocator)
+	opened := join(pad, text, "{\n", pad, "\t|\n", pad, "}")
+	returned := join(pad, "return ", text, pad, "\n", pad[1:], "|")
+
+	cases := []Command_Case {
+		{"a.odin", join(pad, text, "{", pad, "|", pad, "}"), {}, opened},
+		{"a.odin", join(pad, "|"), {}, join(pad, "\n", pad, "|")},
+		{"a.odin", join(pad, "|", text), {}, join(pad, "\n", pad, "|", text)},
+		{"a.py", join(pad, "return ", text, pad, "|"), {}, returned},
+		{"a.py", join(pad, "if ", text, ":|"), {}, join(pad, "if ", text, ":\n", pad, "\t|")},
+	}
+	for c in cases {
+		e := pair_editor(c.path, c.before)
+		defer destroy_text_editor(e)
+		tv_key(e, sdl.K_RETURN)
+		got := tv_shown(e)
+		testing.expectf(t, got == c.after, "%s: got %q, want %q", c.path, got, c.after)
+	}
+
+	A :: "Shift+Alt+A"
+	comments := []Command_Case {
+		{"a.odin", join("/*", pad, "[b]", pad, "*/"), {A}, join(pad[1:], "[b]", pad[1:])},
+		{"a.odin", join("/", pad, "[b]", pad, "*/"), {A}, join("/", pad, "/* [b] */", pad, "*/")},
+	}
+	run_command_cases(t, comments)
+}
+
+
+// A document's other view deletes the text a view's carets are in: they stay
+// inside what is left, and typing, word moves and Enter there go on
+@(test)
+test_carets_past_another_views_edit :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	e := pair_editor("a.odin", "one two three|")
+	defer destroy_text_editor(e)
+	other := new(Editor)
+	defer free(other)
+	editor_attach(e)
+	editor_attach(other)
+	view_join(other, e.doc)
+	defer delete(other.sels)
+	defer textedit.col_table_destroy(&other.col_table)
+	end := buffer.length(e.buf)
+	append(&other.sels, textedit.Selection{4, 7, -1}, textedit.Selection{end, end, -1})
+
+	textedit.set_single_selection(e, {3, end, -1})
+	tv_key(e, sdl.K_DELETE)
+	testing.expect_value(t, tv_shown(other), "one|")
+
+	tv_key(other, sdl.K_LEFT, sdl.KMOD_CTRL)
+	testing.expect_value(t, tv_shown(other), "|one")
+	tv_key(other, sdl.K_RIGHT, sdl.KMOD_CTRL)
+	tv_key(other, sdl.K_RETURN)
+	tv_type(other, "x")
+	testing.expect_value(t, tv_shown(other), "one\nx|")
+	testing.expect_value(t, tv_shown(e), "one|\nx")
 }

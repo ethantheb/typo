@@ -358,6 +358,7 @@ test_restart_plan_handed_over :: proc(t: ^testing.T) {
 @(private = "file")
 Endpoint :: struct {
 	server:      ipc.Server,
+	permitted:   Permissions_Fixture,
 	saved_roots: [dynamic]Control_Root,
 	sent:        Sent,
 	sender:      ^thread.Thread,
@@ -375,10 +376,11 @@ Sent :: struct {
 
 @(private = "file")
 endpoint_begin :: proc(t: ^testing.T, e: ^Endpoint, pane: u32) -> bool {
+	permissions_begin(&e.permitted)
 	sync.lock(&roots.mutex)
 	e.saved_roots = roots.list
 	roots.list = make([dynamic]Control_Root)
-	append(&roots.list, Control_Root{pane, os.get_pid()})
+	append(&roots.list, Control_Root{{pane, .Terminal}, os.get_pid()})
 	sync.unlock(&roots.mutex)
 
 	started := ipc.server_start(&e.server, nil, nil, control_answer)
@@ -397,10 +399,8 @@ endpoint_end :: proc(e: ^Endpoint) {
 	roots.list = e.saved_roots
 	sync.unlock(&roots.mutex)
 
-	// The queue requests went through, grown on the connections' threads
-	sync.guard(&jobs.mutex)
-	delete(jobs.queue)
-	jobs.queue = nil
+	// With the queue requests went through, grown on the connections' threads
+	permissions_end(&e.permitted)
 }
 
 

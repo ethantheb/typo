@@ -1,19 +1,21 @@
 package editor
 
-// Change marks: beside an editor's line numbers, what its text changed against
-// the file's staged version, as VS Code and Zed show it (both compare with the
-// index, so a change staged loses its mark, and the marks are the diff of
-// changes the Git pane opens). A bar marks lines added or changed, a small
-// triangle where lines were removed. A press on one opens a menu (the context
-// menu's change items) to open the diff at that change, stage it or revert it
-// (one undo step, left unsaved).
+// Change marks: beside an editor's line numbers, what its text changed since
+// the last commit, as Zed shows it. A bar marks lines added or changed, a small
+// triangle where lines were removed; what is staged whole is hollow, so staging
+// a change doesn't take it out of view (change_parts.odin). A press on one shows
+// the change in place (git_inline.odin); a right-click opens a menu (the context
+// menu's change items) to open the diff at that change, stage it, unstage it or
+// revert it (what isn't staged of it, to the staged version: one undo step, left
+// unsaved).
 //
 // The diff loader's thread computes them (load_marks) from a snapshot of the
-// buffer and the staged blob, when the editor opens, once its edits rest
-// (MARKS_EDIT_DELAY) and after each new status, which may have changed the
-// index; a job whose blob and buffer version are the ones shown costs a blob
-// lookup. Untracked files have none, nor do files over LARGE_FILE_BYTES. Only
-// the marks of lines in view are drawn. Rendered Markdown doesn't draw them
+// buffer and HEAD's and the staged blob, when the editor opens, once its edits
+// rest (MARKS_EDIT_DELAY) and after each new status, which may have changed
+// either; a job whose blobs and buffer version are the ones shown costs two blob
+// lookups. A file HEAD doesn't have is compared with its staged version.
+// Untracked files have none, nor do files over LARGE_FILE_BYTES. Only the marks
+// of lines in view are drawn. Rendered Markdown doesn't draw them
 
 import "core:math"
 import "core:slice"
@@ -45,16 +47,17 @@ Change_Kind :: enum u8 {
 	Removed,
 }
 
-// A change: the staged version's lines [old_lo, old_hi) are the editor's
-// [new_lo, new_hi)
+// A change of the marks
 Change_Hunk :: struct {
-	using lines:      diff.Line_Hunk,
-	base_lo, base_hi: int, // the bytes the staged lines take in the staged text
-	text_lo, text_hi: int, // where a copy of them is in Change_Marks.old
+	using change: Change,
+	first:        int,    // its first removed line's place in Removed_Lines.starts
+	head:         [2]int, // HEAD's bytes, for unstaging: where they are in Change_Marks.texts
+	staged:       [2]int, // the staged bytes, for reverting: the same
 }
 
-// What marks are of: the staged blob and the buffer's version
+// What marks are of: HEAD's blob, the staged one and the buffer's version
 Marks_Signature :: struct {
+	head:    git.Oid, // the staged one's when HEAD hasn't the file
 	base:    git.Oid,
 	found:   bool, // the index has the file
 	version: u64,
@@ -63,8 +66,10 @@ Marks_Signature :: struct {
 // An editor's change marks (Editor.changes)
 Change_Marks :: struct {
 	id:         u64,           // for the loader; never reused, 0 until first asked for
-	hunks:      []Change_Hunk, // owned; by line
-	old:        []u8,          // owned; the staged lines each hunk replaces
+	hunks:      []Change_Hunk,   // owned; by line
+	removed:    ^Removed_Lines,  // a reference; HEAD's lines each hunk replaces
+	new_words:  []Word_Span,     // owned; what changed within changed lines, by line
+	texts:      []u8,            // owned; what unstaging and reverting put back
 	signature:  Marks_Signature,
 	endings:    diff.Endings,  // the editor's text's (at the signature's version)
 	known:      bool,          // `signature` is a load's
@@ -94,7 +99,20 @@ Marks_Result :: struct {
 	signature: Marks_Signature,
 	endings:   diff.Endings,
 	hunks:     []Change_Hunk, // owned
-	old:       []u8,          // owned
+	removed:   Removed_Lines, // owned
+	new_words: []Word_Span,   // owned
+	texts:     []u8,          // owned
+}
+
+// HEAD's lines the marks' changes replace, one change after another, with
+// their changed words: the marks' and, while it shows them, an expanded
+// change's gap's (counting references), so a gap keeps its lines when newer
+// marks land
+Removed_Lines :: struct {
+	refs:   int,
+	text:   []u8,        // owned
+	starts: []int,       // owned; where each line starts in `text`, then the end
+	words:  []Word_Span, // owned; changed words, by line in HEAD's text
 }
 
 // A change a menu was opened on: a hunk of the marks of one generation
@@ -117,7 +135,9 @@ marks_job_destroy :: proc(job: ^Marks_Job) {
 
 marks_result_destroy :: proc(r: ^Marks_Result) {
 	delete(r.hunks)
-	delete(r.old)
+	removed_lines_free(&r.removed)
+	delete(r.new_words)
+	delete(r.texts)
 	r^ = {}
 }
 
@@ -125,8 +145,44 @@ marks_result_destroy :: proc(r: ^Marks_Result) {
 // Frees an editor's marks (closing it)
 change_marks_destroy :: proc(m: ^Change_Marks) {
 	delete(m.hunks)
-	delete(m.old)
+	removed_release(m.removed)
+	delete(m.new_words)
+	delete(m.texts)
 	m^ = {}
+}
+
+
+// Another holder of removed lines
+removed_retain :: proc(r: ^Removed_Lines) -> ^Removed_Lines {
+	if r != nil do r.refs += 1
+	return r
+}
+
+
+// A holder lets go of removed lines; the last frees them
+removed_release :: proc(r: ^Removed_Lines) {
+	if r == nil do return
+
+	r.refs -= 1
+	if r.refs > 0 do return
+	removed_lines_free(r)
+	free(r)
+}
+
+
+@(private = "file")
+removed_lines_free :: proc(r: ^Removed_Lines) {
+	delete(r.text)
+	delete(r.starts)
+	delete(r.words)
+	r^ = {}
+}
+
+
+// Line k of removed lines, without its line break
+removed_line :: proc(r: ^Removed_Lines, k: int) -> string {
+	line := string(r.text[r.starts[k]:r.starts[k + 1]])
+	return strings.trim_right(line, "\r\n")
 }
 
 
@@ -156,30 +212,25 @@ git_marks_frame :: proc() {
 		marks_landed(e, &r)
 	}
 
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.status == .Text {
-			follow_text(e)
-		}
+	for d in all_documents() {
+		if d.status == .Text do follow_text(d.views[0])
 	}
 }
 
 
-// A new status: the index may have changed, so every editor's marks load
-// again (an unchanged blob costs only its lookup)
+// A new status: HEAD or the index may have changed, so every editor's marks
+// load again (unchanged blobs cost only their lookup)
 git_marks_follow_status :: proc() {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor do e.changes.stale = true
+	for d in all_documents() {
+		d.changes.stale = true
 	}
 }
 
 
 // Whether frames must keep coming: an editor's edits wait to rest
 git_marks_busy :: proc() -> bool {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.status == .Text && e.changes.edited_at != {} {
+	for d in all_documents() {
+		if d.status == .Text && d.changes.edited_at != {} {
 			return true
 		}
 	}
@@ -189,10 +240,9 @@ git_marks_busy :: proc() -> bool {
 
 @(private = "file")
 editor_with_marks :: proc(id: u64) -> ^Editor {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.status == .Text && e.changes.id == id {
-			return e
+	for d in all_documents() {
+		if d.status == .Text && d.changes.id == id {
+			return d.views[0]
 		}
 	}
 	return nil
@@ -221,6 +271,7 @@ follow_text :: proc(e: ^Editor) {
 		if m.known || m.serial != 0 {
 			drop_marks(m)
 		}
+		m.edited_at = {}
 		m.stale = true
 		return
 	}
@@ -250,8 +301,10 @@ follow_text :: proc(e: ^Editor) {
 @(private = "file")
 drop_marks :: proc(m: ^Change_Marks) {
 	delete(m.hunks)
-	delete(m.old)
-	m.hunks, m.old = nil, nil
+	removed_release(m.removed)
+	delete(m.new_words)
+	delete(m.texts)
+	m.hunks, m.removed, m.new_words, m.texts = nil, nil, nil, nil
 	m.signature, m.known = {}, false
 	m.serial = 0
 	m.generation += 1
@@ -271,7 +324,7 @@ post_marks :: proc(e: ^Editor, rel: string) {
 		serial  = m.serial,
 		workdir = strings.clone(g.git.info.workdir),
 		rel     = strings.clone(rel),
-		snap    = buffer.snapshot(&e.buf),
+		snap    = buffer.snapshot(e.buf),
 	}
 	if m.known do job.known = m.signature
 
@@ -290,9 +343,15 @@ marks_landed :: proc(e: ^Editor, r: ^Marks_Result) {
 	if r.unchanged do return
 
 	delete(m.hunks)
-	delete(m.old)
+	removed_release(m.removed)
+	delete(m.new_words)
+	delete(m.texts)
 	m.hunks, r.hunks = r.hunks, nil
-	m.old, r.old = r.old, nil
+	m.new_words, r.new_words = r.new_words, nil
+	m.texts, r.texts = r.texts, nil
+	m.removed = new_clone(r.removed)
+	m.removed.refs = 1
+	r.removed = {}
 	m.signature = r.signature
 	m.endings = r.endings
 	m.known = true
@@ -302,8 +361,8 @@ marks_landed :: proc(e: ^Editor, r: ^Marks_Result) {
 
 // --- The loader thread -------------------------------------------------------------
 
-// An editor's text against the file's staged version (on the loader's thread;
-// at once without it). `cached` is a repository the caller keeps open
+// An editor's text against HEAD's version of the file and the staged one (on
+// the loader's thread; at once without it). `cached` is a repository the caller keeps open
 load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result) {
 	r.id, r.serial = job.id, job.serial
 	r.signature.version = job.snap.version
@@ -318,55 +377,102 @@ load_marks :: proc(job: ^Marks_Job, cached: ^git.Repo = nil) -> (r: Marks_Result
 		if !found do return
 	}
 
-	// The staged blob: nothing more when the editor shows marks of it already
+	// The blobs: nothing more when the editor shows marks of them already
 	r.signature.base, r.signature.found = git.version_id(repo, job.rel, .Index)
+	head_id, in_head := git.version_id(repo, job.rel, .Head)
+	r.signature.head = in_head ? head_id : r.signature.base
 	if known, ok := job.known.?; ok && known == r.signature {
 		r.unchanged = true
 		return
 	}
 	if !r.signature.found do return
 
-	// The two texts, unless either is binary
+	// The texts, unless one is binary; HEAD's only when it isn't the staged one
 	temp := context.temp_allocator
-	staged, _, found, problem := git.read_version(repo, job.rel, .Index, temp)
+	staged_text, _, found, problem := git.read_version(repo, job.rel, .Index, temp)
 	if !found || problem != "" {
 		return
 	}
+	any_staged := r.signature.head != r.signature.base
+	head_text := staged_text
+	if any_staged {
+		head_text, _, found, problem = git.read_version(repo, job.rel, .Head, temp)
+		if !found || problem != "" {
+			return
+		}
+	}
 	text := buffer.snapshot_read_alloc(&job.snap, 0, job.snap.length, temp)
-	if is_binary(staged) || is_binary(text) {
+	if is_binary(head_text) || is_binary(staged_text) || is_binary(text) {
 		return
 	}
 
-	// Each change, with a copy of the staged lines it replaces, as hunk_bytes
-	// finds them in the staged text
-	hunks, _, _ := diff.line_hunks(staged, text, temp)
-	base: buffer.Buffer
-	buffer.buffer_init(&base, slice.clone(staged))
-	defer buffer.buffer_destroy(&base)
+	// The changes
+	staged_buf, head_buf, now: buffer.Buffer
+	buffer.buffer_init(&staged_buf, slice.clone(staged_text))
+	buffer.buffer_init(&now, slice.clone(text))
+	defer buffer.buffer_destroy(&staged_buf)
+	defer buffer.buffer_destroy(&now)
+	head := &staged_buf
+	if any_staged {
+		buffer.buffer_init(&head_buf, slice.clone(head_text))
+		head = &head_buf
+	}
+	defer if any_staged do buffer.buffer_destroy(&head_buf)
 
+	changes := changes_between(head, &staged_buf, &now, head_text, staged_text, text)
+	defer delete(changes)
+
+	// Each with a copy of HEAD's lines it replaces and where each starts (one
+	// reaching the text's end has the line break before its first line), and
+	// of what unstaging and reverting it put back
 	r.endings = diff.endings(text)
 	old := make([dynamic]u8)
-	r.hunks = make([]Change_Hunk, len(hunks))
-	for h, i in hunks {
-		lo, hi := hunk_bytes(&base, h.old_lo, h.old_hi)
-		r.hunks[i] = {
-			lines   = h,
-			base_lo = lo,
-			base_hi = hi,
-			text_lo = len(old),
-			text_hi = len(old) + hi - lo,
+	texts := make([dynamic]u8)
+	starts := make([dynamic]int)
+	r.hunks = make([]Change_Hunk, len(changes))
+	for c, i in changes {
+		h := &r.hunks[i]
+		h.change = c
+		h.first = len(starts)
+
+		lo, hi := hunk_bytes(head, c.old_lo, c.old_hi)
+		for line in c.old_lo ..< c.old_hi {
+			append(&starts, len(old) + buffer.line_start(head, line) - lo)
 		}
-		append(&old, ..staged[lo:hi])
+		append(&old, ..head_text[lo:hi])
+
+		if .Staged in c.parts {
+			lo, hi = hunk_bytes(head, c.whole.old_lo, c.whole.old_hi)
+			h.head = append_text(&texts, head_text[lo:hi])
+		}
+		if .Unstaged in c.parts {
+			h.staged = append_text(&texts, staged_text[c.base_lo:c.base_hi])
+		}
 	}
-	r.old = old[:]
+	append(&starts, len(old))
+	r.removed = {text = old[:], starts = starts[:]}
+	r.texts = texts[:]
+
+	// The words changed within them
+	lines := make([]diff.Line_Hunk, len(changes), temp)
+	for c, i in changes do lines[i] = c.lines
+	r.removed.words, r.new_words = hunk_words(lines, head, &now)
 	return
+}
+
+
+// Adds text to a list of them, giving where it is there
+@(private = "file")
+append_text :: proc(texts: ^[dynamic]u8, text: []u8) -> [2]int {
+	start := len(texts)
+	append(texts, ..text)
+	return {start, len(texts)}
 }
 
 
 // --- Drawing and the pointer -------------------------------------------------------
 
 // The first change that ends at or after a line (removed lines at it included)
-@(private = "file")
 first_change_at :: proc(m: ^Change_Marks, line: int) -> int {
 	lo, hi := 0, len(m.hunks)
 	for lo < hi {
@@ -384,7 +490,7 @@ first_change_at :: proc(m: ^Change_Marks, line: int) -> int {
 // The change whose mark is under a point (logical pixels), or -1
 change_at :: proc(e: ^Editor, p: [2]f32) -> int {
 	m := &e.changes
-	if len(m.hunks) == 0 || !gfx.rect_contains(e.view, p) {
+	if len(m.hunks) == 0 || e.diff_side != nil || !gfx.rect_contains(e.view, p) {
 		return -1
 	}
 
@@ -393,17 +499,22 @@ change_at :: proc(e: ^Editor, p: [2]f32) -> int {
 		return -1
 	}
 
-	// Within a line, or near the boundary removed lines are at
+	// Within a line, in the gap of a change's removed lines, or near the
+	// boundary removed lines are at
 	lh := f64(text_line_height(e))
-	at := (f64(p.y - e.view.y) + e.scroll_y) / lh
-	line := int(math.floor(at))
+	y := f64(p.y - e.view.y) + e.scroll_y
+	line, in_gap := text_line_at(e, y)
+	at := f64(line) + (y - text_line_top(e, line)) / lh
 	for i := first_change_at(m, line - 1); i < len(m.hunks); i += 1 {
 		h := m.hunks[i]
 		if h.new_lo > line + 1 do break
 
-		if change_kind(h) == .Removed {
+		switch {
+		case in_gap:
+			if h.new_lo == line do return i
+		case change_kind(h) == .Removed:
 			if abs(at - f64(h.new_lo)) < 0.4 do return i
-		} else if line >= h.new_lo && line < h.new_hi {
+		case line >= h.new_lo && line < h.new_hi:
 			return i
 		}
 	}
@@ -412,17 +523,20 @@ change_at :: proc(e: ^Editor, p: [2]f32) -> int {
 
 
 // The change marks of lines [first, last), beside the line numbers. `b` and
-// `gutter` are in device pixels, `y0` is where line `first` is drawn and
-// `lh` a line's height there
+// `gutter` are in device pixels, `origin` is where the text's top is drawn
+// and `lh` a row's height there
 draw_change_marks :: proc(
 	e: ^Editor,
 	b: gfx.Rect,
 	gutter: f32,
 	first, last: int,
-	y0, lh, scale: f32,
+	origin: f64,
+	lh, scale: f32,
 ) {
 	m := &e.changes
-	if len(m.hunks) == 0 do return
+	if len(m.hunks) == 0 || e.diff_side != nil {
+		return
+	}
 
 	hovered := -1
 	if ui_interactive() do hovered = change_at(e, g.mouse_pos)
@@ -437,21 +551,64 @@ draw_change_marks :: proc(
 		width: f32 = i == hovered ? MARK_HOVER_WIDTH : MARK_WIDTH
 		w := max(math.round(width * scale), 1)
 
-		// Removed lines: a triangle pointing at the boundary they were at
+		// Removed lines: a bar along them when shown, else a triangle
+		// pointing at the boundary they were at
+		y, _ := text_row_px(e, h.new_lo, origin, lh)
+		hollow := .Unstaged not_in h.parts
+		shown := shown_rows(e, h)
+		if shown > 0 {
+			y_gap := y - math.round(f32(shown) * lh)
+			bar := gfx.Rect{right - w, y_gap, w, y - y_gap}
+			draw_mark_bar(bar, gfx.theme.git_deleted, hollow, scale)
+		}
 		if kind == .Removed {
-			y := math.round(y0 + f32(h.new_lo - first) * lh)
+			if shown > 0 do continue
 			size := math.round((i == hovered ? 5 : 4) * scale)
-			x := right - w
-			gfx.fill_triangle({x, y - size}, {x + size * 1.25, y}, {x, y + size}, color)
+			draw_mark_triangle({right - w, y}, size, color, hollow, scale)
 			continue
 		}
 
 		top := max(h.new_lo, first)
 		bottom := min(h.new_hi, last)
-		y1 := math.round(y0 + f32(top - first) * lh)
-		y2 := math.round(y0 + f32(bottom - first) * lh)
-		gfx.fill_rect(right - w, y1, w, y2 - y1, color)
+		if bottom <= top do continue
+		y1, _ := text_row_px(e, top, origin, lh)
+		_, y2 := text_row_px(e, bottom - 1, origin, lh)
+		draw_mark_bar({right - w, y1, w, y2 - y1}, color, hollow, scale)
 	}
+}
+
+
+// A mark's bar (pixels): its outline only when `hollow`
+@(private = "file")
+draw_mark_bar :: proc(r: gfx.Rect, color: clay.Color, hollow: bool, scale: f32) {
+	line := max(math.round(scale), 1)
+	if !hollow || r.h <= 2 * line {
+		gfx.fill_rect(r.x, r.y, r.w, r.h, color)
+		return
+	}
+
+	gfx.fill_rect(r.x, r.y, line, r.h, color)
+	gfx.fill_rect(r.x + r.w - line, r.y, line, r.h, color)
+	gfx.fill_rect(r.x + line, r.y, r.w - 2 * line, line, color)
+	gfx.fill_rect(r.x + line, r.y + r.h - line, r.w - 2 * line, line, color)
+}
+
+
+// A mark's triangle, pointing right from the middle of its left side `at`
+// (pixels): its outline only when `hollow`
+@(private = "file")
+draw_mark_triangle :: proc(at: [2]f32, size: f32, color: clay.Color, hollow: bool, scale: f32) {
+	x, y := at.x, at.y
+	width := size * 1.25
+	if !hollow {
+		gfx.fill_triangle({x, y - size}, {x + width, y}, {x, y + size}, color)
+		return
+	}
+
+	line := max(math.round(scale), 1)
+	gfx.fill_line({x, y - size}, {x + width, y}, line, color)
+	gfx.fill_line({x + width, y}, {x, y + size}, line, color)
+	gfx.fill_line({x, y - size}, {x, y + size}, line, color)
 }
 
 
@@ -486,24 +643,37 @@ change_of :: proc(e: ^Editor, ref: Change_Ref, current: bool) -> (h: Change_Hunk
 
 // What a change's menu says it is about (static)
 change_title :: proc(e: ^Editor, hunk: int) -> string {
-	switch change_kind(e.changes.hunks[hunk]) {
-	case .Added:    return "Added lines"
-	case .Modified: return "Changed lines"
-	case .Removed:  return "Removed lines"
+	h := e.changes.hunks[hunk]
+	titles := CHANGE_TITLES[change_kind(h)]
+	switch h.parts {
+	case {.Staged}:            return titles[1]
+	case {.Staged, .Unstaged}: return titles[2]
 	}
-	return ""
+	return titles[0]
 }
 
 
-// Puts a change's lines back as they are staged, as one undo step
+// A change's title: not staged, staged and partly staged
+@(private = "file")
+CHANGE_TITLES := [Change_Kind][3]string {
+	.Added    = {"Added lines", "Added lines, staged", "Added lines, partly staged"},
+	.Modified = {"Changed lines", "Changed lines, staged", "Changed lines, partly staged"},
+	.Removed  = {"Removed lines", "Removed lines, staged", "Removed lines, partly staged"},
+}
+
+
+// Puts a change's lines back as they are staged, as one undo step: what isn't
+// staged of it goes
 git_change_revert :: proc(e: ^Editor, ref: Change_Ref) {
 	uitime.timed(&git_ui)
 	h, ok := change_of(e, ref, current = true)
-	if !ok do return
+	if !ok || .Unstaged not_in h.parts {
+		return
+	}
 
 	// The staged lines with the text's line endings
-	lo, hi := hunk_bytes(&e.buf, h.new_lo, h.new_hi)
-	old := e.changes.old[h.text_lo:h.text_hi]
+	lo, hi := hunk_bytes(e.buf, h.whole.new_lo, h.whole.new_hi)
+	old := e.changes.texts[h.staged[0]:h.staged[1]]
 	text := diff.with_endings(old, e.changes.endings, context.temp_allocator)
 	edit := textedit.Text_Edit{lo = lo, hi = hi, text = string(text)}
 	textedit.apply_edits(e, .Other, {edit}, reveal = false)
@@ -515,17 +685,33 @@ git_change_stage :: proc(e: ^Editor, ref: Change_Ref) {
 	uitime.timed(&git_ui)
 	h, ok := change_of(e, ref, current = true)
 	rel, in_repo := marks_file(e)
-	if !ok || !in_repo {
+	if !ok || !in_repo || .Unstaged not_in h.parts {
 		return
 	}
 
-	lo, hi := hunk_bytes(&e.buf, h.new_lo, h.new_hi)
-	text := buffer.read_alloc(&e.buf, lo, hi)
+	lo, hi := hunk_bytes(e.buf, h.whole.new_lo, h.whole.new_hi)
+	text := buffer.read_alloc(e.buf, lo, hi)
 	git_splice_index(rel, e.changes.signature.base, h.base_lo, h.base_hi, text)
 }
 
 
-// Opens the diff of the file's changes beside the editor, at the change
+// Unstages a change: HEAD's lines take the staged ones' place in the index.
+// The editor's text stays
+git_change_unstage :: proc(e: ^Editor, ref: Change_Ref) {
+	uitime.timed(&git_ui)
+	h, ok := change_of(e, ref, current = false)
+	rel, in_repo := marks_file(e)
+	if !ok || !in_repo || .Staged not_in h.parts {
+		return
+	}
+
+	text := e.changes.texts[h.head[0]:h.head[1]]
+	git_splice_index(rel, e.changes.signature.base, h.base_lo, h.base_hi, text)
+}
+
+
+// Opens the diff the change is in beside the editor, at the change: the file's
+// changes, or the staged ones once all of it is staged
 git_change_open_diff :: proc(p: ^Pane, e: ^Editor, ref: Change_Ref) {
 	uitime.timed(&git_ui)
 	h, ok := change_of(e, ref, current = false)
@@ -534,5 +720,6 @@ git_change_open_diff :: proc(p: ^Pane, e: ^Editor, ref: Change_Ref) {
 		return
 	}
 
-	git_open_diff(rel, .Changes, focus = false, beside = p, line = h.new_lo)
+	area: git.Area = .Unstaged in h.parts ? .Changes : .Staged
+	git_open_diff(rel, area, focus = false, beside = p, line = h.new_lo)
 }

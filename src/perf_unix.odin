@@ -13,6 +13,9 @@ Gpu_Counter :: struct {}
 send_window_to_back :: proc(hwnd: rawptr) {}
 
 
+minimize_window_quietly :: proc(hwnd: rawptr, minimized: bool) {}
+
+
 process_cpu_ns :: proc() -> i64 {
 	ru: posix.rusage
 	if posix.getrusage(.SELF, &ru) != .OK do return 0
@@ -28,6 +31,12 @@ timeval_ns :: proc(t: posix.timeval) -> i64 {
 
 
 process_age_ns :: proc() -> i64 {return -1}
+
+
+// Whether stdout is a terminal, which takes escape codes
+console_takes_colors :: proc() -> bool {
+	return bool(posix.isatty(posix.STDOUT_FILENO))
+}
 
 
 gpu_counter_open  :: proc() -> Gpu_Counter {return {}}

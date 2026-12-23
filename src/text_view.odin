@@ -89,17 +89,37 @@ text_line_height :: proc(v: ^textedit.View) -> int {
 }
 
 
-// The gutter's width, the anchor line put back in place after a zoom, and the
-// widest line measured over the lines then in view
+// Where a line's top is, in logical pixels from the text's top: the lines and
+// the gaps above it (text_gaps.odin)
+text_line_top :: proc(e: ^Editor, line: int) -> f64 {
+	lh := f64(text_line_height(e))
+	return (f64(line) + gaps_rows_through(&e.gaps, line)) * lh
+}
+
+
+// The line at `y` logical pixels from the text's top, within the text, and
+// whether `y` is in a gap above it rather than on the line
+text_line_at :: proc(e: ^Editor, y: f64) -> (line: int, in_gap: bool) {
+	lh := f64(text_line_height(e))
+	at, gap := gaps_line_at(&e.gaps, max(y, 0) / lh)
+	return clamp(at, 0, buffer.line_count(e.buf) - 1), gap >= 0
+}
+
+
+// The gutter's width, the gaps a frame further open or closed, the anchor
+// line put back in place after a zoom, and the widest line measured over the
+// lines then in view
 @(private = "file")
 text_frame_begin :: proc(v: ^textedit.View) {
 	e := editor_of(v)
-	digits := len(fmt.tprintf("%d", buffer.line_count(&e.buf)))
+	digits := len(fmt.tprintf("%d", buffer.line_count(e.buf)))
 	e.gutter_w = f32(max(digits, 3)) * e.char_w + 28
 
+	inline_frame(e)
+	gaps_frame(e)
 	if a, ok := v.anchor.?; ok {
 		v.anchor = nil
-		y := f64(a.line * text_line_height(v)) - a.y
+		y := text_line_top(e, a.line) - a.y
 		textedit.scroll_to(v, clamp(y, 0, text_max_scroll(v)))
 	}
 
@@ -107,18 +127,42 @@ text_frame_begin :: proc(v: ^textedit.View) {
 }
 
 
+// Opens and closes the gaps a frame further; those above the view's top move
+// the scroll with them, so what shows stays where it is
+@(private = "file")
+gaps_frame :: proc(e: ^Editor) {
+	if !e.gaps.moving do return
+
+	lh := f64(text_line_height(e))
+	t := g.settings.smooth_scroll ? scroll_ease_step() : 1
+	grown := gaps_step(&e.gaps, t, e.scroll_y / lh) * lh
+	e.scroll_y += grown
+	e.target_y += grown
+}
+
+
 // The caret's line if it is in view, else the top line
 @(private = "file")
 text_anchor :: proc(v: ^textedit.View) -> textedit.Anchor {
+	e := editor_of(v)
 	lh := f64(text_line_height(v))
-	caret := buffer.offset_to_line(&v.buf, v.sels[v.primary].head)
-	caret_y := f64(caret) * lh - v.scroll_y
+	caret := buffer.offset_to_line(v.buf, v.sels[v.primary].head)
+	caret_y := text_line_top(e, caret) - v.scroll_y
 	if caret_y >= 0 && caret_y + lh <= f64(v.view.h) {
 		return {caret, caret_y}
 	}
 
-	top := int(v.scroll_y / lh)
-	return {top, f64(top) * lh - v.scroll_y}
+	top, _ := text_line_at(e, v.scroll_y)
+	return {top, text_line_top(e, top) - v.scroll_y}
+}
+
+
+// The lines in view, [first, last): from the one at the top (or below the
+// gap there) to one past the bottom
+text_lines_in_view :: proc(e: ^Editor) -> (first, last: int) {
+	first, _ = text_line_at(e, e.scroll_y)
+	bottom, _ := text_line_at(e, e.scroll_y + f64(e.view.h))
+	return first, min(bottom + 2, buffer.line_count(e.buf))
 }
 
 
@@ -126,10 +170,8 @@ text_anchor :: proc(v: ^textedit.View) -> textedit.Anchor {
 // this version of the document already
 measure_view :: proc(e: ^Editor) {
 	w := &e.widest
-	lh := text_line_height(e)
-	count := buffer.line_count(&e.buf)
-	first := min(int(e.scroll_y) / lh, count - 1)
-	last := min(first + int(e.view.h) / lh + 2, count)
+	count := buffer.line_count(e.buf)
+	first, last := text_lines_in_view(e)
 
 	same_lines := w.first == first && w.last == last
 	if same_lines && w.version == e.buf.version {
@@ -137,8 +179,8 @@ measure_view :: proc(e: ^Editor) {
 	}
 	w.version, w.first, w.last = e.buf.version, first, last
 
-	lo := buffer.line_start(&e.buf, first)
-	hi := last < count ? buffer.line_start(&e.buf, last) : buffer.length(&e.buf)
+	lo := buffer.line_start(e.buf, first)
+	hi := last < count ? buffer.line_start(e.buf, last) : buffer.length(e.buf)
 	for l, i in visible_lines(e, first, last, lo, hi) {
 		widen(e, first + i, l.text)
 	}
@@ -181,8 +223,8 @@ text_frame_end :: proc(v: ^textedit.View) {
 	e := editor_of(v)
 	if e.md == nil do return
 
-	last := int(e.scroll_y + f64(e.view.h)) / text_line_height(e) + 1
-	markdown.doc_update(e.md, &e.buf, last + markdown.LOOKAHEAD_LINES, markdown.PARSE_BUDGET)
+	_, last := text_lines_in_view(e)
+	markdown.doc_update(e.md, e.buf, last + markdown.LOOKAHEAD_LINES, markdown.PARSE_BUDGET)
 }
 
 
@@ -193,8 +235,7 @@ text_offset_at :: proc(v: ^textedit.View, p: [2]f32) -> int {
 	y := f64(p.y - e.view.y) + e.scroll_y
 	if y < 0 do return 0
 
-	line := int(y) / text_line_height(e)
-	line = clamp(line, 0, buffer.line_count(&e.buf) - 1)
+	line, _ := text_line_at(e, y)
 	text, start := textedit.line_text(e, line)
 
 	col := int((p.x - e.view.x - e.gutter_w - TEXT_MARGIN + e.scroll_x) / e.char_w + 0.5)
@@ -208,7 +249,7 @@ text_grid_at :: proc(v: ^textedit.View, p: [2]f32) -> [2]int {
 	e := editor_of(v)
 
 	y := f64(p.y - e.view.y) + e.scroll_y
-	line := clamp(int(max(y, 0)) / text_line_height(e), 0, buffer.line_count(&e.buf) - 1)
+	line, _ := text_line_at(e, y)
 	col := int((p.x - e.view.x - e.gutter_w - TEXT_MARGIN + e.scroll_x) / e.char_w + 0.5)
 	return {line, max(col, 0)}
 }
@@ -222,8 +263,10 @@ text_char_at :: proc(v: ^textedit.View, p: [2]f32) -> (offset: int, ok: bool) {
 
 	y := f64(p.y - e.view.y) + e.scroll_y
 	if y < 0 do return
-	line := int(y) / text_line_height(e)
-	if line >= buffer.line_count(&e.buf) do return
+	line, in_gap := text_line_at(e, y)
+	if in_gap || y >= text_line_top(e, line) + f64(text_line_height(e)) {
+		return
+	}
 
 	x := p.x - e.view.x - e.gutter_w - TEXT_MARGIN + e.scroll_x
 	if x < 0 do return
@@ -231,10 +274,10 @@ text_char_at :: proc(v: ^textedit.View, p: [2]f32) -> (offset: int, ok: bool) {
 
 	// The line up to that column: a column takes at most 4 bytes, so a long
 	// line isn't read whole every frame the pointer is over it
-	start := buffer.line_start(&e.buf, line)
-	end := buffer.line_end(&e.buf, line)
+	start := buffer.line_start(e.buf, line)
+	end := buffer.line_end(e.buf, line)
 	n := min(end - start, (col + 1) * 4)
-	text := string(buffer.read_alloc(&e.buf, start, start + n))
+	text := string(buffer.read_alloc(e.buf, start, start + n))
 
 	i := textedit.byte_at_col(text, col)
 	if i >= len(text) do return
@@ -248,8 +291,8 @@ text_char_rect :: proc(v: ^textedit.View, offset: int) -> (r: gfx.Rect, ok: bool
 	e := editor_of(v)
 	lh := text_line_height(e)
 
-	line := buffer.offset_to_line(&e.buf, offset)
-	y := e.view.y + f32(f64(line * lh) - e.scroll_y)
+	line := buffer.offset_to_line(e.buf, offset)
+	y := e.view.y + f32(text_line_top(e, line) - e.scroll_y)
 	if y + f32(lh) < e.view.y || y > e.view.y + e.view.h {
 		return
 	}
@@ -266,8 +309,9 @@ text_char_rect :: proc(v: ^textedit.View, offset: int) -> (r: gfx.Rect, ok: bool
 @(private = "file")
 text_press :: proc(v: ^textedit.View, p: [2]f32, mods: sdl.Keymod, clicks: int) -> bool {
 	e := editor_of(v)
+	if inline_buttons_at(e, p) do return true
 	if hunk := change_at(e, p); hunk >= 0 {
-		open_change_menu(e, hunk)
+		inline_toggle_mark(e, hunk)
 		return true
 	}
 	if mods & sdl.KMOD_CTRL == {} || clicks != 1 {
@@ -306,7 +350,7 @@ definition_link :: proc(e: ^Editor, p: [2]f32) -> (lo, hi: int, ok: bool) {
 	if langs.client_with(&e.lsp, .Definition) == nil do return
 
 	lo, hi = textedit.word_at(e, offset)
-	return lo, hi, hi > lo && textedit.is_word_byte(buffer.byte_at(&e.buf, offset))
+	return lo, hi, hi > lo && textedit.is_word_byte(buffer.byte_at(e.buf, offset))
 }
 
 
@@ -321,7 +365,9 @@ text_over_text :: proc(v: ^textedit.View, p: [2]f32) -> bool {
 // The last line can scroll to the top
 @(private = "file")
 text_max_scroll :: proc(v: ^textedit.View) -> f64 {
-	return max(f64((buffer.line_count(&v.buf) - 1) * text_line_height(v)), 0)
+	e := editor_of(v)
+	end := text_line_top(e, buffer.line_count(v.buf)) - f64(text_line_height(e))
+	return max(end, 0)
 }
 
 
@@ -352,11 +398,11 @@ text_scroll_step :: proc(v: ^textedit.View) -> f64 {
 text_reveal :: proc(v: ^textedit.View) {
 	e := editor_of(v)
 	head := e.sels[e.primary].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 
 	// Vertically: the caret's line
 	lh := f64(text_line_height(e))
-	top := f64(line) * lh
+	top := text_line_top(e, line)
 	ty, tx := e.target_y, e.target_x
 	h := f64(e.view.h)
 	outside := top < ty || top + lh > ty + h
@@ -382,7 +428,7 @@ text_reveal :: proc(v: ^textedit.View) {
 
 @(private = "file")
 text_same_row :: proc(v: ^textedit.View, a, b: int) -> bool {
-	return buffer.offset_to_line(&v.buf, a) == buffer.offset_to_line(&v.buf, b)
+	return buffer.offset_to_line(v.buf, a) == buffer.offset_to_line(v.buf, b)
 }
 
 
@@ -410,8 +456,8 @@ text_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, c
 	case .Page_Down: return vertical(v, s, page_lines(v))
 	case .Home:      return smart_home(v, s.head), -1
 	case .End:
-		line := buffer.offset_to_line(&v.buf, s.head)
-		return buffer.line_end(&v.buf, line), -1
+		line := buffer.offset_to_line(v.buf, s.head)
+		return buffer.line_end(v.buf, line), -1
 	}
 	return s.head, -1
 }
@@ -423,13 +469,13 @@ text_move :: proc(v: ^textedit.View, m: textedit.Move, s: Selection) -> (head, c
 @(private = "file")
 vertical :: proc(v: ^textedit.View, s: Selection, lines: int) -> (head, col: int) {
 	table := &editor_of(v).col_table
-	line := buffer.offset_to_line(&v.buf, s.head)
+	line := buffer.offset_to_line(v.buf, s.head)
 	col = s.col
 	if col < 0 do col = textedit.col_table_col(table, v, line, s.head)
 
 	target := line + lines
 	if target < 0 do return 0, col
-	if target >= buffer.line_count(&v.buf) do return buffer.length(&v.buf), col
+	if target >= buffer.line_count(v.buf) do return buffer.length(v.buf), col
 
 	return textedit.col_table_offset(table, v, target, col), col
 }
@@ -438,8 +484,8 @@ vertical :: proc(v: ^textedit.View, s: Selection, lines: int) -> (head, col: int
 // Home goes to the first non-blank character, or to column 0 if already there
 @(private = "file")
 smart_home :: proc(v: ^textedit.View, offset: int) -> int {
-	line := buffer.offset_to_line(&v.buf, offset)
-	start := buffer.line_start(&v.buf, line)
+	line := buffer.offset_to_line(v.buf, offset)
+	start := buffer.line_start(v.buf, line)
 	indent := textedit.col_table_indent(&editor_of(v).col_table, v, line)
 	return offset == start + indent ? start : start + indent
 }
@@ -471,7 +517,8 @@ tab_key :: proc(v: ^textedit.View, shift: bool) {
 	case textedit.selection_spans_lines(v): textedit.indent_lines(v, +1)
 	case v.indent.spaces > 0:
 		texts := make([]string, len(v.sels), context.temp_allocator)
-		for s, i in v.sels do texts[i] = textedit.indent_at(v, textedit.sel_lo(s))
+		table := &editor_of(v).col_table
+		for s, i in v.sels do texts[i] = textedit.indent_at(table, v, textedit.sel_lo(s))
 		textedit.apply(v, .Other, textedit.selection_ranges(v), texts)
 	case:
 		textedit.insert(v, "\t", .Other)
@@ -524,12 +571,15 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	text_x := b.x + gutter + TEXT_MARGIN * scale - e.scroll_x * scale
 	text_dy := math.round((lh - f32(ttf.GetFontHeight(font))) / 2)
 
-	// The lines and columns in view
-	line_count := buffer.line_count(&e.buf)
-	first := int(e.scroll_y) / line_height
+	// The lines and columns in view, each line's row in pixels
+	line_count := buffer.line_count(e.buf)
+	first, last := text_lines_in_view(e)
 	origin := textedit.scroll_origin(b.y, e.scroll_y, scale)
-	y0 := f32(origin + f64(first) * f64(lh)) // rows at round(y0 + i * lh)
-	last := min(first + int(b.h / lh) + 2, line_count)
+	tops := make([]f32, last - first, context.temp_allocator)
+	bottoms := make([]f32, last - first, context.temp_allocator)
+	for line, i in first ..< last {
+		tops[i], bottoms[i] = text_row_px(e, line, origin, lh)
+	}
 
 	first_col := int(e.scroll_x / e.char_w)
 	col_count := int((b.w - gutter) / adv) + 2
@@ -547,16 +597,16 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 
 	// Syntax highlights for all visible bytes in one call (capped like the
 	// visible text, for enormous lines)
-	hl_start := buffer.line_start(&e.buf, first)
-	hl_end := last < line_count ? buffer.line_start(&e.buf, last) : buffer.length(&e.buf)
+	hl_start := buffer.line_start(e.buf, first)
+	hl_end := last < line_count ? buffer.line_start(e.buf, last) : buffer.length(e.buf)
 	hl_len := min(hl_end, hl_start + textedit.MAX_LINE_SCAN) - hl_start
 	hl := make([]syntax.Highlight, hl_len, context.temp_allocator)
 	styles: []markdown.Text_Styles
 	if e.md != nil {
 		styles = make([]markdown.Text_Styles, len(hl), context.temp_allocator)
-		markdown.highlight_range(e.md, &e.buf, hl_start, hl, styles)
+		markdown.highlight_range(e.md, e.buf, hl_start, hl, styles)
 	} else {
-		syntax.highlight_range(&e.hl, &e.buf, hl_start, hl)
+		syntax.highlight_range(&e.hl, e.buf, hl_start, hl)
 	}
 
 	// By style: regular, bold, italic, bold italic (drawn bold)
@@ -569,7 +619,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	boxes: gfx.Box_Batch
 
 	primary := e.sels[e.primary]
-	primary_line := buffer.offset_to_line(&e.buf, primary.head)
+	primary_line := buffer.offset_to_line(e.buf, primary.head)
 
 	// The symbol under the pointer while Ctrl is held, underlined as a link
 	link_lo, link_hi := -1, -1
@@ -591,17 +641,33 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	bracket_a, bracket_b, brackets := matching_brackets(e)
 	mark_pad, mark_radius := gfx.selection_look(f32(editor_font_size(zoom)) * scale)
 
-	// Behind the text: the caret line, marks (search matches), the selected
-	// text elsewhere and the matching brackets
+	// Behind the text: the gaps' rows, the diff's shading, the caret line,
+	// marks (search matches), the selected text elsewhere and the matching
+	// brackets
+	paint := Gap_Paint {
+		b         = b,
+		gutter    = gutter,
+		text_x    = text_x,
+		adv       = adv,
+		lh        = lh,
+		text_dy   = text_dy,
+		origin    = origin,
+		scale     = scale,
+		font      = font,
+		first_col = first_col,
+		col_count = col_count,
+	}
+	draw_gaps(e, paint)
 	for l, i in lines {
 		line := first + i
-		y := math.round(y0 + f32(i) * lh)
+		y := tops[i]
 		end := l.start + len(l.text)
 		lc := &cols[i]
 
 		if line == primary_line && primary.anchor == primary.head {
 			gfx.fill_rect(b.x + gutter, y, b.w - gutter, lh, gfx.theme.current_line)
 		}
+		draw_line_diff(e, paint, line, l.text, y, bottoms[i])
 
 		// The marks in the columns drawn
 		if mark_on_line(e, l) {
@@ -622,7 +688,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 		// would take a scan
 		if needle != "" && len(l.text) <= OCCURRENCE_LINE_MAX {
 			col, pos := 0, 0
-			bottom := math.round(y0 + f32(i + 1) * lh)
+			bottom := bottoms[i]
 			for at in occurrences_in(l.text, needle, whole) {
 				col = cols_after(l.text, pos, at, col)
 				end_col := cols_after(l.text, at, at + len(needle), col)
@@ -657,15 +723,15 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	}
 	draw_rulers(b, gutter, text_x, adv, scale)
 
-	grid := Text_Grid{text_x, y0, adv, lh, drawn_cols, cut}
+	grid := Text_Grid{text_x, origin, adv, lh, tops, bottoms, drawn_cols, cut}
 	draw_selections(e, lines, cols, first, grid, scale)
 
 	// The text and what goes over it
 	for l, i in lines {
-		y := math.round(y0 + f32(i) * lh)
+		y := tops[i]
 		end := l.start + len(l.text)
 		lc := &cols[i]
-		row := Text_Row{lc, l.start, y}
+		row := Text_Row{lc, l.start, y, bottoms[i] - y}
 
 		// The text, run by run, and the characters drawn as shapes filling their
 		// cells, from the columns drawn
@@ -679,7 +745,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 			color := gfx.theme.syntax[run.hl]
 			if r, is_box := gfx.box_glyph_in(run.text); is_box {
 				x2 := math.round(text_x + f32(run.col + 1) * adv)
-				y2 := math.round(y0 + f32(i + 1) * lh)
+				y2 := bottoms[i]
 				gfx.box_batch_add(&boxes, r, x, y, x2 - x, y2 - y, box_line, color)
 				continue
 			}
@@ -719,10 +785,11 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 	// caret line's highlight continues across it
 	gfx.fill_rect(b.x, b.y, gutter, b.h, gfx.theme.gutter)
 	if primary.anchor == primary.head && primary_line >= first && primary_line < last {
-		y := math.round(y0 + f32(primary_line - first) * lh)
-		gfx.fill_rect(b.x, y, gutter, lh, gfx.theme.current_line)
+		i := primary_line - first
+		gfx.fill_rect(b.x, tops[i], gutter, bottoms[i] - tops[i], gfx.theme.current_line)
 	}
-	draw_change_marks(e, b, gutter, first, last, y0, lh, scale)
+	draw_gaps_gutter(e, paint)
+	draw_change_marks(e, b, gutter, first, last, origin, lh, scale)
 
 	// Line numbers use a smaller font, baseline-aligned with the text
 	num_font := gfx.text_get_font(&gfx.text_system, .Editor, gutter_font_size(zoom))
@@ -736,7 +803,7 @@ draw_text_view :: proc(v: ^textedit.View, b: gfx.Rect, scale: f32, caret_on: boo
 
 		w, h: i32
 		_ = ttf.GetTextSize(t, &w, &h)
-		y := math.round(y0 + f32(line - first) * lh)
+		y := tops[line - first]
 		color := line == primary_line ? gfx.theme.text_dim : gfx.theme.text_faint
 		gfx.draw_text(t, num_right - f32(w), y + num_dy, color)
 	}
@@ -871,22 +938,36 @@ draw_bracket_mark :: proc(font: ^ttf.Font, char: u8, cell: gfx.Rect, baseline: f
 
 
 // Where the lines in view are drawn, in pixels: the text's left (scrolled),
-// the first line's top, a column's width and a row's height; and the columns
-// whose places are worked out (textedit.Line_Cols)
+// where the text's top is drawn (origin), a column's width, a row's height
+// and each line's row (top and bottom); and the columns whose places are
+// worked out (textedit.Line_Cols)
 @(private = "file")
 Text_Grid :: struct {
-	text_x, y0, adv, lh: f32,
-	drawn:               [2]int,
-	cut:                 [2]f32, // the pixels of the columns usually worked out
+	text_x:        f32,
+	origin:        f64,
+	adv, lh:       f32,
+	tops, bottoms: []f32,
+	drawn:         [2]int,
+	cut:           [2]f32, // the pixels of the columns usually worked out
 }
 
 // A line in view as it is drawn: its columns, where it starts in the
-// document and its row's top (pixels)
+// document, its row's top and height (pixels)
 @(private = "file")
 Text_Row :: struct {
 	cols:  ^textedit.Line_Cols,
 	start: int,
-	y:     f32,
+	y, h:  f32,
+}
+
+
+// A line's row in pixels, top and bottom, for a text drawn from `origin`
+// with rows `lh` pixels tall
+text_row_px :: proc(e: ^Editor, line: int, origin: f64, lh: f32) -> (top, bottom: f32) {
+	at := f64(line) + gaps_rows_through(&e.gaps, line)
+	top = f32(math.round(origin + at * f64(lh)))
+	bottom = f32(math.round(origin + (at + 1) * f64(lh)))
+	return
 }
 
 
@@ -936,20 +1017,22 @@ draw_selections :: proc(
 			above_line := Visible_Line{text, start}
 			marks := line_marks(e, above_line)
 			above := textedit.line_cols(text, grid.drawn[0], grid.drawn[1], marks)
-			add_selection_row(&rows, above_line, &above, lo, hi, grid, -1)
+			top, bottom := text_row_px(e, first - 1, grid.origin, grid.lh)
+			add_selection_row(&rows, above_line, &above, lo, hi, grid, {top, bottom})
 		}
 
 		for i := reached; i < len(lines) && lines[i].start <= hi; i += 1 {
-			add_selection_row(&rows, lines[i], &cols[i], lo, hi, grid, i)
+			row := [2]f32{grid.tops[i], grid.bottoms[i]}
+			add_selection_row(&rows, lines[i], &cols[i], lo, hi, grid, row)
 		}
 		gfx.fill_selection(rows[:], pad, radius, gfx.theme.selection)
 	}
 }
 
 
-// Adds the part of line l (row i of the grid) that a selection [lo, hi]
-// covers, if any. A part past the columns drawn is drawn at their edge,
-// where it is out of sight; one wholly past them makes no row
+// Adds the part of line l (its row's top and bottom in pixels) that a
+// selection [lo, hi] covers, if any. A part past the columns drawn is drawn
+// at their edge, where it is out of sight; one wholly past them makes no row
 @(private = "file")
 add_selection_row :: proc(
 	rows: ^[dynamic]gfx.Rect,
@@ -957,7 +1040,7 @@ add_selection_row :: proc(
 	lc: ^textedit.Line_Cols,
 	lo, hi: int,
 	grid: Text_Grid,
-	i: int,
+	row: [2]f32,
 ) {
 	end := line_end(l)
 	if hi < l.start || lo > end {
@@ -977,9 +1060,7 @@ add_selection_row :: proc(
 		x2 = clamp(x2, grid.cut[0], grid.cut[1])
 	}
 
-	top := math.round(grid.y0 + f32(i) * grid.lh)
-	bottom := math.round(grid.y0 + f32(i + 1) * grid.lh)
-	append(rows, gfx.Rect{x1, top, x2 - x1, bottom - top})
+	append(rows, gfx.Rect{x1, row[0], x2 - x1, row[1] - row[0]})
 }
 
 
@@ -1123,7 +1204,7 @@ visible_lines :: proc(e: ^Editor, first, last, lo, hi: int) -> []Visible_Line {
 		return out
 	}
 
-	text := string(buffer.read_alloc(&e.buf, lo, hi))
+	text := string(buffer.read_alloc(e.buf, lo, hi))
 	pos := 0
 	for &l in out {
 		nl := strings.index_byte(text[pos:], '\n')

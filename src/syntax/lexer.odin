@@ -93,6 +93,7 @@ lexer_highlight :: proc(lx: ^Lexer_State, b: ^buffer.Buffer, start: int, out: []
 	first_line := buffer.offset_to_line(b, start)
 	last_line := buffer.offset_to_line(b, start + len(out))
 	lx.wanted_line = first_line
+	if past_cut(b, start, start + len(out)) do return
 
 	// Start from the nearest valid checkpoint if it isn't too far above
 	k := min(first_line / CHECKPOINT_LINES, len(lx.checkpoints) - 1)
@@ -212,6 +213,18 @@ line_feed :: proc(text: []u8) -> int {
 lexer_covers :: proc(b: ^buffer.Buffer, offset: int) -> bool {
 	line := buffer.offset_to_line(b, offset)
 	return offset - buffer.line_start(b, line) < LEX_LINE_MAX
+}
+
+
+// Whether [start, end) is all past one line's cut: nothing for the lexer to do,
+// however many places on the line are asked about
+@(private)
+past_cut :: proc(b: ^buffer.Buffer, start, end: int) -> bool {
+	line := buffer.offset_to_line(b, start)
+	if start - buffer.line_start(b, line) <= LEX_LINE_MAX {
+		return false
+	}
+	return buffer.offset_to_line(b, end - 1) == line
 }
 
 

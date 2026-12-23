@@ -49,7 +49,9 @@ Terminal :: struct {
 	run:         term.Shell_Command, // owned; if set, runs in its place, `command` shown
 	own_command: bool,   // its shell runs a command typo wrote (panes_run_program)
 	cwd:         string, // owned; where its shell starts, "" for the project's folder
+	origin:      Control_Origin, // whose typo ctl permissions what runs in it has
 	persistent:  bool,   // runs in herdr-core, and outlives typo; kept on restart
+	why_local:   string, // a constant; why it isn't, where it was to be (persist_title_note)
 	address:     string, // owned; the herdr-core terminal to show when first shown
 	core_id:     string, // owned; the core that address is on
 	let_go_at:   [2]u16, // that terminal's columns and rows when typo let go of it
@@ -127,6 +129,7 @@ terminal_init :: proc(t: ^Terminal) -> bool {
 
 	t.initialized = term.session_init(&t.session, 80, 24, wake_main_loop, nil)
 	t.persistent = persist_new()
+	t.origin = new_terminal_origin()
 	terminal_apply_theme(t)
 	return t.initialized
 }
@@ -192,6 +195,9 @@ terminal_start_shell :: proc(t: ^Terminal) {
 
 	spawned := false
 	local := !t.persistent
+	if local && !t.spawned {
+		persist_note_local(t)
+	}
 	if t.persistent {
 		spawned, local = persist_start(t, line)
 	}

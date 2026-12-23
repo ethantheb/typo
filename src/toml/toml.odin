@@ -7,6 +7,8 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
+import "../safejson"
+
 // A small TOML reader covering what a settings file needs:
 //   comments, [tables] / [dotted.tables], bare / "quoted" / dotted keys,
 //   basic "..." strings (with escapes) and literal '...' strings,
@@ -19,6 +21,12 @@ import "core:unicode/utf8"
 // says where each key/value line and table header is in the text (`spans`),
 // so a file can be edited in place (edit.odin)
 
+
+// How deep arrays and tables may go, the root the first. The parser, and what
+// writes values, go down a call per level, so a file nested deeper (a
+// repository's .typo/settings.toml) would overflow the stack. As deep as
+// safejson reads: a value's JSON text (to_json) is always read back
+MAX_DEPTH :: safejson.MAX_DEPTH
 
 Table :: map[string]Value
 
@@ -83,7 +91,7 @@ parse :: proc(src: string, allocator := context.allocator) -> (doc: ^Document, e
 		context.allocator = virtual.arena_allocator(&doc.arena)
 		doc.root = new(Table)
 		doc.spans = make([dynamic]Span)
-		p.root, p.current = doc.root, doc.root
+		p.root, p.current, p.current_depth = doc.root, doc.root, 1
 		p.spans = &doc.spans
 		ok = parse_document(&p)
 	}
@@ -153,16 +161,17 @@ quote :: proc(s: string, allocator := context.temp_allocator) -> string {
 
 @(private)
 Parser :: struct {
-	src:        string,
-	pos:        int,
-	line:       int,
-	root:       ^Table,
-	current:    ^Table,   // table that key/value lines go into
-	table_path: []string, // its path, as its header names it
-	err:        Error,
-	arrays:     map[rawptr]bool, // the arrays of tables [[...]] made, by their data
-	spans:      ^[dynamic]Span,
-	begin:      int, // where the text starts, past a byte-order mark
+	src:           string,
+	pos:           int,
+	line:          int,
+	root:          ^Table,
+	current:       ^Table,   // table that key/value lines go into
+	current_depth: int,      // how deep it is, the root at 1
+	table_path:    []string, // its path, as its header names it
+	err:           Error,
+	arrays:        map[rawptr]int, // the arrays of tables [[...]] made, by their data: their room
+	spans:         ^[dynamic]Span,
+	begin:         int, // where the text starts, past a byte-order mark
 }
 
 
@@ -170,6 +179,14 @@ Parser :: struct {
 fail :: proc(p: ^Parser, msg: string) -> bool {
 	if p.err.line == 0 do p.err = {p.line, msg}
 	return false
+}
+
+
+// Whether an array or table may be `depth` deep; an error if not
+@(private)
+check_depth :: proc(p: ^Parser, depth: int) -> bool {
+	if depth > MAX_DEPTH do return fail(p, "arrays and tables nested too deep")
+	return true
 }
 
 
@@ -251,7 +268,7 @@ parse_document :: proc(p: ^Parser) -> bool {
 		if peek(p) == '[' {
 			parse_table_header(p, &span) or_return
 		} else {
-			parse_key_value(p, p.current, &span) or_return
+			parse_key_value(p, p.current, p.current_depth, &span) or_return
 		}
 		expect_line_end(p) or_return
 
@@ -280,7 +297,7 @@ parse_table_header :: proc(p: ^Parser, span: ^Span) -> bool {
 	}
 	p.pos += len(closing)
 
-	parent := descend(p, p.root, keys[:len(keys) - 1]) or_return
+	parent, depth := descend(p, p.root, 1, keys[:len(keys) - 1]) or_return
 	last := keys[len(keys) - 1]
 	existing, found := parent[last]
 	list, is_list := existing.([]Value)
@@ -290,7 +307,7 @@ parse_table_header :: proc(p: ^Parser, span: ^Span) -> bool {
 		if is_list {
 			return fail(p, strings.concatenate({"'", last, "' is an array, not a table"}))
 		}
-		p.current = descend(p, parent, keys[len(keys) - 1:]) or_return
+		p.current, p.current_depth = descend(p, parent, depth, keys[len(keys) - 1:]) or_return
 		return true
 	}
 
@@ -299,32 +316,42 @@ parse_table_header :: proc(p: ^Parser, span: ^Span) -> bool {
 		return fail(p, strings.concatenate({"'", last, "' is not an array of tables"}))
 	}
 
+	// The array, then its table
+	check_depth(p, depth + 2) or_return
+
+	// Twice the room when it is full: the arena keeps every copy
+	n := len(list)
+	if n == p.arrays[raw_data(list)] {
+		grown := make([]Value, max(2 * n, 4))
+		copy(grown, list)
+		delete_key(&p.arrays, raw_data(list))
+		p.arrays[raw_data(grown)] = len(grown)
+		list = grown
+	}
+
 	table := new(Table)
-	grown := make([]Value, len(list) + 1)
-	copy(grown, list)
-	grown[len(list)] = table
-	parent[last] = grown
-	delete_key(&p.arrays, raw_data(list))
-	p.arrays[raw_data(grown)] = true
-	p.current = table
+	list = slice.from_ptr(raw_data(list), n + 1)
+	list[n] = table
+	parent[last] = list
+	p.current, p.current_depth = table, depth + 2
 	return true
 }
 
 
-// key = value, into a table; a line of its own fills in its span (keys
-// inside inline tables have none)
+// key = value, into a table `depth` deep; a line of its own fills in its span
+// (keys inside inline tables have none)
 @(private)
-parse_key_value :: proc(p: ^Parser, into: ^Table, span: ^Span = nil) -> bool {
+parse_key_value :: proc(p: ^Parser, into: ^Table, depth: int, span: ^Span = nil) -> bool {
 	keys := parse_key(p) or_return
 	skip_inline_space(p)
 	if peek(p) != '=' do return fail(p, "expected '=' after key")
 	equals := p.pos
 	p.pos += 1
 	skip_inline_space(p)
-	value_start := p.pos
-	value := parse_value(p) or_return
 
-	t := descend(p, into, keys[:len(keys) - 1]) or_return
+	t, table_depth := descend(p, into, depth, keys[:len(keys) - 1]) or_return
+	value_start := p.pos
+	value := parse_value(p, table_depth + 1) or_return
 	last := keys[len(keys) - 1]
 	if last in t do return fail(p, strings.concatenate({"duplicate key '", last, "'"}))
 	t[last] = value
@@ -340,10 +367,21 @@ parse_key_value :: proc(p: ^Parser, into: ^Table, span: ^Span = nil) -> bool {
 }
 
 
-// Walks (creating as needed) the tables named by keys, starting at t
+// Walks (creating as needed) the tables named by keys, starting at t, `depth`
+// deep; returns the last one and how deep it is
 @(private)
-descend :: proc(p: ^Parser, t: ^Table, keys: []string) -> (^Table, bool) {
+descend :: proc(
+	p: ^Parser,
+	t: ^Table,
+	depth: int,
+	keys: []string,
+) -> (
+	table: ^Table,
+	table_depth: int,
+	ok: bool,
+) {
 	t := t
+	depth := depth
 	for k in keys {
 		if existing, found := t[k]; found {
 			// In an array of tables, its last table (not into an array written
@@ -351,12 +389,13 @@ descend :: proc(p: ^Parser, t: ^Table, keys: []string) -> (^Table, bool) {
 			list, is_list := existing.([]Value)
 			if is_list && len(list) > 0 && raw_data(list) in p.arrays {
 				existing = list[len(list) - 1]
+				depth += 1
 			}
 
 			inner, is_table := existing.(^Table)
 			if !is_table {
 				fail(p, strings.concatenate({"'", k, "' is not a table"}))
-				return nil, false
+				return
 			}
 			t = inner
 		} else {
@@ -364,8 +403,11 @@ descend :: proc(p: ^Parser, t: ^Table, keys: []string) -> (^Table, bool) {
 			t[k] = inner
 			t = inner
 		}
+
+		depth += 1
+		check_depth(p, depth) or_return
 	}
-	return t, true
+	return t, depth, true
 }
 
 
@@ -409,8 +451,9 @@ is_bare_key_char :: proc(c: u8) -> bool {
 }
 
 
+// A value; an array or table is `depth` deep
 @(private)
-parse_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
+parse_value :: proc(p: ^Parser, depth: int) -> (v: Value, ok: bool) {
 	c := peek(p)
 	switch {
 	case c == '"':
@@ -426,10 +469,10 @@ parse_value :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 		return parse_literal_string(p)
 
 	case c == '[':
-		return parse_array(p)
+		return parse_array(p, depth)
 
 	case c == '{':
-		return parse_inline_table(p)
+		return parse_inline_table(p, depth)
 
 	case c == 't' || c == 'f':
 		for word in ([]string{"true", "false"}) {
@@ -544,7 +587,8 @@ parse_basic_string :: proc(p: ^Parser) -> (s: string, ok: bool) {
 
 
 @(private)
-parse_array :: proc(p: ^Parser) -> (v: Value, ok: bool) {
+parse_array :: proc(p: ^Parser, depth: int) -> (v: Value, ok: bool) {
+	check_depth(p, depth) or_return
 	p.pos += 1
 	items := make([dynamic]Value)
 	for {
@@ -554,7 +598,7 @@ parse_array :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 			return items[:], true
 		}
 
-		item := parse_value(p) or_return
+		item := parse_value(p, depth + 1) or_return
 		append(&items, item)
 
 		skip_space(p)
@@ -572,7 +616,8 @@ parse_array :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 
 
 @(private)
-parse_inline_table :: proc(p: ^Parser) -> (v: Value, ok: bool) {
+parse_inline_table :: proc(p: ^Parser, depth: int) -> (v: Value, ok: bool) {
+	check_depth(p, depth) or_return
 	p.pos += 1
 	t := new(Table)
 	skip_inline_space(p)
@@ -582,7 +627,7 @@ parse_inline_table :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 	}
 
 	for {
-		parse_key_value(p, t) or_return
+		parse_key_value(p, t, depth) or_return
 
 		skip_inline_space(p)
 		switch peek(p) {

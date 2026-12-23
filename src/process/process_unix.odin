@@ -166,6 +166,16 @@ process_exit_code :: proc(p: ^Process) -> int {
 }
 
 
+// Whether a process `pid` (not one started here) runs. When it started isn't
+// looked up here yet (0), so a later one given the same id passes for it
+process_running :: proc(pid: int) -> (started: u64, running: bool) {
+	if pid <= 0 do return 0, false
+
+	found := posix.kill(posix.pid_t(pid), .NONE) == .OK || posix.errno() == .EPERM
+	return 0, found
+}
+
+
 // Waits up to `ms` milliseconds for any process `pid` (not one started here)
 // to end; true if it has or there is none
 wait_for_exit :: proc(pid: int, ms: int) -> bool {

@@ -388,3 +388,56 @@ test_commit_message_restored :: proc(t: ^testing.T) {
 	restored := text_area_string(&p.content.(^Git_View).message)
 	testing.expect_value(t, restored, message)
 }
+
+
+// Closing the Git pane keeps its commit message: the next one has it, and so
+// has the project's state while the pane is closed. Another project doesn't
+@(test)
+test_commit_message_kept_with_the_pane_closed :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root, other := temp_project("draft"), temp_project("draft-other")
+	defer os.remove_all(root)
+	defer os.remove_all(other)
+
+	saved_restore := g.settings.user.restore_session
+	g.settings.user.restore_session = true
+	g.project.restored = true // the window keeps its size
+	defer {
+		g.settings.user.restore_session = saved_restore
+		settings_resolve(&g.settings)
+		close_test_project()
+	}
+
+	// Closed and opened again
+	open_project(root)
+	message := "Fix the thing\n\n- one\n- two"
+	p := panes_add_git(git_view_new())
+	text_area_set(&p.content.(^Git_View).message, message)
+	pane_close(p)
+	testing.expect_value(t, git_pane(), nil)
+	p = panes_add_git(git_view_new())
+	testing.expect_value(t, text_area_string(&p.content.(^Git_View).message), message)
+
+	// Closed as the project is left
+	pane_close(p)
+	project_leave()
+	open_project(other)
+	testing.expect_value(t, g.git.draft, "")
+	project_leave()
+	open_project(root)
+	testing.expect_value(t, git_pane(), nil)
+	p = panes_add_git(git_view_new())
+	testing.expect_value(t, text_area_string(&p.content.(^Git_View).message), message)
+
+	// Emptied, then closed: nothing waits
+	text_area_clear(&p.content.(^Git_View).message)
+	pane_close(p)
+	testing.expect_value(t, g.git.draft, "")
+
+	// Committed with the pane closed meanwhile
+	p = panes_add_git(git_view_new())
+	text_area_set(&p.content.(^Git_View).message, message)
+	pane_close(p)
+	git_pane_committed()
+	testing.expect_value(t, g.git.draft, "")
+}

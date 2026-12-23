@@ -42,9 +42,10 @@ You are running inside typo, a code editor, in its Agent pane. Your file reads
 and writes go through typo: an open file reads as its editor has it, unsaved
 edits included, and a write to an open file lands in its editor as one undo
 step. Your shell commands can control this typo window with `typo ctl
-<command>` (TYPO_IPC is set): open files and diffs beside the pane, start
-terminals, arrange panes, take screenshots. Run `typo ctl --skill` once for its
-manual before you use it. Your pane is `self` there.]]
+<command>` (TYPO_IPC is set): open files and diffs beside the pane, arrange
+panes, take screenshots, and more if the user's settings let you (`typo ctl
+permissions` says what). Run `typo ctl --skill` once for its manual before you
+use it. Your pane is `self` there.]]
 
 -- Messages for a pane that isn't open yet (Ask about the selection)
 local unsent = {}

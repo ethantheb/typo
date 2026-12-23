@@ -27,12 +27,12 @@ indent_width :: proc(v: ^View) -> int {
 }
 
 
-// What Tab puts in at `offset`: a tab, or spaces to the next level's column
-indent_at :: proc(v: ^View, offset: int) -> string {
+// What Tab puts in at `offset`: a tab, or spaces to the next level's column,
+// counted with the view's table
+indent_at :: proc(t: ^Col_Table, v: ^View, offset: int) -> string {
 	if v.indent.spaces <= 0 do return "\t"
 
-	text, start := line_text_at(v, offset)
-	col := visual_col(text, offset - start)
+	col := col_table_col(t, v, buffer.offset_to_line(v.buf, offset), offset)
 	n := v.indent.spaces - col % v.indent.spaces
 	return strings.repeat(" ", n, context.temp_allocator)
 }
@@ -106,14 +106,14 @@ detect_indent :: proc(text: []u8) -> (indent: Indent, ok: bool) {
 indent_stop_before :: proc(v: ^View, offset: int) -> (lo: int, ok: bool) {
 	if v.indent.spaces <= 0 do return
 
-	line := buffer.offset_to_line(&v.buf, offset)
-	start := buffer.line_start(&v.buf, line)
+	line := buffer.offset_to_line(v.buf, offset)
+	start := buffer.line_start(v.buf, line)
 	n := offset - start
 	if n < 2 || n > 256 {
 		return
 	}
 
-	before := string(buffer.read_alloc(&v.buf, start, offset))
+	before := string(buffer.read_alloc(v.buf, start, offset))
 	for c in transmute([]u8)before {
 		if c != ' ' do return
 	}
@@ -130,29 +130,41 @@ indent_stop_before :: proc(v: ^View, offset: int) -> (lo: int, ok: bool) {
 // language indents after), a level less after what ends a block (Python's
 // return). Between a bracket pair the closer goes on a line of its own
 newline :: proc(v: ^View) {
-	nl := buffer.newline(&v.buf)
+	nl := buffer.newline(v.buf)
 	unit := indent_unit(v)
+
+	near := Near_Text{buf = v.buf}
+	line := -1
+	start, end: int     // the line's
+	indentation: string // its whole indentation, read once for all its carets
 
 	edits := make([]Text_Edit, len(v.sels), context.temp_allocator)
 	for s, i in v.sels {
 		lo, hi := sel_lo(s), sel_hi(s)
+		if at := buffer.offset_to_line(v.buf, lo); at != line {
+			line = at
+			start = buffer.line_start(v.buf, line)
+			end = buffer.line_end(v.buf, line)
+			indentation = string(buffer.read_alloc(v.buf, start, text_start(v, line)))
+		}
+
 		// The indentation before the caret: what is after it moves down with it
-		text, start := line_text_at(v, lo)
-		before := text[:min(lo - start, len(text))]
-		indent := text[:min(indent_len(text), len(before))]
+		at := min(lo, end)
+		indent := indentation[:min(len(indentation), at - start)]
+		text_end := blanks_before(&near, at, start) // the text before the caret's
 
 		// The other carets' edits on the line stay apart from this one
 		prev_hi := i > 0 ? edits[i - 1].hi : 0
 		next_lo := i + 1 < len(v.sels) ? sel_lo(v.sels[i + 1]) : max(int)
 
 		e := Text_Edit{lo = lo, hi = hi, selects = true, primary = i == v.primary}
-		switch block_change(v, before, start) {
+		switch block_change(v, &near, start + len(indent), text_end) {
 		case .Opens:
 			// The spaces before the caret go, and those before a closer
-			e.lo = max(start + len(strings.trim_right(before, " \t")), prev_hi)
+			e.lo = max(text_end, prev_hi)
 			inner := strings.concatenate({nl, indent, unit}, context.temp_allocator)
 			e.text = inner
-			closer_end, closes := closer_after(v, hi, e.lo)
+			closer_end, closes := closer_after(v, &near, hi, e.lo)
 			if closes && closer_end <= next_lo {
 				e.hi = closer_end
 				e.text = strings.concatenate({inner, nl, indent}, context.temp_allocator)
@@ -190,42 +202,41 @@ Block_Change :: enum {
 }
 
 
-// What the text before a caret on a line (starting at `start`) does to the next
-// line's indentation
+// What the text before a caret on its line, [lo, hi) without the blanks around
+// it, does to the next line's indentation
 @(private = "file")
-block_change :: proc(v: ^View, before: string, start: int) -> Block_Change {
+block_change :: proc(v: ^View, near: ^Near_Text, lo, hi: int) -> Block_Change {
 	lang := editing(v)
-	trimmed := strings.trim_right(before, " \t")
-	if len(trimmed) == 0 do return .None
-	if scopes_at(v, start + len(trimmed)) != {} do return .None
+	if hi <= lo do return .None
+	if scopes_at(v, hi) != {} do return .None
 
-	last := trimmed[len(trimmed) - 1]
+	last := near_byte(near, hi - 1)
 	if p, ok := pair_opened_by(lang, last); ok && p.newline {
 		return .Opens
 	}
 
 	// The language's own: Python's "if x:" opens, "return" ends
-	words := strings.trim_left(trimmed, " \t")
 	block_end := strings.index_byte(lang.indent_after, last) >= 0
-	if block_end && starts_with_word(words, lang.block_words) {
+	if block_end && starts_with_word(near, lo, hi, lang.block_words) {
 		return .Opens
 	}
-	if starts_with_word(words, lang.end_words) {
+	if starts_with_word(near, lo, hi, lang.end_words) {
 		return .Ends
 	}
 	return .None
 }
 
 
-// Whether text starts with one of the words, followed by a non-word character
-// or its end. None does when the list is empty
+// Whether [lo, hi) starts with one of the words, followed by a non-word
+// character or its end. None does when the list is empty
 @(private = "file")
-starts_with_word :: proc(text: string, words: []string) -> bool {
-	if words == nil do return false
-
+starts_with_word :: proc(near: ^Near_Text, lo, hi: int, words: []string) -> bool {
 	for w in words {
-		if !strings.has_prefix(text, w) do continue
-		if len(text) == len(w) || !is_word_byte(text[len(w)]) {
+		end := lo + len(w)
+		if end > hi || !text_is(near, lo, w) {
+			continue
+		}
+		if end == hi || !is_word_byte(near_byte(near, end)) {
 			return true
 		}
 	}
@@ -237,17 +248,21 @@ starts_with_word :: proc(text: string, words: []string) -> bool {
 // rest of the line after `offset` starts with it (after spaces): the closer
 // stays, the spaces before it go
 @(private = "file")
-closer_after :: proc(v: ^View, offset, opened: int) -> (closer: int, ok: bool) {
+closer_after :: proc(
+	v: ^View,
+	near: ^Near_Text,
+	offset, opened: int,
+) -> (
+	closer: int,
+	ok: bool,
+) {
 	if opened <= 0 do return
 
-	p := pair_opened_by(editing(v), buffer.byte_at(&v.buf, opened - 1)) or_return
-	text, start := line_text_at(v, offset)
-	i := offset - start
-	for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
-		i += 1
-	}
-	if i >= len(text) || text[i] != p.close {
+	p := pair_opened_by(editing(v), near_byte(near, opened - 1)) or_return
+	end := buffer.line_end(v.buf, buffer.offset_to_line(v.buf, offset))
+	i := blanks_after(near, offset, end)
+	if i >= end || near_byte(near, i) != p.close {
 		return
 	}
-	return start + i, true
+	return i, true
 }

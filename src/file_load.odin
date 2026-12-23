@@ -58,7 +58,6 @@ Load_State :: struct {
 		Waiting, // too large: the question waits for no other dialog to be open
 		Asked,
 	},
-	ready:    When_Ready,
 	replaced: ^Pane, // the file it took the place of: closed once this one loads, unless edited
 }
 
@@ -71,9 +70,9 @@ Save_State :: struct {
 	trims:    int,  // searches for them, one more for each time the text changed meanwhile
 }
 
-// Editors with a load or a write under way
+// Documents with a load or a write under way
 @(private = "file")
-waiting: [dynamic]^Editor
+waiting: [dynamic]^Document
 
 @(private = "file")
 next_job: u64
@@ -102,15 +101,25 @@ io_timed_end :: proc(start: time.Tick) {
 
 // --- Opening -----------------------------------------------------------------------
 
-// Opens a file in the editor: it is Loading until the loader's result lands.
-// A path that doesn't exist opens as an empty, unsaved file
+// Opens a file in the editor: a view of its document, which is Loading until
+// the loader's result lands if the file wasn't open. A path that doesn't exist
+// opens as an empty, unsaved file
 editor_open :: proc(e: ^Editor, path: string) {
 	editor_close(e)
 	editor_attach(e)
-	e.path = strings.clone(path)
-	e.status = .Loading
 	e.opened_at = sdl.GetTicksNS()
-	append(&waiting, e)
+
+	// Open in another view: its document, as it is
+	if d := document_with_path(path); d != nil {
+		view_join(e, d)
+		if d.status == .Text do view_wire(e)
+		return
+	}
+
+	d := document_new(path)
+	d.status = .Loading
+	view_join(e, d)
+	append(&waiting, d)
 
 	load_post(e, ask = true)
 }
@@ -155,7 +164,7 @@ editor_when_ready :: proc(e: ^Editor, w: When_Ready) {
 	w := w
 	switch e.status {
 	case .Loading:
-		ready := &e.load.ready
+		ready := &e.ready
 		if w.target != nil do ready.target = w.target
 		if w.restore != nil do ready.restore = w.restore
 		if w.heading != "" {
@@ -176,7 +185,7 @@ editor_when_ready :: proc(e: ^Editor, w: When_Ready) {
 @(private = "file")
 when_ready_apply :: proc(e: ^Editor, w: When_Ready) {
 	if r, ok := w.restore.?; ok {
-		at := caret_in(&e.buf, r.caret)
+		at := caret_in(e.buf, r.caret)
 		textedit.set_single_selection(e, {at, at, -1})
 		e.scroll_y, e.target_y = r.scroll_y, r.scroll_y
 		e.scroll_x, e.target_x = r.scroll_x, r.scroll_x
@@ -236,31 +245,44 @@ load_landed :: proc(e: ^Editor, r: ^Load_Result) {
 }
 
 
-// Makes the loaded document the editor's: highlighting, Markdown, the watcher,
-// language servers, then what waited for its text
+// Makes the loaded text the document's: highlighting, Markdown, the watcher,
+// language servers, then each view's selections and what waited for its text
 @(private = "file")
 editor_wire :: proc(e: ^Editor, r: ^Load_Result) {
-	e.buf = r.buf
-	textedit.col_table_clear(&e.col_table) // columns of the text it replaced
+	e.doc.text = r.buf
 	e.hl = r.hl
 	e.new_file = r.status == .New_File
-	e.large = buffer.length(&e.buf) > LARGE_FILE_BYTES
+	e.large = buffer.length(e.buf) > LARGE_FILE_BYTES
 	e.status = .Text
-	e.opened_at = sdl.GetTicksNS()
-	append(&e.sels, Selection{0, 0, -1})
 	disk_opened(e, r.hash, r.stamp, exists = !e.new_file)
 	e.own_indent = r.indent
-	editor_apply_indent(e)
 	r^ = {}
 
 	if is_markdown_path(e.path) {
 		e.md = new(markdown.Doc)
-		markdown.doc_open(e.md, &e.buf)
-		mdview.attach(&e.md_view, e, e.md, &TEXT_KIND, md_initial_mode(e))
+		markdown.doc_open(e.md, e.buf)
 	}
 	lsp_doc_open(e)
 
-	when_ready_apply(e, e.load.ready)
+	for v in e.views do view_wire(v)
+}
+
+
+// A view of a document whose text is there: a caret at its start, its
+// indentation and Markdown's rendered view, then what waited for its text
+@(private)
+view_wire :: proc(e: ^Editor) {
+	textedit.col_table_clear(&e.col_table) // columns of the text it replaced
+	e.opened_at = sdl.GetTicksNS()
+	clear(&e.sels)
+	append(&e.sels, Selection{0, 0, -1})
+	e.primary = 0
+	editor_apply_indent(e)
+	view_follow_markdown(e)
+
+	when_ready_apply(e, e.ready)
+	delete(e.ready.heading)
+	e.ready = {}
 }
 
 
@@ -285,7 +307,6 @@ default_indent :: proc() -> textedit.Indent {
 
 @(private = "file")
 load_state_reset :: proc(e: ^Editor) {
-	delete(e.load.ready.heading)
 	e.load = {}
 }
 
@@ -313,7 +334,7 @@ stop_waiting :: proc(e: ^Editor) {
 		return
 	}
 
-	if i, found := slice.linear_search(waiting[:], e); found {
+	if i, found := slice.linear_search(waiting[:], e.doc); found {
 		unordered_remove(&waiting, i)
 	}
 
@@ -322,11 +343,11 @@ stop_waiting :: proc(e: ^Editor) {
 }
 
 
-// The editor with this load under way
+// The document with this load under way, through its own view
 @(private = "file")
 editor_loading :: proc(id: u64) -> ^Editor {
-	for e in waiting {
-		if e.load.id == id do return e
+	for d in waiting {
+		if d.load.id == id do return d.views[0]
 	}
 	return nil
 }
@@ -340,7 +361,8 @@ editor_loading :: proc(id: u64) -> ^Editor {
 ask_about_large :: proc() {
 	if g.dialog.open do return
 
-	for e in waiting {
+	for d in waiting {
+		e := d.views[0]
 		if e.load.ask != .Waiting do continue
 
 		e.load.ask = .Asked
@@ -408,19 +430,14 @@ size_text :: proc(size: i64) -> string {
 // The pane showing an editor, if any
 @(private)
 pane_of_editor :: proc(e: ^Editor) -> ^Pane {
-	for p in g.panes.open {
-		if c, ok := p.content.(^Editor); ok && c == e {
-			return p
-		}
-	}
-	return nil
+	return pane_of_view(e)
 }
 
 
 // After a pane closed: loading editors no longer keep it to put back
 loads_forget_pane :: proc(p: ^Pane) {
-	for e in waiting {
-		if e.load.replaced == p do e.load.replaced = nil
+	for d in waiting {
+		if d.load.replaced == p do d.load.replaced = nil
 	}
 }
 
@@ -449,8 +466,8 @@ loading_message :: proc(e: ^Editor) -> string {
 // Whether frames should keep coming: a loading editor has yet to show its
 // message
 loads_busy :: proc() -> bool {
-	for e in waiting {
-		if e.status == .Loading && !editor_loading_shown(e) {
+	for d in waiting {
+		if d.status == .Loading && !editor_loading_shown(d.views[0]) {
 			return true
 		}
 	}
@@ -476,7 +493,7 @@ editor_save :: proc(e: ^Editor, exact := false) -> bool {
 
 	next_job += 1
 	e.save = {id = next_job}
-	if !slice.contains(waiting[:], e) do append(&waiting, e)
+	if !slice.contains(waiting[:], e.doc) do append(&waiting, e.doc)
 
 	// With the spaces at lines' ends to trim, the writer thread finds them first
 	if !exact && trims_on_save(e) {
@@ -502,7 +519,7 @@ SAVE_TRIM_TRIES :: 3
 // Inside multi-line strings too, as in VS Code
 @(private = "file")
 trims_on_save :: proc(e: ^Editor) -> bool {
-	small := buffer.length(&e.buf) <= SAVE_TRIM_MAX
+	small := buffer.length(e.buf) <= SAVE_TRIM_MAX
 	return g.settings.trim_whitespace && e.md == nil && small
 }
 
@@ -514,7 +531,7 @@ trim_start :: proc(e: ^Editor) {
 	e.save.trimming = true
 	e.save.trims += 1
 
-	job := Trim_Job{id = e.save.id, text = buffer.snapshot(&e.buf)}
+	job := Trim_Job{id = e.save.id, text = buffer.snapshot(e.buf)}
 	if r, done := io_post_trim(job); done {
 		trim_landed(e, r)
 	}
@@ -542,13 +559,15 @@ trim_landed :: proc(e: ^Editor, r: Trim_Result) {
 
 
 // Removes the spaces and tabs found at lines' ends ([lo, hi), in order), but on
-// a caret's line only those after the caret (typing paused at the line's end),
-// as one undo step
+// a caret's line (in any view) only those after the caret (typing paused at the
+// line's end), as one undo step
 @(private = "file")
 trim_ranges :: proc(e: ^Editor, ranges: [][2]int) {
-	heads := make([]int, len(e.sels), context.temp_allocator)
-	for s, i in e.sels do heads[i] = s.head
-	slice.sort(heads)
+	heads := make([dynamic]int, context.temp_allocator)
+	for v in e.views {
+		for s in v.sels do append(&heads, s.head)
+	}
+	slice.sort(heads[:])
 
 	edits := make([dynamic]textedit.Text_Edit, 0, len(ranges), context.temp_allocator)
 	h := 0
@@ -573,7 +592,8 @@ trim_ranges :: proc(e: ^Editor, ranges: [][2]int) {
 // trim, as their text is, so what is asked of the writer next (deleting them)
 // runs after them, as for any other save
 saves_write_trimming :: proc(path: string) {
-	for e in slice.clone(waiting[:], context.temp_allocator) {
+	for d in slice.clone(waiting[:], context.temp_allocator) {
+		e := d.views[0]
 		if e.save.trimming && path_within(e.path, path) {
 			e.save.trimming = false
 			save_write(e)
@@ -590,11 +610,11 @@ save_write :: proc(e: ^Editor, exact := false) {
 		textedit.add_final_newline(e)
 	}
 
-	buffer.begin_save(&e.buf)
+	buffer.begin_save(e.buf)
 	job := Write_Job {
 		id        = e.save.id,
 		path      = strings.clone(e.path),
-		text      = buffer.snapshot(&e.buf),
+		text      = buffer.snapshot(e.buf),
 		make_dirs = e.new_file || e.disk.missing,
 	}
 	if r, done := io_post_write(job); done {
@@ -605,8 +625,8 @@ save_write :: proc(e: ^Editor, exact := false) {
 
 // Whether files are being written, or will be once a write under way lands
 saves_pending :: proc() -> bool {
-	for e in waiting {
-		if e.save.id != 0 do return true
+	for d in waiting {
+		if d.save.id != 0 do return true
 	}
 	return io_writing()
 }
@@ -621,7 +641,7 @@ save_landed :: proc(e: ^Editor, r: Write_Result) {
 
 	// Renamed while it was written: the file at its path isn't this text
 	ok := r.ok && same_path(r.path, e.path)
-	buffer.end_save(&e.buf, ok)
+	buffer.end_save(e.buf, ok)
 	e.save.id = 0
 	e.save.failed = !ok
 
@@ -650,11 +670,11 @@ save_failed :: proc(e: ^Editor, problem: string) {
 }
 
 
-// The editor with this write under way
+// The document with this write under way, through its own view
 @(private = "file")
 editor_saving :: proc(id: u64) -> ^Editor {
-	for e in waiting {
-		if e.save.id == id do return e
+	for d in waiting {
+		if d.save.id == id do return d.views[0]
 	}
 	return nil
 }

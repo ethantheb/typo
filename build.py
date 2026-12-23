@@ -2,10 +2,17 @@
 """Build script for typo.
 
     python build.py            debug build
-    python build.py --release  optimized build (no console window on Windows)
+    python build.py --release  optimized build (no console window on Windows;
+                               also typo.com there, the console front cmd and
+                               PowerShell run for `typo` and wait for)
     python build.py --run      build, then launch the editor
     python build.py --test     run the unit tests, then the performance suite
+    python build.py --test PACKAGE...
+                               only the style check and those packages' unit
+                               tests: src/git or git; src or typo is the app's
     python build.py --perf     run only the performance suite
+    python build.py --quick    the unit tests and a quick performance suite, at once
+                               (also --test --quick, --perf --quick)
     python build.py --install  release build, installed to INSTALL_DIR (see below)
 
 Steps 1 to 4 (the dependencies) run at the same time, each writing its output
@@ -42,11 +49,19 @@ All libraries are linked statically and the fonts are embedded, so the
 executable is the only file typo needs. It still links the system C library
 dynamically on Linux and macOS, and SDL loads X11/Wayland there at runtime.
 
---test runs `odin test` on each package, TEST_WORKERS at a time (the test
-executables go to TEST_OUT, in the temp folder), then the performance suite: an
+--test runs the style check and `odin test` on each package, TEST_WORKERS at a
+time (the test executables and their logs go to TEST_OUT, in the temp folder;
+SPLIT_PACKAGES' tests run in several processes at once), a line each, while the
+fake language server and the perf binary build; then the performance suite: an
 optimized build (build/typo-perf) run as `typo-perf --perf`, which opens a
 window, drives the editor and terminal through scripted scenarios and fails if
-any timing, CPU or GPU measurement is over its limit (see src/perf.odin).
+a check fails or any timing, CPU or GPU measurement is over its limit (see
+src/perf.odin). It prints a line per phase and writes every line to
+TEST_OUT/perf.log. A unit test that leaks memory or frees it badly fails.
+--quick builds the perf binary with the least optimization (seconds instead of
+a minute or more) and runs it beside the unit tests with TYPO_PERF_QUICK=1:
+every check, results not held to their limits, the phases with only timing
+results skipped.
 
 --install puts a release build in its own folder, so the
 installed copy can stay open while you keep developing in build/:
@@ -68,6 +83,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -130,6 +146,7 @@ TEST_PACKAGES = [
     "src/listing",
     "src/longpath",
     "src/localpath",
+    "src/safejson",
 ]
 
 # Tree-sitter: the runtime and grammars, compiled into one static library
@@ -844,14 +861,18 @@ def build_logged(name, step):
 
 
 def build_odin(release, exe=EXE, console=False):
-    """Builds typo, printing what Odin says; exits if the build fails."""
-    cmd = odin_command(release, exe, console)
-    print("+", " ".join(str(c) for c in cmd), flush=True)
+    """Builds typo, printing what Odin says; exits if the build fails. A
+    release build on Windows also gets typo.com beside it (console_front)."""
+    cmds = [odin_command(release, exe, console)]
+    if release and IS_WINDOWS and not console:
+        cmds.append(console_front_command(exe.with_suffix(".com")))
 
-    ok, output = odin_build(cmd)
-    print(output, end="", flush=True)
-    if not ok:
-        sys.exit(1)
+    for cmd in cmds:
+        print("+", " ".join(str(c) for c in cmd), flush=True)
+        ok, output = odin_build(cmd)
+        print(output, end="", flush=True)
+        if not ok:
+            sys.exit(1)
 
 
 def odin_command(release, exe, console=False):
@@ -861,7 +882,35 @@ def odin_command(release, exe, console=False):
     if IS_WINDOWS:
         flags.append("-resource:assets/icon/typo.rc")  # the icon and the manifest
 
-    return ["odin", "build", "src", f"-out:{exe}", *flags, *ghostty_flags()]
+    return ["odin", "build", "src", f"-out:{exe}", *flags, *version_flags(), *ghostty_flags()]
+
+
+def console_front_command(com):
+    """typo.com (src/console): a release typo.exe is a GUI program, which cmd and
+    PowerShell don't wait for, so its output would follow their prompt. They run
+    typo.com before typo.exe (PATHEXT): a console program that prints help, the
+    version, `typo ctl` and forwarded opens itself and starts typo.exe for a
+    window. It holds only the command line's packages, so it builds in seconds."""
+    return [
+        "odin", "build", "src/console", f"-out:{com}", "-o:speed",
+        "-resource:assets/icon/typo.rc", *version_flags(),
+    ]
+
+
+def version_flags():
+    """The commit built, for `typo --version` (cli.COMMIT): git describe's name
+    for it, "-dirty" with uncommitted changes. None outside a git checkout."""
+    try:
+        found = subprocess.run(
+            ["git", "describe", "--always", "--dirty", "--abbrev=10"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+    except OSError:
+        return []
+    commit = found.stdout.strip()
+    if found.returncode != 0 or not commit:
+        return []
+    return [f"-define:TYPO_COMMIT={commit}"]
 
 
 def odin_build(cmd, cancel=None):
@@ -885,23 +934,43 @@ def odin_build(cmd, cancel=None):
 
 
 def run_captured(cmd, cancel=None):
-    """Runs cmd from ROOT; returns whether it succeeded and what it printed. The
-    output goes through a file, not a pipe: a grandchild holding a pipe open
-    would keep the read waiting. Setting `cancel` kills it."""
+    """Runs cmd from ROOT; returns whether it succeeded and what it printed.
+    Setting `cancel` kills it."""
+    code, output = run_watched(cmd, cancel)
+    return code == 0, output
+
+
+def run_watched(cmd, cancel=None, limit=None, env=None):
+    """Runs cmd from ROOT; returns its exit code (None if it was killed: `cancel`
+    set, or still running after `limit` seconds) and what it printed. The output
+    goes through a file, not a pipe: a grandchild holding a pipe open would keep
+    the read waiting."""
+    started = time.time()
     with tempfile.TemporaryFile() as out:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
+        killed = False
         while True:
             try:
                 proc.wait(timeout=0.2)
                 break
             except subprocess.TimeoutExpired:
-                if cancel is not None and cancel.is_set():
-                    proc.kill()
-                    proc.wait()
+                late = limit is not None and time.time() - started > limit
+                if late or (cancel is not None and cancel.is_set()):
+                    kill_tree(proc)
+                    killed = True
                     break
 
         out.seek(0)
-        return proc.returncode == 0, out.read().decode("utf-8", errors="replace")
+        output = out.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return None if killed else proc.returncode, output
+
+
+def kill_tree(proc):
+    """Kills a process, and on Windows those it started."""
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    proc.kill()
+    proc.wait()
 
 
 # --- Installing -------------------------------------------------------------------
@@ -960,6 +1029,8 @@ def install(dest):
             pass
 
     install_file(exe, dest / EXE.name)
+    if IS_WINDOWS:
+        install_file(exe.with_suffix(".com"), dest / "typo.com")
     print(f"Installed to {dest}")
 
     if IS_WINDOWS:
@@ -1000,46 +1071,244 @@ def tell_how_to_add_to_path(dest):
 
 # --- Tests ------------------------------------------------------------------------
 
+# The packages whose tests start the fake language server: they wait for its build
+NEEDS_FAKE_LSP = ("src", "src/lsp")
 
-def build_fake_lsp():
-    """Builds the tests' language server; returns whether it built."""
-    cmd = ["odin", "build", "src/lsp/fake_server", f"-out:{FAKE_LSP_EXE}", "-o:speed"]
-    return run(cmd).returncode == 0
+# A quick run's perf binary: built in seconds, results not held to their limits
+QUICK_PERF_EXE = OUT / ("typo-perf-quick.exe" if IS_WINDOWS else "typo-perf-quick")
+
+# Plain output, and a test that leaks memory or frees it badly fails (Odin's
+# runner tracks what each test allocates, but only warns unless told)
+TEST_FLAGS = [
+    "-define:ODIN_TEST_FANCY=false",
+    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+]
+
+# Packages whose tests run in several processes at once (Windows only), and in
+# how many: within one they mostly take turns, the app's with its global state,
+# the terminal's with a herdr-core session. Each has a test that lists them all
+# (src/testlist). A process takes about SPLIT_BATCH tests, and the next one
+# starts as one ends, so no one needs to know which are slow. The numbers were
+# measured; a process keeps about a core busy (Odin's runner polls)
+SPLIT_PACKAGES = {"src": 6, "src/term": 2}
+SPLIT_BATCH    = 14
+LISTING_TEST   = "test_every_test_listed"
+TEST_LIST_ENV  = "TYPO_TEST_LIST"  # src/testlist's FILE_ENV
+
+# How long one such process may take: many times what the slowest needs
+SPLIT_LIMIT = 300.0
+
+# One thread each, and a line as each test starts and ends: they tell which tests
+# a process that crashed or hung had left
+SPLIT_FLAGS = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_LOG_STATE_CHANGES=true"]
+TEST_STATE  = re.compile(r"Test #\d+ \w+\.(\w+) changed state to (\w+)\.")
+TEST_COUNT  = re.compile(r"^Finished (\d+) tests? in ", re.MULTILINE)
+
+# Lines of a passed package's log worth showing
+TEST_NOTE_MARKS = ("[WARN", "[ERROR")
+
+GREEN  = "\x1b[32m"
+RED    = "\x1b[1;31m"
+DIM    = "\x1b[2m"
+RESET  = "\x1b[0m"
+_color = False
 
 
-def run_tests(unit):
-    """Builds the perf binary while the fake server builds and (with `unit`) the
-    unit tests run, then runs the performance suite. Returns True if all passed.
-    The perf build is one module, mostly one thread, so the tests fit beside it."""
+def package_name(package):
+    """A test package's short name: its folder's, "typo" for the app's."""
+    return Path(package).name if package != "src" else "typo"
+
+
+def packages_named(names):
+    """The test packages that `names` (paths or short names) stand for, in
+    TEST_PACKAGES' order, and the names that are none."""
+    by_name = {package_name(p): p for p in TEST_PACKAGES} | {p: p for p in TEST_PACKAGES}
+    paths = {name: Path(name.replace("\\", "/")).as_posix() for name in names}
+
+    unknown = [name for name, path in paths.items() if path not in by_name]
+    wanted = {by_name.get(path) for path in paths.values()}
+    return [p for p in TEST_PACKAGES if p in wanted], unknown
+
+
+def run_tests(packages, perf, quick):
+    """Builds and runs the unit tests of `packages` (with any, the style check
+    too) and, with `perf`, the perf suite; returns True if all passed.
+
+    The fake language server, the perf binary and the style check start at
+    once, and the unit tests beside them (only those that start the fake
+    server wait for it). The full perf suite runs alone once they are done, as
+    it measures; a quick one (on a binary built in seconds, its results not
+    held to their limits) runs beside the unit tests, its lines shown after
+    theirs."""
+    global _color
+    _color = console_colors()
+    started = time.time()
+    times = {}
     cancel = threading.Event()
-    perf_cmd = odin_command(True, PERF_EXE, console=True)
-    pool = ThreadPoolExecutor(1)
-    perf_build = pool.submit(odin_build, perf_cmd, cancel)
+
+    exe = QUICK_PERF_EXE if quick else PERF_EXE
+    perf_cmd = perf_command(quick)
+    fake_cmd = ["odin", "build", "src/lsp/fake_server", f"-out:{FAKE_LSP_EXE}", "-o:speed"]
+    TEST_OUT.mkdir(parents=True, exist_ok=True)
+
+    pool = ThreadPoolExecutor(4)
+    fake = None
+    if perf or any(p in NEEDS_FAKE_LSP for p in packages):
+        fake = pool.submit(timed, odin_build, fake_cmd, cancel)
+    perf_build = pool.submit(timed, odin_build, perf_cmd, cancel) if perf else None
+    style = pool.submit(timed, style_problems) if packages else None
+    perf_run = None
+    if perf and quick:
+        perf_run = pool.submit(timed, perf_beside, exe, fake, perf_build)
 
     try:
-        ok = build_fake_lsp()
-        if not ok:
-            # The perf suite needs the fake server too
-            cancel.set()
-            print("The fake language server didn't build.")
-            return False
+        ok = True
+        if packages:
+            ok &= report_style(*result_of(style))
+            ok &= run_unit_tests(packages, fake, cancel, times)
 
-        if unit:
-            ok = run_unit_tests()
-        built, output = result_of(perf_build)
+        # The builds
+        if fake:
+            ok &= report_build("fake language server", fake_cmd, *result_of(fake), times)
+        built = False
+        if perf:
+            built = report_build("perf binary", perf_cmd, *result_of(perf_build), times)
+            ok &= built
+
+        # The perf suite
+        if perf and not built:
+            cancel.set()
+        elif perf and quick:
+            passed, secs = show_perf_beside(perf_run)
+            ok &= passed
+            times["perf suite (quick)"] = secs
+        elif perf:
+            print(flush=True)
+            perf_started = time.time()
+            ok &= run_perf(exe, quick=False)
+            times["perf suite"] = time.time() - perf_started
     except KeyboardInterrupt:
         cancel.set()
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     pool.shutdown()
 
-    # The perf build's output, after the tests'
-    print("+", " ".join(str(c) for c in perf_cmd), flush=True)
-    print(output, end="", flush=True)
+    # How long each part took
+    print()
+    parts = ", ".join(f"{name} {duration(secs)}" for name, secs in times.items())
+    print(paint(f"{parts}; {duration(time.time() - started)} in all", DIM), flush=True)
+    return ok
+
+
+def perf_command(quick):
+    """The perf binary's build: optimized for the full suite, with the least
+    optimization (seconds, not a minute or more) for a quick run."""
+    if not quick:
+        return odin_command(True, PERF_EXE, console=True)
+    cmd = odin_command(True, QUICK_PERF_EXE, console=True)
+    return ["-o:minimal" if flag == "-o:speed" else flag for flag in cmd]
+
+
+def timed(fn, *args):
+    """fn(*args)'s result and the seconds it took."""
+    started = time.time()
+    return fn(*args), time.time() - started
+
+
+def perf_env(quick):
+    """The perf suite's environment: its log in TEST_OUT, quick or not."""
+    env = dict(os.environ)
+    env["TYPO_PERF_LOG"] = str(TEST_OUT / ("perf-quick.log" if quick else "perf.log"))
+    env["TYPO_PERF_QUICK"] = "1" if quick else "0"
+    return env
+
+
+def run_perf(exe, quick):
+    """Runs the perf suite on this console; returns whether it passed."""
+    cmd = [str(exe), "--perf"]
+    return subprocess.run(cmd, cwd=ROOT, env=perf_env(quick)).returncode == 0
+
+
+def perf_beside(exe, fake, perf_build):
+    """Runs a quick perf suite once its binary and the fake server are built,
+    its output into TEST_OUT/perf-quick.txt; returns whether it passed (None
+    if a build failed)."""
+    (fake_ok, _), _ = result_of(fake)
+    (perf_ok, _), _ = result_of(perf_build)
+    if not fake_ok or not perf_ok:
+        return None
+
+    env = perf_env(quick=True)
+    env["TYPO_PERF_COLOR"] = "1" if _color else "0"
+    with open(TEST_OUT / "perf-quick.txt", "wb") as out:
+        cmd = [str(exe), "--perf"]
+        result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
+    return result.returncode == 0
+
+
+def show_perf_beside(perf_run):
+    """Prints a quick perf suite's output as it comes, once the unit tests are
+    done; returns whether it passed and how long it took."""
+    print(flush=True)
+    console = TEST_OUT / "perf-quick.txt"
+    shown = 0
+    while True:
+        done = perf_run.done()
+        if console.exists():
+            text = console.read_bytes()[shown:]
+            shown += len(text)
+            sys.stdout.write(text.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+            sys.stdout.flush()
+        if done:
+            passed, secs = perf_run.result()
+            return passed is True, secs
+        time.sleep(0.2)
+
+
+def report_build(name, cmd, result, secs, times):
+    """Prints a build's line, and what it printed when it failed; returns
+    whether it built."""
+    built, output = result
+    times[f"{name} build"] = secs
+    print(status_line(built, secs, f"{name} built"), flush=True)
     if not built:
-        print("The perf binary didn't build.")
+        print("+", " ".join(str(c) for c in cmd))
+        print(output, end="", flush=True)
+    return built
+
+
+def status_line(ok, secs, name):
+    """"ok      12.3s  name", the status in color."""
+    status = paint("ok    ", GREEN) if ok else paint("FAILED", RED)
+    return f"{status} {secs:6.1f}s  {name}"
+
+
+def paint(text, color):
+    return f"{color}{text}{RESET}" if _color else text
+
+
+def duration(secs):
+    """"42.0s" or "3m 05s"."""
+    if secs < 60:
+        return f"{secs:.1f}s"
+    return f"{int(secs // 60)}m {int(secs % 60):02d}s"
+
+
+def console_colors():
+    """Whether stdout is a console that shows colors (not with NO_COLOR)."""
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         return False
-    return run_perf() and ok
+    if not IS_WINDOWS:
+        return True
+
+    # Escape codes need the console's virtual terminal mode
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    handle = kernel.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+    mode = ctypes.c_uint32()
+    if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False
+    return bool(kernel.SetConsoleMode(handle, mode.value | 0x0004))
 
 
 def result_of(future):
@@ -1051,66 +1320,170 @@ def result_of(future):
             pass
 
 
-def check_style():
-    """Returns True if every source file keeps CLAUDE.md's mechanical style rules
-    (the same checker Claude Code's hook runs on each edit)."""
-    print("Checking code style...", flush=True)
+def style_problems():
+    """What the style checker says of every source file, "" if nothing: the
+    mechanical rules of CLAUDE.md's style (the checker Claude Code's hook runs
+    on each edit)."""
     files = sorted(str(p) for p in (ROOT / "src").rglob("*.odin"))
     checker = str(ROOT / ".claude/hooks/check_style.py")
 
     # In batches, keeping each command line well under Windows' limit
-    ok = True
+    problems = ""
     for i in range(0, len(files), 50):
-        ok &= subprocess.run([sys.executable, checker, *files[i:i + 50]]).returncode == 0
-    return ok
+        cmd = [sys.executable, checker, *files[i:i + 50]]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            problems += result.stdout + result.stderr
+            problems += "" if problems.endswith("\n") else "\n"
+    return problems
 
 
-def run_unit_tests():
+def report_style(problems, secs):
+    """Prints the style check's line and its problems; returns whether it passed."""
+    print(status_line(problems == "", secs, "code style"), flush=True)
+    print(problems, end="", flush=True)
+    return problems == ""
+
+
+def run_unit_tests(packages, fake, cancel, times):
     """Returns True if every package's tests pass. Packages are built and run
-    TEST_WORKERS at a time, the slowest first, each writing TEST_OUT/<name>.log.
-    A failed package's log is shown whole, a passed one's warnings (leaks, bad
-    frees: Odin's runner passes a test anyway)."""
-    ok = check_style()
-    TEST_OUT.mkdir(parents=True, exist_ok=True)
-
+    TEST_WORKERS at a time, in the order given, each writing TEST_OUT/<name>.log,
+    and reported as they finish: a failed package's log whole, a passed one's
+    warnings."""
+    started = time.time()
     pool = ThreadPoolExecutor(TEST_WORKERS)
+    ok = True
     try:
-        futures = [pool.submit(test_package, p) for p in TEST_PACKAGES]
-        for future in futures:
-            ok &= report_package(*result_of(future))
+        pending = [pool.submit(test_package, p, fake, cancel) for p in packages]
+        while pending:
+            for future in [f for f in pending if f.done()]:
+                pending.remove(future)
+                ok &= report_package(*future.result())
+            time.sleep(0.1)
     except KeyboardInterrupt:
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     pool.shutdown()
+
+    times["unit tests"] = time.time() - started
     return ok
 
 
-def test_package(package):
-    """Builds and runs one package's tests into its log."""
-    name = Path(package).name if package != "src" else "typo"
+def test_package(package, fake, cancel):
+    """Builds and runs one package's tests into its log, once the fake language
+    server is built if they start it."""
+    name = package_name(package)
     exe = TEST_OUT / f"{name}_test{'.exe' if IS_WINDOWS else ''}"
     log = TEST_OUT / f"{name}.log"
     cmd = [
-        "odin", "test", package, f"-out:{exe}", "-define:ODIN_TEST_FANCY=false",
-        *ghostty_flags(),
+        "odin", "test", package, f"-out:{exe}", *TEST_FLAGS, *ghostty_flags(),
     ]
+
+    if package in NEEDS_FAKE_LSP:
+        (built, _), _ = result_of(fake)
+        if not built:
+            log.write_text("The fake language server didn't build.\n")
+            return package, False, log, 0.0
+
+    started = time.time()
+    if IS_WINDOWS and package in SPLIT_PACKAGES:
+        passed, text = test_split(package, exe, cancel)
+        log.write_text(text, encoding="utf-8")
+        return package, passed, log, time.time() - started
 
     # Into a file: a grandchild that keeps a pipe open (a leaked server) would
     # keep reading it waiting forever
-    started = time.time()
     with open(log, "wb") as out:
         result = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
     return package, result.returncode == 0, log, time.time() - started
 
 
-# Lines of a passed package's log worth showing
-TEST_NOTE_MARKS = ("[WARN", "[ERROR", "+++ ")
+def test_split(package, exe, cancel):
+    """Builds a package's tests and runs them in SPLIT_PACKAGES' number of
+    processes at once; returns whether every test ran once and passed, and the
+    log: each process's part, then what went wrong with the split itself."""
+    cmd = [
+        "odin", "build", package, "-build-mode:test", f"-out:{exe}",
+        *TEST_FLAGS, *SPLIT_FLAGS, *ghostty_flags(),
+    ]
+    built, output = odin_build(cmd, cancel)
+    if not built:
+        return False, output
+    tests, problem = list_tests(exe, cancel)
+    if problem:
+        return False, f"{output}{problem}\n"
+
+    # Every nth test: slow ones often are neighbors
+    count = -(-len(tests) // SPLIT_BATCH)
+    batches = [tests[i::count] for i in range(count)]
+    with ThreadPoolExecutor(SPLIT_PACKAGES[package]) as pool:
+        results = list(pool.map(lambda batch: run_batch(exe, batch, cancel), batches))
+
+    # The processes' logs, each under its label
+    parts = [output]
+    for i, (_, _, _, text) in enumerate(results):
+        parts.append(f"--- {package}, process {i + 1} of {count} ---\n{text.strip()}\n\n")
+
+    # Each process ended well, having run its tests; together, all there are
+    ok = all(passed for passed, _, _, _ in results)
+    for i, (_, _, problem, _) in enumerate(results):
+        if problem:
+            ok = False
+            parts.append(f"Process {i + 1} of {count} {problem}\n")
+    ran = sum(finished for _, finished, _, _ in results)
+    if ran != len(tests):
+        ok = False
+        parts.append(f"{package} has {len(tests)} tests, but its processes ran {ran}\n")
+    return ok, "".join(parts)
+
+
+def list_tests(exe, cancel):
+    """The names of all tests in a test executable, from the list its runner was
+    given (src/testlist), and what is wrong with it ("" if nothing)."""
+    listing = exe.with_suffix(".tests.txt")
+    listing.unlink(missing_ok=True)
+    env = dict(os.environ) | {TEST_LIST_ENV: str(listing)}
+    code, output = run_watched([str(exe), f"-tests:{LISTING_TEST}"], cancel, SPLIT_LIMIT, env)
+    if code != 0 or not listing.exists():
+        return [], f"{output}\n{LISTING_TEST} didn't list the package's tests"
+    return listing.read_text(encoding="utf-8").split(), ""
+
+
+def run_batch(exe, tests, cancel):
+    """Runs some of a test executable's tests in a process of their own. Returns
+    whether they passed, how many ran, what went wrong other than a failed test
+    ("" if nothing) and its log, without the lines about tests' states."""
+    if cancel.is_set():
+        return False, 0, "wasn't started", ""
+    code, output = run_watched([str(exe), f"-tests:{','.join(tests)}"], cancel, SPLIT_LIMIT)
+    text = "".join(x for x in output.splitlines(keepends=True) if not TEST_STATE.search(x))
+
+    # Its summary says how many ran
+    summary = TEST_COUNT.search(output)
+    ran = int(summary[1]) if summary and code is not None else 0
+    if ran == len(tests):
+        crashed = "" if code in (0, 1) else f"crashed after its tests (exit code {code:#x})"
+        return code == 0, ran, crashed, text
+
+    if cancel.is_set():
+        problem = "was stopped"
+    elif code is None:
+        problem = f"was stopped, still running after {SPLIT_LIMIT:.0f}s"
+    elif summary:
+        problem = f"ran {ran} of its {len(tests)} tests"
+    else:
+        problem = f"ended without a summary (exit code {code:#x})"
+
+    # The tests it didn't end; they run in this order, so it was at the first
+    states = dict(TEST_STATE.findall(output))
+    left = [name for name in tests if states.get(name, "Running") == "Running"]
+    return False, ran, f"{problem}. Tests not finished: {', '.join(left) or 'none'}", text
 
 
 def report_package(package, passed, log, secs):
-    """Prints a package's result; returns whether it passed."""
-    status = "ok" if passed else "FAILED"
-    print(f"--- {package}: {status} ({secs:.1f}s)", flush=True)
+    """Prints a package's line, and its log if it failed or its warnings if it
+    passed; returns whether it passed."""
+    print(status_line(passed, secs, package), flush=True)
     text = log.read_text(encoding="utf-8", errors="replace")
 
     if not passed:
@@ -1120,13 +1493,9 @@ def report_package(package, passed, log, secs):
 
     notes = [line for line in text.splitlines() if any(m in line for m in TEST_NOTE_MARKS)]
     if notes:
-        print("\n".join(notes[:20]))
-        print(f"(log: {log})", flush=True)
+        print("\n".join(f"    {line}" for line in notes[:20]))
+        print(f"    (log: {log})", flush=True)
     return True
-
-
-def run_perf():
-    return run([PERF_EXE, "--perf"]).returncode == 0
 
 
 # --- Main -------------------------------------------------------------------------
@@ -1140,21 +1509,37 @@ def main():
     flags = [
         ("--release", "optimized build"),
         ("--run",     "launch the editor after building"),
-        ("--test",    "run unit tests and the performance suite"),
         ("--perf",    "run only the performance suite"),
+        ("--quick",   "with --test or --perf: a quick perf run, beside the unit tests"),
         ("--install", "install a release build"),
     ]
     for flag, help in flags:
         parser.add_argument(flag, action="store_true", help=help)
+    parser.add_argument(
+        "--test", nargs="*", metavar="PACKAGE",
+        help="run unit tests and the performance suite, or only these packages' unit tests",
+    )
     parser.add_argument("--install-dir", type=Path, help="where --install puts it")
     args = parser.parse_args()
+
+    # The packages to test, checked before anything is built
+    packages, unknown = packages_named(args.test or [])
+    if unknown:
+        names = " ".join(package_name(p) for p in TEST_PACKAGES)
+        parser.exit(2, f"No test package named {', '.join(unknown)}. There are: {names}\n")
+    if packages and (args.perf or args.quick):
+        parser.error("--test with packages runs no performance suite: leave out --perf and --quick")
 
     # Dependencies, each only when missing or out of date
     OUT.mkdir(exist_ok=True)
     build_dependencies()
 
-    if args.test or args.perf:
-        ok = run_tests(unit=args.test)
+    testing = args.test is not None
+    if testing or args.perf or args.quick:
+        perf = not packages
+        if testing or not args.perf:
+            packages = packages or TEST_PACKAGES
+        ok = run_tests(packages, perf, args.quick)
         print("\nAll tests passed." if ok else "\nTests FAILED.")
         sys.exit(0 if ok else 1)
 

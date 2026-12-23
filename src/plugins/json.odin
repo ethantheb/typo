@@ -17,6 +17,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
+import "../safejson"
 import lua "../../vendor/luajit"
 
 
@@ -24,7 +25,8 @@ import lua "../../vendor/luajit"
 @(private = "file")
 JSON_MAX_DEPTH :: 64
 
-// The deepest text decoded
+// The deepest text decoded: a plugin's thread has a larger stack (stack.odin)
+// than safejson.MAX_DEPTH is for
 @(private = "file")
 JSON_DECODE_DEPTH :: 200
 
@@ -82,13 +84,13 @@ JSON_TOO_LARGE :: "not enough memory to decode the JSON"
 // state has left. The parser's values are let go once pushed
 @(private)
 json_push :: proc(L: ^lua.State, text: string) -> (ok: bool, problem: string) {
-	values, too_deep := json_scan(text, JSON_DECODE_DEPTH)
+	shape, too_deep := safejson.scan(text, JSON_DECODE_DEPTH)
 	if too_deep do return false, JSON_INVALID
 
 	// The parser's memory isn't the state's, so it is held to what the state
 	// may still take, once what it holds that is garbage is collected (a
 	// callback that ran out of memory leaves it full)
-	cost := values * DECODE_VALUE_COST + len(text) * DECODE_BYTE_COST
+	cost := shape.values * DECODE_VALUE_COST + len(text) * DECODE_BYTE_COST
 	if cost > state_room() {
 		lua.gc(L, .COLLECT, 0)
 		if cost > state_room() do return false, JSON_TOO_LARGE
@@ -302,43 +304,6 @@ write_quoted :: proc(sb: ^strings.Builder, s: string) {
 
 
 // --- Decoding ----------------------------------------------------------------------
-
-// About how many values JSON text holds (arrays, objects and what commas
-// part), and whether it nests them deeper than `most`, strings skipped; a
-// scan, not a parse
-json_scan :: proc(text: string, most: int) -> (values: int, too_deep: bool) {
-	depth := 0
-	in_string := false
-	escaped := false
-	values = 1
-
-	for i in 0 ..< len(text) {
-		b := text[i]
-		if in_string {
-			switch {
-			case escaped:  escaped = false
-			case b == '\\': escaped = true
-			case b == '"':  in_string = false
-			}
-			continue
-		}
-
-		switch b {
-		case '"':
-			in_string = true
-		case ',':
-			values += 1
-		case '[', '{':
-			values += 1
-			depth += 1
-			if depth > most do return values, true
-		case ']', '}':
-			depth -= 1
-		}
-	}
-	return values, false
-}
-
 
 @(private = "file")
 push_value :: proc(L: ^lua.State, value: json.Value) {

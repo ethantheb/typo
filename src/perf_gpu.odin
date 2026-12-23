@@ -42,12 +42,23 @@ BLOCK_D3D11 := [?]string{"direct3d11"}
 BLOCK_DIRECT3D := [?]string{"direct3d11", "direct3d12", "direct3d"} // "direct3d": 9
 
 // The window is still once this many read-backs in a row matched, over at least
-// this long: past the watcher's longest burst, as the files written show up in
-// the tree
+// this long: the first time past the watcher's longest burst, as the files
+// written show up in the tree, then long enough for an image decoded again
 @(private = "file")
 STILL_READS :: 5
 @(private = "file")
 STILL_TIME :: 1500 * time.Millisecond
+@(private = "file")
+STILL_AGAIN :: 600 * time.Millisecond
+
+// How long a lost renderer's driver is tried, and how often the probe checks
+// for it, in this phase: render_device_waits, shorter than the app's own, as
+// the rounds that fall back wait them out (BLOCK_SHORT stays well under the
+// first)
+@(private = "file")
+LOST_DRIVER_WAIT :: 4 * time.Second
+@(private = "file")
+PROBE_WAIT :: 1 * time.Second
 
 // How long the window may take to hold still
 @(private = "file")
@@ -58,10 +69,10 @@ STILL_LIMIT :: 15 * time.Second
 BLOCK_SHORT :: 2 * time.Second
 
 // How long Direct3D 11 may take to draw again after the device went, in the
-// round that falls back: it can't before LOST_DRIVER_TIME, and the probe
-// checks every PROBE_EVERY
+// round that falls back: it can't before LOST_DRIVER_WAIT, and the probe
+// checks every PROBE_WAIT
 @(private = "file")
-BACK_LIMIT :: LOST_DRIVER_TIME + 2 * PROBE_EVERY + 5 * time.Second
+BACK_LIMIT :: LOST_DRIVER_WAIT + 2 * PROBE_WAIT + 5 * time.Second
 
 @(private = "file")
 GPU_TEXT :: `package gpu
@@ -99,7 +110,7 @@ Gpu_Round :: enum {
 	Reset_Subpixel, // the same, with subpixel text forced
 	Lost,           // SDL can't: typo makes a new renderer, at once
 	Lost_A_While,   // no Direct3D 11 renderer for BLOCK_SHORT
-	Lost_Long,      // none for longer than LOST_DRIVER_TIME: another driver, then back
+	Lost_Long,      // none for longer than LOST_DRIVER_WAIT: another driver, then back
 	Lost_OpenGL,    // no Direct3D renderer at all: OpenGL, on a new native window
 }
 
@@ -126,6 +137,7 @@ Gpu_Check :: struct {
 	rebuilds: int,       // render_device_stats before the device went
 	tries:    int,
 	handle:   rawptr,    // the native window before
+	settled:  bool,      // the window held still once: the files are in the tree
 	setting:  gfx.Antialiasing, // the machine's, put back after the subpixel round
 }
 
@@ -137,11 +149,12 @@ pg: Gpu_Check
 phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == 0 {
 		if sdl.GetRendererName(gfx.renderer) != "direct3d11" {
-			fmt.println("  (not Direct3D 11: SDL's device loss can't be tested)")
+			report_note("(not Direct3D 11: SDL's device loss can't be tested)")
 			return true
 		}
 
 		pg = {}
+		render_device_waits = {LOST_DRIVER_WAIT, PROBE_WAIT}
 		open_gpu_files(p)
 		begin_stage(.Settling)
 		want_window(p)
@@ -156,6 +169,7 @@ phase_gpu_device :: proc(p: ^Perf, frame: int) -> bool {
 			check(p, "the window holds still", false)
 			return end_phase(p)
 		}
+		pg.settled = true
 		device_goes()
 
 	case .Gone:
@@ -236,9 +250,9 @@ device_goes :: proc() {
 	blocked := BLOCK_D3D11[:]
 	#partial switch pg.round {
 	case .Lost_A_While: block = BLOCK_SHORT
-	case .Lost_Long:    block = LOST_DRIVER_TIME + time.Second
+	case .Lost_Long:    block = LOST_DRIVER_WAIT + time.Second
 	case .Lost_OpenGL:
-		block = LOST_DRIVER_TIME + time.Second
+		block = LOST_DRIVER_WAIT + time.Second
 		blocked = BLOCK_DIRECT3D[:]
 	}
 	if block > 0 {
@@ -282,14 +296,14 @@ check_rebuilt :: proc(p: ^Perf) {
 		check(p, "with none for a while, made once it can be", same_driver && waited && tries > 4)
 
 	case .Lost_Long:
-		fmt.printfln("  (drawn with %s)", name)
+		report_note("(drawn with %s)", name)
 		other := rebuilt && drawing && name != "direct3d11"
 		check(p, "with none for longer, another driver draws", other)
 
 	case .Lost_OpenGL:
 		// SDL's OpenGL renderers make the native window anew (also on failing),
 		// and the system's hit test there must be typo's frame's
-		fmt.printfln("  (drawn with %s)", name)
+		report_note("(drawn with %s)", name)
 		direct3d := slice.contains(BLOCK_DIRECT3D[:], name)
 		check(p, "with no Direct3D at all, another driver draws", rebuilt && drawing && !direct3d)
 		check(p, "on a new native window", window_handle() != pg.handle)
@@ -410,7 +424,8 @@ window_still :: proc(p: ^Perf) -> bool {
 	}
 	delete(pg.last)
 	pg.last = slice.clone(p.read_back)
-	return pg.still >= STILL_READS && time.tick_since(pg.changed) >= STILL_TIME
+	still_time := pg.settled ? STILL_AGAIN : STILL_TIME
+	return pg.still >= STILL_READS && time.tick_since(pg.changed) >= still_time
 }
 
 
@@ -423,6 +438,7 @@ want_window :: proc(p: ^Perf) {
 @(private = "file")
 end_phase :: proc(p: ^Perf) -> bool {
 	sync.atomic_store(&render_device_blocked.until, 0)
+	render_device_waits = {LOST_DRIVER_TIME, PROBE_EVERY}
 	close_files()
 	_ = os.remove_all(gpu_path(p, ""))
 	delete(pg.before)
@@ -448,6 +464,6 @@ save_gpu_frames :: proc() {
 		path := fmt.tprintf("%s%c%s", tmp, os.Path_Separator, file)
 		cpath := strings.clone_to_cstring(path, context.temp_allocator)
 		_ = stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(frames[i]), i32(w * 4))
-		fmt.printfln("  %s: %s", name, path)
+		report_note("%s: %s", name, path)
 	}
 }

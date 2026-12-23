@@ -100,8 +100,8 @@ Marked_Span :: struct {
 @(private)
 copy_range :: proc(e: ^View, lo, hi: int) -> (from, to: int, before, after: string) {
 	textedit.take_changes(e)
-	first, last := buffer.offset_to_line(&e.buf, lo), buffer.offset_to_line(&e.buf, hi)
-	markdown.doc_update(e.md, &e.buf, last + markdown.MAX_BLOCK_LINES, 0)
+	first, last := buffer.offset_to_line(e.buf, lo), buffer.offset_to_line(e.buf, hi)
+	markdown.doc_update(e.md, e.buf, last + markdown.MAX_BLOCK_LINES, 0)
 	begin_caches(e)
 
 	// The spans with markers in the blocks at either end
@@ -208,8 +208,8 @@ snap_selection :: proc(e: ^View) {
 // line's text (after its markers), else lo
 @(private = "file")
 copy_line_start :: proc(e: ^View, lo, hi: int) -> int {
-	line := buffer.offset_to_line(&e.buf, lo)
-	if buffer.offset_to_line(&e.buf, hi) == line || line >= len(e.md.lines) {
+	line := buffer.offset_to_line(e.buf, lo)
+	if buffer.offset_to_line(e.buf, hi) == line || line >= len(e.md.lines) {
 		return lo
 	}
 
@@ -244,7 +244,7 @@ next_marker :: proc(marker: string) -> string {
 @(private)
 md_sync :: proc(e: ^View) {
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), 0)
+	markdown.doc_update(e.md, e.buf, max(int), 0)
 }
 
 
@@ -517,8 +517,8 @@ table_key :: proc(e: ^View, key: sdl.KeyboardEvent) -> bool {
 	// Shift+Enter: line breaks
 	if !tab && key.mod & sdl.KMOD_SHIFT != {} {
 		for s in e.sels {
-			line := buffer.offset_to_line(&e.buf, textedit.sel_lo(s))
-			if buffer.offset_to_line(&e.buf, textedit.sel_hi(s)) != line do return false
+			line := buffer.offset_to_line(e.buf, textedit.sel_lo(s))
+			if buffer.offset_to_line(e.buf, textedit.sel_hi(s)) != line do return false
 			md_row_cells(e, line) or_return
 		}
 		if !replace_cells(e, "<br>", .Other) do textedit.insert(e, "<br>", .Other)
@@ -530,7 +530,7 @@ table_key :: proc(e: ^View, key: sdl.KeyboardEvent) -> bool {
 		return false
 	}
 	head := e.sels[0].head
-	line := buffer.offset_to_line(&e.buf, head)
+	line := buffer.offset_to_line(e.buf, head)
 	cells, start := md_row_cells(e, line) or_return
 	t := table_at(e, line)
 	cols := len(t.edges) - 1
@@ -600,7 +600,7 @@ go_to_cell :: proc(e: ^View, t: ^Table, line, col: int) {
 		prefix := text[:int(markdown.line_detail(e.md, t.last, text).content[0])]
 
 		sb := strings.builder_make(context.temp_allocator)
-		strings.write_string(&sb, buffer.newline(&e.buf))
+		strings.write_string(&sb, buffer.newline(e.buf))
 		strings.write_string(&sb, prefix)
 		if strings.has_prefix(h, "|") do strings.write_byte(&sb, '|')
 		for k in 0 ..< cols {
@@ -649,7 +649,7 @@ at_cell_edge :: proc(e: ^View, dir: int) -> bool {
 	for s in e.sels {
 		if s.anchor != s.head do continue
 
-		cells, start := md_row_cells(e, buffer.offset_to_line(&e.buf, s.head)) or_continue
+		cells, start := md_row_cells(e, buffer.offset_to_line(e.buf, s.head)) or_continue
 		c := cells[cell_index(cells, s.head - start)]
 		edge := dir < 0 ? c.lo : c.hi
 		if s.head - start == edge do return true
@@ -669,8 +669,8 @@ delete_break :: proc(e: ^View, dir: int) -> bool {
 	for s, i in e.sels {
 		if s.anchor != s.head do return false
 
-		line := buffer.offset_to_line(&e.buf, s.head)
-		start := buffer.line_start(&e.buf, line)
+		line := buffer.offset_to_line(e.buf, s.head)
+		start := buffer.line_start(e.buf, line)
 		lo, hi := break_tag(e, line, s.head - start, dir) or_return
 		edge := dir < 0 ? hi : lo
 		if s.head - start != edge do return false
@@ -691,7 +691,7 @@ typed_text :: proc(e: ^View, text: string) -> string {
 
 	md_sync(e)
 	for s in e.sels {
-		line := buffer.offset_to_line(&e.buf, s.head)
+		line := buffer.offset_to_line(e.buf, s.head)
 		if _, _, ok := md_row_cells(e, line); ok {
 			escaped, _ := strings.replace_all(text, "|", "\\|", context.temp_allocator)
 			return escaped
@@ -719,7 +719,7 @@ close_fence :: proc(e: ^View, typed: string) {
 
 	// The caret right after an opening fence of three
 	caret := e.sels[0].head
-	line := buffer.offset_to_line(&e.buf, caret)
+	line := buffer.offset_to_line(e.buf, caret)
 	if e.md.lines[line].kind != .Fence_Open do return
 
 	text, start := textedit.line_text(e, line)
@@ -748,15 +748,16 @@ close_fence :: proc(e: ^View, typed: string) {
 			c = ' '
 		}
 	}
-	newline := buffer.newline(&e.buf)
+	newline := buffer.newline(e.buf)
 	insert := strings.concatenate({newline, string(prefix), fence}, context.temp_allocator)
 
 	// Part of the typing's undo step
-	if !buffer.amend(&e.buf) {
-		buffer.begin(&e.buf, .Other, textedit.now(), e.sels[:])
+	if !buffer.amend(e.buf) {
+		buffer.begin(e.buf, .Other, textedit.now(), e.sels[:])
 	}
-	buffer.replace(&e.buf, start + len(text), 0, insert)
-	buffer.end(&e.buf, e.sels[:])
+	buffer.replace(e.buf, start + len(text), 0, insert)
+	buffer.end(e.buf, e.sels[:])
+	textedit.take_changes(e)
 }
 
 
@@ -768,14 +769,16 @@ close_fence :: proc(e: ^View, typed: string) {
 @(private)
 renumber :: proc(e: ^View) {
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), 0)
+	markdown.doc_update(e.md, e.buf, max(int), 0)
 
 	edits := make([dynamic]Line_Edit, context.temp_allocator)
 	done := make(map[[2]int]bool, context.temp_allocator) // lists, by first item and level
 	n := len(e.md.lines)
+	next := 0 // the first line not looked at yet: selections can share one
 	for s in e.sels {
-		first := max(buffer.offset_to_line(&e.buf, textedit.sel_lo(s)) - 1, 0)
-		last := min(buffer.offset_to_line(&e.buf, textedit.sel_hi(s)) + 1, n - 1)
+		first := max(buffer.offset_to_line(e.buf, textedit.sel_lo(s)) - 1, next)
+		last := min(buffer.offset_to_line(e.buf, textedit.sel_hi(s)) + 1, n - 1)
+		next = max(next, last + 1)
 		for line in first ..= last {
 			text, _ := textedit.line_text(e, line)
 			d := markdown.line_detail(e.md, line, text)
@@ -900,9 +903,9 @@ insert_newline :: proc(e: ^View) {
 
 	ranges := textedit.selection_ranges(e)
 	texts := make([]string, len(e.sels), context.temp_allocator)
-	nl := buffer.newline(&e.buf)
+	nl := buffer.newline(e.buf)
 	for s, i in e.sels {
-		line := buffer.offset_to_line(&e.buf, textedit.sel_lo(s))
+		line := buffer.offset_to_line(e.buf, textedit.sel_lo(s))
 		text, start := textedit.line_text(e, line)
 
 		// Not in an item's text: the indentation that keeps the block
@@ -975,9 +978,9 @@ md_indent :: proc(e: ^View, dir: int) -> bool {
 	items := false
 	moved := -1 // the last line moved so far
 	for s in e.sels {
-		last := buffer.offset_to_line(&e.buf, textedit.sel_hi(s))
+		last := buffer.offset_to_line(e.buf, textedit.sel_hi(s))
 		first_item := true
-		lines: for line in buffer.offset_to_line(&e.buf, textedit.sel_lo(s)) ..= last {
+		lines: for line in buffer.offset_to_line(e.buf, textedit.sel_lo(s)) ..= last {
 			if line <= moved do continue
 
 			p, is_item := md_prefix(e, line)
@@ -1030,7 +1033,7 @@ backspace :: proc(e: ^View) -> bool {
 	for s in e.sels {
 		if s.anchor != s.head do return false
 
-		line := buffer.offset_to_line(&e.buf, s.head)
+		line := buffer.offset_to_line(e.buf, s.head)
 		if line <= moved do continue
 
 		text, start := textedit.line_text(e, line)
@@ -1128,13 +1131,14 @@ Line_Edit :: struct {
 // last one, keeping each selection on the same text
 @(private = "file")
 apply_line_edits :: proc(e: ^View, edits: []Line_Edit, join := false) {
-	if !join || !buffer.amend(&e.buf) {
-		buffer.begin(&e.buf, .Other, textedit.now(), e.sels[:])
+	if !join || !buffer.amend(e.buf) {
+		buffer.begin(e.buf, .Other, textedit.now(), e.sels[:])
 	}
-	#reverse for ed in edits do buffer.replace(&e.buf, ed.pos, ed.remove, ed.insert)
+	#reverse for ed in edits do buffer.replace(e.buf, ed.pos, ed.remove, ed.insert)
 	for &s in e.sels do s = {moved_offset(s.anchor, edits), moved_offset(s.head, edits), -1}
 	textedit.normalize(e)
-	buffer.end(&e.buf, e.sels[:])
+	buffer.end(e.buf, e.sels[:])
+	textedit.take_changes(e)
 
 	e.reveal = true
 }

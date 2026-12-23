@@ -64,12 +64,12 @@ take_io_ms :: proc() -> f64 {
 // Whether the editor's text begins and ends as `text` does, and is as long
 @(private = "file")
 same_ends :: proc(e: ^Editor, text: string) -> bool {
-	n := buffer.length(&e.buf)
+	n := buffer.length(e.buf)
 	if n != len(text) do return false
 
 	k := min(n, 4096)
-	head := string(buffer.read_alloc(&e.buf, 0, k))
-	tail := string(buffer.read_alloc(&e.buf, n - k, n))
+	head := string(buffer.read_alloc(e.buf, 0, k))
+	tail := string(buffer.read_alloc(e.buf, n - k, n))
 	return head == text[:k] && tail == text[n - k:]
 }
 
@@ -157,7 +157,7 @@ phase_save_large :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "frames go on while it is written", writing_frames >= 2)
 
 		stamp, _ := file_stamp(e.path)
-		saved := !editor_is_modified(e) && stamp.size == i64(buffer.length(&e.buf))
+		saved := !editor_is_modified(e) && stamp.size == i64(buffer.length(e.buf))
 		check(p, "it is saved once written", saved)
 		return false
 	}
@@ -185,10 +185,10 @@ phase_restore_slow :: proc(p: ^Perf, frame: int) -> bool {
 	if frame == 0 {
 		// Saved with the caret on a line near the end, in view
 		e := focused_editor()
-		line := buffer.line_count(&e.buf) - 200
+		line := buffer.line_count(e.buf) - 200
 		saved = {
 			file     = strings.clone(e.path),
-			caret    = buffer.line_start(&e.buf, line) + 3,
+			caret    = buffer.line_start(e.buf, line) + 3,
 			scroll_y = f64((line - 10) * text_line_height(e)),
 		}
 
@@ -331,7 +331,7 @@ phase_jump_closed :: proc(p: ^Perf, frame: int) -> bool {
 		close_files()
 		open_loaded(notes)
 		e := focused_editor()
-		at := buffer.line_start(&e.buf, 12) + 2
+		at := buffer.line_start(e.buf, 12) + 2
 		textedit.set_single_selection(e, {at, at, -1})
 		back_to = e.sels[0].head
 
@@ -358,7 +358,7 @@ phase_jump_closed :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "go to definition opens the file", ok)
 		if !ok do return true
 
-		at := lsp.offset_at(&e.buf, target, .UTF8, .Raw)
+		at := lsp.offset_at(e.buf, target, .UTF8, .Raw)
 		check(p, "and lands on the place once it has loaded", e.sels[0].head == at)
 		caret, shows := e.kind.char_rect(e, at)
 		in_view := shows && caret.y >= e.view.y && caret.y + caret.h <= e.view.y + e.view.h

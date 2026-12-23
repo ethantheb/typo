@@ -14,12 +14,15 @@ import "gfx"
 // it opens the menu under it (above it in the status bar), its items commands
 // showing their keys, and a press on it again closes it. With no pane
 // focused, Save and Close pane are off, and Up and Down skip them as they
-// skip separators. Enter chooses the highlighted item: New window starts an
-// empty window (launch_hook). New file names a new file in the tree in the
-// folder of the file being edited, opening the folders down to it; Ctrl+N
-// with the menu open closes it and does the same. In a short window the menu
-// stays below the caption strip, scrolling, and a menu reaching over the
-// strip takes presses there from the system
+// skip separators. With it open the strip still drags the window, and a
+// press the system takes there or on the maximize button closes it (its
+// messages sent to the window as the system sends them). Enter chooses the
+// highlighted item: New window starts an empty window (launch_hook). New file
+// names a new file in the tree in the folder of the file being edited,
+// opening the folders down to it; Ctrl+N with the menu open closes it and
+// does the same. In a short window the menu stays below the caption strip,
+// scrolling, and a menu reaching over the strip takes presses there from the
+// system
 
 
 @(private = "file")
@@ -28,6 +31,10 @@ File_Menu_Step :: enum {
 	Open,     // the menu from it; its first row's texts wanted
 	Drawn,    // those texts drawn; the button pressed again
 	Closed,   // closed; keys in a menu with no pane focused; the button again
+	Strip,    // the strip still drags; the system's right press on it
+	Shut,     // that closed it; opened again
+	Maximize, // the system's press on the maximize button
+	Spent,    // that closed it, the window as it was; the button again
 	Keys,     // Down to New window, Enter
 	Launched, // an empty window started; the folders closed; the button again
 	Reopened, // New file pressed
@@ -146,6 +153,41 @@ phase_file_menu :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "Esc closes the menu", !m.open)
 		pane_focus(fm.pane)
 
+		click_element(file_menu_id())
+		menu_next(.Strip, frame)
+
+	case .Strip:
+		// The system takes presses on the strip and the maximize button, so
+		// typo is told of them by its messages, sent here as the system sends
+		// them (the left press on the strip would start the system's move)
+		at := strip_point()
+		hit, has_frame := frame_platform_hit(at)
+		if !has_frame {
+			menu_next(.Keys, frame)
+			break
+		}
+		check(p, "with the menu open the strip still drags the window", hit == .Caption)
+		check(p, "the system's press on the strip sent", frame_platform_press(at, true))
+		menu_next(.Shut, frame)
+
+	case .Shut:
+		check(p, "a press the system takes on the strip closes the menu", !m.open)
+		file_menu_open()
+		menu_next(.Maximize, frame)
+
+	case .Maximize:
+		maximize := window_frame.buttons[.Maximize]
+		middle := [2]f32{maximize.x + maximize.w / 2, maximize.y + maximize.h / 2}
+		sent := frame_platform_press(middle, false)
+		check(p, "the system's press on the maximize button sent", sent)
+		menu_next(.Spent, frame)
+
+	case .Spent:
+		check(p, "and so does one on the maximize button", !m.open)
+		maximized := sdl.GetWindowFlags(g.window) & {.MAXIMIZED} != {}
+		check(p, "which let go of doesn't maximize", !maximized && !window_frame.max_down)
+
+		g.mouse_pos = fm.mouse
 		click_element(file_menu_id())
 		menu_next(.Keys, frame)
 
@@ -279,6 +321,13 @@ record_launch :: proc(folder: string) {
 	fm.launches += 1
 	delete(fm.launched)
 	fm.launched = strings.clone(folder)
+}
+
+
+// A point of the caption strip with nothing on it, as perf_gpu's check takes
+@(private = "file")
+strip_point :: proc() -> [2]f32 {
+	return {f32(g.window_w) / 2, TITLE_BAR_HEIGHT / 2}
 }
 
 

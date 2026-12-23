@@ -71,6 +71,7 @@ Client :: struct {
 	wake:      Notify_Proc,
 	wake_data: rawptr,
 	labels:    []string, // owned; the events subscribed to: typo's terminals
+	session:   []string, // owned; the session it was started in (session_env)
 
 	reader:    ^thread.Thread,
 	writer:    ^thread.Thread,
@@ -116,6 +117,7 @@ Stream :: struct {
 	channel:   u32, // while attached, on connection `gen`
 	gen:       int,
 	checked:   int, // the connection its terminal was started or checked on; 0 if none
+	labels:    []string, // owned; its terminal's, "key=value", as of `checked`
 	automatic: bool, // the core takes Automatic_Input
 	asked:     Size, // the size the last attach asked for
 	sent:      [8]Size, // sizes typo set lately, to tell another viewer's
@@ -260,6 +262,7 @@ client_start :: proc(c: ^Client, labels: []string, wake: Notify_Proc, wake_data:
 		next_sid  = 1,
 	}
 	c.labels = owned.clone_all(labels)
+	c.session = session_env(c.allocator)
 
 	ctx := runtime.default_context()
 	ctx.allocator = c.allocator
@@ -303,10 +306,26 @@ client_stop :: proc(c: ^Client) {
 	delete(c.pending)
 	reader_destroy(&c.frames)
 	owned.delete_all(c.labels)
+	owned.delete_all(c.session)
 	delete(c.hc)
 	delete(c.core_id)
 	delete(c.version)
 	c^ = {}
+}
+
+
+// Waits up to `limit` for the terminals being started to have their
+// addresses; whether there was any to wait for. Not on a UI anyone sees
+client_wait_started :: proc(c: ^Client, limit: time.Duration) -> (waited: bool) {
+	deadline := time.tick_add(time.tick_now(), limit)
+	sync.guard(&c.mutex)
+	for starting(c) {
+		waited = true
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 do break
+		_ = sync.cond_wait_with_timeout(&c.cond, &c.mutex, left)
+	}
+	return
 }
 
 
@@ -435,6 +454,24 @@ stream_info :: proc(s: ^Stream, c: ^Client) -> Stream_Info {
 }
 
 
+// A label of the stream's terminal by its key, "" without one (temp): what it
+// was started with, or what the core said when it was checked before the
+// attach. Not known before either
+stream_label :: proc(s: ^Stream, c: ^Client, key: string) -> (value: string, known: bool) {
+	uitime.timed(&ui_share)
+	sync.guard(&c.mutex)
+	if s.checked == 0 do return "", false
+
+	for pair in s.labels {
+		eq := strings.index_byte(pair, '=')
+		if eq > 0 && pair[:eq] == key {
+			return strings.clone(pair[eq + 1:], context.temp_allocator), true
+		}
+	}
+	return "", true
+}
+
+
 // Sends input: typed (Data), or a reply the terminal made on its own
 stream_write :: proc(s: ^Stream, c: ^Client, data: []u8, automatic := false) {
 	uitime.timed(&ui_share)
@@ -511,6 +548,7 @@ stream_free :: proc(c: ^Client, s: ^Stream) {
 	delete(s.spec.line)
 	delete(s.spec.cwd)
 	delete(s.address)
+	owned.delete_all(s.labels, c.allocator)
 	delete_expect(s.expect)
 	delete_display(s.display)
 	delete(s.ended.reason)
@@ -571,6 +609,24 @@ flushing :: proc(c: ^Client) -> bool {
 		return len(c.commands) > 0 || c.writing || kills_pending(c)
 	case .Looking, .Found, .Connecting:
 		return len(c.commands) > 0
+	}
+	return false
+}
+
+
+// Whether a new terminal is starting (mutex held): one the core hasn't
+// answered with its address yet, or may still be asked for
+@(private = "file")
+starting :: proc(c: ^Client) -> bool {
+	#partial switch c.status {
+	case .Stopped, .Not_Found, .Failed:
+		return false
+	}
+
+	for s in c.streams {
+		if s.state == .Starting && s.address == "" {
+			return true
+		}
 	}
 	return false
 }
@@ -775,7 +831,7 @@ connect :: proc(c: ^Client) -> bool {
 	// Not after client_stop ended the last one: nothing would end this one
 	sync.lock(&c.io_mutex)
 	sync.lock(&c.line_mutex)
-	started := !stopping(c) && connect_start(&c.line, hc)
+	started := !stopping(c) && connect_start(&c.line, hc, c.session)
 	sync.unlock(&c.line_mutex)
 	hello_sent := started && process.process_write(&c.line, transmute([]u8)string(HELLO_LINE))
 	sync.unlock(&c.io_mutex)
@@ -1014,6 +1070,8 @@ run_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 	// Started here: on this core from now on
 	owned.set(&s.address, get_string(m.result, "address"), c.allocator)
 	owned.set(&s.expect.core, c.core_id, c.allocator)
+	owned.delete_all(s.labels, c.allocator)
+	s.labels = owned.clone_all(s.spec.labels, c.allocator)
 	s.checked = c.gen
 	send_attach(c, s)
 }
@@ -1036,6 +1094,8 @@ get_answered :: proc(c: ^Client, s: ^Stream, m: Message) {
 		set_state(c, s, .Refused)
 		return
 	}
+	owned.delete_all(s.labels, c.allocator)
+	s.labels = fact_labels(facts, c.allocator)
 	s.checked = c.gen
 
 	if facts.state == "live" {

@@ -13,6 +13,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:time"
 
 import clay "../vendor/clay-odin"
 import "gfx"
@@ -26,6 +27,15 @@ import "term"
 LABEL_TYPO :: "typo=1"
 @(private = "file")
 LABEL_PROJECT :: "typo.project"
+
+// How long quitting waits for pinned terminals to have started
+@(private = "file")
+PERSIST_START_WAIT :: 2 * time.Second
+
+// The label of one an agent opened: what runs in it keeps the agent's typo ctl
+// permissions, whatever typo shows it (terminal_origin)
+@(private)
+LABEL_ORIGIN :: "typo.origin"
 
 @(private = "file")
 persist: struct {
@@ -53,6 +63,17 @@ persist_destroy :: proc() {
 }
 
 
+// As typo quits, its window gone: a pinned terminal still starting has no
+// address yet for the session to name, so its program would end with typo.
+// Waits for it (at most PERSIST_START_WAIT) and saves the session again
+persist_quitting :: proc() {
+	if !persist.started do return
+
+	waited := herdr.client_wait_started(&persist.client, PERSIST_START_WAIT)
+	if waited do session_save(leaving = false)
+}
+
+
 // Looks for hc again, if it wasn't found: it may have been installed since
 persist_look_again :: proc() {
 	if !persist.started do return
@@ -69,10 +90,48 @@ persist_wanted :: proc() -> bool {
 }
 
 
-// Whether a terminal can be pinned here: not in a window with no project,
-// where nothing would attach it again once the window closed
+// Whether a terminal can be pinned here: only in a project, whose session names
+// it. Elsewhere nothing would attach it again once the window closed
 persist_possible :: proc() -> bool {
-	return g.workspace.root != ""
+	return unpinnable_reason() == ""
+}
+
+
+// Why no terminal can be pinned here, or ""
+@(private = "file")
+unpinnable_reason :: proc() -> string {
+	switch {
+	case g.workspace.root == "": return "No project was open"
+	case !g.project.keeps:       return "This folder wasn't a project (no .typo folder)"
+	}
+	return ""
+}
+
+
+// As the first shell of a local terminal starts: notes why it isn't pinned
+// where the setting asks for it (an empty window's terminals are always local)
+persist_note_local :: proc(t: ^Terminal) {
+	if persist_wanted() && g.workspace.root != "" {
+		t.why_local = unpinnable_reason()
+	}
+}
+
+
+// Beside a terminal's title, faded: that it ends with typo, where it was to be
+// pinned and couldn't be, the reason in a tooltip. Not a line in the terminal,
+// which ConPTY clears as a shell starts
+persist_title_note :: proc(p: ^Pane) {
+	t, is_terminal := p.content.(^Terminal)
+	if !is_terminal || t.persistent || t.why_local == "" {
+		return
+	}
+
+	id := clay.ID("TerminalEndsWithTypo", p.id)
+	if clay.UI(id)({}) {
+		label("ends with typo", gfx.theme.text_faint, FONT_SIZE_SMALL)
+	}
+	tip := fmt.tprintf("Not pinned when it started. %s", t.why_local)
+	tooltip(id, tip)
 }
 
 
@@ -111,14 +170,18 @@ persist_status_note :: proc() -> string {
 	if !persist.started do return ""
 
 	info := herdr.client_status(&persist.client)
+	unpinned_here := persist_wanted() && g.workspace.root != "" && !persist_possible()
+	if unpinned_here && info.status != .Not_Found {
+		return "This folder isn't a project (no .typo folder): new terminals here end with typo."
+	}
+
 	switch info.status {
 	case .Stopped, .Looking:
 		return "Looking for herdr-core…"
 	case .Not_Found:
-		return "herdr-core isn't installed (hc on PATH or in its install folder): " +
-		       "new terminals run here."
+		return "herdr-core isn't installed: new terminals end with typo."
 	case .Found:
-		return fmt.tprintf("herdr-core found: %s", info.hc)
+		return "herdr-core is installed"
 	case .Connecting:
 		return "Connecting to herdr-core…"
 	case .Connected:
@@ -131,8 +194,10 @@ persist_status_note :: proc() -> string {
 
 
 // Starts `line` (the shell's command line) in herdr-core, or attaches the
-// terminal the session had. Without herdr-core it says so and asks for a
-// local shell instead (`local`): the terminal is then a local one
+// terminal the session had. Without herdr-core, or where no session would name
+// it (`typo ctl terminal --pinned` in a folder that isn't a project), it says
+// so and asks for a local shell instead (`local`): the terminal is then a
+// local one
 persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 	s := &t.session
 	display := persist_display()
@@ -155,11 +220,12 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 		return true, false
 	}
 
-	// Not installed: a local shell, which the caller starts
-	if !persist.started || herdr.client_status(&persist.client).status == .Not_Found {
+	// Not installed, or no project to come back to: a local shell, which the
+	// caller starts
+	why := persist_missing() ? "herdr-core wasn't found" : unpinnable_reason()
+	if why != "" {
 		t.persistent = false
-		notice := "herdr-core isn't installed: this terminal runs here and ends with typo."
-		term.session_print_notice(s, notice)
+		t.why_local = why
 		return false, true
 	}
 
@@ -167,7 +233,7 @@ persist_start :: proc(t: ^Terminal, line: string) -> (started, local: bool) {
 		argv   = command_argv(line),
 		cwd    = terminal_cwd(t),
 		env    = terminal_env(t, persist_env()),
-		labels = persist_labels(),
+		labels = persist_labels(t.origin),
 	}
 	if len(spec.argv) == 0 do spec.line = line
 	term.session_start_remote(s, &persist.client, spec, display, herdr.DEFAULT_HISTORY)
@@ -309,10 +375,14 @@ persist_env :: proc() -> []string {
 }
 
 
+// The labels of a terminal started here (temp); for an agent's, whose it is too
 @(private = "file")
-persist_labels :: proc() -> []string {
-	labels := make([]string, 2, context.temp_allocator)
-	labels[0] = LABEL_TYPO
-	labels[1] = fmt.tprintf("%s=%s", LABEL_PROJECT, g.workspace.root)
-	return labels
+persist_labels :: proc(origin := Control_Origin.Terminal) -> []string {
+	labels := make([dynamic]string, context.temp_allocator)
+	append(&labels, LABEL_TYPO)
+	append(&labels, fmt.tprintf("%s=%s", LABEL_PROJECT, g.workspace.root))
+	if origin == .Agent {
+		append(&labels, fmt.tprintf("%s=%s", LABEL_ORIGIN, ORIGIN_NAMES[origin]))
+	}
+	return labels[:]
 }

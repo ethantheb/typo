@@ -13,7 +13,8 @@ package savefile
 //    the temporary file kept until that is done;
 //  - a new file never replaces one that came meanwhile, and an original that
 //    can't be looked at is left alone.
-// Temporary names are unique (two windows saving one file don't collide).
+// Temporary names are unique (two windows saving one file don't collide), and
+// a file under one that another program holds is deleted later (leftovers.odin).
 // Paths go through longpath, so a file past MAX_PATH saves as any other.
 // Runs on any thread
 
@@ -21,6 +22,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 import "../longpath"
 
@@ -32,6 +34,10 @@ MAX_LINKS :: 16
 // Counts temporary files, for unique names
 @(private = "file")
 counter: int
+
+// When this run started, for names no earlier run made: process ids come again
+@(private = "file")
+run_stamp := u32(time.time_to_unix_nano(time.now()) / 1_000_000) & 0xFFFFFF
 
 // For tests: runs just before the temporary file is put in place
 @(private, thread_local)
@@ -66,7 +72,6 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 	tmp := temporary_name(target)
 	mode := known ? info.mode & os.Permissions_All : os.Permissions_Default_File
 	if problem = write_new(tmp, parts, mode, known); problem != "" {
-		_ = os.remove(longpath.utf8(tmp))
 		return
 	}
 
@@ -78,7 +83,7 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 		return ""
 
 	case .Failed:
-		_ = os.remove(longpath.utf8(tmp))
+		discard(tmp)
 		return replace_problem
 
 	case .Lost:
@@ -91,7 +96,7 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 		if in_place != "" && touched {
 			return fmt.tprintf("%s; the new text is in %s", in_place, tmp)
 		}
-		_ = os.remove(longpath.utf8(tmp))
+		discard(tmp)
 
 		if in_place == "" do return ""
 		if read_only(target) do return "it is read-only"
@@ -106,7 +111,7 @@ save :: proc(path: string, parts: [][]u8) -> (problem: string) {
 @(private)
 temporary_name :: proc(target: string) -> string {
 	n := sync.atomic_add(&counter, 1)
-	return fmt.tprintf("%s.%d-%d.typo.tmp", target, os.get_pid(), n)
+	return fmt.tprintf("%s.%d-%x-%d.typo.tmp", target, os.get_pid(), run_stamp, n)
 }
 
 
@@ -137,7 +142,8 @@ resolve_links :: proc(path: string) -> string {
 }
 
 
-// Creates `path` with `parts`, flushed to disk
+// Creates `path` with `parts`, flushed to disk. Nothing of it is left if that
+// fails
 @(private = "file")
 write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: bool) -> string {
 	f, err := os.open(longpath.utf8(path), {.Write, .Create, .Trunc, .Excl}, mode)
@@ -149,7 +155,10 @@ write_new :: proc(path: string, parts: [][]u8, mode: os.Permissions, keep_mode: 
 	when ODIN_OS != .Windows {
 		if keep_mode do _ = os.fchmod(f, mode)
 	}
-	return write_parts(f, parts)
+
+	problem := write_parts(f, parts)
+	if problem != "" do discard(path)
+	return problem
 }
 
 

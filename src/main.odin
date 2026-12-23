@@ -15,6 +15,7 @@ import "ipc"
 import "process"
 import sdl "../vendor/sdl3"
 import "langs"
+import "lsp"
 import "mdview"
 import "syntax"
 import "term"
@@ -76,6 +77,7 @@ App :: struct {
 		last_len: int,
 	},
 	dialog:          Dialog,
+	dialogs:         [dynamic]Dialog, // waiting for the one up to be answered
 	unsaved:         Unsaved_Flow,
 	menu:            Context_Menu,
 	rename:          Inline_Rename,
@@ -129,17 +131,21 @@ main :: proc() {
 	g.ctx = context
 
 	// `typo ctl <command>`: a control request to the window this runs in, never
-	// a window of its own (cli/control.odin)
-	if len(os.args) > 1 && os.args[1] == cli.CONTROL_WORD {
-		os.exit(cli.control_main(os.args[2:]))
+	// a window of its own (cli/control.odin). The arguments are read as
+	// Unicode (os.args has them in the ANSI code page)
+	argv := cli.command_line()
+	if len(argv) > 1 && argv[1] == cli.CONTROL_WORD {
+		os.exit(cli.control_main(argv[2:]))
 	}
-	startup = cli.parse_args()
+	problem: string
+	startup, problem = cli.parse_args(argv[1:])
 
 	// A restart: the window that started this one ends first (control.odin)
 	if startup.after > 0 do _ = process.wait_for_exit(startup.after, AFTER_WAIT_MS)
 
-	// In one of typo's terminals, files open in that window
-	if code, forwarded := cli.forward_to_window(startup); forwarded {
+	// Help, the version, bad arguments; in one of typo's terminals, files open
+	// in that window; --wait waits for a window of its own (cli/front.odin)
+	if code, done := cli.before_window(&startup, problem); done {
 		os.exit(code)
 	}
 
@@ -191,7 +197,8 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 
 	// SDL, its log kept for `typo ctl log` (control_input.odin)
 	control_log_init()
-	_ = sdl.SetAppMetadata("typo", "0.1", "dev.typo")
+	_ = sdl.SetAppMetadata("typo", cli.VERSION, "dev.typo")
+	lsp.client_version = cli.VERSION
 	// Without this, the click that focuses the window is swallowed
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
 	// The perf suite's window, or a test instance's (TYPO_BACKGROUND=1), doesn't
@@ -276,11 +283,12 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	clay.Initialize(arena, {f32(g.window_w), f32(g.window_h)}, {handler = clay_error_handler})
 	clay.SetMeasureTextFunction(measure_text, nil)
 
-	// With no arguments the last project, else what the arguments name, or
-	// none for --empty (empty_window.odin). Its state is restored once its
-	// files are read (project.odin)
+	// Without paths the last project (with --terminal, the current folder),
+	// else what the arguments name, or none for --empty (empty_window.odin).
+	// Its state is restored once its files are read (project.odin)
 	last := state_last_project()
-	reopen := len(os.args) == 1 && g.perf == nil && g.settings.restore_session
+	no_paths := len(args.paths) == 0 && !args.terminal
+	reopen := no_paths && g.perf == nil && g.settings.restore_session
 	if args.empty {
 		g.sidebar_visible = true
 	} else if reopen && last != "" && os.is_dir(last) {
@@ -289,7 +297,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	} else {
 		// A restart brings its session back whatever restore_session says
 		g.project.restore_forced = args.after > 0
-		open_paths(args.paths, args.terminal)
+		open_paths(args.paths, args.places, args.terminal)
 	}
 
 	// Text input stays on; the focused pane or popup consumes TEXT_INPUT events
@@ -338,13 +346,14 @@ renderer_set_up :: proc() {
 
 
 // Opens the startup paths: a folder (with the sidebar), or a file in its
-// folder's workspace, then any further files (further folders are ignored). A
-// first path ending in a separator that doesn't exist is created as a folder;
-// any other missing path opens as a new file, created on first save. The
-// files, and with `terminal` a terminal, open once the project's state is
-// restored. Without paths, the folder typo was started in
+// folder's workspace, then any further files (further folders are ignored),
+// each at its place if it has one. A first path ending in a separator that
+// doesn't exist is created as a folder; any other missing path opens as a new
+// file, created on first save. The files, and with `terminal` a terminal, open
+// once the project's state is restored. Without paths, the folder typo was
+// started in
 @(private = "file")
-open_paths :: proc(paths: []string, terminal: bool) {
+open_paths :: proc(paths: []string, places: []ipc.Place, terminal: bool) {
 	cwd := launch_folder
 	root := len(paths) > 0 ? paths[0] : cwd
 
@@ -353,14 +362,14 @@ open_paths :: proc(paths: []string, terminal: bool) {
 	}
 
 	// The workspace: a folder, or a file's folder (a project only if it is one)
-	files := paths
+	first_file := 0
 	is_folder := os.is_dir(root)
 	if is_folder {
 		open_folder(root)
 		g.sidebar_visible = true
 
 		// The folder was the first path, unless none was given (the working directory)
-		files = len(paths) > 0 ? paths[1:] : nil
+		first_file = 1
 	} else {
 		file := os.get_absolute_path(root, context.temp_allocator) or_else root
 		dir := filepath.dir(file)
@@ -369,18 +378,21 @@ open_paths :: proc(paths: []string, terminal: bool) {
 
 	// The files
 	opening := make([dynamic]string)
-	for path in files {
-		if os.is_dir(path) do continue
+	at := make([dynamic]ipc.Place)
+	for i in first_file ..< len(paths) {
+		if os.is_dir(paths[i]) do continue
 
-		file := os.get_absolute_path(path, context.temp_allocator) or_else path
+		file := os.get_absolute_path(paths[i], context.temp_allocator) or_else paths[i]
 		append(&opening, strings.clone(file))
+		append(&at, i < len(places) ? places[i] : {})
 	}
 
 	start_terminal := terminal && is_folder
 	if len(opening) > 0 || start_terminal {
-		g.pending = Open_Files{paths = opening[:], terminal = start_terminal}
+		g.pending = Open_Files{paths = opening[:], places = at[:], terminal = start_terminal}
 	} else {
 		delete(opening)
+		delete(at)
 	}
 }
 
@@ -439,6 +451,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	apply_pending_action()
 	dialog_frame()
 	file_load_frame()
+	session_end_frame()
 	unsaved_frame()
 	file_sync_frame()
 	git_frame()
@@ -503,6 +516,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 
 	// End of the frame: the state it left saved, if it changed
 	session_save_frame()
+	restore_settle_frame()
 	g.wheel = {}
 	g.over_text_field = false
 	g.mouse_pressed = false
@@ -821,6 +835,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 
 	// Gone at once, as the threads below may still be finishing their work
 	_ = sdl.HideWindow(g.window)
+	persist_quitting() // the session names the terminals still starting too
 
 	// The writer tells the watcher what it wrote: stopped first, its writes done
 	io_destroy()
@@ -870,8 +885,16 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 
 // Refreshes the logical size and display scale; a new scale re-rasterizes text.
 // Window coordinates are points where the system scales (macOS) and pixels
-// where it doesn't (Windows): the layout's units are the display scale's
+// where it doesn't (Windows): the layout's units are the display scale's.
+// A minimized window keeps the ones it had: Windows makes it a stub of a few
+// hundred pixels, and laying out at that size would shrink terminals to a row
+// or two, whose shells lose the lines that don't fit
 update_window_metrics :: proc() {
+	minimized := .MINIMIZED in sdl.GetWindowFlags(g.window)
+	if minimized && g.window_w > 0 {
+		return
+	}
+
 	scale := sdl.GetWindowDisplayScale(g.window)
 	if scale <= 0 do scale = 1
 
@@ -926,7 +949,6 @@ window_handle :: proc() -> rawptr {
 // window come forward only while its process or the one that asked (typo in
 // a terminal allows it) is in front; otherwise its taskbar button flashes.
 // A background window (the perf suite's, a test instance's) stays behind
-@(private = "file")
 raise_window :: proc() {
 	if g.background do return
 
@@ -977,9 +999,11 @@ Run_Command  :: distinct Command
 // pane: the first beside the editor in use, the others each beside the one
 // before. No open file loses its place
 Open_Files :: struct {
-	paths:    []string, // owned, full paths
-	raise:    bool,     // bring the window to the front
-	terminal: bool,     // a new terminal first (typo -t)
+	paths:    []string,    // owned, full paths
+	places:   []ipc.Place, // owned; where each opens (typo file:line:column), or none
+	raise:    bool,        // bring the window to the front
+	terminal: bool,        // a new terminal first (typo -t)
+	wait:     ^ipc.Slot,   // filled once the files' panes have closed (typo --wait)
 }
 
 Pane_Op :: struct {
@@ -1026,7 +1050,7 @@ action_destroy :: proc(a: Action) {
 	case Open_Beside: delete(string(x))
 	case Open_Folder: delete(string(x))
 	case Open_Window: delete(string(x))
-	case Open_Files:  delete_paths(x.paths)
+	case Open_Files:  open_files_destroy(x)
 	case Toggle_Node, Run_Command, Pane_Op:
 	}
 }
@@ -1064,12 +1088,8 @@ apply_pending_action :: proc() {
 		delete(string(a))
 
 	case Open_Files:
-		if a.terminal do panes_new_terminal()
-
-		beside: ^Pane
-		for path in a.paths do beside = panes_open_file_beside(path, beside)
+		open_files_apply(a)
 		if a.raise do raise_window()
-		delete_paths(a.paths)
 
 	case Open_Folder:
 		resolve_unsaved(g.panes.open[:], a) // takes the string

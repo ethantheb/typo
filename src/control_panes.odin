@@ -130,15 +130,29 @@ do_apply :: proc(job: ^Control_Job) -> (problem, result: string) {
 	if job.args.pane != "" {
 		target = control_pane(job.args.pane, job.self)
 		if target == nil do return no_pane(job.args.pane), ""
-		pane_focus(target)
+
+		// One out of view has the keys for the command only: the pane maximized
+		// stays so
+		if pane_shown(target) {
+			pane_focus(target)
+		} else {
+			ps.focused = target
+		}
 	}
 
 	ran := run_command(cmd)
 
-	// The focus back where it was, if the command left it on the target
-	back := target != nil && ps.focused == target && before != nil && before != target
-	if back && pane_is_open(before) && pane_shown(before) && ps.maximized == nil {
-		ps.focused = before
+	// The focus back where it was (nowhere, if nothing had it), if the command
+	// left it on the target
+	if target != nil && ps.focused == target && before != target && ps.maximized == nil {
+		if before == nil || (pane_is_open(before) && pane_shown(before)) {
+			ps.focused = before
+		}
+	}
+
+	// A target on the shelf doesn't keep the keys, whatever the command did
+	if ps.focused != nil && !pane_shown(ps.focused) {
+		panes_focus_any()
 	}
 	return "", fmt.tprintf(`{{"ran":%v}}`, ran)
 }

@@ -46,6 +46,13 @@ Frame_Hit :: enum u8 {
 	Bottom_Right,
 }
 
+// A press the system took on the frame: the strip, the maximize button, an edge
+System_Press :: enum u8 {
+	None,
+	Left,
+	Right,
+}
+
 Window_Frame :: struct {
 	on:       bool,                     // the window has no native caption
 	handle:   rawptr,                   // the native window it is set up on
@@ -65,6 +72,7 @@ Window_Frame :: struct {
 	drawn_at:  u64, // when a new size was last drawn (SDL ticks, ns)
 
 	pending: Caption_Button, // clicked, applied next frame
+	pressed: System_Press,   // a press the system took, applied next frame
 	border:  clay.Color,     // the border color last given to the system
 	gap:     clay.Color,     // what the gap for an auto-hide taskbar is painted
 }
@@ -124,6 +132,7 @@ window_frame_flags :: proc() -> sdl.WindowFlags {
 // After the window is created, before it is shown. Where typo can't draw its
 // frame, the system's comes back
 window_frame_init :: proc() {
+	session_end_follow(window_handle())
 	if !CUSTOM_FRAME do return
 
 	window_frame.handle = window_handle()
@@ -141,6 +150,7 @@ window_frame_init :: proc() {
 window_frame_follow :: proc() {
 	f := &window_frame
 	handle := window_handle()
+	session_end_follow(handle)
 	if !f.on || handle == f.handle {
 		return
 	}
@@ -173,10 +183,13 @@ frame_top :: proc() -> f32 {
 }
 
 
-// Before layout: a caption button clicked last frame acts, and the system's
-// border and the gap for an auto-hide taskbar follow the theme
+// Before layout: a press the system took closes what it is outside of, a
+// caption button clicked last frame acts, and the system's border and the gap
+// for an auto-hide taskbar follow the theme
 window_frame_frame :: proc() {
 	if !window_frame.on do return
+
+	system_press_frame()
 
 	if window_frame.border != gfx.theme.border {
 		window_frame.border = gfx.theme.border
@@ -198,6 +211,40 @@ window_frame_frame :: proc() {
 		window_toggle_maximized()
 	case .Close:
 		request_quit()
+	}
+}
+
+
+// The system took a press on the frame (the strip, the maximize button, an
+// edge) to drag, snap or resize. It goes on with it, and next frame the press
+// closes what a press outside closes: Windows' own menus let the press that
+// closes them through, and so does Zed
+window_frame_system_pressed :: proc(right: bool) {
+	window_frame.pressed = right ? .Right : .Left
+	wake_main_loop(nil)
+}
+
+
+// Far from every element: a press there is outside all of them
+@(private = "file")
+NOWHERE :: [2]f32{-1e6, -1e6}
+
+
+// A press the system took is typo's press at no element, so it closes what a
+// press outside closes and nothing else takes it
+@(private = "file")
+system_press_frame :: proc() {
+	press := window_frame.pressed
+	window_frame.pressed = .None
+	if press == .None || !closes_on_press_outside() {
+		return
+	}
+
+	g.mouse_pos = NOWHERE
+	switch press {
+	case .None:
+	case .Left:  g.mouse_pressed = true
+	case .Right: g.right_pressed = true
 	}
 }
 
@@ -515,7 +562,8 @@ closes_on_press_outside :: proc() -> bool {
 
 // Whether the point is on the window's background as last laid out: only
 // background elements and anonymous ones are under it, and no pane divider or
-// the sidebar's edge
+// the sidebar's edge. What floats and keeps the pointer (a pane, where Clay
+// finds one: pane_captures) isn't background, whatever its elements are named
 @(private = "file")
 point_on_background :: proc(p: [2]f32) -> bool {
 	if divider_at(g.panes.root, p) != nil do return false
@@ -525,10 +573,12 @@ point_on_background :: proc(p: [2]f32) -> bool {
 	clay.SetPointerState(p, g.mouse_down)
 	defer clay.SetPointerState(g.mouse_pos, g.mouse_down)
 
+	reached_root := false
 	ids := clay.GetPointerOverIds()
 	for id in ids.internalArray[:ids.length] {
 		name := string(id.stringId.chars[:id.stringId.length])
 		if name == "" do continue
+		if name == "Root" do reached_root = true
 
 		is_background := false
 		for b in BACKGROUND_IDS {
@@ -536,5 +586,5 @@ point_on_background :: proc(p: [2]f32) -> bool {
 		}
 		if !is_background do return false
 	}
-	return ids.length > 0
+	return reached_root
 }

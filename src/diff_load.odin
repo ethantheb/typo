@@ -11,6 +11,7 @@ package editor
 // (git_marks.odin: marks_load_post, marks_load_take), the other kind of job
 
 import "base:runtime"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -19,6 +20,7 @@ import "core:thread"
 import "buffer"
 import "diff"
 import "git"
+import "longpath"
 import "syntax"
 
 
@@ -47,10 +49,12 @@ Diff_Signature :: struct {
 	right:         Diff_Source,
 	left_id:       git.Oid,    // a git side's blob
 	right_id:      git.Oid,
+	staged_id:     git.Oid,    // between them, in a staged diff of the file
 	right_stamp:   File_Stamp, // the file on disk's
 	right_version: u64,        // the editor's buffer version
 	left_found:    bool,
 	right_found:   bool,
+	staged_found:  bool,
 }
 
 // What changed within a changed line: bytes [lo, hi) of a side's line
@@ -77,6 +81,7 @@ Diff_Job :: struct {
 	commit:  Maybe(git.Oid),         // a commit's change instead of the area's
 	from:    string,                 // owned; where the commit's parent has it, if renamed
 	editor:  Maybe(buffer.Snapshot), // owned; the open editor's text
+	editing: bool,                   // the view has an editor of the file
 	known:   Maybe(Diff_Signature),  // what the view shows now
 }
 
@@ -96,6 +101,7 @@ Diff_Result :: struct {
 	left:       Diff_Side,
 	right:      Diff_Side,
 	rows:       diff.Rows,    // owned
+	changes:    []Change,     // owned; a staged diff of the file: each hunk's
 	left_words: []Word_Span, // owned
 	right_words: []Word_Span, // owned
 	right_size: int, // a file read from disk: its size and hash, which a revert
@@ -277,6 +283,7 @@ diff_result_destroy :: proc(r: ^Diff_Result) {
 	diff_side_destroy(&r.left)
 	diff_side_destroy(&r.right)
 	diff.rows_destroy(&r.rows)
+	delete(r.changes)
 	delete(r.left_words)
 	delete(r.right_words)
 	r^ = {}
@@ -385,7 +392,7 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 	}
 
 	// What each side shows; nothing more when the view shows it already
-	left, right := sources(job)
+	left, right := sources(repo, job)
 	r.signature = signature(repo, job, left, right)
 	if known, ok := job.known.?; ok && known == r.signature {
 		r.status = .Unchanged
@@ -413,43 +420,107 @@ load_diff :: proc(job: ^Diff_Job, cached: ^git.Repo = nil) -> (r: Diff_Result) {
 		return
 	}
 
-	// The diff, side by side
-	hunks, old_lines, new_lines := diff.line_hunks(old_text, new_text)
-	r.rows = diff.rows_make(hunks, old_lines, new_lines)
-
-	// Each side's document and highlighting (the buffers take the texts)
+	// Each side's document (the buffers take the texts)
 	r.left.exists = r.signature.left_found
 	r.right.exists = r.signature.right_found
 	r.left.endings = diff.endings(old_text)
 	r.right.endings = diff.endings(new_text)
 	buffer.buffer_init(&r.left.buf, old_text)
 	buffer.buffer_init(&r.right.buf, new_text)
+
+	// The diff, side by side
+	hunks, old_lines, new_lines := diff.line_hunks(old_text, new_text)
+	if job.area == .Staged && job.commit == nil && right != .Index {
+		problem := staged_changes(repo, job, &r, old_text, new_text)
+		if problem != "" {
+			delete(hunks)
+			diff_side_destroy(&r.left)
+			diff_side_destroy(&r.right)
+			r.status = .Error
+			r.problem = clone_or(problem, "")
+			return
+		}
+
+		delete(hunks)
+		hunks = make([]diff.Line_Hunk, len(r.changes))
+		for c, i in r.changes do hunks[i] = c.lines
+	}
+	r.rows = diff.rows_make(hunks, old_lines, new_lines)
+
+	// And their highlighting
 	syntax.highlighter_open(&r.left.hl, &r.left.buf, job.path)
 	syntax.highlighter_open(&r.right.hl, &r.right.buf, job.path)
 
-	r.left_words, r.right_words = changed_words(&r)
+	r.left_words, r.right_words = hunk_words(
+		r.rows.hunks,
+		&r.left.buf,
+		&r.right.buf,
+	)
 	r.status = .Ready
 	return
 }
 
 
-// Where a diff view's sides come from: the staged version beside the work
-// tree's (an open editor's text, if any) for changes, HEAD's beside the staged
-// version for staged changes, nothing beside the file for an untracked one,
-// and HEAD's beside the file with its conflict markers for a conflict; a
-// commit's: its parent's beside its own
+// The changes of a staged diff of the file (r.changes): HEAD's version to the
+// file's text, each with what of it is staged. Returns what went wrong, if
+// anything did
 @(private = "file")
-sources :: proc(job: ^Diff_Job) -> (left, right: Diff_Source) {
+staged_changes :: proc(
+	repo: ^git.Repo,
+	job: ^Diff_Job,
+	r: ^Diff_Result,
+	head_text, text: []u8,
+) -> string {
+	staged: []u8
+	if r.signature.staged_found {
+		problem: string
+		staged, _, _, problem = git.read_version(repo, job.rel, .Index, context.temp_allocator)
+		if problem != "" do return problem
+	}
+
+	b: buffer.Buffer
+	buffer.buffer_init(&b, slice.clone(staged))
+	defer buffer.buffer_destroy(&b)
+	r.changes = changes_between(&r.left.buf, &b, &r.right.buf, head_text, staged, text)
+	return ""
+}
+
+
+// Where a diff view's sides come from: the staged version beside the work
+// tree's (an open editor's text, if any) for changes, HEAD's beside the file for
+// staged ones, so it can be edited there too, nothing beside the file for an
+// untracked one, and HEAD's beside the file with its conflict markers for a
+// conflict; a commit's: its parent's beside its own
+@(private = "file")
+sources :: proc(repo: ^git.Repo, job: ^Diff_Job) -> (left, right: Diff_Source) {
 	if job.commit != nil do return .Before, .Commit
 
 	work: Diff_Source = job.editor != nil ? .Editor : .Work_Tree
 	switch job.area {
 	case .Changes:   return .Index, work
-	case .Staged:    return .Head, .Index
+	case .Staged:    return .Head, staged_beside_file(repo, job) ? work : .Index
 	case .Untracked: return .None, work
 	case .Conflicts: return .Head, work
 	}
 	return .None, work
+}
+
+
+// Whether a staged diff can show the file itself: it is there, and staged as
+// more than its deletion. A link's or a folder's staged version isn't what is
+// read at its path
+@(private = "file")
+staged_beside_file :: proc(repo: ^git.Repo, job: ^Diff_Job) -> bool {
+	if job.editing && job.editor != nil {
+		return true
+	}
+
+	_, staged := git.version_id(repo, job.rel, .Index)
+	if !staged do return false
+
+	if job.editor != nil do return true
+	info, err := os.lstat(longpath.utf8(job.path), context.temp_allocator)
+	return err == nil && info.type == .Regular
 }
 
 
@@ -476,6 +547,11 @@ signature :: proc(repo: ^git.Repo, job: ^Diff_Job, left, right: Diff_Source) -> 
 	case .Editor:
 		s.right_version = job.editor.?.version
 		s.right_found = true
+	}
+
+	// A staged diff of the file also depends on the version between them
+	if job.area == .Staged && job.commit == nil && right != .Index {
+		s.staged_id, s.staged_found = git.version_id(repo, job.rel, .Index)
 	}
 	return s
 }
@@ -528,22 +604,27 @@ is_binary :: proc(text: []u8) -> bool {
 }
 
 
-// The words that changed in each pair of changed lines, within the limits
-@(private = "file")
-changed_words :: proc(r: ^Diff_Result) -> (left, right: []Word_Span) {
+// The words that changed in each pair of the hunks' lines, within the limits:
+// the old text's (`base`) and the new one's (`now`)
+hunk_words :: proc(
+	hunks: []diff.Line_Hunk,
+	base, now: ^buffer.Buffer,
+) -> (
+	old, new: []Word_Span,
+) {
 	old_words := make([dynamic]Word_Span)
 	new_words := make([dynamic]Word_Span)
 	pairs := 0
 
-	pairing: for h in r.rows.hunks {
+	pairing: for h in hunks {
 		n := min(h.old_hi - h.old_lo, h.new_hi - h.new_lo)
 		for i in 0 ..< n {
 			pairs += 1
 			if pairs > WORD_PAIRS_MAX do break pairing
 
 			old_line, new_line := h.old_lo + i, h.new_lo + i
-			a := side_line(&r.left.buf, old_line)
-			b := side_line(&r.right.buf, new_line)
+			a := buffer_line(base, old_line)
+			b := buffer_line(now, new_line)
 			if len(a) > WORD_LINE_MAX || len(b) > WORD_LINE_MAX {
 				continue
 			}
@@ -558,9 +639,8 @@ changed_words :: proc(r: ^Diff_Result) -> (left, right: []Word_Span) {
 }
 
 
-// A line of a side, without its line break (temp)
-@(private = "file")
-side_line :: proc(b: ^buffer.Buffer, line: int) -> string {
+// A line of a buffer, without its line break (temp)
+buffer_line :: proc(b: ^buffer.Buffer, line: int) -> string {
 	start := buffer.line_start(b, line)
 	end := buffer.line_end(b, line)
 	return string(buffer.read_alloc(b, start, max(end, start)))

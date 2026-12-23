@@ -3,9 +3,10 @@ package herdr
 // A private herdr-core session, for tests and the perf suite: hc's session
 // name and its state and config folders point at a temp folder, so the
 // user's own core and terminals are never touched. Set in this process's
-// environment, which `hc connect` (started by a client afterwards) inherits.
-// So one at a time: a second waits for the first to end (tests run in
-// parallel)
+// environment, where a client takes its session from as it starts: only
+// clients started inside a sandbox reach its core, and they reach no other
+// (connect_start). So one at a time: a second waits for the first to end
+// (tests run in parallel)
 
 import "core:fmt"
 import "core:os"
@@ -22,11 +23,8 @@ Sandbox :: struct {
 	session: string, // owned; its name, as HC_SESSION
 }
 
-@(private = "file")
-SANDBOX_VARS :: [?]string{"HC_SESSION", "XDG_STATE_HOME", "XDG_CONFIG_HOME"}
-
 // Held from a sandbox's begin to its end
-@(private = "file")
+@(private)
 sandbox_lock: sync.Mutex
 
 
@@ -85,7 +83,7 @@ sandbox_end :: proc(sb: ^Sandbox) {
 		_, _, _, _ = os.process_exec(desc, context.temp_allocator)
 	}
 
-	for name in SANDBOX_VARS do os.unset_env(name)
+	for name in SESSION_VARS do os.unset_env(name)
 	_ = os.remove_all(sb.dir)
 	delete(sb.dir)
 	delete(sb.hc)

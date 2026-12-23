@@ -183,8 +183,16 @@ Replies typo's terminal makes to queries go back as AUTOMATIC_INPUT.
 
 - Setting `terminal_backend`: "local" (default) or "herdr" (persistent). The
   settings row says when herdr-core isn't found. A new terminal with "herdr"
-  while it isn't found starts locally and says so in its first line.
-  Existing terminals keep their backend; Restart keeps it too.
+  while it isn't found starts locally and says so beside its title ("ends with
+  typo", why in the tooltip), not in the terminal: ConPTY clears the screen as
+  a shell starts. Existing terminals keep their backend; Restart keeps it too.
+- Only a project has pinned terminals (`persist_possible`): its session is what
+  names them, and a folder that isn't one (a lone file's, without `.typo`)
+  saves none, so they would run on in the core with nothing to find them by.
+  New terminals there are local and say so, the settings row too, Pin is
+  disabled in a terminal's menu, and `typo ctl terminal --pinned` gets a local
+  one. Once the folder is a project (a pinned file or a project setting makes
+  `.typo`), new terminals are pinned and Pin works; those there stay local.
 - A herdr terminal is started with `outlive_parent`, `no_parent`, `no_notify`,
   `keep`, labels `typo=1`, `typo.project=<root>`, the shell and folder local
   terminals get, typo's shell environment, and `size`/`display` from the pane.
@@ -195,7 +203,11 @@ Replies typo's terminal makes to queries go back as AUTOMATIC_INPUT.
   starts another. A kill of a terminal started or checked on the connection
   goes out at once, and stopping the client waits (at most `STOP_FLUSH`) for
   kills under way, so a pane closed just before quitting still ends its
-  terminal.
+  terminal. A terminal still starting as typo quits has no address yet, and
+  its answer would find no pane and end it: quitting waits for it (at most
+  `PERSIST_START_WAIT`, the window hidden) and saves the session again with it
+  (`persist_quitting`). Opening another folder doesn't wait: one started that
+  moment ends.
 - The session's terminal entries keep the herdr address, core id and size;
   opening the project again attaches each at that size with its history
   (`HISTORY_LINES`).
@@ -258,6 +270,11 @@ scratch XDG paths) when `hc` is installed and skip, saying why, when it isn't:
 a terminal is started, its output drawn, typo's side detached, the terminal
 attached again, and the screen and history checked, then read back from a
 real frame. They stop their session's core and remove its folder at the end.
+A client takes its session from the environment as it starts (`session_env`),
+gives it to every `hc connect`, and starts none once the environment names
+another, so one that outlives its sandbox never reaches the user's core
+(`test_connect_keeps_to_its_session`). So a client is started after
+`sandbox_begin`.
 `test_attach_and_kill_check_the_terminal` (the client) and
 `test_session_names_only_the_projects_terminals` (a session file through the
 app) start terminals outside typo and check that one a session names wrongly
@@ -266,7 +283,8 @@ is never attached, typed into or ended, while typo's own still comes back;
 junction and its 8.3 name. `test_unshown_terminals_go_on` and
 `test_closed_just_before_quitting_ends` check that leaving, quitting and
 restarting keep a terminal not shown, and that a pane closed just before
-quitting ends its terminal.
+quitting ends its terminal; `test_restarts_keep_unsettled_terminals`, that quick
+restarts keep terminals still starting or attaching.
 
 ## What herdr-core doesn't give us (yet)
 

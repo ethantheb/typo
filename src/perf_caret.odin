@@ -598,7 +598,7 @@ step_far :: proc(p: ^Perf, frame: int) {
 
 	// Down the text's left edge: between the first line and the last
 	top, top_ok := e.kind.char_rect(e, 0)
-	end, end_ok := e.kind.char_rect(e, buffer.length(&e.buf))
+	end, end_ok := e.kind.char_rect(e, buffer.length(e.buf))
 	check(p, "the caret's file fits its pane", top_ok && end_ok)
 	if !top_ok || !end_ok {
 		next(.Done, frame)
@@ -621,7 +621,7 @@ step_far :: proc(p: ^Perf, frame: int) {
 @(private = "file")
 step_click :: proc(p: ^Perf, frame: int) {
 	e := focused_editor()
-	line_8 := buffer.line_start(&e.buf, 8)
+	line_8 := buffer.line_start(e.buf, 8)
 	r, ok := e.kind.char_rect(e, line_8 + 5)
 	if !ok do r = {e.view.x + 100, e.view.y + 100, 8, 20}
 
@@ -1026,7 +1026,7 @@ step_many :: proc(p: ^Perf, frame: int) {
 		}
 		clear(&e.sels)
 		for line in 0 ..< MANY_LINES {
-			start := buffer.line_start(&e.buf, line)
+			start := buffer.line_start(e.buf, line)
 			for k in 0 ..< MANY_PER_LINE {
 				at := start + k * MANY_GAP
 				append(&e.sels, Selection{at, at, -1})

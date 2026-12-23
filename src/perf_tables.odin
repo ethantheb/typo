@@ -74,8 +74,8 @@ phase_tables :: proc(p: ^Perf, frame: int) -> bool {
 		if k > 0 && typed[k - 1] != '\t' {
 			start := mdview.caret_at(&e.md_view, e.sels[0].head - 1).x
 			if abs(start - tc.caret_x) > 0.5 {
-				at := "    %q drawn at %.2f, the caret was at %.2f"
-				fmt.printfln(at, rune(typed[k - 1]), start, tc.caret_x)
+				at := "  %q drawn at %.2f, the caret was at %.2f"
+				report_note(at, rune(typed[k - 1]), start, tc.caret_x)
 				tc.in_step = false
 			}
 		}
@@ -92,7 +92,7 @@ phase_tables :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "typed text starts where the caret was", tc.in_step)
 		same := slice.equal(tc.edges, mdview.table_edges(&e.md_view, HEADER))
 		if !same {
-			fmt.printfln("    %v, then %v", tc.edges, mdview.table_edges(&e.md_view, HEADER))
+			report_note("  %v, then %v", tc.edges, mdview.table_edges(&e.md_view, HEADER))
 		}
 		check(p, "columns keep their width while text fits", same)
 
@@ -230,7 +230,7 @@ press_menu_item :: proc(name: string) {
 @(private = "file")
 row_count :: proc(e: ^Editor) -> int {
 	n := 1
-	for line in HEADER + 2 ..< buffer.line_count(&e.buf) {
+	for line in HEADER + 2 ..< buffer.line_count(e.buf) {
 		text, _ := textedit.line_text(e, line)
 		if !strings.has_prefix(text, "|") do break
 		n += 1

@@ -53,6 +53,8 @@ Block :: enum u8 {
 // changed nothing
 run_command :: proc(e: ^View, cmd: Command) -> bool {
 	if e.md == nil do return false
+
+	textedit.keep_lines(e)
 	command_sync(e)
 
 	switch cmd {
@@ -82,8 +84,8 @@ command_sync :: proc(e: ^View) {
 
 	last := 0
 	for s in e.sels do last = max(last, textedit.sel_hi(s))
-	last_line := buffer.offset_to_line(&e.buf, last)
-	markdown.doc_update(e.md, &e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
+	last_line := buffer.offset_to_line(e.buf, last)
+	markdown.doc_update(e.md, e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
 }
 
 
@@ -124,8 +126,8 @@ toggle_span :: proc(e: ^View, marker: string) -> bool {
 cell_pieces :: proc(e: ^View, s: Selection) -> []Selection {
 	pieces := make([dynamic]Selection, context.temp_allocator)
 	lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
-	first := buffer.offset_to_line(&e.buf, lo)
-	last := buffer.offset_to_line(&e.buf, hi)
+	first := buffer.offset_to_line(e.buf, lo)
+	last := buffer.offset_to_line(e.buf, hi)
 	if lo == hi || !reaches_table(e, first, last) {
 		append(&pieces, s)
 		return pieces[:]
@@ -229,7 +231,7 @@ span_edit :: proc(e: ^View, s: Selection, marker: string) -> textedit.Text_Edit 
 	} else {
 		lo, hi = trim_range(e, lo, hi)
 	}
-	text := string(buffer.read_alloc(&e.buf, lo, hi))
+	text := string(buffer.read_alloc(e.buf, lo, hi))
 
 	// Markers around it: removed
 	for i in 0 ..< len(chars) {
@@ -304,7 +306,7 @@ span_on :: proc(marker: string, run: int) -> bool {
 @(private = "file")
 run_before :: proc(e: ^View, at: int, c: u8) -> int {
 	lo := max(at - 3, 0)
-	text := string(buffer.read_alloc(&e.buf, lo, at))
+	text := string(buffer.read_alloc(e.buf, lo, at))
 	return run_length(text, c, len(text) - 1, -1)
 }
 
@@ -312,8 +314,8 @@ run_before :: proc(e: ^View, at: int, c: u8) -> int {
 // How many characters c come right after `at` (at most three)
 @(private = "file")
 run_after :: proc(e: ^View, at: int, c: u8) -> int {
-	hi := min(at + 3, buffer.length(&e.buf))
-	text := string(buffer.read_alloc(&e.buf, at, hi))
+	hi := min(at + 3, buffer.length(e.buf))
+	text := string(buffer.read_alloc(e.buf, at, hi))
 	return run_length(text, c, 0, 1)
 }
 
@@ -340,7 +342,7 @@ word_around :: proc(e: ^View, at: int) -> (lo, hi: int) {
 // its ends ("__word__" is "word"), not past the caret
 @(private = "file")
 strip_markers :: proc(e: ^View, lo, hi, head: int, chars: string) -> (int, int) {
-	text := string(buffer.read_alloc(&e.buf, lo, hi))
+	text := string(buffer.read_alloc(e.buf, lo, hi))
 	a, b := 0, len(text)
 	for a < b && strings.index_byte(chars, text[a]) >= 0 {
 		a += 1
@@ -356,7 +358,7 @@ strip_markers :: proc(e: ^View, lo, hi, head: int, chars: string) -> (int, int) 
 // [lo, hi] without the whitespace at its ends
 @(private = "file")
 trim_range :: proc(e: ^View, lo, hi: int) -> (int, int) {
-	text := string(buffer.read_alloc(&e.buf, lo, hi))
+	text := string(buffer.read_alloc(e.buf, lo, hi))
 	trimmed := strings.trim_space(text)
 	if trimmed == "" do return lo, hi
 
@@ -402,7 +404,7 @@ link_edit :: proc(e: ^View, s: Selection) -> textedit.Text_Edit {
 	} else {
 		lo, hi = trim_range(e, lo, hi)
 	}
-	text := string(buffer.read_alloc(&e.buf, lo, hi))
+	text := string(buffer.read_alloc(e.buf, lo, hi))
 
 	link: string
 	caret: int
@@ -438,12 +440,18 @@ is_address :: proc(text: string) -> bool {
 // after a code block's opening fence (for its language) or after the rule
 @(private = "file")
 insert_block :: proc(e: ^View, block: Block) -> bool {
-	nl := buffer.newline(&e.buf)
+	nl := buffer.newline(e.buf)
 	edits := make([dynamic]textedit.Text_Edit, context.temp_allocator)
 
 	for s, i in e.sels {
 		ed: textedit.Text_Edit
 		if block == .Code && textedit.sel_lo(s) != textedit.sel_hi(s) {
+			// Its first line is in the block before already: it goes with that
+			n := len(edits)
+			if n > 0 && textedit.sel_lo(s) < edits[n - 1].hi {
+				if i == e.primary do edits[n - 1].primary = true
+				continue
+			}
 			ed = fence_lines(e, s, nl)
 		} else {
 			ed = block_edit(e, s, block, nl)
@@ -463,9 +471,9 @@ insert_block :: proc(e: ^View, block: Block) -> bool {
 // lines continue the caret line's containers
 @(private = "file")
 block_edit :: proc(e: ^View, s: Selection, block: Block, nl: string) -> textedit.Text_Edit {
-	line := buffer.offset_to_line(&e.buf, s.head)
+	line := buffer.offset_to_line(e.buf, s.head)
 	text, start := textedit.line_text(e, line)
-	count := buffer.line_count(&e.buf)
+	count := buffer.line_count(e.buf)
 
 	// In place of a blank line (not one in a code block), or after the block
 	// the caret is in, continuing its containers
@@ -486,7 +494,7 @@ block_edit :: proc(e: ^View, s: Selection, block: Block, nl: string) -> textedit
 		blank_prefix = strings.trim_right_space(prefix)
 
 		last := block_last_line(e, line)
-		lo = buffer.line_end(&e.buf, last)
+		lo = buffer.line_end(e.buf, last)
 		hi = lo
 		after_line = last + 1
 		parts := [?]string{nl, blank_prefix, nl, prefix}
@@ -532,11 +540,11 @@ block_edit :: proc(e: ^View, s: Selection, block: Block, nl: string) -> textedit
 @(private = "file")
 fence_lines :: proc(e: ^View, s: Selection, nl: string) -> textedit.Text_Edit {
 	lo_line, hi_line := textedit.selected_lines(e, s)
-	count := buffer.line_count(&e.buf)
+	count := buffer.line_count(e.buf)
 
-	lo := buffer.line_start(&e.buf, lo_line)
-	hi := buffer.line_end(&e.buf, hi_line)
-	lines := string(buffer.read_alloc(&e.buf, lo, hi))
+	lo := buffer.line_start(e.buf, lo_line)
+	hi := buffer.line_end(e.buf, hi_line)
+	lines := string(buffer.read_alloc(e.buf, lo, hi))
 
 	// The fences in the first line's quote (lines in a list item keep their
 	// markers, so the fences go outside it)
@@ -582,7 +590,7 @@ container_prefix :: proc(e: ^View, line: int) -> (prefix, raw: string) {
 // The last line of the block (paragraph, table, code block...) a line is in
 @(private = "file")
 block_last_line :: proc(e: ^View, line: int) -> int {
-	n := min(len(e.md.lines), buffer.line_count(&e.buf))
+	n := min(len(e.md.lines), buffer.line_count(e.buf))
 	last := line
 	for last + 1 < n {
 		next := e.md.lines[last + 1]
@@ -661,7 +669,7 @@ toggle_lines :: proc(e: ^View, toggle: Line_Toggle) -> bool {
 	number := first_number(e, lines[0])
 	for line, i in lines {
 		m := marks[i]
-		start := buffer.line_start(&e.buf, line)
+		start := buffer.line_start(e.buf, line)
 
 		switch toggle {
 		case .Task:
@@ -839,7 +847,7 @@ setext_edit :: proc(
 	level: int,
 	up: bool,
 ) {
-	start := buffer.line_start(&e.buf, line)
+	start := buffer.line_start(e.buf, line)
 	new_level := up ? min(level + 1, 6) : level - 1
 
 	if new_level > 0 {
@@ -850,8 +858,8 @@ setext_edit :: proc(
 	}
 
 	// The underline, with the line break before it
-	text_end := buffer.line_end(&e.buf, line)
-	under_end := buffer.line_end(&e.buf, line + 1)
+	text_end := buffer.line_end(e.buf, line)
+	under_end := buffer.line_end(e.buf, line + 1)
 	append(edits, Line_Edit{text_end, under_end - text_end, ""})
 }
 

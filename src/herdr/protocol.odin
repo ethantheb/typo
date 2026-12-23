@@ -8,6 +8,8 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
+import "../safejson"
+
 
 // The hello that switches a connection to frames, sent as one line
 HELLO_LINE ::
@@ -139,10 +141,12 @@ encode_request :: proc(id: int, method: string, params: any) -> string {
 }
 
 
-// Parses a message from channel 0; false if it isn't JSON-RPC
+// Parses a message from channel 0; false if it isn't JSON-RPC. A reply nested
+// too deep to parse, or broken after its id, is an error of the kind
+// "unreadable", so what waits for it isn't left waiting
 decode_message :: proc(data: []u8) -> (m: Message, ok: bool) {
-	v, err := json.parse(data, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil do return {}, false
+	v, problem := safejson.parse(string(data))
+	if problem != .None do return unreadable_reply(string(data))
 
 	obj, is_object := v.(json.Object)
 	if !is_object do return {}, false
@@ -165,6 +169,22 @@ decode_message :: proc(data: []u8) -> (m: Message, ok: bool) {
 }
 
 
+// A message that can't be parsed: an error if it answers a request
+@(private = "file")
+unreadable_reply :: proc(text: string) -> (m: Message, ok: bool) {
+	if _, has_method := safejson.member(text, "method"); has_method {
+		return {}, false
+	}
+
+	raw, _ := safejson.member(text, "id")
+	id, _ := safejson.parse(raw)
+	n, is_number := get_int(id)
+	if !is_number do return {}, false
+
+	return {id = n, error = {"unreadable", "its answer can't be read"}}, true
+}
+
+
 // The core's identity from hello's result
 decode_hello :: proc(result: json.Value) -> (core_id, version: string) {
 	return get_string(result, "core", "id"), get_string(result, "version")
@@ -178,6 +198,21 @@ decode_facts :: proc(v: json.Value) -> Facts {
 		ended = decode_ended(v),
 		labels = get(v, "labels"),
 	}
+}
+
+
+// A terminal's labels as "key=value", owned; one that isn't text is there too,
+// as "key=?"
+fact_labels :: proc(facts: Facts, allocator := context.allocator) -> []string {
+	labels, _ := facts.labels.(json.Object)
+	out := make([]string, len(labels), allocator)
+	i := 0
+	for key, value in labels {
+		text := value.(json.String) or_else "?"
+		out[i] = strings.concatenate({key, "=", text}, allocator)
+		i += 1
+	}
+	return out
 }
 
 
@@ -249,8 +284,7 @@ decode_ended :: proc(v: json.Value) -> (e: Ended) {
 decode_close :: proc(payload: []u8) -> Ended {
 	if len(payload) == 0 do return {}
 
-	v, err := json.parse(payload, parse_integers = true, allocator = context.temp_allocator)
-	if err != nil do return {}
+	v, _ := safejson.parse(string(payload))
 	return decode_ended(v)
 }
 

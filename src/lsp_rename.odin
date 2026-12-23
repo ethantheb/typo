@@ -69,11 +69,11 @@ lsp_rename_start :: proc(e: ^Editor) -> bool {
 lsp_rename_response :: proc(r: langs.Request, resp: lsp.Response) {
 	uitime.timed(&langs.ui_share)
 	sr := &g.lsp.rename
-	if r.id != sr.request || r.client != sr.client || request_editor(r) != sr.editor {
+	if r.id != sr.request || r.client != sr.client || !request_of(r, sr.editor) {
 		return
 	}
 	sr.request = 0
-	e := request_editor(r)
+	e := sr.editor
 
 	#partial switch r.feature {
 	case .Prepare_Rename:
@@ -228,7 +228,7 @@ lsp_rename_ui :: proc() {
 open_field :: proc(e: ^Editor, lo, hi: int, placeholder: string) {
 	sr := &g.lsp.rename
 	name := placeholder
-	if name == "" do name = string(buffer.read_alloc(&e.buf, lo, hi))
+	if name == "" do name = string(buffer.read_alloc(e.buf, lo, hi))
 
 	line_edit_set(&sr.field, name, 0, len(name))
 	sr.open = true
@@ -245,7 +245,7 @@ commit :: proc() {
 	e := sr.editor
 	c := sr.client
 	name := strings.trim_space(line_edit_string(&sr.field))
-	old := string(buffer.read_alloc(&e.buf, sr.lo, sr.hi))
+	old := string(buffer.read_alloc(e.buf, sr.lo, sr.hi))
 
 	unchanged := name == "" || name == old
 	gone := e.buf.version != sr.version || c.state != .Running
@@ -269,7 +269,7 @@ name_at :: proc(e: ^Editor, offset: int) -> (lo, hi: int) {
 	lo, hi = textedit.word_span(e, offset, MAX_NAME)
 	if lo == hi do return offset, offset
 
-	first := buffer.byte_at(&e.buf, lo)
+	first := buffer.byte_at(e.buf, lo)
 	if first >= '0' && first <= '9' {
 		return offset, offset
 	}

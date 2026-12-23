@@ -7,11 +7,19 @@ package editor
 // Both sides scroll together; only the rows in view are drawn, so a huge file
 // costs no more than a small one. Markdown shows as plain text.
 //
-// Between the sides each hunk has buttons: the arrow reverts the hunk to the
-// left side's text (in the open editor as one undo step, left unsaved, or in
-// the file on disk on the writer thread if it is unchanged), and in a diff of
-// changes, + stages it. In a diff of staged changes the arrow unstages it. The
-// view follows the file: a new status (git_frame) or the open editor's edits
+// Between the sides each hunk has buttons: in a diff of changes the arrow
+// reverts the hunk to the left side's text (in the open editor as one undo step,
+// left unsaved, or in the file on disk on the writer thread if it is unchanged),
+// and + stages it.
+//
+// A diff of staged changes has HEAD's version beside the file itself, so it can
+// be edited there too. The file may differ from what is staged: each hunk knows
+// what of it is staged (change_parts.odin), − unstages that and + stages the
+// rest, and a hunk with nothing staged is shaded faintly, as it isn't in the
+// commit. Without the file (deleted since, or its deletion staged) the staged
+// version is on the right, as text.
+//
+// The view follows the file: a new status (git_frame) or the open editor's edits
 // load it again, which changes nothing when its versions are the same
 
 import "core:fmt"
@@ -38,6 +46,7 @@ DIFF_TOOLBAR     :: 30
 DIFF_BUTTON      :: 20
 DIFF_EDIT_DELAY  :: 150 * time.Millisecond // typing rests this long before the diff follows
 DIFF_TEXT_MARGIN :: 8   // between the line numbers and the text
+DIFF_FAINT       :: 0.35 // the shade of what isn't staged in a staged diff
 DIFF_MIN_WIDTH   :: 280 // its least width; a window too narrow cuts the diff off at its edge
 
 Diff_Status :: enum u8 {
@@ -58,13 +67,15 @@ Diff_Draw :: struct {
 	side: Diff_Pane_Side,
 }
 
+Hunk_Action_Kind :: enum u8 {
+	Revert,  // to the left side's text
+	Stage,   // into the index
+	Unstage, // out of the index
+}
+
 // A hunk button pressed, applied at the start of the next frame
 Hunk_Action :: struct {
-	kind: enum u8 {
-		Revert,  // to the left side's text
-		Stage,   // into the index
-		Unstage, // out of the index (the staged diff's revert)
-	},
+	kind: Hunk_Action_Kind,
 	hunk: int,
 }
 
@@ -75,6 +86,8 @@ Diff_View :: struct {
 	area:        git.Area,
 	commit:      Maybe(git.Oid), // a commit's change to the file instead (its parent | it)
 	from:        string,         // owned; a commit's renamed file: where it was (work tree)
+	editor:      ^Editor,        // the work tree side: a view of the file's document, or nil
+	placed:      bool,           // the editor took the view's scroll once it had its text
 
 	// What is shown, from the loader
 	status:      Diff_Status,
@@ -83,17 +96,19 @@ Diff_View :: struct {
 	left:        Diff_Side,
 	right:       Diff_Side,
 	rows:        diff.Rows,
+	changes:     []Change, // a staged diff of the file: what of each hunk is staged
 	left_words:  []Word_Span,
 	right_words: []Word_Span,
 	right_size:  int, // the file on disk as read, for a revert written there
 	right_hash:  u64,
-	added:       int, // lines
+	added:       int, // lines; a staged diff's in hunks with something staged
 	removed:     int,
 
 	// Following the file
 	loads:       u64,       // loads asked for
 	serial:      u64,       // the load waited for, 0 for none
 	stale:       bool,      // a load is due
+	from_editor: bool,      // the last load asked for had an open editor's text
 	opened_at:   u64,       // ticks, for the loading message
 	seen:        u64,       // the open editor's buffer version last looked at
 	edited_at:   time.Tick, // when it changed, until the load it causes
@@ -157,6 +172,7 @@ diff_view_open_commit :: proc(dv: ^Diff_View, path: string, id: git.Oid, from :=
 
 // Frees what the view shows; it can be opened again
 diff_view_close :: proc(dv: ^Diff_View) {
+	close_editor(dv)
 	delete(dv.rel)
 	delete(dv.path)
 	delete(dv.from)
@@ -169,6 +185,18 @@ diff_view_close :: proc(dv: ^Diff_View) {
 }
 
 
+// Closes the view's editor of its file, if it has one
+@(private = "file")
+close_editor :: proc(dv: ^Diff_View) {
+	if dv.editor == nil do return
+
+	if g.find.marked == dv.editor do find_close()
+	editor_destroy(dv.editor)
+	free(dv.editor)
+	dv.editor = nil
+}
+
+
 // Lets go of the sides shown, which the loader thread frees
 @(private = "file")
 drop_shown :: proc(dv: ^Diff_View) {
@@ -176,13 +204,14 @@ drop_shown :: proc(dv: ^Diff_View) {
 		left        = dv.left,
 		right       = dv.right,
 		rows        = dv.rows,
+		changes     = dv.changes,
 		left_words  = dv.left_words,
 		right_words = dv.right_words,
 	}
 	diff_load_retire(old)
 
 	dv.left, dv.right, dv.rows = {}, {}, {}
-	dv.left_words, dv.right_words = nil, nil
+	dv.changes, dv.left_words, dv.right_words = nil, nil, nil
 }
 
 
@@ -229,6 +258,55 @@ diff_area_named :: proc(name: string) -> (area: git.Area, ok: bool) {
 
 // --- Following the file ------------------------------------------------------------
 
+// Whether a view is of the work tree's version of a file inside `path` (a
+// file or a folder): not of staged changes or a commit's, which stay when the
+// file goes
+diff_of_work_tree :: proc(dv: ^Diff_View, path: string) -> bool {
+	work_tree := dv.area != .Staged && dv.commit == nil
+	return work_tree && path_within(dv.path, path)
+}
+
+
+// A file or folder inside the work tree was renamed from `from` to `to`: diffs
+// of a work tree version inside it follow the file. What is staged keeps the
+// old name, so a staged diff lets go of the file
+diff_views_moved :: proc(from, to: string) {
+	staged_diffs_let_go(from)
+
+	for p in g.panes.open {
+		dv, is_diff := p.content.(^Diff_View)
+		if !is_diff || !diff_of_work_tree(dv, from) {
+			continue
+		}
+
+		renamed := strings.concatenate({to, dv.path[len(from):]})
+		delete(dv.path)
+		dv.path = renamed
+		dv.stale = true
+	}
+}
+
+
+// The staged diffs of files inside `path` close their editors, as the files
+// aren't there anymore, and show what is staged. Unsaved edits only they had
+// stay open in an editor of the file, unless it was `deleted`
+staged_diffs_let_go :: proc(path: string, deleted := false) {
+	for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
+		p := g.panes.open[i]
+		dv, is_diff := p.content.(^Diff_View)
+		if !is_diff || dv.area != .Staged || dv.editor == nil || !path_within(dv.path, path) {
+			continue
+		}
+
+		if !deleted && pane_loses_changes(p) {
+			keep_edits(p)
+		}
+		close_editor(dv)
+		dv.stale = true
+	}
+}
+
+
 // A new status: every diff view loads again (unchanged versions cost nothing)
 diff_views_follow_status :: proc() {
 	for p in g.panes.open {
@@ -273,6 +351,7 @@ diff_views_frame :: proc() {
 		if dv.stale && dv.serial == 0 {
 			post_load(dv)
 		}
+		follow_editable(dv)
 		reveal_line(dv)
 	}
 }
@@ -295,23 +374,34 @@ reveal_line :: proc(dv: ^Diff_View) {
 	dv.target_y = f64(max(row - 3, 0) * diff_line_height(dv))
 	dv.scroll_y = dv.target_y
 	clamp_diff_scroll(dv)
+	diff_scroll_to_editor(dv, at_once = true)
 }
 
 
 // Whether frames must keep coming: an editor's edits wait to rest, or a view
-// is scrolling
+// is loading or scrolling
 diff_views_busy :: proc() -> bool {
 	for p in g.panes.open {
 		dv, ok := p.content.(^Diff_View)
 		if !ok do continue
 
-		// Loading, or loaded and not laid out yet (its scroll bars and gutter
-		// follow the sides' bounds), if it is drawn at all: one a maximized pane
-		// covers isn't laid out until it shows
-		unplaced := dv.status == .Ready && dv.areas[.Right].w == 0 && p.visible
-		waiting := dv.status == .Loading || unplaced
+		// Without a repository nothing loads: the worker wakes the loop if one
+		// opens
+		loading := dv.status == .Loading && git_available()
+		if loading || dv.edited_at != {} {
+			return true
+		}
+
+		// What only a view drawn goes on with: one a maximized pane covers isn't
+		// laid out or scrolled until it shows
+		if !p.visible || dv.status != .Ready {
+			continue
+		}
+
+		// Not laid out yet (its scroll bars and gutter follow the sides' bounds)
+		unplaced := dv.areas[.Right].w == 0
 		scrolling := dv.scroll_y != dv.target_y || dv.glide != 0
-		if waiting || dv.edited_at != {} || scrolling {
+		if unplaced || scrolling || diff_editing(dv) && editor_busy(dv.editor) {
 			return true
 		}
 	}
@@ -331,19 +421,24 @@ diff_view_with_id :: proc(id: u64) -> ^Diff_View {
 }
 
 
-// A view of the work tree follows the open editor's text: a new version (or the
+// The open view of the file a diff's work tree side shows: its own editor,
+// else one of the file's document, if it is open
+@(private = "file")
+work_tree_editor :: proc(dv: ^Diff_View) -> ^Editor {
+	if dv.editor != nil do return dv.editor
+	return editor_with_path(dv.path)
+}
+
+
+// A view of the file follows the open editor's text: a new version (or the
 // editor opening or closing) loads it again once edits rest
 @(private = "file")
 follow_editor :: proc(dv: ^Diff_View) {
-	if dv.area == .Staged || dv.commit != nil {
-		return
-	}
+	if dv.commit != nil do return
 
-	e := editor_with_path(dv.path)
+	e := work_tree_editor(dv)
 	open := e != nil && e.status == .Text
-	shown_open := dv.signature.right == .Editor
-
-	if open != shown_open && dv.status != .Loading {
+	if open != dv.from_editor && dv.status != .Loading {
 		dv.stale = true
 	}
 	if open && e.buf.version != dv.seen {
@@ -387,10 +482,12 @@ post_load :: proc(dv: ^Diff_View) {
 		from    = strings.clone(dv.from),
 	}
 
-	// The open editor's text, unless the diff is of staged changes or a commit
-	e := editor_with_path(dv.path)
-	if e != nil && e.status == .Text && dv.area != .Staged && dv.commit == nil {
-		job.editor = buffer.snapshot(&e.buf)
+	// The open editor's text, unless the diff is of a commit
+	e := work_tree_editor(dv)
+	dv.from_editor = e != nil && e.status == .Text && dv.commit == nil
+	job.editing = dv.editor != nil
+	if dv.from_editor {
+		job.editor = buffer.snapshot(e.buf)
 		dv.seen = e.buf.version
 	}
 	if dv.status == .Ready do job.known = dv.signature
@@ -426,6 +523,7 @@ result_landed :: proc(dv: ^Diff_View, r: ^Diff_Result) {
 	dv.left, r.left = r.left, {}
 	dv.right, r.right = r.right, {}
 	dv.rows, r.rows = r.rows, {}
+	dv.changes, r.changes = r.changes, nil
 	dv.left_words, r.left_words = r.left_words, nil
 	dv.right_words, r.right_words = r.right_words, nil
 	dv.right_size, dv.right_hash = r.right_size, r.right_hash
@@ -433,34 +531,203 @@ result_landed :: proc(dv: ^Diff_View, r: ^Diff_Result) {
 
 	// Lines added and removed
 	dv.added, dv.removed = 0, 0
-	for h in dv.rows.hunks {
+	for h, k in dv.rows.hunks {
+		if hunk_not_staged(dv, k) do continue
 		dv.added += h.new_hi - h.new_lo
 		dv.removed += h.old_hi - h.old_lo
 	}
 	clamp_diff_scroll(dv)
+	editor_fillers(dv)
+}
+
+
+// --- The work tree side, edited ----------------------------------------------------
+
+// Whether a view's right side is the file's editor (a view of its document,
+// shared with any editor pane of it): a diff but a commit's whose file is
+// there, once the editor has its text
+diff_editing :: proc(dv: ^Diff_View) -> bool {
+	e := dv.editor
+	return e != nil && e.status == .Text && dv.status == .Ready
+}
+
+
+// Opens the view's editor once the diff has the file itself on its right. A
+// commit's stays as drawn, as neither side is a file to edit, and so do staged
+// changes of a file that isn't there and a file over the ask_above_mb setting
+// until an editor pane has opened it
+@(private = "file")
+follow_editable :: proc(dv: ^Diff_View) {
+	editable := dv.signature.right == .Work_Tree || dv.signature.right == .Editor
+	if !editable || dv.editor != nil || dv.status != .Ready || !dv.right.exists {
+		return
+	}
+
+	ask_above := g.settings.ask_above_mb << 20
+	if ask_above > 0 && dv.right_size > ask_above {
+		d := document_with_path(dv.path)
+		if d == nil || d.status != .Text {
+			return
+		}
+	}
+
+	e := new(Editor)
+	e.plain = true
+	e.diff_side = dv
+	editor_open(e, dv.path)
+	e.zoom = dv.zoom
+	dv.editor = e
+	dv.placed = false
+	editor_fillers(dv)
+}
+
+
+// The editor's filler rows, beside the left side's lines where a change
+// removed more than it added, so both sides' lines stay level (once it has
+// its text)
+@(private = "file")
+editor_fillers :: proc(dv: ^Diff_View) {
+	e := dv.editor
+	if e == nil || e.status != .Text {
+		return
+	}
+
+	wanted := make([dynamic]Text_Gap, context.temp_allocator)
+	for h in dv.rows.hunks {
+		filler := (h.old_hi - h.old_lo) - (h.new_hi - h.new_lo)
+		if filler <= 0 do continue
+		append(&wanted, Text_Gap{line = h.new_hi, target = f64(filler), kind = .Filler})
+	}
+	gaps_set(&e.gaps, e.buf, wanted[:], instant = true)
+}
+
+
+// Scrolls a view at once (logical pixels from its top), its editor too
+diff_view_scroll_to :: proc(dv: ^Diff_View, y: f64) {
+	dv.scroll_y, dv.target_y = y, y
+	dv.glide = 0
+	if dv.editor != nil do dv.editor.glide = {}
+	diff_scroll_to_editor(dv, at_once = true)
+}
+
+
+// The view's scroll given to its editor (its target only, unless `at_once`)
+@(private = "file")
+diff_scroll_to_editor :: proc(dv: ^Diff_View, at_once := false) {
+	if !diff_editing(dv) do return
+
+	e := dv.editor
+	e.target_y = dv.target_y
+	if at_once do e.scroll_y = dv.scroll_y
+	e.target_x = dv.scroll_x
+	if at_once do e.scroll_x = dv.scroll_x
+}
+
+
+// The editor's frame, as the right side: the editor scrolls both sides, a
+// wheel over the left side scrolling it too
+@(private = "file")
+editor_side_frame :: proc(dv: ^Diff_View, right: clay.ElementId, interactive: bool) {
+	e := dv.editor
+	if !dv.placed {
+		dv.placed = true
+		editor_fillers(dv)
+		diff_scroll_to_editor(dv, at_once = true)
+	}
+
+	over_left := gfx.rect_contains(dv.areas[.Left], g.mouse_pos)
+	if interactive && over_left && g.wheel != {} {
+		wheel := wheel_amount(g.settings.touchpad_speed)
+		step_y := f64(wheel.y) * f64(g.settings.scroll_lines) * f64(text_line_height(e))
+		if g.wheel_precise {
+			e.glide.y -= step_y
+		} else {
+			e.target_y -= step_y
+		}
+	}
+
+	editor_frame(e, right, interactive)
+	dv.scroll_y, dv.target_y = e.scroll_y, e.target_y
+	dv.scroll_x = e.scroll_x
+}
+
+
+// A line of the editor on a diff's right side: tinted as the diff tints it,
+// its changed words too (top and bottom: its row in pixels)
+draw_diff_line :: proc(e: ^Editor, p: Gap_Paint, line: int, text: string, top, bottom: f32) {
+	dv := e.diff_side
+	if dv.status != .Ready || line >= dv.rows.new_lines {
+		return
+	}
+
+	row := diff.row_at(&dv.rows, diff.row_of_line(&dv.rows, line, new_side = true))
+	if row.kind == .Same do return
+
+	x := p.b.x + p.gutter
+	faint := hunk_not_staged(dv, row.hunk)
+	shade := hunk_shade(gfx.theme.diff_added, faint)
+	gfx.fill_rect(x, top, p.b.w - p.gutter, bottom - top, shade)
+	if row.kind != .Changed || faint {
+		return
+	}
+
+	for w in words_on_line(dv.right_words, line) {
+		x1 := col_x(text, w.lo, p.text_x, p.adv)
+		x2 := col_x(text, min(w.hi, len(text)), p.text_x, p.adv)
+		width := max(x2 - x1, math.round(p.scale))
+		gfx.fill_rect(x1, top, width, bottom - top, gfx.theme.diff_added_word)
+	}
+}
+
+
+// The hunks' marks along the editor's scroll bar, when it is a diff's side
+draw_diff_side_marks :: proc(e: ^Editor, scale: f32) {
+	if dv := e.diff_side; dv != nil && diff_editing(dv) {
+		draw_hunk_marks(dv, scale)
+	}
 }
 
 
 // --- Hunks -------------------------------------------------------------------------
 
-// What a hunk's buttons do in a view (perf)
-hunk_actions_of :: proc(dv: ^Diff_View) -> (revert, stage: bool) {
-	return hunk_actions(dv)
+// What a hunk's buttons do in this view, if anything
+hunk_actions :: proc(dv: ^Diff_View, k: int) -> (actions: bit_set[Hunk_Action_Kind]) {
+	both := dv.left.exists && dv.right.exists
+	if dv.commit != nil || !both {
+		return {}
+	}
+
+	switch dv.area {
+	case .Changes:
+		return {.Revert, .Stage}
+
+	case .Staged:
+		if dv.signature.right == .Index do return {.Unstage}
+		if !dv.signature.staged_found || k >= len(dv.changes) {
+			return {}
+		}
+		if .Staged in dv.changes[k].parts do actions += {.Unstage}
+		if .Unstaged in dv.changes[k].parts do actions += {.Stage}
+
+	case .Untracked, .Conflicts:
+	}
+	return
 }
 
 
-// What a hunk's buttons do in this view, if anything: revert, stage or unstage
-@(private = "file")
-hunk_actions :: proc(dv: ^Diff_View) -> (revert, stage: bool) {
-	if dv.commit != nil do return false, false
+// Whether a hunk of a staged diff has nothing staged: the file was changed
+// there since, which the commit won't have
+hunk_not_staged :: proc(dv: ^Diff_View, k: int) -> bool {
+	return k >= 0 && k < len(dv.changes) && .Staged not_in dv.changes[k].parts
+}
 
-	both := dv.left.exists && dv.right.exists
-	switch dv.area {
-	case .Changes: return both, both
-	case .Staged:  return both, false
-	case .Untracked, .Conflicts:
-	}
-	return false, false
+
+// A hunk's shade: fainter when it isn't staged in a staged diff
+@(private = "file")
+hunk_shade :: proc(color: clay.Color, faint: bool) -> clay.Color {
+	c := color
+	if faint do c.a *= DIFF_FAINT
+	return c
 }
 
 
@@ -481,12 +748,19 @@ hunk_bytes :: proc(b: ^buffer.Buffer, first, last: int) -> (lo, hi: int) {
 
 
 // Applies a hunk button: the right side's lines get the left side's
-// (reverting), or the index gets the work tree's (staging) or HEAD's
+// (reverting), or the index gets the file's (staging) or HEAD's
 // (unstaging). Ignored when the view no longer shows what the button was for
 @(private = "file")
 hunk_action :: proc(dv: ^Diff_View, action: Hunk_Action) {
 	uitime.timed(&git_ui)
 	if dv.status != .Ready || action.hunk >= len(dv.rows.hunks) {
+		return
+	}
+
+	// Only what the view's buttons offer
+	if action.kind not_in hunk_actions(dv, action.hunk) do return
+	if len(dv.changes) > 0 {
+		staged_hunk_action(dv, action)
 		return
 	}
 
@@ -509,12 +783,32 @@ hunk_action :: proc(dv: ^Diff_View, action: Hunk_Action) {
 }
 
 
-// Replaces bytes [lo, hi) of the work tree's version with `text`: in the open
-// editor if it shows it (one undo step), else in the file if it is still as
-// read. The view loads again once it changed
+// A hunk button of a staged diff of the file: the staged version, which neither
+// side shows, gets HEAD's lines or the file's
+@(private = "file")
+staged_hunk_action :: proc(dv: ^Diff_View, action: Hunk_Action) {
+	c := dv.changes[action.hunk]
+	b := &dv.left.buf
+	first, last := c.whole.old_lo, c.whole.old_hi
+	if action.kind == .Stage {
+		b = &dv.right.buf
+		first, last = c.whole.new_lo, c.whole.new_hi
+	}
+
+	lo, hi := hunk_bytes(b, first, last)
+	text := buffer.read_alloc(b, lo, hi)
+	git_splice_index(dv.rel, dv.signature.staged_id, c.base_lo, c.base_hi, text)
+}
+
+
+// Replaces bytes [lo, hi) of the work tree's version with `text`: in the
+// file's document if it is open (one undo step), else in the file if it is
+// still as read. The view loads again once it changed. A document only the
+// view shows, with nothing unsaved, is saved too, as the file is what was
+// reverted
 @(private = "file")
 revert_hunk :: proc(dv: ^Diff_View, lo, hi: int, text: string) {
-	e := editor_with_path(dv.path)
+	e := work_tree_editor(dv)
 
 	switch dv.signature.right {
 	case .Editor:
@@ -522,8 +816,14 @@ revert_hunk :: proc(dv: ^Diff_View, lo, hi: int, text: string) {
 		if e == nil || e.status != .Text || e.buf.version != dv.signature.right_version {
 			return
 		}
+		only_here := len(e.views) == 1 && e.views[0] == dv.editor
+		unsaved := editor_is_modified(e)
+
 		edit := textedit.Text_Edit{lo = lo, hi = hi, text = text}
 		textedit.apply_edits(e, .Other, {edit}, reveal = false)
+		if only_here && !unsaved {
+			save_or_ask(e, exact = true)
+		}
 
 	case .Work_Tree:
 		// Opened meanwhile: its text is what to revert
@@ -600,6 +900,18 @@ diff_step_hunk :: proc(dv: ^Diff_View, dir: int) -> bool {
 
 	dv.target_y = f64(max(row - 3, 0) * diff_line_height(dv))
 	clamp_diff_scroll(dv)
+
+	// Editing: the caret goes to the hunk's first line
+	if diff_editing(dv) {
+		e := dv.editor
+		k, _ := slice.binary_search(dv.rows.starts, row)
+		if k < len(dv.rows.hunks) {
+			line := min(dv.rows.hunks[k].new_lo, buffer.line_count(e.buf) - 1)
+			at := buffer.line_start(e.buf, line)
+			textedit.set_single_selection(e, {at, at, -1})
+		}
+		diff_scroll_to_editor(dv)
+	}
 	return true
 }
 
@@ -621,6 +933,9 @@ diff_view_set_zoom :: proc(dv: ^Diff_View, step: int) {
 	after := f64(diff_line_height(dv))
 	dv.scroll_y, dv.target_y = top * after, top * after
 	dv.scroll_x = 0
+
+	if dv.editor != nil do dv.editor.zoom = dv.zoom
+	diff_scroll_to_editor(dv, at_once = true)
 }
 
 
@@ -634,6 +949,15 @@ diff_view_frame :: proc(dv: ^Diff_View, left, right: clay.ElementId, interactive
 	dv.char_w = editor_char_width(textedit.zoom_factor(dv.zoom))
 	dv.divider_hot = false
 	if dv.status != .Ready do return
+
+	// The editor on the right scrolls both sides
+	if diff_editing(dv) {
+		if interactive || dv.split_drag != nil {
+			divider_mouse(dv)
+		}
+		editor_side_frame(dv, right, interactive)
+		return
+	}
 
 	// The mouse; a divider drag goes on wherever the pointer goes
 	if interactive {
@@ -723,15 +1047,10 @@ divider_mouse :: proc(dv: ^Diff_View) {
 // take presses there rather than the divider
 @(private = "file")
 on_hunk_buttons :: proc(dv: ^Diff_View, at: [2]f32) -> bool {
-	revert, stage := hunk_actions(dv)
-	if !revert && !stage {
-		return false
-	}
-
 	lh := f64(diff_line_height(dv))
 	row := int((f64(at.y - dv.areas[.Right].y) + dv.scroll_y) / lh)
-	_, found := slice.binary_search(dv.rows.starts, row)
-	return found
+	k, found := slice.binary_search(dv.rows.starts, row)
+	return found && hunk_actions(dv, k) != {}
 }
 
 
@@ -828,6 +1147,18 @@ diff_view_handle_key :: proc(dv: ^Diff_View, event: ^sdl.Event) -> bool {
 		return false
 	}
 
+	// The editor on the right takes the keys, but for stepping through hunks
+	if diff_editing(dv) {
+		cmd, bound := command_for_key(event.key)
+		if !bound do return false
+		#partial switch cmd {
+		case .Next_Problem:     diff_step_hunk(dv, +1)
+		case .Previous_Problem: diff_step_hunk(dv, -1)
+		case:                   return false
+		}
+		return true
+	}
+
 	lh := f64(diff_line_height(dv))
 	page := max(f64(dv.areas[.Right].h) - lh, lh)
 	switch event.key.key {
@@ -881,7 +1212,11 @@ diff_view_ui :: proc(p: ^Pane, dv: ^Diff_View, left, right: clay.ElementId) {
 			custom_element(left, Diff_Draw{dv, .Left})
 		}
 		hunk_gutter(p, dv)
-		custom_element(right, Diff_Draw{dv, .Right})
+		if diff_editing(dv) {
+			custom_element(right, dv.editor)
+		} else {
+			custom_element(right, Diff_Draw{dv, .Right})
+		}
 	}
 }
 
@@ -938,8 +1273,9 @@ diff_toolbar :: proc(p: ^Pane, dv: ^Diff_View) {
 			if dv.added > 0 {
 				label(fmt.tprintf("+%d", dv.added), gfx.theme.git_added, FONT_SIZE_SMALL)
 			}
-			if dv.status == .Ready && len(dv.rows.hunks) == 0 {
-				label("No changes", gfx.theme.text_faint, FONT_SIZE_SMALL)
+			if dv.status == .Ready && dv.added == 0 && dv.removed == 0 {
+				none := dv.area == .Staged ? "Nothing staged" : "No changes"
+				label(none, gfx.theme.text_faint, FONT_SIZE_SMALL)
 			}
 			push_right()
 			diff_toolbar_buttons(p, dv)
@@ -997,7 +1333,7 @@ side_names :: proc(dv: ^Diff_View) -> (left, right: string) {
 
 	switch dv.area {
 	case .Changes:   return "Staged", "Working tree"
-	case .Staged:    return "HEAD", "Staged"
+	case .Staged:    return "HEAD", dv.signature.right == .Index ? "Staged" : "Working tree"
 	case .Untracked: return "Not in Git", "Working tree"
 	case .Conflicts: return "HEAD", "Working tree"
 	}
@@ -1026,7 +1362,6 @@ hunk_gutter :: proc(p: ^Pane, dv: ^Diff_View) {
 	first := int(dv.scroll_y / f64(lh))
 	shown := int(p.rect.h / lh) + 2
 	offset := gutter_offset(dv, first)
-	revert, stage := hunk_actions(dv)
 
 	if clay.UI(clay.ID("DiffGutter", p.id))({
 		layout = {
@@ -1037,20 +1372,19 @@ hunk_gutter :: proc(p: ^Pane, dv: ^Diff_View) {
 		border = {color = gfx.theme.border, width = {left = 1, right = 1}},
 		clip = {vertical = true, childOffset = {0, -offset}},
 	}) {
-		if !revert && !stage {
-			return
-		}
-
 		at := first
 		for start, k in dv.rows.starts {
 			if start < first do continue
 			if start >= first + shown do break
 
+			actions := hunk_actions(dv, k)
+			if actions == {} do continue
+
 			gap := f32(start - at) * lh
 			if gap > 0 {
 				if clay.UI()({layout = {sizing = {clay.SizingGrow(), clay.SizingFixed(gap)}}}) {}
 			}
-			hunk_buttons(p, dv, k, lh, revert, stage)
+			hunk_buttons(p, dv, k, lh, actions)
 			at = start + 1
 		}
 	}
@@ -1059,7 +1393,13 @@ hunk_gutter :: proc(p: ^Pane, dv: ^Diff_View) {
 
 // A hunk's buttons, in a row as tall as a line
 @(private = "file")
-hunk_buttons :: proc(p: ^Pane, dv: ^Diff_View, k: int, lh: f32, revert, stage: bool) {
+hunk_buttons :: proc(
+	p: ^Pane,
+	dv: ^Diff_View,
+	k: int,
+	lh: f32,
+	actions: bit_set[Hunk_Action_Kind],
+) {
 	size := min(f32(DIFF_BUTTON), lh)
 	key := u32(p.id) << 20 | u32(k)
 
@@ -1070,14 +1410,19 @@ hunk_buttons :: proc(p: ^Pane, dv: ^Diff_View, k: int, lh: f32, revert, stage: b
 			childAlignment = {x = .Center, y = .Center},
 		},
 	}) {
-		if revert {
-			unstaging := dv.area == .Staged
-			tip := unstaging ? "Unstage this change" : "Revert this change"
-			if icon_button(clay.ID("DiffRevert", key), .Arrow_Right, size, 13, tip) {
-				dv.clicked = Hunk_Action{unstaging ? .Unstage : .Revert, k}
+		if .Revert in actions {
+			revert := clay.ID("DiffRevert", key)
+			if icon_button(revert, .Arrow_Right, size, 13, "Revert this change") {
+				dv.clicked = Hunk_Action{.Revert, k}
 			}
 		}
-		if stage {
+		if .Unstage in actions {
+			unstage := clay.ID("DiffUnstageHunk", key)
+			if icon_button(unstage, .Minus, size, 13, "Unstage this change") {
+				dv.clicked = Hunk_Action{.Unstage, k}
+			}
+		}
+		if .Stage in actions {
 			if icon_button(clay.ID("DiffStageHunk", key), .Plus, size, 13, "Stage this change") {
 				dv.clicked = Hunk_Action{.Stage, k}
 			}
@@ -1151,9 +1496,10 @@ draw_diff_side :: proc(d: Diff_Draw, b: clay.BoundingBox, scale: f32) {
 		y2 := math.round(y0 + f32(i + 1) * lh)
 		line := d.side == .Left ? row.old : row.new
 
-		shade := row_shade(row.kind, d.side, line < 0)
+		faint := hunk_not_staged(dv, row.hunk)
+		shade := hunk_shade(row_shade(row.kind, d.side, line < 0), faint && line >= 0)
 		if shade.a > 0 do gfx.fill_rect(b.x, y, b.width, y2 - y, shade)
-		if line < 0 || row.kind != .Changed {
+		if line < 0 || row.kind != .Changed || faint {
 			continue
 		}
 
@@ -1247,7 +1593,6 @@ span_line :: proc(side: ^Diff_Side, text: string, text_start, line: int) -> (str
 
 
 // The changed-word spans of a line, out of a side's (sorted by line)
-@(private = "file")
 words_on_line :: proc(words: []Word_Span, line: int) -> []Word_Span {
 	lo, hi := 0, len(words)
 	for lo < hi {
@@ -1292,7 +1637,8 @@ draw_line_numbers :: proc(
 		y2 := math.round(grid.y + f32(i + 1) * grid.h)
 		line := side == .Left ? row.old : row.new
 
-		shade := row_shade(row.kind, side, line < 0)
+		faint := line >= 0 && hunk_not_staged(dv, row.hunk)
+		shade := hunk_shade(row_shade(row.kind, side, line < 0), faint)
 		if shade.a > 0 do gfx.fill_rect(grid.x, y, grid.w, y2 - y, shade)
 		if line < 0 do continue
 
@@ -1349,6 +1695,7 @@ draw_hunk_marks :: proc(dv: ^Diff_View, scale: f32) {
 		color := gfx.theme.git_modified
 		if h.old_lo == h.old_hi do color = gfx.theme.git_added
 		if h.new_lo == h.new_hi do color = gfx.theme.git_deleted
+		color = hunk_shade(color, hunk_not_staged(dv, k))
 
 		mark := gfx.Rect{track.x + 1, y, track.w - 2, height}
 		gfx.fill_rect(mark.x * scale, mark.y * scale, mark.w * scale, mark.h * scale, color)

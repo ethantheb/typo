@@ -26,7 +26,10 @@ package fake_server
 // suite). It reads messages as strictly as servers on Rust's lsp-server (ruff,
 // ty, rust-analyzer): one that isn't UTF-8 or JSON ends it (exit code 4).
 // "fake/last" answers the last message of a method as it arrived; `--save-text`
-// asks for the text with didSave
+// asks for the text with didSave. "fake/deep" answers with `levels` arrays
+// within each other, after a request of its own whose params nest as deep (the
+// client's answer to it is "fake/last"'s for "fake/deep-answer"); `--deep-init`
+// answers initialize that way
 
 import "core:encoding/json"
 import "core:fmt"
@@ -43,6 +46,7 @@ import lsp ".."
 Server :: struct {
 	encoding:    lsp.Encoding,
 	save_text:   bool,              // didSave carries the text
+	deep_init:   bool,              // initialize's result nests too deep to read
 	last:        map[string]string, // the last message of each method, as received (owned)
 	incomplete:  bool,              // completion lists a few words starting with the typed one
 	completion:  enum {
@@ -58,6 +62,10 @@ Server :: struct {
 	applying:    json.Value,        // the id of a fake/apply waiting for the client
 	out:         [dynamic]u8,
 }
+
+// How deep --deep-init's answer nests
+@(private = "file")
+DEEP_INIT_LEVELS :: 100_000
 
 // The most words listed with --incomplete
 @(private = "file")
@@ -84,6 +92,7 @@ main :: proc() {
 	for arg, i in os.args[1:] {
 		if arg == "--utf16" do utf16_only = true
 		if arg == "--save-text" do s.save_text = true
+		if arg == "--deep-init" do s.deep_init = true
 		if arg == "--incomplete" do s.incomplete = true
 		if arg == "--complete-empty" do s.completion = .Empty
 		if arg == "--complete-error" do s.completion = .Error
@@ -146,7 +155,11 @@ handle :: proc(s: ^Server, body: string) {
 		s.root = root
 		completion_caps := lsp.get(params, "capabilities", "textDocument", "completion")
 		s.near_cursor = lsp.get_bool(completion_caps, "editsNearCursor")
-		reply(s, id, initialize_result(s))
+		if s.deep_init {
+			reply_deep(s, id, DEEP_INIT_LEVELS)
+		} else {
+			reply(s, id, initialize_result(s))
+		}
 
 	case "shutdown":
 		reply(s, id, nil)
@@ -159,6 +172,14 @@ handle :: proc(s: ^Server, body: string) {
 
 	case "fake/text":
 		reply(s, id, s.docs[lsp.get_string(params, "uri")])
+
+	case "fake/deep":
+		levels, _ := lsp.get_int(params, "levels")
+		write(s, fmt.tprintf(
+			`{{"jsonrpc":"2.0","method":"workspace/configuration","params":%s,"id":"fake-deep"}}`,
+			nested_arrays(levels),
+		))
+		reply_deep(s, id, levels)
 
 	case "fake/last":
 		reply(s, id, s.last[lsp.get_string(params, "method")])
@@ -261,6 +282,8 @@ handle :: proc(s: ^Server, body: string) {
 		request(s, "fake-apply", "workspace/applyEdit", fixed_edit(s, uri, lines))
 
 	case "":
+		if lsp.get_string(v, "id") == "fake-deep" do remember(s, "fake/deep-answer", body)
+
 		// The client's answer to workspace/applyEdit, passed on
 		if lsp.get_string(v, "id") == "fake-apply" && s.applying != nil {
 			reply(s, s.applying, lsp.get(v, "result"))
@@ -961,6 +984,26 @@ reply :: proc(s: ^Server, id: json.Value, result: any) {
 		lsp.to_json(result),
 	)
 	write(s, body)
+}
+
+
+// Answers with arrays nested `levels` deep, the id after them
+@(private = "file")
+reply_deep :: proc(s: ^Server, id: json.Value, levels: int) {
+	write(s, fmt.tprintf(
+		`{{"jsonrpc":"2.0","result":%s,"id":%s}}`,
+		nested_arrays(levels),
+		lsp.to_json(id),
+	))
+}
+
+
+// Arrays within each other (temp)
+@(private = "file")
+nested_arrays :: proc(levels: int) -> string {
+	opening := strings.repeat("[", levels, context.temp_allocator)
+	closing := strings.repeat("]", levels, context.temp_allocator)
+	return strings.concatenate({opening, closing}, context.temp_allocator)
 }
 
 

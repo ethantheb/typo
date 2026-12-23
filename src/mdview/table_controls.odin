@@ -258,7 +258,7 @@ room_above :: proc(e: ^View, t: ^Table) -> bool {
 // Whether an offset is on one of a table's lines
 @(private = "file")
 caret_in_table :: proc(e: ^View, t: ^Table, offset: int) -> bool {
-	line := buffer.offset_to_line(&e.buf, offset)
+	line := buffer.offset_to_line(e.buf, offset)
 	return line >= t.first && line <= t.last
 }
 

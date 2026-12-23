@@ -6,6 +6,7 @@ package ipc
 // local clients only. All I/O is overlapped, so each wait can time out and
 // the server's waits also end when it is told to stop
 
+import "base:runtime"
 import "core:crypto"
 import "core:fmt"
 import "core:mem"
@@ -24,6 +25,13 @@ PIPE_BUFFER :: 4096
 
 @(private = "file")
 PIPE_UNLIMITED_INSTANCES :: 255
+
+// Waits before the server's thread tries again after a failure: doubles from
+// the first to the last, short of what a client waits for its reply
+@(private = "file")
+RETRY_FIRST_MS :: win.DWORD(50)
+@(private = "file")
+RETRY_LAST_MS :: win.DWORD(1000)
 
 @(private = "file")
 SECURITY_IDENTIFICATION :: 0x00010000 // SecurityIdentification << 16
@@ -168,16 +176,39 @@ create_instance :: proc(s: ^Server, first: bool) -> win.HANDLE {
 
 
 // The server's thread: waits for a client and hands it to a thread of its
-// own. The next instance is made before that, so the name never lapses
+// own, until the server stops: what fails is tried again, waiting longer each
+// time. The next instance is made before the last one is given up, so the name
+// never lapses, for another program to take
 @(private)
 serve :: proc(s: ^Server) {
 	event := win.CreateEventW(nil, true, false, nil)
 	defer win.CloseHandle(event)
 
+	retry := RETRY_FIRST_MS
 	for !server_stopping(s) {
-		if !wait_for_client(s, event) do break
+		came := wait_for_client(s, event)
+		if came == .Stopped do break
 
+		// Gone already: the instance waits for the next one
+		if came == .Left && win.DisconnectNamedPipe(s.pipe) {
+			continue
+		}
+
+		// The next instance. If the wait failed it takes the place of this one;
+		// if it can't be made, this one stays, its client turned away
 		next := create_instance(s, first = false)
+		if came != .Connected || next == nil {
+			win.DisconnectNamedPipe(s.pipe)
+			if next != nil {
+				win.CloseHandle(s.pipe)
+				s.pipe = next
+			}
+
+			win.WaitForSingleObject(s.stop, retry)
+			retry = min(retry * 2, RETRY_LAST_MS)
+			continue
+		}
+		retry = RETRY_FIRST_MS
 		pipe := s.pipe
 		s.pipe = next
 
@@ -187,10 +218,12 @@ serve :: proc(s: ^Server) {
 		} else {
 			c := new(Connection, s.allocator)
 			c^ = {server = s, pipe = pipe}
+
+			// The thread frees its own record once it has ended, which can be
+			// after server_stop: not from an allocator the caller may end
+			context.allocator = runtime.heap_allocator()
 			thread.create_and_start_with_poly_data(c, run_connection, self_cleanup = true)
 		}
-
-		if next == nil do break
 	}
 }
 
@@ -237,6 +270,27 @@ conn_client_pid :: proc(c: ^Conn) -> int {
 }
 
 
+// The processes of the typo windows running: those that listen on an endpoint,
+// whose name gives their process id (temp). False if they can't be listed
+window_processes :: proc() -> (pids: []int, ok: bool) {
+	data: win.WIN32_FIND_DATAW
+	found := win.FindFirstFileW(win.utf8_to_wstring(`\\.\pipe\*`), &data)
+	if found == win.INVALID_HANDLE_VALUE do return nil, false
+	defer win.FindClose(found)
+
+	list := make([dynamic]int, context.temp_allocator)
+	more := win.BOOL(true)
+	for more {
+		name, _ := win.wstring_to_utf8(cstring16(&data.cFileName[0]), -1, context.temp_allocator)
+		endpoint := strings.concatenate({`\\.\pipe\`, name}, context.temp_allocator)
+		pid, named := endpoint_pid(endpoint)
+		if named do append(&list, pid)
+		more = win.FindNextFileW(found, &data)
+	}
+	return list[:], true
+}
+
+
 // --- Slots -------------------------------------------------------------------------
 
 Slot_OS :: struct {
@@ -263,10 +317,21 @@ slot_os_destroy :: proc(s: ^Slot) {
 
 
 // Waits until the slot is filled; false (and the slot abandoned) if the client
-// goes away or the server stops first. A read stays pending on the connection
-// meanwhile: a client sends nothing more, so it ends only when it goes
+// goes away or the server stops first
 slot_wait :: proc(call: Control_Call, s: ^Slot) -> bool {
-	c := call.conn
+	return conn_wait(call.conn, s)
+}
+
+
+// A connection's thread can wait for the UI thread as long as it takes
+// (`typo --wait`)
+HOLDS_CONNECTIONS :: true
+
+
+// slot_wait on a connection. A read stays pending on it meanwhile: a client
+// sends nothing more, so it ends only when it goes
+@(private)
+conn_wait :: proc(c: ^Conn, s: ^Slot) -> bool {
 	ov := win.OVERLAPPED{hEvent = c.event}
 	win.ResetEvent(c.event)
 	b: [1]u8
@@ -293,21 +358,34 @@ slot_wait :: proc(call: Control_Call, s: ^Slot) -> bool {
 }
 
 
-// Waits until a client connects to the waiting instance; false once the
-// server stops or the wait fails
+// How a wait for a client ended
 @(private = "file")
-wait_for_client :: proc(s: ^Server, event: win.HANDLE) -> bool {
+Client_Wait :: enum {
+	Connected,
+	Left,    // one came and went before the wait began
+	Stopped, // the server stops
+	Failed,
+}
+
+
+// Waits until a client connects to the waiting instance, or the server stops
+@(private = "file")
+wait_for_client :: proc(s: ^Server, event: win.HANDLE) -> Client_Wait {
 	ov := win.OVERLAPPED{hEvent = event}
 	win.ResetEvent(event)
 	started := win.ConnectNamedPipe(s.pipe, &ov)
 
 	// A client that came between creating the instance and this call
-	if !started && win.GetLastError() == win.ERROR_PIPE_CONNECTED {
-		return true
+	if !started {
+		switch win.GetLastError() {
+		case win.ERROR_PIPE_CONNECTED: return .Connected
+		case win.ERROR_NO_DATA:        return .Left
+		}
 	}
 
 	_, ok := finish_io(s.pipe, &ov, bool(started), s.stop, win.INFINITE)
-	return ok
+	if ok do return .Connected
+	return server_stopping(s) ? .Stopped : .Failed
 }
 
 

@@ -27,10 +27,14 @@ agent runs git itself.
   `drag` or `hover` feeds never reaches it. While one is shown (or a decision
   select's menu is open), requests that move input, the focus or the layout are
   turned away; `ls`, `ui`, `screenshot`, `wait`, `log` and `plugin` go on.
-- **Not a sandbox.** Decisions stop only the direct approval of a prompt. An agent
-  allowed to run `typo ctl` (or a shell, Bash) runs any program it likes: `typo ctl
-  terminal -- <command>`, `keys` or `type` into a terminal it focused, or `restart
-  --exe` from a pinned terminal. Allowing `typo ctl` in an agent gives it that.
+- **The user's settings say what a caller may do** (Permissions, below): out of the
+  box the Agent pane's agent looks, opens and arranges, is asked about closing, and
+  doesn't run, type or restart.
+- **Not a sandbox.** Permissions close the way around an agent's own permission
+  prompts through typo, and nothing more. What the agent runs or edits with its own
+  tools runs as the user: a shell command it was allowed could edit settings.toml.
+  Allowing "Run and type" gives it any program (`typo ctl terminal -- <command>`,
+  `keys` or `type` into a terminal) and with that every other kind.
 - **Hands off the user's focus.** Agent actions never focus a pane or raise the
   window unless asked (`focus`, `--focus`), so the user's typing stays where it was.
 - **One action layer.** A request runs the code the UI runs (`run_command`,
@@ -45,6 +49,7 @@ line on stderr.
 
 ```
 typo ctl --skill                     the manual for agents (CONTROL_SKILL)
+typo ctl --help                      the commands in short, for people (CONTROL_HELP)
 typo ctl ls                          panes, layout, focus, the caller's pane
 typo ctl do <command> [--pane P]     a Command by its settings.toml key (allowed ones)
 typo ctl open <path>[:line[:col]] [--at P --side S] [--focus]
@@ -59,6 +64,7 @@ typo ctl plugin [--timeout S] P [<command> [<arg>...]]
                                      a plugin pane's own commands (docs/plugins.md,
                                      Control); "-" is stdin's text
 typo ctl restart [--exe <path>]      saves, relaunches in this project
+typo ctl permissions                 what the caller may do, always answered
 ```
 
 Testing (see Testing below):
@@ -81,11 +87,12 @@ open file. Sides: `left`, `right`, `top`, `bottom` (right when none is given).
 
 Exit codes: 0 done, 1 refused or failed (the message says why), 2 bad arguments,
 3 no window to answer (none runs, or none has the caller's terminal), 4 the user
-declined.
+declined, 5 the user's settings don't allow it.
 
-`ls`: each pane's id, kind (`editor`, `terminal`, `git`, `diff`), title, rect, and
-whether it is shown, focused or maximized; an editor's path and unsaved state; a
-terminal's pinned state and herdr address; a diff's path; the Git pane's message.
+`ls`: the caller's origin and permissions; each pane's id, kind (`editor`, `terminal`,
+`git`, `diff`), title, rect, and whether it is shown, focused or maximized; an editor's
+path and unsaved state; a terminal's pinned state, herdr address and `origin` (an
+agent's); a diff's path; the Git pane's message.
 Also the split tree (axis, ratio, children), the shelf and the project's folder.
 
 Pane commands run the UI's own procs: `open` is `pane_for_file` placed by
@@ -101,29 +108,86 @@ into the agent), not those that open something waiting for typing (Find,
 Rename, Go_To_Line, Find_File, Open_Project, New_File, the symbol finders,
 Find_References) or the system's folder dialog (Open_Folder), not New_Window (a
 window in front of the user's) and not Restart_App or Quit.
-`keys` isn't held to that list: it is for testing. With `--pane` the pane is
-focused for it (with `pane_focus`'s side effects), and the focus put back unless
-the command moved it or a pane is maximized. `focus` and `maximize` move the focus.
+`keys` isn't held to that list: it is for testing, and `run` as every way to press or
+type is, so an agent denied `run` has no way past the list. With `--pane` the pane is
+focused for it (with `pane_focus`'s side effects; one out of view only has the keys
+while the command runs), and the focus put back unless the command moved it or a pane
+is maximized. `focus` and `maximize` move the focus.
+
+`screenshot` writes a `.png` file only, and replaces only a PNG (or an empty file):
+a request that looks must not destroy anything.
 
 Requests and replies are at most `ipc.MAX_MESSAGE` (64 KB): a longer `type` is
 refused by the command line, a longer reply (a big `log`) is an error.
 
+## Permissions
+
+control_permissions.odin. Every request has a kind, every caller an origin, and the
+settings (`[permissions]`, the settings window's Permissions; the user's only, never a
+project's) say `"allow"`, `"ask"` or `"deny"` for each pair, in effect at once.
+
+| Kind | Commands | Agent | Terminal |
+|---|---|---|---|
+| `look` | `ls`, `ui`, `screenshot`, `wait`, `log` | allow | allow |
+| `open` | `open`, `diff`, `git`, `move`, `focus`, `maximize`, `rename`; `do` with `DO_OPEN` (toggle_sidebar, maximize_pane, focus_next_pane, toggle_markdown_view, toggle_inline_diff, toggle_all_inline_diffs, go_to_definition, go_back, go_forward, show_hover, show_signature_help, next_problem, previous_problem, zoom_in, zoom_out, reset_zoom, open_git); `typo <file>` | allow | allow |
+| `close` | `close`, `do close_pane` | ask | allow |
+| `run` | `terminal`, `type`, `keys`, `click`, `drag`, `hover`, `plugin`, every other `do` | deny | allow |
+| `restart` | `restart` | deny | allow |
+
+- What isn't classified is `run`, the strictest, and tests list every command and
+  every `do` command, so a new one has to be decided on. `do`'s saves and edits run
+  code or change files, its lists and fields take the user's next keys, and a
+  selection would be typed over: all `run`. So is `plugin`: a plugin's commands do
+  what the plugin likes (the Agent pane's `send` prompts another agent).
+- **Origins.** `agent`: a process a plugin started with `control`, what it runs, and
+  terminals it opened. `terminal`: programs in the user's terminals, a coding agent the
+  user starts there too. A terminal made while an agent's `run` request feeds typo
+  (`control_feed`, `new_terminal_origin`), or by a plugin with `control`, is the
+  agent's (`Terminal.origin`); the session keeps it, and a pinned one also has the
+  label `typo.origin=agent` in herdr-core, which counts whatever the session says.
+  Until herdr-core said what a pinned terminal is, it counts as an agent's.
+- **Checked twice.** On the connection's thread, before anything is done for the
+  request (`restart --exe` isn't copied), against what the UI thread published
+  (`permissions_publish`); then on the UI thread as it is applied (`control_gate`),
+  which decides.
+- **ask** shows a dialog naming the caller and all it would do: nothing cut (a request
+  too long to show is refused), hidden characters written out. Only the user's own
+  input answers it, not within `ANSWER_SETTLE` of it showing; Enter and Esc deny.
+  "Allow once" lets that request through if the focused and named panes are still the
+  same. The dialog goes when the client does. `click`, `drag` and `hover` can't be
+  asked about, as typo can't tell what they would press: they need "allow".
+- **A refusal** is an error whose JSON also has `denied`, the setting's path (exit 5).
+- **`typo <file>`** (version 1, `--wait` too) needs `open`: a caller under none of the
+  window's terminals gets the stricter of the two origins' settings, as it may have
+  left an agent's. Another typo asking the window to come forward is let through.
+- An agent's paths (`open`, `diff`, `--out`, `--exe`, `typo <file>`) must be on this
+  computer (`localpath`): only looking at a share sends it the user's credentials.
+- A value that isn't one of the three counts as `"deny"`.
+
+What it doesn't hold back, besides the agent's own tools: a screenshot or the log shows
+other panes; opening a file starts its language server, which may run a project's build
+scripts; `run` allowed reaches everything, as keys open the palette.
+
+The terms are those of Zed's `agent.tool_permissions` and Claude Code's (allow, ask or
+confirm, deny); VS Code keeps such settings out of a workspace's reach too.
+
 ## Console
 
-typo.exe is a GUI program, and cmd and PowerShell don't wait for one: output comes
-after the prompt and the exit code is lost, unless the output is piped (`| Out-String`
-in PowerShell) or the shell is bash. Not built yet: typo also building as `typo.com`,
-a console program from the same source, which cmd and PowerShell pick before
-typo.exe (PATHEXT); it would handle `typo ctl` and forwarding `typo <file>` itself,
-and start typo.exe for anything else.
+A release typo.exe is a GUI program, and cmd and PowerShell don't wait for one: its
+output would come after the prompt and its exit code would be lost. So a release
+build also makes `typo.com` (src/console, `cli.console_main`), a console program
+installed beside typo.exe, which cmd and PowerShell pick first (PATHEXT): it handles
+`typo ctl`, `--help`, `--version`, forwarding `typo <file>` and `--wait` itself, and
+starts typo.exe for a window. bash waits for either, and a debug build is a console
+program.
 
 ## Protocol
 
 Frames as in ipc/message.odin (a u32 length, then NUL-ended fields). Version 2's
 fields are `"typo-ipc/2"` and one JSON object (`Control_Args`); the reply's are
 `"typo-ipc/2"`, `"ok" | "error" | "declined" | "not_mine"` and a JSON object
-(`message` for errors, the result otherwise). `typo <file>` keeps version 1. A
-client that gets a version 1 reply (`Too_Old`) says that window's typo is older and
+(`message` for errors, with `denied` when a setting refused it; the result
+otherwise). `typo <file>` keeps version 1. A client that gets a version 1 reply (`Too_Old`) says that window's typo is older and
 needs a restart. JSON strings are built with `json.marshal` or concatenated: Odin's
 `fmt` reads `{` as a placeholder.
 
@@ -137,7 +201,10 @@ The connection's thread takes the client's process id (`GetNamedPipeClientProces
 and walks up its parents (a Toolhelp snapshot) until it reaches the shell of one of
 the window's terminals. Each step needs the parent to have started before its child
 (`GetProcessTimes`), since process ids are reused; a broken chain or a walk past
-`CONTROL_MAX_ANCESTORS` refuses the request. The terminal found is `self`. Unix
+`CONTROL_MAX_ANCESTORS` refuses the request. The nearest one found is `self`
+(`caller_in_chain`). The walk ends below herdr-core (`CORE_NAMES`), which any terminal
+may have started, and at another typo's window (`ipc.window_processes`, from the pipes
+that listen): what runs in those isn't this terminal's. Unix
 has no walk yet (`conn_client_pid` and `process_ancestors` return nothing), so every
 request there is `not_mine` (exit 3); it needs `SO_PEERCRED` or `LOCAL_PEERPID` and
 parents from `/proc` or `sysctl`.
@@ -156,9 +223,6 @@ parents from `/proc` or `sysctl`.
   open until it is taken off, so its id isn't reused meanwhile; `publish_roots`
   adds those whose view's pane is open. `restart` still needs a pinned terminal.
 - A program that fully detaches from its shell has no chain back and is refused.
-- Everything started from a window's local terminal runs under its shell, another
-  typo window too (`typo -n`), whose own terminals then pass this window's check if
-  they reach its endpoint. Fine for what the check is for.
 - A pinned shell's `TYPO_IPC` names the project; each window showing it is tried
   newest first, and one without the caller's terminal answers `not_mine`, so the
   client tries the next. All `not_mine` is exit 3.
@@ -190,7 +254,9 @@ parents from `/proc` or `sysctl`.
   and a plugin's decision button, its key, a decision select and the menu one
   opened (its highlight, by key or pointer, and its choice) don't take marked
   input (`user_input_reaches`, `menu_takes_input`). A click begun before a prompt
-  showed presses nothing there either.
+  showed presses nothing there either. Nor does the user's own stray input: a
+  decision's button takes no press or key until it has shown `DECISION_SETTLE`, no
+  key that soon after typing, and no held key.
 - `restart` carries its job in the unsaved-changes flow (`Restarting`); the flow's
   end hands the plan (executable, project) to the connection's thread as the slot's
   data (`Restart_Plan`, as the Restart typo command hands it to its own thread),
@@ -201,7 +267,7 @@ parents from `/proc` or `sysctl`.
 - The UI thread only gathers what a reply needs (`control_ui` times its share,
   `control_limit` in the perf suite); a slot hands it over (`slot_data`: `ls`'s
   values, a screenshot's pixels) and the connection's thread encodes it (JSON, PNG).
-  `log` doesn't reach the UI thread at all.
+  `log` reaches the UI thread only to be asked about, `permissions` not at all.
 
 ## Restart
 
@@ -219,7 +285,9 @@ session):
    an install moves aside); it is first copied to `%LOCALAPPDATA%\typo\run\` and the
    copy runs, so neither the build folder's nor the installed typo.exe is held. The
    copy is made on the connection's thread before the window has checked the
-   request, so a refused restart still makes it (the next one removes it).
+   request, so a refused restart still makes it (the next one removes it). The
+   Restart typo command starts the program the window runs from, or, when that is
+   such a copy, the typo installed if it is newer (`newer_program`).
 3. The new typo waits for the old process to exit, opens the project and restores its
    session whatever `restore_session` says; pinned terminals reattach, the caller's
    among them.

@@ -5,6 +5,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:thread"
 import "core:time"
 
 import "listing"
@@ -12,7 +13,8 @@ import "listing"
 // The watcher's notifications elsewhere: the folder is walked every
 // TREE_POLL and compared with the walk before (inotify isn't recursive and
 // FSEvents needs CoreServices bindings; either can replace this behind the same
-// procedures). Folders the finder ignores aren't walked
+// procedures). Folders the finder ignores are walked only where something in
+// them is shown
 
 
 @(private = "file")
@@ -45,7 +47,7 @@ platform_destroy :: proc(p: ^Watch_Platform) {
 
 platform_open :: proc(p: ^Watch_Platform, root: string) -> bool {
 	p.root = strings.clone(root)
-	walk_snapshot(p.root, &p.snapshot)
+	walk_snapshot(p.root, nil, &p.snapshot)
 	p.next_walk = time.tick_add(time.tick_now(), TREE_POLL)
 	return true
 }
@@ -65,18 +67,40 @@ platform_active :: proc(p: ^Watch_Platform) -> bool {
 }
 
 
+// The walk goes by path, so it always looks at what is there now
+platform_still_there :: proc(p: ^Watch_Platform, root: string) -> bool {
+	return true
+}
+
+
+platform_is_folder :: proc(path: string) -> bool {
+	return os.is_dir(path)
+}
+
+
+// Waits for the watcher thread, told to stop, to end
+platform_join :: proc(t: ^thread.Thread) {
+	thread.join(t)
+}
+
+
+platform_interrupt :: proc(t: ^thread.Thread) {}
+
+
 // Ends a wait early. Safe from any thread
 platform_wake :: proc(p: ^Watch_Platform) {
 	sync.sema_post(&p.wake)
 }
 
 
-// Waits up to `timeout`, walking the folder when due and appending what changed
-// since the last walk to `events`. Never reports an overflow
+// Waits up to `timeout`, walking the folder when due (the ignored folders in
+// `inside` too) and appending what changed since the last walk to `events`.
+// Never reports an overflow
 platform_wait :: proc(
 	p: ^Watch_Platform,
 	root: string,
 	timeout: time.Duration,
+	inside: ^Watch_Inside,
 	events: ^[dynamic]Watch_Event,
 ) -> (
 	overflow: bool,
@@ -92,7 +116,7 @@ platform_wait :: proc(
 
 	// The walk, compared with the one before
 	now: map[string]Snapshot_Entry
-	walk_snapshot(p.root, &now)
+	walk_snapshot(p.root, inside, &now)
 	for path, entry in now {
 		before, found := p.snapshot[path]
 		switch {
@@ -115,26 +139,36 @@ platform_wait :: proc(
 }
 
 
-// Every file and folder under root, but inside ignored folders
+// Every file and folder under root. Inside ignored folders only those holding
+// an open file or shown in the tree (`inside`, if any) are looked in
 @(private = "file")
-walk_snapshot :: proc(root: string, out: ^map[string]Snapshot_Entry) {
-	stack := make([dynamic]string, context.temp_allocator)
-	append(&stack, strings.trim_right(root, "/"))
+walk_snapshot :: proc(root: string, inside: ^Watch_Inside, out: ^map[string]Snapshot_Entry) {
+	Folder :: struct {
+		path:    string,
+		ignored: bool, // an ignored folder, or inside one
+	}
+	stack := make([dynamic]Folder, context.temp_allocator)
+	append(&stack, Folder{strings.trim_right(root, "/"), false})
 
 	for len(stack) > 0 && len(out) < TREE_POLL_MAX {
 		dir := pop(&stack)
-		entries, ok := listing.list_directory(dir)
+		entries, ok := listing.list_directory(dir.path)
 		if !ok do continue
 
 		for e in entries {
-			path := strings.concatenate({dir, "/", e.name})
+			path := strings.concatenate({dir.path, "/", e.name})
 			stamp, _ := file_stamp(path)
 			out[path] = {stamp, e.is_dir}
-
-			ignored := slice.contains(FINDER_IGNORED_DIRS[:], e.name)
-			if e.is_dir && !e.is_link && !ignored {
-				append(&stack, strings.clone(path, context.temp_allocator))
+			if !e.is_dir || e.is_link {
+				continue
 			}
+
+			ignored := dir.ignored || slice.contains(FINDER_IGNORED_DIRS[:], e.name)
+			if ignored && !inside_folder(inside, path) {
+				continue
+			}
+
+			append(&stack, Folder{strings.clone(path, context.temp_allocator), ignored})
 		}
 	}
 }

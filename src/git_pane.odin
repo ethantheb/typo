@@ -106,6 +106,30 @@ git_view_init :: proc(gv: ^Git_View) {
 }
 
 
+// A new view for a Git pane, with the message left when the last one closed
+git_view_new :: proc() -> ^Git_View {
+	gv := new(Git_View)
+	git_view_init(gv)
+	if g.git.draft != "" {
+		text_area_set(&gv.message, g.git.draft)
+		git_draft_clear()
+	}
+	return gv
+}
+
+
+// The Git pane closes: its commit message waits for the next one
+git_draft_keep :: proc(gv: ^Git_View) {
+	set_string(&g.git.draft, text_area_string(&gv.message))
+}
+
+
+git_draft_clear :: proc() {
+	delete(g.git.draft)
+	g.git.draft = ""
+}
+
+
 git_view_destroy :: proc(gv: ^Git_View) {
 	text_area_destroy(&gv.message)
 	delete(gv.selected.path)
@@ -126,8 +150,8 @@ git_pane :: proc() -> ^Pane {
 }
 
 
-// The Git pane, opened beside the editor in use if it isn't open, and shown;
-// none without a repository unless it is open already
+// The Git pane, opened as a column on the sidebar's side if it isn't open, and
+// shown; none without a repository unless it is open already
 git_pane_show :: proc() -> (p: ^Pane, ok: bool) {
 	if !git_available() && git_pane() == nil {
 		return nil, false
@@ -135,17 +159,15 @@ git_pane_show :: proc() -> (p: ^Pane, ok: bool) {
 
 	p = git_pane()
 	if p == nil {
-		gv := new(Git_View)
-		git_view_init(gv)
-		p = panes_add_git(gv)
+		p = panes_add_git(git_view_new())
 	}
-	if !pane_shown(p) do pane_move(p, place_for_git(p))
+	if !pane_shown(p) do pane_move(p, place_for_git())
 	return p, true
 }
 
 
-// Open Git pane: opens it beside the editor in use, or shows and focuses it,
-// with the keys in its message box
+// Open Git pane: opens it (git_pane_show), or shows and focuses it, with the
+// keys in its message box
 git_pane_open :: proc() -> bool {
 	p := git_pane_show() or_return
 	pane_focus(p)
@@ -156,10 +178,14 @@ git_pane_open :: proc() -> bool {
 }
 
 
-// A commit went through: the message box empties (undo brings it back)
+// A commit went through: the message box empties (undo brings it back), or the
+// message a pane closed meanwhile left goes
 git_pane_committed :: proc() {
 	p := git_pane()
-	if p == nil do return
+	if p == nil {
+		git_draft_clear()
+		return
+	}
 
 	gv := p.content.(^Git_View)
 	text_area_clear(&gv.message)
@@ -192,8 +218,7 @@ git_view_frame :: proc(p: ^Pane, gv: ^Git_View) {
 
 // Opens a file's diff: in the diff pane shown (unless it shows that file
 // already), else a new one right of `beside` if given (an editor's change
-// mark), else in place of the editor in use (which closes unless it has
-// unsaved changes), else right of the Git pane. With `line`, the diff scrolls
+// mark), else beside the Git pane (place_for_diff). With `line`, the diff scrolls
 // to that line of the new side once loaded
 git_open_diff :: proc(
 	rel: string,
@@ -205,14 +230,18 @@ git_open_diff :: proc(
 	uitime.timed(&git_ui)
 	path := git_full_path(rel)
 
-	// The diff pane shown takes it
+	// The diff pane shown takes it, unless it has unsaved edits only it shows
 	for p in g.panes.open {
 		dv, ok := p.content.(^Diff_View)
 		if !ok || !pane_shown(p) {
 			continue
 		}
 
-		if !diff_view_is(dv, path, area) do diff_view_open(dv, path, area)
+		shown := diff_view_is(dv, path, area)
+		if !shown && pane_loses_changes(p) {
+			continue
+		}
+		if !shown do diff_view_open(dv, path, area)
 		if line >= 0 do dv.reveal = line
 		if focus do pane_focus(p)
 		return
@@ -223,7 +252,7 @@ git_open_diff :: proc(
 	if line >= 0 do dv.reveal = line
 	p := panes_add_diff(dv)
 
-	place := place_for_diff(p)
+	place := place_for_diff()
 	if beside != nil && pane_shown(beside) {
 		place = {kind = .Split, target = beside, side = .Right}
 	}
@@ -247,7 +276,7 @@ git_open_commit_diff :: proc(rel: string, id: git.Oid, focus: bool) {
 
 	for p in g.panes.open {
 		dv, ok := p.content.(^Diff_View)
-		if !ok || !pane_shown(p) {
+		if !ok || !pane_shown(p) || pane_loses_changes(p) {
 			continue
 		}
 
@@ -259,7 +288,7 @@ git_open_commit_diff :: proc(rel: string, id: git.Oid, focus: bool) {
 	dv := new(Diff_View)
 	diff_view_open_commit(dv, path, id, from)
 	p := panes_add_diff(dv)
-	pane_move(p, place_for_diff(p))
+	pane_move(p, place_for_diff())
 	if focus do pane_focus(p)
 }
 

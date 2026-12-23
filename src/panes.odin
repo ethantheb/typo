@@ -32,6 +32,9 @@ PANE_SPLIT_MIN     :: 260 // a narrower pane's header leaves out the split butto
 DRAG_THRESHOLD     :: 4   // how far a press on a title, shelf row or file moves before it drags
 EDGE_ZONE          :: 32  // a drop this close to the work area's edge takes half of the area
 CENTER_ZONE        :: 0.3 // a drop at least this far into a pane from each edge takes its place
+GIT_WIDTH          :: 300 // the width the Git pane opens at,
+GIT_SHARE_MAX      :: 0.4 // at most this share of the work area
+DIFF_ROOM          :: 900 // a width that shows a diff's two sides well
 
 Pane_Content :: union {
 	^Editor,
@@ -80,12 +83,13 @@ Drop :: struct {
 		Shelf, // out of the layout
 		Fill,  // the whole work area, which is empty
 		Edge,  // one side of the whole work area
+		Beside_Git, // one side of what the Git pane's column leaves (beside_git)
 		Split, // one side of target
 		Swap,  // target's place; target takes the pane's, or goes to the shelf
 	},
 	target: ^Pane,
 	side:   Side,
-	share:  f32, // Edge, Split: the pane's share of the split; 0 for half
+	share:  f32, // Edge, Beside_Git, Split: the pane's share of the split; 0 for half
 }
 
 // A pane that left the layout: an empty frame shrinking and fading out
@@ -134,9 +138,18 @@ pane_id :: proc(p: ^Pane) -> clay.ElementId {
 	return clay.ID("Pane", p.id)
 }
 
-@(private = "file")
 body_id :: proc(p: ^Pane) -> clay.ElementId {
 	return clay.ID("PaneBody", p.id)
+}
+
+
+// The element a pane's editor is drawn in (pane_editor): its body, or a
+// diff's right side
+editor_element :: proc(p: ^Pane) -> clay.ElementId {
+	if _, is_diff := p.content.(^Diff_View); is_diff {
+		return diff_side_id(p, .Right)
+	}
+	return body_id(p)
 }
 
 
@@ -172,18 +185,6 @@ pane_fill :: proc(p: ^Pane) -> Pane_Fill {
 }
 
 
-// The open editor of a file, if any (paths compare without case on Windows)
-editor_with_path :: proc(path: string) -> ^Editor {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && same_path(e.path, path) {
-			return e
-		}
-	}
-	return nil
-}
-
-
 same_path :: proc(a, b: string) -> bool {
 	when ODIN_OS == .Windows {
 		return strings.equal_fold(a, b)
@@ -200,12 +201,12 @@ editors_covered :: proc() -> bool {
 }
 
 
+// The focused pane's editor: a file's, or a diff's work tree side
 focused_editor :: proc() -> ^Editor {
 	p := g.panes.focused
 	if p == nil do return nil
 
-	e, _ := p.content.(^Editor)
-	return e
+	return pane_editor(p)
 }
 
 
@@ -329,8 +330,36 @@ pane_icon_ui :: proc(p: ^Pane, color: clay.Color, place: Rename_Place) {
 
 
 pane_modified :: proc(p: ^Pane) -> bool {
-	e, ok := p.content.(^Editor)
-	return ok && editor_is_modified(e)
+	e := pane_editor(p)
+	return e != nil && editor_is_modified(e)
+}
+
+
+// Whether closing a pane loses unsaved changes: its view is the last of a
+// modified document
+pane_loses_changes :: proc(p: ^Pane) -> bool {
+	e := pane_editor(p)
+	return e != nil && editor_is_modified(e) && !document_shared(e)
+}
+
+
+// The editor a pane shows: a file's, or a diff's work tree side; nil for none
+pane_editor :: proc(p: ^Pane) -> ^Editor {
+	switch c in p.content {
+	case ^Editor:    return c
+	case ^Diff_View: return c.editor
+	case ^Terminal, ^Git_View, ^Plugin_View:
+	}
+	return nil
+}
+
+
+// The pane showing a view, if any
+pane_of_view :: proc(e: ^Editor) -> ^Pane {
+	for p in g.panes.open {
+		if pane_editor(p) == e do return p
+	}
+	return nil
 }
 
 
@@ -431,7 +460,7 @@ place_beside :: proc(p, beside: ^Pane, side := Side.Right) -> Drop {
 			return {kind = .Split, target = q, side = side}
 		}
 	}
-	return {kind = .Edge, side = .Top, share = 0.65}
+	return {kind = .Beside_Git, side = .Top, share = 0.65}
 }
 
 
@@ -465,35 +494,50 @@ panes_add_plugin :: proc(v: ^Plugin_View) -> ^Pane {
 }
 
 
-// Where the Git pane goes: a column left of the editor in use, else of the
-// pane in use, else the whole work area
-place_for_git :: proc(p: ^Pane) -> Drop {
-	ps := &g.panes
-	if ps.root == nil do return {kind = .Fill}
-
-	for q in ([?]^Pane{ps.last_editor, ps.focused}) {
-		if q != nil && q != p && pane_shown(q) {
-			return {kind = .Split, target = q, side = .Left, share = 0.3}
-		}
-	}
-	return {kind = .Edge, side = .Left, share = 0.3}
+// Where the Git pane goes: a column as tall as the work area, on the sidebar's
+// side, as its lists are long and narrow
+place_for_git :: proc() -> Drop {
+	if g.panes.root == nil do return {kind = .Fill}
+	return {kind = .Edge, side = git_side(), share = git_share()}
 }
 
 
-// Where a new diff pane goes: in place of the editor in use (which closes
-// unless it has unsaved changes), else right of the Git pane, else beside the
-// rest
-place_for_diff :: proc(p: ^Pane) -> Drop {
+// The side of the work area the Git pane opens at: the sidebar's
+@(private = "file")
+git_side :: proc() -> Side {
+	return .Right if sidebar_on_right() else .Left
+}
+
+
+// The share of the work area the Git pane opens with
+@(private = "file")
+git_share :: proc() -> f32 {
+	return min(GIT_WIDTH / max(work_rect().w, 1), GIT_SHARE_MAX)
+}
+
+
+// Where a new diff pane goes: beside the Git pane, as wide as it can be, for
+// its two sides. In place of the editor in use (which closes unless it has
+// unsaved changes) if that is wide enough, else over the rest; or a column next
+// to the Git pane where the rest keeps as much room as the diff
+place_for_diff :: proc() -> Drop {
 	ps := &g.panes
 	if ps.root == nil do return {kind = .Fill}
 
-	if q := ps.last_editor; q != nil && pane_shown(q) {
-		return {kind = .Swap, target = q}
+	over := Drop{kind = .Beside_Git, side = .Top, share = 0.6}
+	layout_tile(ps.root, work_rect())
+	area, side := beside_git(ps.root)
+	if area == nil do return over
+
+	if t := tile_find(area, ps.last_editor); t != nil {
+		if t.rect.w >= min(area.rect.w, DIFF_ROOM) {
+			return {kind = .Swap, target = ps.last_editor}
+		}
 	}
-	if q := git_pane(); q != nil && pane_shown(q) {
-		return {kind = .Split, target = q, side = .Right, share = 0.7}
+	if area.rect.w >= 2 * DIFF_ROOM + PANE_GAP {
+		return {kind = .Beside_Git, side = side}
 	}
-	return {kind = .Edge, side = .Right, share = 0.6}
+	return over
 }
 
 
@@ -502,7 +546,7 @@ place_for_diff :: proc(p: ^Pane) -> Drop {
 @(private = "file")
 closes_when_hidden :: proc(p: ^Pane) -> bool {
 	switch _ in p.content {
-	case ^Editor:               return !pane_modified(p)
+	case ^Editor:               return !pane_loses_changes(p)
 	case ^Git_View, ^Diff_View, ^Plugin_View: return true
 	case ^Terminal:                           return false
 	}
@@ -592,7 +636,8 @@ pane_show :: proc(p: ^Pane) {
 
 
 // Where a pane from the shelf goes: a file in place of the editor in use, else
-// above the rest; a terminal beside the terminal in use, else under the rest
+// above the rest; a terminal beside the terminal in use, else under the rest.
+// The rest is what the Git pane's column leaves, which stays as tall as it is
 place_for :: proc(p: ^Pane) -> Drop {
 	ps := &g.panes
 	if ps.root == nil do return {kind = .Fill}
@@ -603,10 +648,10 @@ place_for :: proc(p: ^Pane) -> Drop {
 				return {kind = .Swap, target = q}
 			}
 		}
-		return {kind = .Edge, side = .Top, share = 0.65}
+		return {kind = .Beside_Git, side = .Top, share = 0.65}
 	}
 
-	if q := ps.focused; q != nil && is_terminal(q) {
+	if q := ps.focused; q != nil && q != p && is_terminal(q) && pane_shown(q) {
 		return {kind = .Split, target = q, side = .Right}
 	}
 	for q in ps.open {
@@ -614,7 +659,7 @@ place_for :: proc(p: ^Pane) -> Drop {
 			return {kind = .Split, target = q, side = .Right}
 		}
 	}
-	return {kind = .Edge, side = .Bottom, share = 0.35}
+	return {kind = .Beside_Git, side = .Bottom, share = 0.35}
 }
 
 
@@ -649,7 +694,31 @@ pane_move :: proc(p: ^Pane, d: Drop) {
 		e.load.replaced = q
 		return
 	}
+	if pane_loses_changes(q) do keep_edits(q)
 	if closes_when_hidden(q) do pane_close(q, ask = false)
+}
+
+
+// A diff pane leaving the layout with the only view of unsaved edits hands
+// them to an editor of its file, which waits unseen as a file with unsaved
+// changes swapped out does: the tree marks it, opening the file shows it, and
+// quitting asks about it
+keep_edits :: proc(p: ^Pane) {
+	dv, is_diff := p.content.(^Diff_View)
+	if !is_diff || dv.editor == nil {
+		return
+	}
+
+	q := pane_for_file(dv.editor.path)
+	e, is_file := q.content.(^Editor)
+	if !is_file || e.status != .Text {
+		return
+	}
+
+	// Where the diff's caret was
+	clear(&e.sels)
+	append(&e.sels, ..dv.editor.sels[:])
+	e.primary = dv.editor.primary
 }
 
 
@@ -681,7 +750,7 @@ pane_focus :: proc(p: ^Pane) {
 // asked about, if any); returns false then
 pane_close :: proc(p: ^Pane, ask := true) -> bool {
 	ps := &g.panes
-	if ask && (pane_modified(p) || terminal_alive(p)) {
+	if ask && (pane_loses_changes(p) || terminal_alive(p)) {
 		resolve_unsaved({p}, Closing_Pane(p))
 		return false
 	}
@@ -696,7 +765,10 @@ pane_close :: proc(p: ^Pane, ask := true) -> bool {
 
 	// Nothing may point at it once it is freed
 	if ps.last_editor == p do ps.last_editor = nil
+	if ps.maximized == p do ps.maximized = nil
+	if ps.focused == p do panes_focus_any()
 	if ps.drag.pane == p do drag_clear()
+	if ps.drag.drop.target == p do ps.drag.drop = {}
 	if g.rename.pane == p do rename_end()
 	if g.menu.pane == p do menu_close()
 	if g.find.pane == p do find_close()
@@ -723,6 +795,7 @@ pane_close :: proc(p: ^Pane, ask := true) -> bool {
 		terminal_destroy(c)
 		free(c)
 	case ^Git_View:
+		git_draft_keep(c)
 		git_view_destroy(c)
 		free(c)
 	case ^Diff_View:
@@ -749,6 +822,9 @@ panes_close_all :: proc() {
 	for len(ps.open) > 0 {
 		pane_close(ps.open[len(ps.open) - 1], ask = false)
 	}
+
+	// A commit message is its project's, whose state has it by now
+	git_draft_clear()
 }
 
 
@@ -834,7 +910,9 @@ terminal_toggle :: proc() {
 pane_toggle_maximized :: proc() {
 	ps := &g.panes
 	p := ps.focused
-	if p == nil do return
+	if p == nil || !pane_shown(p) {
+		return
+	}
 
 	switch pane_fill(p) {
 	case .Shared:    ps.maximized = p
@@ -1006,6 +1084,27 @@ pane_min_width :: proc(p: ^Pane) -> f32 {
 }
 
 
+// What is beside the Git pane in the tree at `root`, past any panes stacked with
+// it, and the side of that the Git pane is on. Everything when it isn't there
+// or has nothing beside it; nil when it is the only pane
+@(private = "file")
+beside_git :: proc(root: ^Tile) -> (area: ^Tile, side: Side) {
+	side = git_side()
+	leaf := tile_find(root, git_pane())
+	if leaf == nil do return root, side
+	if leaf == root do return nil, side
+
+	for t := leaf; t.parent != nil; t = t.parent {
+		split := t.parent
+		if split.axis != .Row do continue
+
+		if split.children[0] == t do return split.children[1], .Left
+		return split.children[0], .Right
+	}
+	return root, side
+}
+
+
 // Puts `with` where `t` is in its parent (or at the root)
 @(private = "file")
 tile_replace :: proc(root: ^^Tile, t, with: ^Tile) {
@@ -1101,6 +1200,23 @@ drop_apply :: proc(root: ^^Tile, p: ^Pane, d: Drop) {
 			return
 		}
 		tree_split(root, t, p, d.side, share)
+
+	case .Beside_Git:
+		tree_remove(root, p)
+		if root^ == nil {
+			root^ = new(Tile)
+			root^.pane = p
+			return
+		}
+
+		// Alone, the Git pane becomes the column it is beside others
+		area, git_at := beside_git(root^)
+		if area == nil {
+			side: Side = .Right if git_at == .Left else .Left
+			tree_split(root, root^, p, side, 1 - git_share())
+			return
+		}
+		tree_split(root, area, p, d.side, share)
 	}
 }
 
@@ -1310,7 +1426,7 @@ divider_mouse :: proc(interactive: bool) {
 
 // Pressing a pane's title, a shelf row or a file in the tree, and dragging it
 // to a drop. A press that doesn't move is a click
-@(private = "file")
+@(private)
 drag_mouse :: proc(interactive: bool) {
 	ps := &g.panes
 	d := &ps.drag
@@ -1320,10 +1436,13 @@ drag_mouse :: proc(interactive: bool) {
 	}
 	if d.pane == nil do return
 
-	// Letting go drops it, or clicks
+	// Letting go drops it, or clicks. The drop is last frame's, as it was shown:
+	// nothing happens if the pane it was on left the layout since
 	if !g.mouse_down {
+		target := d.drop.target
+		drops := d.drop.kind != .None && (target == nil || pane_shown(target))
 		switch {
-		case d.active && d.drop.kind != .None:
+		case d.active && drops:
 			p := d.pane == &incoming ? pane_for_file(d.file) : d.pane
 			pane_move(p, d.drop)
 			if d.drop.kind != .Shelf do pane_focus(p)
@@ -1600,6 +1719,7 @@ pane_element :: proc(p: ^Pane) {
 			attachTo = .Root, // work_rect is in the window's coordinates
 			offset = {r.x, r.y},
 			zIndex = pane_layer(p),
+			pointerCaptureMode = pane_captures(p),
 		},
 		transition = pane_transition(p),
 	}) {
@@ -1619,6 +1739,16 @@ pane_element :: proc(p: ^Pane) {
 		find_bar_ui(p)
 		goto_line_ui(p)
 	}
+}
+
+
+// Whether a pane keeps the pointer from what is under it. Clay's hit test looks
+// at an element's nearest clip only, so the text of a row that clips itself is
+// found where the pane cut the row off too: there the pointer goes on to what
+// shows, such as the status bar
+@(private = "file")
+pane_captures :: proc(p: ^Pane) -> clay.PointerCaptureMode {
+	return pointer_in(pane_id(p)) ? .Capture : .Passthrough
 }
 
 
@@ -1648,7 +1778,9 @@ pane_body :: proc(p: ^Pane) {
 	switch c in p.content {
 	case ^Editor:
 		switch c.status {
-		case .Text:   custom_element(body_id(p), c)
+		case .Text:
+			custom_element(body_id(p), c)
+			inline_buttons(p, c)
 		case .Error:  centered_message("Could not read file")
 		case .Binary: centered_message("Binary file not shown")
 		case .Loading:
@@ -1720,6 +1852,7 @@ pane_header :: proc(p: ^Pane, focused: bool, width: clay.SizingAxis) {
 				if pane_modified(p) do label("•", gfx.theme.text_dim, FONT_SIZE_SMALL)
 				_, is_git := p.content.(^Git_View)
 				if is_git do git_title_note()
+				persist_title_note(p)
 			}
 		}
 		switch c in p.content {

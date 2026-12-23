@@ -110,6 +110,31 @@ raise_project_window :: proc(root: string) -> bool {
 }
 
 
+// The endpoints listed by the typo process `pid` (temp): the one it lists
+// under the project it shows, and any a crashed process with that id left. For
+// a window this typo started (`typo --wait`)
+process_endpoints :: proc(pid: int) -> []string {
+	root := registry_root(create = false)
+	if root == "" do return nil
+
+	projects, err := os.read_all_directory_by_path(root, context.temp_allocator)
+	if err != nil do return nil
+
+	name := fmt.tprint(pid)
+	endpoints := make([dynamic]string, context.temp_allocator)
+	for project in projects {
+		if project.type != .Directory do continue
+
+		path, _ := filepath.join({project.fullpath, name}, context.temp_allocator)
+		data, read_err := os.read_entire_file(path, context.temp_allocator)
+		if read_err == nil && len(data) > 0 && len(data) < 1024 {
+			append(&endpoints, string(data))
+		}
+	}
+	return endpoints[:]
+}
+
+
 @(private = "file")
 newer :: proc(a, b: os.File_Info) -> bool {
 	return time.diff(b.modification_time, a.modification_time) < 0

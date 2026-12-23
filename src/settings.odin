@@ -95,6 +95,10 @@ Setting_Values :: struct {
 	lsp_enabled:          bool,
 	lsp_hover_delay:      int, // ms; 0 = no hover on the pointer
 	recent_files:         int, // unpinned files under RECENT in the sidebar
+
+	// What typo ctl may do, by who asks (control_permissions.odin): "allow",
+	// "ask" or "deny"
+	permissions:          [Control_Origin][Permission]string,
 }
 
 // The values a project's settings file sets
@@ -120,16 +124,16 @@ Setting :: enum {
 	// Appearance
 	Theme,
 	Ui_Font,
-	Text_Antialiasing,
-	Text_Contrast,
 	Sidebar_Side,
-	Font_Family, // the editor font, under its own heading
+	Font_Family, // the monospace font, under its own heading
 	Font_Size,
 	Font_Weight,
 	Line_Height,
 	Letter_Spacing,
 	Animated_Caret, // under its own heading
 	Caret_Trail,
+	Text_Contrast, // under its own heading
+	Text_Antialiasing,
 
 	// Editing
 	Auto_Close,
@@ -172,6 +176,18 @@ Setting :: enum {
 	Lsp_Enabled,
 	Lsp_Hover_Delay,
 
+	// Permissions
+	Agent_Look,
+	Agent_Open,
+	Agent_Close,
+	Agent_Run,
+	Agent_Restart,
+	Terminal_Look, // programs in terminals, under their own heading
+	Terminal_Open,
+	Terminal_Close,
+	Terminal_Run,
+	Terminal_Restart,
+
 	// Advanced
 	Renderer,
 	Show_Fps,
@@ -188,6 +204,7 @@ Section :: enum u8 {
 	Completions,
 	Language_Servers,
 	Plugins,
+	Permissions,
 	Keybindings,
 	Advanced,
 }
@@ -203,6 +220,7 @@ SECTION_KEYS := [Section]string {
 	.Completions      = "completions",
 	.Language_Servers = "lsp",
 	.Plugins          = PLUGINS_SECTION,
+	.Permissions      = "permissions",
 	.Keybindings      = "keybindings",
 	.Advanced         = "advanced",
 }
@@ -218,6 +236,7 @@ SECTION_TITLES := [Section]string {
 	.Completions      = "Completions",
 	.Language_Servers = "Language servers",
 	.Plugins          = "Plugins",
+	.Permissions      = "Permissions",
 	.Keybindings      = "Keybindings",
 	.Advanced         = "Advanced",
 }
@@ -271,7 +290,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "ui_font",
 		name        = "Interface font",
-		description = "Font for the sidebar, pane titles, menus and dialogs.",
+		description = "For the sidebar, menus and dialogs.",
 		keywords    = "font family typeface ui interface sidebar menu",
 		default     = gfx.BUNDLED_MD_FAMILY,
 		picker      = true,
@@ -280,8 +299,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "restore_session",
 		name        = "Restore projects",
-		description = "Reopen a project's files and terminals as you left them, and the " +
-		              "last project when typo starts without one.",
+		description = "Reopen the last project, with its files and terminals.",
 		keywords    = "startup reopen workspace panes session project",
 		default     = true,
 		user_only   = true,
@@ -290,8 +308,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "recent_files",
 		name        = "Recent files",
-		description = "Unpinned files listed under RECENT in the sidebar. 0 lists only " +
-		              "pinned ones.",
+		description = "How many the sidebar lists under RECENT. Pinned files always show.",
 		keywords    = "sidebar recent history pinned files",
 		default     = int(5),
 		min         = 0,
@@ -301,7 +318,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .General,
 		key         = "ask_above_mb",
 		name        = "Ask before opening files larger than",
-		description = "In megabytes. Larger files open only after asking. 0 never asks.",
+		description = "In megabytes. 0 never asks.",
 		keywords    = "large big huge file size memory open warning",
 		default     = int(256),
 		min         = 0,
@@ -312,8 +329,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Scrolling,
 		key         = "smooth",
 		name        = "Smooth scrolling",
-		description = "In files, diffs and lists, ease to where a wheel notch goes and " +
-		              "spread touchpad motion over a few frames.",
+		description = "Animate scrolling in files and lists.",
 		keywords    = "scroll animation wheel touchpad trackpad",
 		default     = true,
 	},
@@ -321,7 +337,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Scrolling,
 		key         = "lines",
 		name        = "Lines per wheel notch",
-		description = "In files and diffs. Lists scroll in proportion.",
+		description = "How far one notch of the mouse wheel scrolls.",
 		keywords    = "scroll speed wheel mouse",
 		default     = int(WHEEL_LINES),
 		min         = 1,
@@ -331,7 +347,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Scrolling,
 		key         = "touchpad_speed",
 		name        = "Touchpad speed",
-		description = "In files, diffs and lists, as a multiple of the system's.",
+		description = "1 is the system's speed.",
 		keywords    = "scroll speed touchpad trackpad precision",
 		default     = f64(1),
 		min         = 0.25,
@@ -340,10 +356,10 @@ SETTINGS := [Setting]Setting_Info {
 	},
 	.Text_Contrast = {
 		section     = .Appearance,
+		heading     = "Text rendering",
 		key         = "text_contrast",
 		name        = "Text contrast",
-		description = "How solid letter edges are; raise it for thin or small text. Bold " +
-		              "text is left as it is.",
+		description = "Higher makes thin or small text look more solid.",
 		keywords    = "font smoothing antialiasing gamma thin dim weight sharp",
 		default     = f64(0.5),
 		min         = 0,
@@ -354,9 +370,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "text_antialiasing",
 		name        = "Text antialiasing",
-		description = "\"subpixel\" uses an LCD's color stripes, like ClearType (sharper " +
-		              "below 200% scaling); \"grayscale\" suits OLED and rotated screens; " +
-		              "\"auto\" follows ClearType below 200%.",
+		description = "Try Grayscale if letters have colored edges.",
 		keywords    = "cleartype lcd subpixel grayscale smoothing sharp blurry font",
 		default     = "auto",
 		choices     = []string{"auto", "subpixel", "grayscale"},
@@ -365,19 +379,18 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "sidebar_side",
 		name        = "Sidebar side",
-		description = "Show the sidebar left or right of the panes. Drag its edge to " +
-		              "resize it.",
+		description = "Which side the sidebar is on.",
 		keywords    = "sidebar explorer tree files position location left right",
 		default     = "left",
 		choices     = []string{"left", "right"},
 	},
 	.Font_Family = {
 		section     = .Appearance,
-		heading     = "Editor font",
+		heading     = "Monospace font",
 		key         = "editor_font",
-		name        = "Editor font",
-		description = "Editor and terminal font, bundled or installed (monospace).",
-		keywords    = "font family typeface monospace",
+		name        = "Monospace font",
+		description = "For the editor and terminals.",
+		keywords    = "editor terminal font family typeface code",
 		default     = gfx.BUNDLED_FAMILY,
 		picker      = true,
 	},
@@ -385,7 +398,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "editor_font_size",
 		name        = "Font size",
-		description = "Editor and terminal text size.",
+		description = "Text size in the editor and terminals.",
 		keywords    = "font text zoom",
 		default     = int(15),
 		min         = 8,
@@ -395,7 +408,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "editor_font_weight",
 		name        = "Font weight",
-		description = "100 (thin) to 900 (black); the font's nearest weight is used.",
+		description = "100 is thin, 400 regular, 700 bold.",
 		keywords    = "font thickness bold light thin heavy",
 		default     = int(500),
 		min         = 100,
@@ -406,7 +419,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "editor_line_height",
 		name        = "Line height",
-		description = "Space between lines, as a multiple of the font size.",
+		description = "As a multiple of the font size.",
 		keywords    = "font spacing leading",
 		default     = f64(1.35),
 		min         = 1,
@@ -417,8 +430,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "editor_letter_spacing",
 		name        = "Letter spacing",
-		description = "Extra space between characters, in pixels. Columns stay on whole " +
-		              "pixels, so small steps can round away.",
+		description = "Extra space between characters, in pixels.",
 		keywords    = "font spacing tracking width",
 		default     = f64(0),
 		min         = -2,
@@ -430,8 +442,7 @@ SETTINGS := [Setting]Setting_Info {
 		heading     = "Caret",
 		key         = "animated_caret",
 		name        = "Animated caret",
-		description = "The caret moves to where it goes, and when the keys go to another " +
-		              "pane or field, it travels there.",
+		description = "Slide the caret to its new place instead of jumping.",
 		keywords    = "cursor smooth animation trail motion neovide",
 		default     = false,
 	},
@@ -439,9 +450,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Appearance,
 		key         = "caret_trail",
 		name        = "Caret trail",
-		description = "From a quick slide at 0%, as VS Code's, to a long, stretchy trail at " +
-		              "100%, as Neovide's. Typing leaves a smear behind the caret that " +
-		              "grows with it. Moving to another pane animates above 0%.",
+		description = "How much the caret stretches as it moves. 0% is a plain slide.",
 		keywords    = "cursor smooth animation trail motion neovide strength",
 		default     = f64(0.3),
 		min         = 0,
@@ -453,9 +462,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "auto_close",
 		name        = "Close brackets and quotes",
-		description = "Typing ( [ { or a quote adds its closer, typing the closer steps over " +
-		              "it, and Backspace between the two deletes both. With text selected, " +
-		              "they go around it.",
+		description = "Typing an opening bracket or quote adds the closing one.",
 		keywords    = "auto pair bracket parenthesis brace quote surround wrap",
 		default     = true,
 	},
@@ -463,16 +470,15 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "insert_spaces",
 		name        = "Indent with spaces",
-		description = "Tab and Enter indent with spaces instead of tabs, in files whose " +
-		              "indentation isn't detected.",
+		description = "Use spaces, not tabs, when a file's own indentation isn't detected.",
 		keywords    = "tab tabs spaces indentation soft tabs",
 		default     = false,
 	},
 	.Indent_Size = {
 		section     = .Editing,
 		key         = "indent_size",
-		name        = "Spaces per level",
-		description = "With spaces, how many make a level of indentation.",
+		name        = "Spaces per indent",
+		description = "How many spaces each indent adds.",
 		keywords    = "tab size width indentation spaces",
 		default     = int(4),
 		min         = 1,
@@ -482,7 +488,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "detect_indentation",
 		name        = "Detect indentation",
-		description = "Indent a file with tabs or spaces as its lines already are.",
+		description = "Follow the tabs or spaces a file already uses.",
 		keywords    = "tab tabs spaces indentation auto guess",
 		default     = true,
 	},
@@ -490,8 +496,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "trim_trailing_whitespace",
 		name        = "Trim trailing whitespace",
-		description = "Saving removes spaces and tabs at the ends of lines (not in Markdown, " +
-		              "where they break lines).",
+		description = "Remove spaces at the ends of lines when saving. Skips Markdown.",
 		keywords    = "trailing whitespace spaces save clean",
 		default     = false,
 	},
@@ -499,7 +504,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "insert_final_newline",
 		name        = "End files with a line break",
-		description = "Saving adds a line break at the end of a file without one.",
+		description = "Add a line break at the end when saving.",
 		keywords    = "final newline eol end of file save",
 		default     = false,
 	},
@@ -507,7 +512,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "rulers",
 		name        = "Rulers",
-		description = "Columns marked with a line in files, e.g. \"80, 100\". Empty for none.",
+		description = "Vertical guide lines at these columns, e.g. \"80, 100\".",
 		keywords    = "ruler column guide margin line length wrap",
 		default     = "",
 		user_only   = true, // free text
@@ -516,7 +521,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "highlight_occurrences",
 		name        = "Highlight occurrences",
-		description = "Mark the other places of the text selected, when it is on one line.",
+		description = "Mark the other places the selected text appears.",
 		keywords    = "highlight occurrences word symbol selection match",
 		default     = true,
 	},
@@ -524,7 +529,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Editing,
 		key         = "highlight_brackets",
 		name        = "Highlight matching brackets",
-		description = "Mark the bracket beside the caret and the one matching it.",
+		description = "Mark the bracket at the caret and its match.",
 		keywords    = "bracket match pair parenthesis brace highlight",
 		default     = true,
 	},
@@ -532,8 +537,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Terminal,
 		key         = "shell",
 		name        = "Shell",
-		description = "Command line to run, e.g. \"pwsh -NoLogo\". Empty uses the " +
-		              "default. Applies to new terminals.",
+		description = "Program new terminals run, e.g. \"pwsh -NoLogo\". Empty uses the default.",
 		keywords    = "pwsh powershell cmd bash command line",
 		default     = "",
 		user_only   = true, // a project's settings must not run programs
@@ -542,8 +546,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Terminal,
 		key         = "backend",
 		name        = "Keep terminals running",
-		description = "\"herdr\" runs new terminals in herdr-core, so they outlive typo and " +
-		              "come back with their history; \"local\" ends them with typo.",
+		description = "Herdr keeps new terminals running after typo closes. Local ends them.",
 		keywords    = "herdr persistent background session detach",
 		default     = "local",
 		choices     = []string{"local", "herdr"},
@@ -553,7 +556,7 @@ SETTINGS := [Setting]Setting_Info {
 		heading     = "Terminals",
 		key         = "terminal_smooth",
 		name        = "Smooth terminal scrolling",
-		description = "The same through a terminal's history.",
+		description = "Animate scrolling in terminals.",
 		keywords    = "scroll animation wheel touchpad trackpad history scrollback",
 		default     = true,
 	},
@@ -561,8 +564,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Scrolling,
 		key         = "terminal_lines",
 		name        = "Terminal lines per notch",
-		description = "Through a terminal's history, or as arrow keys to programs like " +
-		              "less. Programs using the mouse get a wheel click per notch.",
+		description = "How far one notch of the mouse wheel scrolls a terminal.",
 		keywords    = "scroll speed wheel mouse history scrollback",
 		default     = int(WHEEL_LINES),
 		min         = 1,
@@ -572,7 +574,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Scrolling,
 		key         = "terminal_touchpad_speed",
 		name        = "Terminal touchpad speed",
-		description = "In terminals, as a multiple of the system's.",
+		description = "1 is the system's speed.",
 		keywords    = "scroll speed touchpad trackpad precision history scrollback",
 		default     = f64(1),
 		min         = 0.25,
@@ -583,8 +585,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Terminal,
 		key         = "bundled_conpty",
 		name        = "Bundled console host" when ODIN_OS == .Windows else "",
-		description = "Windows Terminal's faster console host, saved to %LOCALAPPDATA%\\typo " +
-		              "(off deletes it). Applies to new terminals.",
+		description = "Run new terminals in a faster console, from Windows Terminal.",
 		keywords    = "conpty openconsole windows terminal",
 		default     = true,
 		user_only   = true,
@@ -592,7 +593,7 @@ SETTINGS := [Setting]Setting_Info {
 	.Renderer = {
 		section     = .Advanced,
 		key         = "renderer",
-		description = "Graphics backend; \"auto\" lets SDL choose. Applies on restart.",
+		description = "Graphics backend. \"auto\" picks one. Applies on restart.",
 		default     = "auto",
 		choices     = []string{"auto", "direct3d11", "direct3d12", "vulkan", "gpu", "opengl"},
 		user_only   = true,
@@ -601,7 +602,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Advanced,
 		key         = "show_fps",
 		name        = "Show FPS",
-		description = "Redraw every frame and show the frame rate in the status bar.",
+		description = "Show the frame rate in the status bar. Uses more power.",
 		keywords    = "frame rate performance",
 		default     = false,
 	},
@@ -609,8 +610,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "view",
 		name        = "Open Markdown as",
-		description = "\"rendered\" (editable, syntax shown at the caret) or \"text\". The " +
-		              "eye in the status bar switches a file.",
+		description = "Rendered shows the formatting and can still be edited.",
 		keywords    = "markdown preview rendered source live",
 		default     = "rendered",
 		choices     = []string{"rendered", "text"},
@@ -619,7 +619,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "font",
 		name        = "Markdown font",
-		description = "Font for rendered Markdown. Code uses the editor font.",
+		description = "For rendered Markdown. Code uses the monospace font.",
 		keywords    = "markdown font family typeface prose",
 		default     = gfx.BUNDLED_MD_FAMILY,
 		picker      = true,
@@ -628,7 +628,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "font_size",
 		name        = "Markdown font size",
-		description = "Text size of rendered Markdown; headings are larger.",
+		description = "Headings are larger.",
 		keywords    = "markdown font text zoom",
 		default     = int(16),
 		min         = 10,
@@ -638,7 +638,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "line_height",
 		name        = "Markdown line height",
-		description = "Space between lines, as a multiple of the font size.",
+		description = "As a multiple of the font size.",
 		keywords    = "markdown spacing leading",
 		default     = f64(1.7),
 		min         = 1.2,
@@ -649,8 +649,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Markdown,
 		key         = "max_width",
 		name        = "Markdown text width",
-		description = "Widest text, in pixels, centered in the pane. 0 uses the whole " +
-		              "pane. Wide tables can go past it.",
+		description = "In pixels. 0 fills the pane.",
 		keywords    = "markdown readable line length width column wrap",
 		default     = int(760),
 		min         = 0,
@@ -661,8 +660,8 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words",
 		name        = "Word completions",
-		description = "Words from the file: \"fallback\" when the language server has " +
-		              "nothing or is late, \"enabled\" alongside it, or \"disabled\".",
+		description = "Suggest words from the file. Fallback is only when the language " +
+		              "server has none.",
 		keywords    = "completion words buffer autocomplete suggestions",
 		default     = "fallback",
 		choices     = []string{"fallback", "enabled", "disabled"},
@@ -671,8 +670,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words_min_length",
 		name        = "Word completions after",
-		description = "Characters typed before words show. Trigger completion shows them " +
-		              "at any length.",
+		description = "How many characters to type before words are suggested.",
 		keywords    = "completion words minimum length characters",
 		default     = int(3),
 		min         = 1,
@@ -682,16 +680,15 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Completions,
 		key         = "words_in_text_files",
 		name        = "Words in prose",
-		description = "Also offer words in Markdown and plain text files.",
+		description = "Suggest words in Markdown and plain text files too.",
 		keywords    = "completion words markdown text prose",
 		default     = false,
 	},
 	.Lsp_Fetch_Timeout = {
 		section     = .Completions,
 		key         = "lsp_fetch_timeout_ms",
-		name        = "Server wait",
-		description = "Milliseconds the language server has before words show without " +
-		              "its items. 0 always waits.",
+		name        = "Wait for the language server",
+		description = "Milliseconds before words are suggested without it. 0 always waits.",
 		keywords    = "completion timeout language server lsp words",
 		default     = int(500),
 		min         = 0,
@@ -702,8 +699,7 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Language_Servers,
 		key         = "enabled",
 		name        = "Language servers",
-		description = "Start installed servers for open files: hover, definitions, " +
-		              "symbols, diagnostics. Each server is set up below.",
+		description = "Adds hover info, go to definition, errors and completions.",
 		keywords    = "lsp language server intellisense diagnostics completion",
 		default     = true,
 	},
@@ -711,13 +707,117 @@ SETTINGS := [Setting]Setting_Info {
 		section     = .Language_Servers,
 		key         = "hover_delay",
 		name        = "Hover delay",
-		description = "Milliseconds the pointer rests on code before its hover shows. 0 " +
-		              "shows it only on Show hover.",
+		description = "Milliseconds before info shows over code. 0 turns it off.",
 		keywords    = "lsp hover tooltip documentation popup",
 		default     = int(400),
 		min         = 0,
 		max         = 3000,
 		step        = 50,
+	},
+	.Agent_Look = {
+		section     = .Permissions,
+		heading     = "Agent pane",
+		key         = "agent_look",
+		name        = "Look at the window",
+		description = "List panes, read typo's log and take screenshots, which show other " +
+		              "terminals too.",
+		keywords    = "agent typo ctl control permission screenshot see",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true, // a repository must not decide what agents may do
+	},
+	.Agent_Open = {
+		section     = .Permissions,
+		key         = "agent_open",
+		name        = "Open and arrange",
+		description = "Open files and diffs, move and name panes, write the commit message.",
+		keywords    = "agent typo ctl control permission move focus diff git",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Agent_Close = {
+		section     = .Permissions,
+		key         = "agent_close",
+		name        = "Close panes",
+		description = "typo still asks about unsaved changes and running programs.",
+		keywords    = "agent typo ctl control permission",
+		default     = "ask",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Agent_Run = {
+		section     = .Permissions,
+		key         = "agent_run",
+		name        = "Run and type",
+		description = "Start terminals, type, click and run commands: full control. " +
+		              "Denying it doesn't limit the agent's own tools.",
+		keywords    = "agent typo ctl control permission terminal command shell keys click",
+		default     = "deny",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Agent_Restart = {
+		section     = .Permissions,
+		key         = "agent_restart",
+		name        = "Restart typo",
+		description = "Restart typo, or start another program in its place.",
+		keywords    = "agent typo ctl control permission",
+		default     = "deny",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Terminal_Look = {
+		section     = .Permissions,
+		heading     = "Programs in terminals",
+		key         = "terminal_look",
+		name        = "Look at the window",
+		description = "List panes, read typo's log and take screenshots. Terminals an " +
+		              "agent opened use the agent's permissions.",
+		keywords    = "terminal typo ctl control permission screenshot see",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Terminal_Open = {
+		section     = .Permissions,
+		key         = "terminal_open",
+		name        = "Open and arrange",
+		description = "Open files (typo <file> too) and diffs, move and name panes.",
+		keywords    = "terminal typo ctl control permission move focus diff git",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Terminal_Close = {
+		section     = .Permissions,
+		key         = "terminal_close",
+		name        = "Close panes",
+		description = "typo still asks about unsaved changes and running programs.",
+		keywords    = "terminal typo ctl control permission",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Terminal_Run = {
+		section     = .Permissions,
+		key         = "terminal_run",
+		name        = "Run and type",
+		description = "Start terminals, type, click and run commands: full control.",
+		keywords    = "terminal typo ctl control permission command shell keys click",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
+	},
+	.Terminal_Restart = {
+		section     = .Permissions,
+		key         = "terminal_restart",
+		name        = "Restart typo",
+		description = "Restart typo, or start another program in its place.",
+		keywords    = "terminal typo ctl control permission",
+		default     = "allow",
+		choices     = []string{"allow", "ask", "deny"},
+		user_only   = true,
 	},
 }
 
@@ -784,6 +884,16 @@ setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	case .Lsp_Fetch_Timeout:    return &s.lsp_fetch_timeout
 	case .Lsp_Enabled:          return &s.lsp_enabled
 	case .Lsp_Hover_Delay:      return &s.lsp_hover_delay
+	case .Agent_Look:           return &s.permissions[.Agent][.Look]
+	case .Agent_Open:           return &s.permissions[.Agent][.Open]
+	case .Agent_Close:          return &s.permissions[.Agent][.Close]
+	case .Agent_Run:            return &s.permissions[.Agent][.Run]
+	case .Agent_Restart:        return &s.permissions[.Agent][.Restart]
+	case .Terminal_Look:        return &s.permissions[.Terminal][.Look]
+	case .Terminal_Open:        return &s.permissions[.Terminal][.Open]
+	case .Terminal_Close:       return &s.permissions[.Terminal][.Close]
+	case .Terminal_Run:         return &s.permissions[.Terminal][.Run]
+	case .Terminal_Restart:     return &s.permissions[.Terminal][.Restart]
 	}
 	return nil
 }
@@ -1026,6 +1136,11 @@ settings_parse :: proc(text: string, scope: Settings_Scope) -> (l: Loaded_Settin
 			append(&problems, problem)
 		case !set_from_toml(&l.values, x, v):
 			append(&problems, setting_problem(&l.values, x, v, path))
+
+			// A permission that can't be read isn't given
+			if SETTINGS[x].section == .Permissions {
+				set_string(setting_value(&l.values, x).(^string), ACCESS_NAMES[.Deny])
+			}
 		case:
 			l.set += {x}
 		}
@@ -1445,11 +1560,9 @@ apply_settings :: proc() {
 // that don't show their own
 apply_editing_settings :: proc() {
 	textedit.options.auto_close = g.settings.auto_close
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.status == .Text {
-			editor_apply_indent(e)
-		}
+	for d in all_documents() {
+		if d.status != .Text do continue
+		for e in d.views do editor_apply_indent(e)
 	}
 }
 

@@ -104,11 +104,11 @@ test_md_command_spans_in_cells :: proc(t: ^testing.T) {
 	defer destroy_view(e)
 	origin := Selection{2, 2, -1}
 	textedit.set_single_selection(e, origin)
-	testing.expect(t, cell_drag(e, origin, strings.index(buffer.text(&e.buf), "2 |") + 1))
+	testing.expect(t, cell_drag(e, origin, strings.index(buffer.text(e.buf), "2 |") + 1))
 	testing.expect_value(t, len(e.sels), 2)
 
 	run_command(e, .Bold)
-	testing.expect_value(t, buffer.text(&e.buf), "| **a** | **b** |\n|---|---|\n| **1** | **2** |")
+	testing.expect_value(t, buffer.text(e.buf), "| **a** | **b** |\n|---|---|\n| **1** | **2** |")
 }
 
 
@@ -250,12 +250,12 @@ test_md_commands_long_line :: proc(t: ^testing.T) {
 	textedit.set_single_selection(e, {at, at, -1})
 
 	run_command(e, .Bold)
-	got := buffer.text(&e.buf)
+	got := buffer.text(e.buf)
 	testing.expect(t, strings.has_suffix(got, "a **word**"), "the word wasn't bolded")
 	testing.expect_value(t, len(got), len(text) + 4)
 
 	run_command(e, .Link)
-	testing.expect(t, strings.has_suffix(buffer.text(&e.buf), "a **[word]()**"), "no link")
+	testing.expect(t, strings.has_suffix(buffer.text(e.buf), "a **[word]()**"), "no link")
 }
 
 
@@ -281,12 +281,12 @@ test_md_insert_table_then_type :: proc(t: ^testing.T) {
 	empty_table := "Notes\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |"
 	saw_table := false
 	for _ in 0 ..< 20 {
-		if buffer.text(&e.buf) == "Notes" do break
+		if buffer.text(e.buf) == "Notes" do break
 		textedit.undo(e)
-		if buffer.text(&e.buf) == empty_table do saw_table = true
+		if buffer.text(e.buf) == empty_table do saw_table = true
 	}
 	testing.expect(t, saw_table, "undo didn't come back to the empty table")
-	testing.expect_value(t, buffer.text(&e.buf), "Notes")
+	testing.expect_value(t, buffer.text(e.buf), "Notes")
 }
 
 
@@ -304,9 +304,9 @@ test_md_closer_follows_markers :: proc(t: ^testing.T) {
 
 	// Undo takes back the marker, then the pair
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "()")
+	testing.expect_value(t, buffer.text(e.buf), "()")
 	textedit.undo(e)
-	testing.expect_value(t, buffer.text(&e.buf), "")
+	testing.expect_value(t, buffer.text(e.buf), "")
 }
 
 
@@ -333,26 +333,26 @@ expect_commands :: proc(t: ^testing.T, cases: []Command_Case, loc := #caller_loc
 		expect_parsed(t, e, c, loc)
 
 		// One undo step back
-		unmarked := buffer.text(&e.buf)
+		unmarked := buffer.text(e.buf)
 		textedit.undo(e)
 		original := unmark(c.before)
 		testing.expectf(
 			t,
-			buffer.text(&e.buf) == original,
+			buffer.text(e.buf) == original,
 			"%v on %q: undo gave %q",
 			c.cmd,
 			c.before,
-			buffer.text(&e.buf),
+			buffer.text(e.buf),
 			loc = loc,
 		)
 		textedit.redo(e)
 		testing.expectf(
 			t,
-			buffer.text(&e.buf) == unmarked,
+			buffer.text(e.buf) == unmarked,
 			"%v on %q: redo gave %q",
 			c.cmd,
 			c.before,
-			buffer.text(&e.buf),
+			buffer.text(e.buf),
 			loc = loc,
 		)
 	}
@@ -363,12 +363,12 @@ expect_commands :: proc(t: ^testing.T, cases: []Command_Case, loc := #caller_loc
 @(private = "file")
 expect_parsed :: proc(t: ^testing.T, e: ^View, c: Command_Case, loc: runtime.Source_Code_Location) {
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 
 	full: markdown.Doc
 	defer markdown.doc_destroy(&full)
-	markdown.doc_open(&full, &e.buf)
-	markdown.doc_update(&full, &e.buf, max(int), time.Hour)
+	markdown.doc_open(&full, e.buf)
+	markdown.doc_update(&full, e.buf, max(int), time.Hour)
 
 	testing.expectf(
 		t,
@@ -440,7 +440,7 @@ unmark :: proc(text: string) -> string {
 // The view's text with its selections marked
 @(private = "file")
 marked :: proc(e: ^View) -> string {
-	text := buffer.text(&e.buf)
+	text := buffer.text(e.buf)
 	sb := strings.builder_make(context.temp_allocator)
 
 	at := 0

@@ -18,10 +18,10 @@ CLOSE_LIMIT :: 15 * time.Second // for each step to show what it waits for
 @(private = "file")
 Close_Step :: enum {
 	Starting,  // the shell's prompt
-	Running,   // ping, given time to start
+	Running,   // ping, until its output starts
 	Asking,    // closing the pane asks
 	Cancelled, // Cancel keeps it
-	Ending,    // ping, given time to end
+	Ending,    // ping, until the shell's prompt is back after it
 	Closing,   // closing it again doesn't ask
 }
 
@@ -62,7 +62,10 @@ phase_terminal_close :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(.Running)
 
 	case .Running:
-		if time.tick_since(tc.since) < 1 * time.Second do return false
+		// Its output names the address too, in any language
+		if pings_shown(t) < 2 && !waited {
+			return false
+		}
 
 		pane_close(tc.pane)
 		next_step(.Asking)
@@ -90,7 +93,9 @@ phase_terminal_close :: proc(p: ^Perf, frame: int) -> bool {
 		next_step(.Ending)
 
 	case .Ending:
-		if time.tick_since(tc.since) < 5 * time.Second do return false
+		if !prompt_after_ping(t) && !waited {
+			return false
+		}
 
 		pane_close(tc.pane)
 		next_step(.Closing)
@@ -103,6 +108,44 @@ phase_terminal_close :: proc(p: ^Perf, frame: int) -> bool {
 		return close_phase_end()
 	}
 	return false
+}
+
+
+@(private = "file")
+PING_ADDRESS :: "127.0.0.1"
+
+
+// The terminal's screen as one string, its rows joined: a narrow pane wraps
+// a line onto several
+@(private = "file")
+screen_text :: proc(t: ^Terminal) -> string {
+	if t == nil do return ""
+
+	b := strings.builder_make(context.temp_allocator)
+	for row in t.rows[:min(t.grid_rows, len(t.rows))] {
+		strings.write_string(&b, string(row.text[:]))
+	}
+	return strings.to_string(b)
+}
+
+
+// How many times the screen shows ping's address
+@(private = "file")
+pings_shown :: proc(t: ^Terminal) -> int {
+	return strings.count(screen_text(t), PING_ADDRESS)
+}
+
+
+// Whether ping has ended: after the last text naming its address, the shell's
+// prompt (ending with '>') is back
+@(private = "file")
+prompt_after_ping :: proc(t: ^Terminal) -> bool {
+	screen := screen_text(t)
+	last := strings.last_index(screen, PING_ADDRESS)
+	if last < 0 do return false
+
+	after := strings.trim_space(screen[last + len(PING_ADDRESS):])
+	return strings.has_suffix(after, ">")
 }
 
 

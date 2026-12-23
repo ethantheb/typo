@@ -332,11 +332,8 @@ tree :: proc() {
 
 	// Open files with unsaved changes, and their folders
 	modified := make([dynamic]string, context.temp_allocator)
-	for p in g.panes.open {
-		e, is_file := p.content.(^Editor)
-		if is_file && editor_is_modified(e) {
-			append(&modified, e.path)
-		}
+	for d in all_documents() {
+		if editor_is_modified(d.views[0]) do append(&modified, d.file)
 	}
 	marks := unsaved_marks(g.workspace.root, modified[:])
 

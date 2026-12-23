@@ -55,7 +55,15 @@ Plugin_View :: struct {
 	typing:  string,        // owned; the id of the text area with the keys, or ""
 	select:  Code_Selection,
 	copy_on: string,        // owned; the code block showing its Copy button, or ""
+	asked:   time.Tick,     // when a decision's button last came up
+	typed:   time.Tick,     // when a text area last took a key
 }
+
+// How long after a decision's button came up, or after typing, it takes no
+// answer: an Enter or a press meant for what was there before (a message sent
+// with a double Enter) doesn't approve anything
+@(private)
+DECISION_SETTLE :: 500 * time.Millisecond
 
 // Text selected in a code block or a diff, by the mouse: Copy takes it
 Code_Selection :: struct {
@@ -183,6 +191,8 @@ plugin_view_by_id :: proc(p: ^plugins.Plugin, id: u32) -> ^Plugin_View {
 // Takes the plugin's new tree; the old one was last drawn last frame. Text
 // areas and scrolls the new tree doesn't have lose their state
 plugin_view_set_tree :: proc(v: ^Plugin_View, tree: ^plugins.Tree) {
+	if asks_anew(v.tree, tree) do v.asked = time.tick_now()
+
 	plugins.release_tree(v.plugin, v.tree)
 	v.tree = tree
 	if tree.title != "" do set_string(&v.title, plugin_label(tree.title))
@@ -223,6 +233,32 @@ plugin_view_set_tree :: proc(v: ^Plugin_View, tree: ^plugins.Tree) {
 		free(s)
 		delete(owned)
 	}
+}
+
+
+// Whether a new tree has a decision's button that couldn't be pressed in the
+// old one
+@(private = "file")
+asks_anew :: proc(old, new: ^plugins.Tree) -> bool {
+	before := make(map[string]bool, context.temp_allocator)
+	if old != nil {
+		for n in old.nodes {
+			if decision_button(n) do before[n.id] = true
+		}
+	}
+
+	for n in new.nodes {
+		if decision_button(n) && n.id not_in before {
+			return true
+		}
+	}
+	return false
+}
+
+
+@(private = "file")
+decision_button :: proc(n: plugins.Node) -> bool {
+	return n.kind == .Button && .Decision in n.flags && .Disabled not_in n.flags
 }
 
 
@@ -319,6 +355,7 @@ plugin_view_handle_event :: proc(pane: ^Pane, v: ^Plugin_View, event: ^sdl.Event
 	if !found do return false
 
 	if event.type == .KEY_DOWN {
+		v.typed = time.tick_now()
 		shift := event.key.mod & sdl.KMOD_SHIFT != {}
 		switch event.key.key {
 		case sdl.K_RETURN, sdl.K_KP_ENTER:
@@ -377,7 +414,7 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 	// Not while typing
 	if v.typing != "" {
 		a, found := v.areas[v.typing]
-		if found && buffer.length(&a.area.buf) > 0 {
+		if found && buffer.length(a.area.buf) > 0 {
 			return false
 		}
 	}
@@ -387,8 +424,12 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 			continue
 		}
 
-		// A decision's takes the key but not from typo ctl
-		if user_input_reaches(&n) do button_act(v, &n)
+		// The key is taken, but a held one presses nothing, nor does typo ctl's
+		// or one that goes on from typing press a decision's
+		typing := .Decision in n.flags && time.tick_since(v.typed) < DECISION_SETTLE
+		if !key.repeat && !typing && button_takes_input(v, &n) {
+			button_act(v, &n)
+		}
 		return true
 	}
 	return false
@@ -401,6 +442,15 @@ key_button_press :: proc(v: ^Plugin_View, key: sdl.KeyboardEvent) -> bool {
 @(private = "file")
 user_input_reaches :: proc(n: ^plugins.Node) -> bool {
 	return .Decision not_in n.flags || !g.control_input
+}
+
+
+// Whether a button takes this frame's press or key: a decision's only the
+// user's own, once it has shown a moment
+@(private = "file")
+button_takes_input :: proc(v: ^Plugin_View, n: ^plugins.Node) -> bool {
+	if !user_input_reaches(n) do return false
+	return .Decision not_in n.flags || time.tick_since(v.asked) >= DECISION_SETTLE
 }
 
 
@@ -2021,7 +2071,7 @@ button_ui :: proc(v: ^Plugin_View, n: ^plugins.Node, room: f32) {
 	if n.tip != "" || shortcut != "" {
 		tooltip(id, plugin_tip(n.tip != "" ? n.tip : n.text), shortcut)
 	}
-	if enabled && clicked(id) && user_input_reaches(n) {
+	if enabled && clicked(id) && button_takes_input(v, n) {
 		button_act(v, n)
 	}
 }

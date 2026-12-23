@@ -34,3 +34,6 @@ It may be buildable on Linux/MacOS, try it at your own risk. Let me know how it 
 ```
 python build.py --install
 ```
+
+Then `typo [folder | file[:line[:column]]...]`; `typo --help` lists the options
+(`-w` waits for the files to close, for `git config core.editor "typo -w"`).

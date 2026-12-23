@@ -168,9 +168,9 @@ free_events :: proc(got: ^[dynamic]lsp.Event) {
 // A caret position not inside a character
 @(private = "file")
 random_offset :: proc(e: ^Editor) -> int {
-	n := buffer.length(&e.buf)
+	n := buffer.length(e.buf)
 	at := rand.int_max(n + 1)
-	for at < n && buffer.byte_at(&e.buf, at) & 0xC0 == 0x80 {
+	for at < n && buffer.byte_at(e.buf, at) & 0xC0 == 0x80 {
 		at += 1
 	}
 	return at
@@ -182,10 +182,10 @@ random_offset :: proc(e: ^Editor) -> int {
 @(private = "file")
 char_boundary :: proc(e: ^Editor, at: int) -> int {
 	at := at
-	n := buffer.length(&e.buf)
+	n := buffer.length(e.buf)
 	for at < n {
-		inside_char := buffer.byte_at(&e.buf, at) & 0xC0 == 0x80
-		inside_break := at > 0 && buffer.byte_at(&e.buf, at - 1) == '\r'
+		inside_char := buffer.byte_at(e.buf, at) & 0xC0 == 0x80
+		inside_break := at > 0 && buffer.byte_at(e.buf, at - 1) == '\r'
 		if !inside_char && !inside_break {
 			break
 		}
@@ -219,13 +219,14 @@ edit_at :: proc(e: ^Editor, at, remove: int, text: string) {
 // clients' problems are merged in order
 @(test)
 test_problems_follow_edits :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	e: Editor
 	defer {
 		langs.doc_close(&e.lsp)
-		buffer.buffer_destroy(&e.buf)
+		editor_free_text(&e)
 		delete(e.sels)
 	}
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone("abc FIXME def"))
+	editor_init_text(&e, transmute([]u8)strings.clone("abc FIXME def"))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.on_edit = test_on_edit
@@ -267,6 +268,54 @@ test_problems_follow_edits :: proc(t: ^testing.T) {
 	// One client goes away
 	langs.problems_clear(&e.lsp, only = &a)
 	testing.expect_value(t, len(e.problems), 2)
+}
+
+
+// Problems about a text older than the edits kept can't be brought up to date:
+// they are dropped, never placed as they were in the shorter text. And going
+// to a problem past the text's end goes to its end
+@(test)
+test_problems_older_than_the_edits_kept :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	e: Editor
+	defer {
+		langs.doc_close(&e.lsp)
+		editor_free_text(&e)
+		delete(e.sels)
+	}
+	TEXT :: 2000
+	editor_init_text(&e, transmute([]u8)strings.repeat("x", TEXT))
+	e.status = .Text
+	e.kind = &TEXT_KIND
+	e.on_edit = test_on_edit
+	e.lsp.view = &e.tv
+	append(&e.sels, Selection{0, 0, -1})
+	a: langs.Client
+	append(&e.lsp.clients, langs.Doc_Client{client = &a})
+
+	// A character deleted at a time, more edits than are kept
+	before := e.buf.version
+	for len(e.lsp.edits) == 0 || e.lsp.edits[0].version <= before + 1 {
+		edit_at(&e, 0, 1, "")
+	}
+	langs.problems_set(&e.lsp, &a, make_problems({TEXT - 5, TEXT}), before)
+	testing.expect_value(t, len(e.problems), 0)
+
+	// About a text the edits kept reach back to: moved with them
+	kept := e.lsp.edits[0].version - 1
+	end := buffer.length(e.buf)
+	length := end + len(e.lsp.edits)
+	langs.problems_set(&e.lsp, &a, make_problems({length - 5, length}), kept)
+	if testing.expect_value(t, len(e.problems), 1) {
+		testing.expect_value(t, e.problems[0], textedit.Problem{end - 5, end, .Error})
+	}
+
+	// One past the end all the same (a server's own mistake)
+	langs.problems_set(&e.lsp, &a, make_problems({TEXT, TEXT + 5}), e.buf.version)
+	testing.expect(t, lsp_step_problem(&e, 1))
+	testing.expect_value(t, e.sels[0], Selection{end, end, -1})
+	lo, hi := textedit.word_span(&e, TEXT)
+	testing.expect(t, lo <= hi && hi <= end)
 }
 
 
@@ -463,6 +512,48 @@ test_lsp_completion_while_typing :: proc(t: ^testing.T) {
 }
 
 
+// Completion in a second view of a document (an editor pane opened while a
+// diff of the file shows, or a diff's side beside an editor pane): the
+// server's answer reaches the view that asked
+@(test)
+test_lsp_completion_in_a_second_view :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	use_fake_server(t, false)
+	defer stop_fake_server()
+
+	text := "target_func :: proc() {}\n\n"
+	first, path := open_focused_file("second-view", "fake", text)
+	first_pane := g.panes.focused
+	defer {
+		g.panes.focused = first_pane
+		close_focused_file(first, path)
+	}
+	testing.expect(t, attach_when_found(first))
+	testing.expect(t, completion_frames(first, completes))
+
+	// The second view, focused
+	second := new(Editor)
+	editor_open(second, path)
+	pane := Pane{id = 77, content = second}
+	append(&g.panes.open, &pane)
+	g.panes.focused = &pane
+	defer {
+		lsp_completion_close()
+		editor_destroy(second)
+		free(second)
+		pop(&g.panes.open)
+	}
+	testing.expect(t, second.doc == first.doc)
+
+	at := len(text) - 1
+	textedit.set_single_selection(second, {at, at, -1})
+	editor_text_input(second, "t")
+	editor_text_input(second, "a")
+	listed := completion_frames(second, target_listed)
+	testing.expect(t, listed, "no completions in the second view")
+}
+
+
 // A trigger character typed in a string asks the server (an include path, a
 // key), its list without words; in a comment it asks nothing
 @(test)
@@ -501,7 +592,7 @@ test_lsp_trigger_in_string :: proc(t: ^testing.T) {
 	// Typing an escape in a string ("\n") asks nothing: the escape is the
 	// string's
 	lsp_completion_close()
-	now := buffer.text(&e.buf)
+	now := buffer.text(e.buf)
 	in_b := strings.index(now, "\"b\"") + len("\"b")
 	textedit.set_single_selection(e, {in_b, in_b, -1})
 	editor_text_input(e, "\\")
@@ -798,14 +889,14 @@ test_words_not_past_lex_cut :: proc(t: ^testing.T) {
 	defer close_focused_file(e, path)
 
 	// At the end of the long line
-	end := buffer.line_end(&e.buf, 1)
+	end := buffer.line_end(e.buf, 1)
 	textedit.set_single_selection(e, {end, end, -1})
 	type_text(e, "alp")
 	settle(e)
 	testing.expect(t, !shows_word("alpha_one"))
 
 	// On the empty line below
-	below := buffer.line_start(&e.buf, 2)
+	below := buffer.line_start(e.buf, 2)
 	textedit.set_single_selection(e, {below, below, -1})
 	type_text(e, "alp")
 	testing.expect(t, completion_frames(e, alpha_listed))
@@ -831,7 +922,7 @@ test_trigger_past_lex_cut :: proc(t: ^testing.T) {
 	testing.expect(t, completion_frames(e, completes))
 
 	// A typed word at the end of the long line
-	end := buffer.line_end(&e.buf, 1)
+	end := buffer.line_end(e.buf, 1)
 	textedit.set_single_selection(e, {end, end, -1})
 	type_text(e, "alp")
 	settle(e)
@@ -917,6 +1008,8 @@ test_words_off_in_prose :: proc(t: ^testing.T) {
 
 	doc: markdown.Doc
 	md, text, code: Editor
+	docs: [3]Document
+	md.doc, text.doc, code.doc = &docs[0], &docs[1], &docs[2]
 	md.status, md.path, md.md = .Text, "notes.md", &doc
 	text.status, text.path = .Text, "notes.TXT"
 	code.status, code.path = .Text, "config.yaml"
@@ -1050,11 +1143,11 @@ test_lsp_open_with_unsent_edits :: proc(t: ^testing.T) {
 	e: Editor
 	defer {
 		langs.doc_close(&e.lsp)
-		buffer.buffer_destroy(&e.buf)
+		editor_free_text(&e)
 		delete(e.sels)
 		delete(e.path)
 	}
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone("hello\n"))
+	editor_init_text(&e, transmute([]u8)strings.clone("hello\n"))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.on_edit = test_on_edit
@@ -1073,7 +1166,7 @@ test_lsp_open_with_unsent_edits :: proc(t: ^testing.T) {
 	textedit.insert(&e, "!", .Other)
 	textedit.take_changes(&e)
 
-	testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(&e.buf))
+	testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(e.buf))
 }
 
 
@@ -1119,11 +1212,11 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 		e: Editor
 		defer {
 			langs.doc_close(&e.lsp)
-			buffer.buffer_destroy(&e.buf)
+			editor_free_text(&e)
 			delete(e.sels)
 			delete(e.path)
 		}
-		buffer.buffer_init(&e.buf, transmute([]u8)strings.clone("héllo 😀\r\nwörld\n"))
+		editor_init_text(&e, transmute([]u8)strings.clone("héllo 😀\r\nwörld\n"))
 		e.status = .Text
 		e.kind = &TEXT_KIND
 		e.on_edit = test_on_edit
@@ -1171,7 +1264,7 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 
 		// Frames of many edits in text order (like a rename), then their undo
 		for n in ([]int{100, 300}) {
-			length := buffer.length(&e.buf)
+			length := buffer.length(e.buf)
 			many := make([]textedit.Text_Edit, n, context.temp_allocator)
 			for i in 0 ..< n {
 				at := char_boundary(&e, i * length / n)
@@ -1186,7 +1279,7 @@ test_lsp_sync_edits :: proc(t: ^testing.T) {
 		}
 
 		// The server's copy
-		testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(&e.buf))
+		testing.expect_value(t, fake_server_text(t, c, &e), buffer.text(e.buf))
 		testing.expect_value(t, c.encoding, utf16 ? lsp.Encoding.UTF16 : lsp.Encoding.UTF8)
 	}
 }
@@ -1237,13 +1330,13 @@ test_lsp_sync_invalid_utf8 :: proc(t: ^testing.T) {
 				sync_key(t, key)
 				textedit.take_changes(e)
 
-				want := decoded(buffer.text(&e.buf))
+				want := decoded(buffer.text(e.buf))
 				testing.expectf(t, fake_server_text(t, c, e) == want, "after %s", key)
 			}
 
 			// The carets' round leaves the text as it was, for the places after it
 			if i == 0 {
-				testing.expect(t, buffer.text(&e.buf) == text, "undone")
+				testing.expect(t, buffer.text(e.buf) == text, "undone")
 				testing.expect_value(t, len(e.sels), 2)
 			}
 		}

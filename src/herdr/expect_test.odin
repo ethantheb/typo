@@ -92,6 +92,17 @@ test_attach_and_kill_check_the_terminal :: proc(t: ^testing.T) {
 	stream_write(restored, &c, transmute([]u8)string("echo VIA-RESTORE" + ENTER))
 	testing.expect(t, watch_until(&c, mine, "VIA-RESTORE"), "typing didn't reach it")
 
+	// Its labels as the core has them, those of one started here, and not known
+	// of one refused
+	for s in ([]^Stream{restored, mine.stream}) {
+		value, known := stream_label(s, &c, "typo.project")
+		testing.expectf(t, known && value == `C:\Proj`, "project label: %q, %v", value, known)
+		value, known = stream_label(s, &c, "typo.origin")
+		testing.expectf(t, known && value == "", "no such label: %q, %v", value, known)
+	}
+	_, told := stream_label(streams[0], &c, "typo.origin")
+	testing.expect(t, !told, "a refused terminal's labels are taken as known")
+
 	// Every one is still there, answers, and got nothing of what was typed
 	for &v, i in victims {
 		command := strings.concatenate({"echo ALIVE-", NUMBERS[i], ENTER}, context.temp_allocator)

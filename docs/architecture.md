@@ -106,9 +106,10 @@ only those drawn (buffer, syntax, markdown, lsp, herdr and the helpers too).
   client per server, the protocol), `langs` (which servers an open document is on,
   requests, problems), `git`, `term` (libghostty-vt plus where the program runs),
   `herdr` (terminals that outlive typo), `plugins` and `words`.
-- **Before and beside the window.** `cli` runs before SDL starts: typo's arguments,
-  and `typo <file>` and `typo ctl` sent to a window. `ipc` is a window's endpoint and
-  the messages on it.
+- **Before and beside the window.** `cli` runs before SDL starts: typo's arguments
+  (help, the version, places), and `typo <file>`, `--wait` and `typo ctl` sent to a
+  window. `console` is typo.com, a release build's console front for cmd and
+  PowerShell. `ipc` is a window's endpoint and the messages on it.
 - **Helpers** import no typo package: `process` (child processes without a console
   window, in a job object), `diff` (line diffs, side-by-side rows, changed words),
   `fuzzy`, `listing` (folders in the tree's order), `savefile` (writing a file without
@@ -369,7 +370,7 @@ flowchart TD
     input["Window and input<br>update_window_metrics, Clay's size and pointer,<br>update_scroll_containers"]
     take["Take and apply<br>config_frame, fonts_poll, ipc_frame (control_frame),<br>window_frame_frame"]
     pending["apply_pending_action<br>the Action deferred last frame"]
-    results["Results and flows<br>dialog_frame, file_load_frame, unsaved_frame,<br>file_sync_frame, git_frame, diff_views_frame,<br>plugins_frame, git_marks_frame"]
+    results["Results and flows<br>dialog_frame, file_load_frame, session_end_frame, unsaved_frame,<br>file_sync_frame, git_frame, diff_views_frame,<br>plugins_frame, git_marks_frame"]
     popups["Popups and settings<br>context_menu_frame, zoom_popup_frame,<br>settings_window_frame, its servers and plugins pages"]
     lspf["Language servers<br>lsp_frame (langs.frame), lsp_edits_frame,<br>lsp_rename_frame, rename_frame"]
     pointer["Pointer, popups and panes<br>update_focus, button_chord_frame, finder_frame,<br>project_picker_frame, sidebar_frame, find_frame,<br>goto_line_frame, panes_frame"]
@@ -705,7 +706,7 @@ flowchart LR
     src["Typing, keys, commands, paste,<br>completions, rename, a reload"]
     apply["textedit.apply or apply_edits<br>every selection, one undo step"]
     buf["buffer.replace<br>piece tree, history, changes, version"]
-    take["textedit.take_changes<br>editor_frame each frame, editor_highlight,<br>mdview's edits"]
+    take["textedit.take_changes<br>as each edit ends"]
     onedit["View.on_edit: editor_on_edit"]
     hl["syntax.highlighter_update<br>tree-sitter edits, a re-parse on a thread"]
     wide["widest_line_edited"]
@@ -726,9 +727,9 @@ Every edit goes through `textedit.apply` (one range per selection) or
 each change (`buffer.Change`: offsets and line/column points, as tree-sitter wants
 them) and counts its `version`. Consumers learn of them only through
 `textedit.take_changes`, which drains the buffer's list and runs the view's
-`on_edit`. `editor_frame` calls it every frame; `editor_highlight` calls it at once
-when typing asks whether the caret is in a string or a comment, and mdview's edits
-call it after changing the text. For an editor, `editor_on_edit` (editor.odin) passes
+`on_edit`. Every edit calls it as it ends, mdview's own too, so what follows a text
+has its edits whether or not a view of it shows. For an editor, `editor_on_edit`
+(editor.odin, through `document_edited`) passes
 the changes to the highlighter, the widest line, the Markdown doc and view, the
 language servers and the words index. Others follow on their own timers, from the
 buffer's version: change marks (`MARKS_EDIT_DELAY`), diff views of the open file
@@ -922,7 +923,11 @@ Open files are registered with the hash and stamp of the text typo last read or 
 (`watch_file_open`, `watch_file_synced`), so typo's own saves are never reported. A
 file whose hash didn't change only updates its stamp. A deleted file stays open,
 unsaved (`File_Missing`, `Disk_State.missing`). Elsewhere than Windows the watcher
-walks the folder every 2 s; open files outside the workspace are polled.
+walks the folder every 2 s; open files outside the workspace are polled. A watch that
+ends (the folder deleted or replaced, its drive gone, the machine asleep) is opened
+again, waiting longer between tries, and everything is then looked at again
+(`keep_watching`). In the folders the finder ignores only open files and folders
+shown open in the tree are followed (`Watch_Inside`).
 
 ### Git after a commit in a terminal
 
@@ -977,15 +982,17 @@ sequenceDiagram
     Cl->>Cl: cli.control_main, control_parse, the TYPO_IPC endpoint
     Cl->>Co: a typo-ipc/2 frame on the named pipe
     Co->>Co: GetNamedPipeClientProcessId, control_answer
-    Co->>Co: caller_pane: term.process_ancestors against publish_roots
+    Co->>Co: find_caller: term.process_ancestors against publish_roots
     alt not under one of the window's terminals
         Co-->>Cl: not_mine
+    else the settings deny it (control_permissions.odin)
+        Co-->>Cl: an error naming the setting
     else one of its terminals
         Co->>Co: job_prepare, ipc.slot_new
         Co->>UI: the job queued, wake_main_loop
         Co->>Co: slot_wait
         UI->>UI: ipc_frame, control_frame: one job a frame
-        UI->>UI: ls_reply, panes_apply, keys_apply, run_command
+        UI->>UI: control_gate (may ask the user), ls_reply, panes_apply, keys_apply, run_command
         UI-->>Co: the reply through the slot
         Co-->>Cl: the JSON reply (a screenshot or ls encoded here)
     end
@@ -996,7 +1003,7 @@ sequenceDiagram
 live shells and plugin processes each frame. While a dialog or the unsaved-changes
 flow is up, queued requests are turned away (`turn_away_queued`), so none answers for
 the user. `typo <file>` from a terminal (`cli.forward_to_window`) uses the same pipe
-with a version 1 message and no caller check: `answer_request` (ipc_open.odin) queues
+with a version 1 message, held to the "open" permission (`files_access`): `answer_request` (ipc_open.odin) queues
 the paths on the connection's thread and `ipc_frame` opens them beside the editor in
 use (`Open_Files`), raising the window.
 
@@ -1038,24 +1045,35 @@ plugin's thread into an arena and freed back there.
 ```mermaid
 flowchart TD
     main(["main (main.odin)"])
+    argv["cli.command_line<br>the arguments as UTF-8"]
     ctl["cli.control_main<br>sends the request, prints the reply"]
-    args["cli.parse_args"]
+    args["cli.parse_args<br>options, paths and their places"]
     after["A restart: waits for the typo it replaces to end"]
-    fwd["cli.forward_to_window<br>sends the paths to the window, prints its answer"]
+    front["cli.before_window<br>help, version, bad arguments"]
+    fwd["cli.forward_to_window, cli.reuse_window<br>sends the files to a window, prints its answer"]
+    wait["cli.start_window<br>--wait: a window of its own, waited for"]
     win["sdl.EnterAppMainCallbacks<br>app_init, app_event, app_iterate, app_quit"]
     exitn(["exits"])
 
-    main -->|"typo ctl"| ctl --> exitn
-    main --> args --> after --> fwd
+    main --> argv
+    argv -->|"typo ctl"| ctl --> exitn
+    argv --> args --> after --> front
+    front -->|"--help, --version, a problem"| exitn
+    front --> fwd
     fwd -->|"forwarded"| exitn
+    fwd -->|"--wait"| wait --> exitn
     fwd -->|"no TYPO_IPC, a folder, a new window asked for,<br>or nothing answered"| win
 ```
 
 One executable has three roles. `typo ctl <command>` controls the window whose
 terminal it runs in and never opens a window. `typo <file>` in one of typo's
-terminals (`TYPO_IPC` set) sends the files to that window. Anything else starts a
-window, after unsetting `TYPO_IPC` and an agent's session variables so its children
-don't inherit them.
+terminals (`TYPO_IPC` set), or with `--reuse-window` anywhere, sends the files to a
+window. Anything else starts a window, after unsetting `TYPO_IPC` and an agent's
+session variables so its children don't inherit them. With `--wait` the window is
+another process, started with the same files, and this one waits for them as a
+forwarded open does: the window holds the connection (`Reply.wait`, an
+`ipc.Slot`) until the panes the request opened have all closed. A release build's
+typo.com (src/console) runs the same steps and starts typo.exe for the window.
 
 ### The programs typo runs and talks to
 

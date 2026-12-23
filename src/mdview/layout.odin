@@ -296,9 +296,9 @@ block_at :: proc(e: ^View, i: int) -> ^Block {
 	// Parse it, kept with the document's caches
 	context.temp_allocator = mv.doc_allocator
 	b := new(Block, mv.doc_allocator)
-	b.bt = markdown.block_text(e.md, &e.buf, first, last)
+	b.bt = markdown.block_text(e.md, e.buf, first, last)
 	spans := make([dynamic]markdown.Span, mv.doc_allocator)
-	labels := markdown.doc_labels(e.md, &e.buf)
+	labels := markdown.doc_labels(e.md, e.buf)
 	if e.md.lines[first].kind == .Table_Row || markdown.is_table_header(e.md, first) {
 		markdown.inline_parse_row(b.bt.text, labels, &spans)
 	} else {
@@ -722,7 +722,7 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 			// unless touched
 			if s.kind == .Image && int(s.lo) >= seg.lo {
 				dest := b.bt.text[s.url[0]:s.url[1]]
-				if s.reference do dest, _ = markdown.reference_destination(doc, &e.buf, dest)
+				if s.reference do dest, _ = markdown.reference_destination(doc, e.buf, dest)
 				path := image_path(e, markdown.unescape(dest))
 				if s.embed {
 					found, state := wiki_path(e, dest)
@@ -773,8 +773,8 @@ md_items :: proc(e: ^View, i: int, text: string, start: int) -> (items: []Item, 
 // Whether some selection touches the lines first to last
 @(private = "file")
 lines_touched :: proc(e: ^View, first, last: int) -> bool {
-	lo := buffer.line_start(&e.buf, first)
-	hi := buffer.line_start(&e.buf, last) + int(e.md.lines[last].len)
+	lo := buffer.line_start(e.buf, first)
+	hi := buffer.line_start(e.buf, last) + int(e.md.lines[last].len)
 	return touches(e, lo, hi)
 }
 
@@ -1939,12 +1939,10 @@ md_run :: proc(L: ^Line_Layout, k: int) -> Run {
 // Line i's text (capped), and its document offset
 @(private)
 line_text :: proc(e: ^View, i: int) -> (text: string, start: int) {
-	start = buffer.line_start(&e.buf, i)
-	end := min(buffer.line_end(&e.buf, i), start + MAX_LAYOUT_BYTES)
-	text = string(buffer.read_alloc(&e.buf, start, end))
+	text, start = textedit.line_text(e, i, MAX_LAYOUT_BYTES)
 
 	// Don't split a character at the cap
-	if end - start == MAX_LAYOUT_BYTES {
+	if len(text) == MAX_LAYOUT_BYTES {
 		k := len(text)
 		for k > 0 && len(text) - k < utf8.UTF_MAX - 1 && !utf8.rune_start(text[k - 1]) {
 			k -= 1

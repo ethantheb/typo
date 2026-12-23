@@ -167,6 +167,209 @@ test_unshown_terminals_go_on :: proc(t: ^testing.T) {
 }
 
 
+// Restarts one after another, each before the panes of the one before have
+// settled, keep both of two pinned terminals side by side: one still starting
+// (its address not known yet), ones whose attach isn't answered or not even
+// asked for, and one not shown, with the focus moved just before. Skipped
+// without herdr-core
+@(test)
+test_restarts_keep_unsettled_terminals :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	p: Pinned_Test
+	if !pinned_begin(&p, "restarts") do return
+	defer pinned_end(&p)
+
+	// One running, the other's shell only asked for
+	open_project(p.root)
+	first, core := pinned_start()
+	if !testing.expect(t, first != "", "the first didn't start") do return
+	set_string(&g.settings.terminal_backend, "herdr")
+	starting := panes_new_terminal()
+	set_string(&g.settings.terminal_backend, "local")
+	terminal_start_shell(starting.content.(^Terminal))
+	pane_focus(starting)
+	restart_as_quitting(p.root)
+
+	// Both come back, named, and run
+	addresses := pinned_addresses()
+	if !testing.expect_value(t, len(addresses), 2) do return
+	second := addresses[0] == first ? addresses[1] : addresses[0]
+	started := second != "" && second != first
+	if !testing.expect(t, started, "the one starting came back without its address") do return
+	watches := [2]^Watch{watch_typos(&p, first, core), watch_typos(&p, second, core)}
+	defer for w in watches do watch_close(&p.others, w)
+
+	// Which panes have their shells attached when the next restart comes
+	Restart :: struct {
+		attach:  [2]bool,
+		settled: bool, // once answered
+	}
+	restarts := []Restart {
+		{{true, false}, false},
+		{{true, true}, false},
+		{{}, false},
+		{{true, true}, true},
+	}
+	for r, i in restarts {
+		for address, j in ([2]string{first, second}) {
+			pane := pane_named(address)
+			if !testing.expectf(t, pane != nil, "restart %d: %d isn't there", i, j) do return
+			if !r.attach[j] do continue
+
+			tm := pane.content.(^Terminal)
+			terminal_start_shell(tm)
+			if r.settled {
+				testing.expect_value(t, settled_state(tm), herdr.Stream_State.Attached)
+			}
+			pane_focus(pane)
+		}
+		restart_as_quitting(p.root)
+	}
+	for w, i in watches {
+		running := still_runs(&p.others, w, fmt.tprintf("RUNS-%d", i))
+		testing.expectf(t, running, "%d ended", i)
+	}
+	testing.expect_value(t, len(pinned_addresses()), 2)
+}
+
+
+// typo quits as app_quit does and starts again in the project, as a restart
+@(private = "file")
+restart_as_quitting :: proc(root: string) {
+	save_on_leaving()
+	persist_quitting()
+	panes_destroy()
+	persist_destroy()
+
+	persist_init()
+	open_project(root)
+}
+
+
+// The herdr-core addresses the terminals' panes have, in their order (temp)
+@(private = "file")
+pinned_addresses :: proc() -> []string {
+	addresses := make([dynamic]string, context.temp_allocator)
+	for pane in terminal_panes() {
+		address, _ := persist_ids(pane.content.(^Terminal))
+		append(&addresses, strings.clone(address, context.temp_allocator))
+	}
+	return addresses[:]
+}
+
+
+// In a lone file's folder, which isn't a project, no session would name a
+// terminal: new ones run here and say so, one asked to be pinned (typo ctl
+// terminal --pinned) too, and the settings say it. Once the folder is a
+// project (a pinned file makes its .typo) new ones are pinned; those there
+// stay local. Skipped without herdr-core
+@(test)
+test_no_pinned_terminals_outside_a_project :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	p: Pinned_Test
+	if !pinned_begin(&p, "lone-file") do return
+	defer pinned_end(&p)
+
+	// Opened as `typo <file>` opens the file's folder
+	file := write_in(p.root, "lone.txt", "x\n")
+	_ = os.remove(project_file(p.root, ""))
+	saved := strings.clone(g.settings.user.terminal_backend, context.temp_allocator)
+	set_string(&g.settings.user.terminal_backend, "herdr")
+	defer {
+		set_string(&g.settings.user.terminal_backend, saved)
+		settings_file_destroy(&g.settings.files[.Project])
+	}
+	settings_resolve(&g.settings)
+	workspace_open(&g.workspace, p.root)
+	project_open(p.root, as_folder = false)
+	testing.expect(t, persist_wanted() && !persist_possible(), "terminals can be pinned here")
+	note := persist_status_note()
+	testing.expectf(t, strings.contains(note, "isn't a project"), "the settings say %q", note)
+
+	local := panes_new_terminal().content.(^Terminal)
+	asked := panes_new_terminal().content.(^Terminal)
+	asked.persistent = true
+	for tm in ([]^Terminal{local, asked}) {
+		terminal_start_shell(tm)
+		_, remote := tm.session.backend.(term.Remote)
+		testing.expect(t, !tm.persistent && !remote, "it runs in herdr-core")
+
+		said := strings.contains(tm.why_local, "wasn't a project")
+		testing.expect(t, said, "its title doesn't say why it runs here")
+	}
+
+	// A project from here on
+	project_pin(file)
+	testing.expect(t, persist_new(), "terminals still can't be pinned")
+	testing.expect(t, !local.persistent && !asked.persistent, "one changed where it runs")
+	address, _ := started_ids_of_new()
+	testing.expect(t, address != "", "a new one isn't pinned")
+}
+
+
+// The ids of a new terminal's program in herdr-core, as the setting has it run
+@(private = "file")
+started_ids_of_new :: proc() -> (address, core: string) {
+	tm := panes_new_terminal().content.(^Terminal)
+	terminal_start_shell(tm)
+	if !tm.persistent do return "", ""
+	return started_ids(tm)
+}
+
+
+// A pinned terminal an agent opened stays the agent's once typo starts again,
+// even with the session edited not to say so: herdr-core's label does. The
+// user's stays the user's, and neither is taken for the user's before
+// herdr-core said. Skipped without herdr-core
+@(test)
+test_pinned_terminals_keep_their_origin :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	p: Pinned_Test
+	if !pinned_begin(&p, "origin") do return
+	defer pinned_end(&p)
+
+	// One made while an agent's request is applied, one by the user
+	open_project(p.root)
+	feed := Control_Job {
+		caller = {origin = .Agent},
+	}
+	feed.args.cmd = "terminal"
+	control_feed(&feed)
+	agents, _ := pinned_start()
+	g.frame += 10
+	users, _ := pinned_start()
+	started := agents != "" && users != ""
+	if !testing.expect(t, started, "typo's terminals didn't start") do return
+	project_leave()
+
+	// The session names the agent's; without it the label is what's left
+	path := project_file(p.root, "")
+	saved := read_in(path, PROJECT_SESSION)
+	named := strings.contains(saved, `"agent"`)
+	testing.expectf(t, named, "the session doesn't name the origin: %s", saved)
+	edited, _ := strings.replace_all(saved, `"agent"`, `""`, context.temp_allocator)
+	write_in(path, PROJECT_SESSION, edited)
+
+	open_project(p.root)
+	for address in ([]string{agents, users}) {
+		pane := pane_named(address)
+		if !testing.expect(t, pane != nil, "a terminal wasn't restored") do return
+
+		tm := pane.content.(^Terminal)
+		origin, known := terminal_origin(tm)
+		testing.expect(t, origin == .Agent && !known, "taken for the user's too early")
+		terminal_start_shell(tm)
+		testing.expect_value(t, settled_state(tm), herdr.Stream_State.Attached)
+
+		origin, known = terminal_origin(tm)
+		want := address == agents ? Control_Origin.Agent : .Terminal
+		testing.expect(t, known)
+		testing.expect_value(t, origin, want)
+	}
+	project_leave()
+}
+
+
 // A pinned terminal's pane closed just before typo quits still ends it: one
 // restored and not shown (checked first, by a client still connecting), and
 // one shown (ended at once). Skipped without herdr-core
@@ -310,7 +513,7 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 	long_name := strings.concatenate({"x", accents}, context.temp_allocator)
 	filler := strings.repeat("y", PLUGIN_STATE_MAX, context.temp_allocator)
 	big_state := fmt.tprintf(`{{"x": "%s"}}`, filler)
-	numbers := `"caret": -5, "scroll_y": NaN, "scroll_x": -Infinity`
+	numbers := `"caret": -5, "scroll_y": 1e999, "scroll_x": -1e999`
 	panes := make([dynamic]string, context.temp_allocator)
 	append(&panes, fmt.tprintf(`{{"name": %q, %s}}`, long_name, numbers))
 	append(&panes, `{"file": "\\\\server\\share\\x.txt"}`)
@@ -332,7 +535,7 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 		`{{"window": {{"w": 2147483647, "h": -4}}, ` +
 		`"expanded": ["src", "\\\\server\\share", "\\??\\UNC\\localhost\\C$"], ` +
 		`"recent_files": ["\\\\.\\pipe\\x", "notes.md", "\\??\\UNC\\h\\s\\f.txt"], ` +
-		`"layout": [{{"pane": -1, "ratio": NaN, "children": [{{"pane": 0}}, {{"pane": 8}}]}}], ` +
+		`"layout": [{{"pane": -1, "ratio": 1e999, "children": [{{"pane": 0}}, {{"pane": 8}}]}}], ` +
 		`"panes": [%s]}}`,
 		strings.join(panes[:], ", ", context.temp_allocator),
 	)
@@ -398,14 +601,15 @@ test_session_file_within_bounds :: proc(t: ^testing.T) {
 	spaces := strings.repeat(" ", SESSION_MAX_BYTES - 2, context.temp_allocator)
 	at_text := strings.concatenate({"{", spaces, "}"}, context.temp_allocator)
 	at_limit := write_in(dir, "at.json", at_text)
-	data, ok := session_read(at_limit)
-	testing.expect(t, ok && len(data) == SESSION_MAX_BYTES, "a file at the limit wasn't read")
+	data, err := session_read(at_limit)
+	whole := err == .None && len(data) == SESSION_MAX_BYTES
+	testing.expect(t, whole, "a file at the limit wasn't read")
 	past_text := strings.concatenate({"{", spaces, " }"}, context.temp_allocator)
 	past := write_in(dir, "past.json", past_text)
-	_, ok = session_read(past)
-	testing.expect(t, !ok, "a file past SESSION_MAX_BYTES was read")
-	_, ok = session_read(in_dir(dir, "missing.json"))
-	testing.expect(t, !ok, "a missing file was read")
+	_, err = session_read(past)
+	testing.expect_value(t, err, Bounded_Read.Too_Large)
+	_, err = session_read(in_dir(dir, "missing.json"))
+	testing.expect_value(t, err, Bounded_Read.Missing)
 
 	// As many empty panes, or empty strings, as fit: refused, nothing made
 	arena: virtual.Arena

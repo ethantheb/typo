@@ -870,14 +870,7 @@ test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
 	herdr.client_start(&client, {"typo=1"}, noop, nil)
 	defer herdr.client_stop(&client)
 
-	Case :: struct {
-		powershell: bool,
-		size:       Resize, // while it prints
-		output:     int,    // rows printed before letting go
-		attach:     Resize, // its pane's size when shown again, if not the same
-		then:       Resize, // a size the pane takes as the attach goes out, if any
-	}
-	cases := []Case {
+	cases := []Reattach_Case {
 		{false, {80, 50}, 10, {}, {}},
 		{false, {80, 50}, 80, {}, {}},
 		{false, {60, 30}, 20, {}, {}},
@@ -894,56 +887,105 @@ test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
 		{true, {80, 40}, 10, {}, {80, 50}},
 		{true, {80, 50}, 60, {80, 40}, {80, 50}},
 	}
-	for c, n in cases {
+	for first := 0; first < len(cases); first += REATTACH_TOGETHER {
+		batch := cases[first:min(first + REATTACH_TOGETHER, len(cases))]
+		reattach_cases(t, &client, batch, first)
+	}
+}
+
+
+// The cases test_remote_reattach_keeps_rows runs side by side: each step is
+// taken for all of them before the next, so each waits as long as it would
+// alone and the waits overlap
+@(private = "file")
+REATTACH_TOGETHER :: 5
+
+
+@(private = "file")
+Reattach_Case :: struct {
+	powershell: bool,
+	size:       Resize, // while it prints
+	output:     int,    // rows printed before letting go
+	attach:     Resize, // its pane's size when shown again, if not the same
+	then:       Resize, // a size the pane takes as the attach goes out, if any
+}
+
+
+// Runs test_remote_reattach_keeps_rows's cases side by side; `first` numbers
+// the first
+@(private = "file")
+reattach_cases :: proc(t: ^testing.T, client: ^herdr.Client, cases: []Reattach_Case, first: int) {
+	display := herdr.Display{fg = "#ffffff", bg = "#000000", cursor = "#ffffff"}
+	news := make([]Session, len(cases), context.temp_allocator)
+	agains := make([]Session, len(cases), context.temp_allocator)
+	lasts := make([]string, len(cases), context.temp_allocator)
+
+	// A new terminal each, printing its rows
+	for c, i in cases {
 		spec := herdr.Spec{argv = {"cmd.exe", "/q", "/k", "prompt $G"}, labels = {"typo=1"}}
-		rows_line := "for /l %%i in (1,1,%d) do @echo row %%i\r"
 		if c.powershell {
 			spec.argv = {"powershell.exe", "-NoLogo", "-NoProfile"}
-			rows_line = "1..%d -replace '^', 'row '\r"
 		}
-		display := herdr.Display{fg = "#ffffff", bg = "#000000", cursor = "#ffffff"}
-		cols, rows := c.size.cols, c.size.rows
+		session_init(&news[i], c.size.cols, c.size.rows, noop, nil)
+		session_resize(&news[i], c.size.cols, c.size.rows, 9, 18)
+		session_start_remote(&news[i], client, spec, display, 1000)
+	}
+	prompts := make([]string, len(cases), context.temp_allocator)
+	for &prompt in prompts do prompt = ">"
+	for shown, i in pump_all_until_shown(news, prompts) {
+		testing.expectf(t, shown, "case %v: the shell's prompt never showed", cases[i])
+	}
+	pump_all_for(news, 1000 * time.Millisecond)
 
-		// A new terminal prints its rows
-		s: Session
-		session_init(&s, cols, rows, noop, nil)
-		session_resize(&s, cols, rows, 9, 18)
-		session_start_remote(&s, &client, spec, display, 1000)
-		testing.expect(t, pump_until_shown(&s, ">"), "the shell's prompt never showed")
-		pump_for(&s, 1000 * time.Millisecond)
+	for c, i in cases {
+		rows_line := "for /l %%i in (1,1,%d) do @echo row %%i\r"
+		if c.powershell do rows_line = "1..%d -replace '^', 'row '\r"
 		printed := fmt.tprintf(rows_line, c.output)
-		session_input(&s, transmute([]u8)printed)
-		last := fmt.tprintf("row %d", c.output)
-		printed_ok := pump_until_shown(&s, last)
-		testing.expectf(t, printed_ok, "case %v: the output never showed:\n%s", c, screen_of(&s))
-		pump_for(&s, 500 * time.Millisecond)
+		session_input(&news[i], transmute([]u8)printed)
+		lasts[i] = fmt.tprintf("row %d", c.output)
+	}
+	for printed_ok, i in pump_all_until_shown(news, lasts) {
+		screen := screen_of(&news[i])
+		testing.expectf(t, printed_ok, "case %v: the output never showed:\n%s", cases[i], screen)
+	}
+	pump_all_for(news, 500 * time.Millisecond)
 
-		// Let go of it, as quitting does; herdr-core resizes it to its own size
-		address := strings.clone(session_remote_address(&s), context.temp_allocator)
+	// Let go of them, as quitting does; herdr-core resizes each to its own size
+	addresses := make([]string, len(cases), context.temp_allocator)
+	for &s, i in news {
+		addresses[i] = strings.clone(session_remote_address(&s), context.temp_allocator)
 		session_destroy(&s)
-		time.sleep(1500 * time.Millisecond)
+	}
+	time.sleep(1500 * time.Millisecond)
 
-		// Shown again, or resized as the attach goes out
+	// Shown again, or resized as the attach goes out
+	for c, i in cases {
+		cols, rows := c.size.cols, c.size.rows
 		if c.attach != {} {
 			cols, rows = c.attach.cols, c.attach.rows
 		}
-		again: Session
-		session_init(&again, cols, rows, noop, nil)
-		defer session_destroy(&again)
-		session_resize(&again, cols, rows, 9, 18)
+		again := &agains[i]
+		session_init(again, cols, rows, noop, nil)
+		session_resize(again, cols, rows, 9, 18)
 		let_go_at := herdr.Size{c.size.cols, c.size.rows}
-		expect := ours(&client)
-		session_attach_remote(&again, &client, address, expect, display, 1000, let_go_at)
+		expect := ours(client)
+		session_attach_remote(again, client, addresses[i], expect, display, 1000, let_go_at)
 		if c.then != {} {
-			session_resize(&again, c.then.cols, c.then.rows, 9, 18)
+			session_resize(again, c.then.cols, c.then.rows, 9, 18)
 		}
-		back := pump_until_shown(&again, last)
-		testing.expectf(t, back, "case %v: the screen didn't come back:\n%s", c, screen_of(&again))
-		pump_for(&again, 1500 * time.Millisecond)
+	}
+	defer for &again in agains do session_destroy(&again)
+	for back, i in pump_all_until_shown(agains, lasts) {
+		screen := screen_of(&agains[i])
+		testing.expectf(t, back, "case %v: the screen didn't come back:\n%s", cases[i], screen)
+	}
+	pump_all_for(agains, 1500 * time.Millisecond)
 
-		// The cursor is right after the prompt, on the last row with text
-		lines := screen_text(&again)
-		cursor := captured_cursor(&again) // as screen_text captured it
+	// The cursor is right after the prompt, on the last row with text
+	for c, i in cases {
+		again := &agains[i]
+		lines := screen_text(again)
+		cursor := captured_cursor(again) // as screen_text captured it
 		prompt := last_text_row(lines)
 		screen := strings.join(lines, "\n", context.temp_allocator)
 		at_prompt := prompt >= 0 && int(cursor.viewport_y) == prompt
@@ -956,22 +998,27 @@ test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
 			prompt,
 			screen,
 		)
+	}
 
-		// The next command, and its output right under it
-		mark := fmt.tprintf("MARK-%d", n)
-		command := fmt.tprintf("echo %s\r", mark)
+	// The next command, and its output right under it
+	for &again, i in agains {
+		command := fmt.tprintf("echo %s\r", reattach_mark(first + i))
 		session_input(&again, transmute([]u8)command)
-		pump_for(&again, 1500 * time.Millisecond)
+	}
+	pump_all_for(agains, 1500 * time.Millisecond)
 
-		lines = screen_text(&again)
+	for c, i in cases {
+		again := &agains[i]
+		mark := reattach_mark(first + i)
+		lines := screen_text(again)
 		typed, output := -1, -1
-		for line, i in lines {
-			if strings.contains(line, fmt.tprintf("echo %s", mark)) do typed = i
-			if strings.trim_space(line) == mark do output = i
+		for line, row in lines {
+			if strings.contains(line, fmt.tprintf("echo %s", mark)) do typed = row
+			if strings.trim_space(line) == mark do output = row
 		}
-		cursor = captured_cursor(&again)
-		screen = strings.join(lines, "\n", context.temp_allocator)
-		prompt = last_text_row(lines)
+		cursor := captured_cursor(again)
+		screen := strings.join(lines, "\n", context.temp_allocator)
+		prompt := last_text_row(lines)
 		under := typed >= 0 && output == typed + 1
 		in_step := under && prompt > output && int(cursor.viewport_y) == prompt
 		testing.expectf(
@@ -985,8 +1032,50 @@ test_remote_reattach_keeps_rows :: proc(t: ^testing.T) {
 			prompt,
 			screen,
 		)
-		session_kill(&again)
+		session_kill(again)
 	}
+}
+
+
+// The text a reattached case's command echoes (temp)
+@(private = "file")
+reattach_mark :: proc(n: int) -> string {
+	return fmt.tprintf("MARK-%d", n)
+}
+
+
+// Pumps every session's output for `d`
+@(private = "file")
+pump_all_for :: proc(sessions: []Session, d: time.Duration) {
+	start := time.tick_now()
+	for time.tick_since(start) < d {
+		for &s in sessions do _ = session_pump(&s, 4 * time.Millisecond)
+		time.sleep(10 * time.Millisecond)
+	}
+}
+
+
+// Pumps every session until a row of each contains its text; whether each did
+// within 20 seconds (temp)
+@(private = "file")
+pump_all_until_shown :: proc(sessions: []Session, texts: []string) -> []bool {
+	shown := make([]bool, len(sessions), context.temp_allocator)
+	deadline := time.tick_now()
+	for time.tick_since(deadline) < 20 * time.Second {
+		waiting := false
+		for &s, i in sessions {
+			if shown[i] do continue
+
+			_ = session_pump(&s, 4 * time.Millisecond)
+			for line in screen_text(&s) {
+				if strings.contains(line, texts[i]) do shown[i] = true
+			}
+			if !shown[i] do waiting = true
+		}
+		if !waiting do break
+		time.sleep(10 * time.Millisecond)
+	}
+	return shown
 }
 
 

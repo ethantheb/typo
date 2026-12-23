@@ -17,7 +17,7 @@ import "../buffer"
 // line after them (or before, at the end of the file)
 delete_lines :: proc(v: ^View) {
 	blocks, block_of := line_blocks(v)
-	count := buffer.line_count(&v.buf)
+	count := buffer.line_count(v.buf)
 
 	// The selection each block's caret takes its column from: the primary if
 	// in the block, else the block's last
@@ -31,21 +31,21 @@ delete_lines :: proc(v: ^View) {
 		text, start := line_text_at(v, head)
 		col := visual_col(text, head - start)
 
-		lo := buffer.line_start(&v.buf, block.first)
+		lo := buffer.line_start(v.buf, block.first)
 		hi: int
 		caret: int // relative to lo, after the edit
 		if block.last + 1 < count {
-			hi = buffer.line_start(&v.buf, block.last + 1)
+			hi = buffer.line_start(v.buf, block.last + 1)
 			next, _ := line_text(v, block.last + 1)
 			caret = byte_at_col(next, col)
 		} else if block.first > 0 {
 			// The last lines: the line break before them goes too
 			prev, prev_start := line_text(v, block.first - 1)
-			lo = buffer.line_end(&v.buf, block.first - 1)
-			hi = buffer.length(&v.buf)
+			lo = buffer.line_end(v.buf, block.first - 1)
+			hi = buffer.length(v.buf)
 			caret = prev_start + byte_at_col(prev, col) - lo
 		} else {
-			hi = buffer.length(&v.buf)
+			hi = buffer.length(v.buf)
 		}
 
 		primary := k == block_of[v.primary]
@@ -60,16 +60,16 @@ delete_lines :: proc(v: ^View) {
 // stay on the upper copy) or below (the selections go to the lower copy)
 copy_lines :: proc(v: ^View, dir: int) {
 	blocks, block_of := line_blocks(v)
-	nl := buffer.newline(&v.buf)
+	nl := buffer.newline(v.buf)
 
 	// Each run's copy goes before it
 	edits := make([]Text_Edit, len(blocks), context.temp_allocator)
 	shifts := make([]int, len(blocks), context.temp_allocator)
 	delta := 0
 	for block, k in blocks {
-		lo := buffer.line_start(&v.buf, block.first)
-		hi := buffer.line_end(&v.buf, block.last)
-		text := string(buffer.read_alloc(&v.buf, lo, hi))
+		lo := buffer.line_start(v.buf, block.first)
+		hi := buffer.line_end(v.buf, block.last)
+		text := string(buffer.read_alloc(v.buf, lo, hi))
 		copied := strings.concatenate({text, nl}, context.temp_allocator)
 		edits[k] = {lo = lo, hi = lo, text = copied}
 
@@ -91,9 +91,9 @@ copy_lines :: proc(v: ^View, dir: int) {
 // The whole of a line (without its line ending), however long
 @(private = "file")
 whole_line :: proc(v: ^View, line: int) -> (text: string, start: int) {
-	start = buffer.line_start(&v.buf, line)
-	end := buffer.line_end(&v.buf, line)
-	return string(buffer.read_alloc(&v.buf, start, end)), start
+	start = buffer.line_start(v.buf, line)
+	end := buffer.line_end(v.buf, line)
+	return string(buffer.read_alloc(v.buf, start, end)), start
 }
 
 
@@ -103,7 +103,7 @@ whole_line :: proc(v: ^View, line: int) -> (text: string, start: int) {
 // first line's trailing spaces to the last line's end
 join_lines :: proc(v: ^View) {
 	blocks, _ := line_blocks(v)
-	count := buffer.line_count(&v.buf)
+	count := buffer.line_count(v.buf)
 
 	edits := make([dynamic]Text_Edit, context.temp_allocator)
 	for block in blocks {
@@ -130,7 +130,7 @@ join_lines :: proc(v: ^View) {
 			strings.write_string(&sb, rest)
 		}
 
-		hi := buffer.line_end(&v.buf, last)
+		hi := buffer.line_end(v.buf, last)
 		text := strings.to_string(sb)[len(joined):]
 		append(&edits, Text_Edit{lo = lo, hi = hi, text = text})
 	}
@@ -145,8 +145,8 @@ sort_lines :: proc(v: ^View) {
 	blocks, _ := line_blocks(v)
 	one_caret := len(v.sels) == 1 && v.sels[0].anchor == v.sels[0].head
 	if one_caret {
-		last := buffer.line_count(&v.buf) - 1
-		if last > 0 && buffer.line_end(&v.buf, last) == buffer.line_start(&v.buf, last) {
+		last := buffer.line_count(v.buf) - 1
+		if last > 0 && buffer.line_end(v.buf, last) == buffer.line_start(v.buf, last) {
 			last -= 1
 		}
 		blocks = {{0, last}}
@@ -162,9 +162,9 @@ sort_lines :: proc(v: ^View) {
 		}
 		slice.sort(lines)
 
-		lo := buffer.line_start(&v.buf, block.first)
-		hi := buffer.line_end(&v.buf, block.last)
-		sorted := strings.join(lines, buffer.newline(&v.buf), context.temp_allocator)
+		lo := buffer.line_start(v.buf, block.first)
+		hi := buffer.line_end(v.buf, block.last)
+		sorted := strings.join(lines, buffer.newline(v.buf), context.temp_allocator)
 		append(&edits, Text_Edit{lo = lo, hi = hi, text = sorted})
 	}
 
@@ -177,7 +177,7 @@ sort_lines :: proc(v: ^View) {
 insert_line :: proc(v: ^View, dir: int) {
 	if dir > 0 {
 		for &s in v.sels {
-			end := buffer.line_end(&v.buf, buffer.offset_to_line(&v.buf, s.head))
+			end := buffer.line_end(v.buf, buffer.offset_to_line(v.buf, s.head))
 			s = {end, end, -1}
 		}
 		normalize(v)
@@ -185,12 +185,12 @@ insert_line :: proc(v: ^View, dir: int) {
 		return
 	}
 
-	nl := buffer.newline(&v.buf)
+	nl := buffer.newline(v.buf)
 	edits := make([dynamic]Text_Edit, 0, len(v.sels), context.temp_allocator)
 	done := -1
 	for s, i in v.sels {
 		// Carets on one line share its new line
-		line := buffer.offset_to_line(&v.buf, s.head)
+		line := buffer.offset_to_line(v.buf, s.head)
 		if line == done {
 			if i == v.primary do edits[len(edits) - 1].primary = true
 			continue
@@ -212,7 +212,7 @@ insert_line :: proc(v: ^View, dir: int) {
 // the caret. True if there were any. Lines inside multi-line strings too, as in
 // VS Code. The text is read once, in one pass
 trim_trailing_whitespace :: proc(v: ^View) -> bool {
-	text := buffer.read_alloc(&v.buf, 0, buffer.length(&v.buf))
+	text := buffer.read_alloc(v.buf, 0, buffer.length(v.buf))
 
 	edits := make([dynamic]Text_Edit, context.temp_allocator)
 	i := 0
@@ -261,12 +261,12 @@ line_trailing :: proc(text: []u8, i: int) -> (blank, end, next: int) {
 // Ends the text with a line break if it has text and doesn't. True if it added
 // one
 add_final_newline :: proc(v: ^View) -> bool {
-	n := buffer.length(&v.buf)
-	if n == 0 || buffer.byte_at(&v.buf, n - 1) == '\n' {
+	n := buffer.length(v.buf)
+	if n == 0 || buffer.byte_at(v.buf, n - 1) == '\n' {
 		return false
 	}
 
-	edit := Text_Edit{lo = n, hi = n, text = buffer.newline(&v.buf)}
+	edit := Text_Edit{lo = n, hi = n, text = buffer.newline(v.buf)}
 	apply_edits(v, .Other, {edit}, reveal = false)
 	return true
 }
@@ -279,10 +279,10 @@ convert_indentation :: proc(v: ^View, to_spaces: bool, spaces: int) {
 	width := max(spaces, 1)
 	level := indent_width(v) // spaces to a level in the text as it is
 	edits := make([dynamic]Text_Edit, context.temp_allocator)
-	for line in 0 ..< buffer.line_count(&v.buf) {
-		start := buffer.line_start(&v.buf, line)
-		end := min(buffer.line_end(&v.buf, line), start + MAX_LINE_SCAN)
-		text := string(buffer.read_alloc(&v.buf, start, end))
+	for line in 0 ..< buffer.line_count(v.buf) {
+		start := buffer.line_start(v.buf, line)
+		end := min(buffer.line_end(v.buf, line), start + MAX_LINE_SCAN)
+		text := string(buffer.read_alloc(v.buf, start, end))
 		n := indent_len(text)
 		if n == 0 do continue
 
@@ -389,7 +389,7 @@ toggle_block_comment :: proc(v: ^View, whole_lines := false) {
 		for block, k in blocks {
 			text, start := line_text(v, block.first)
 			lo := start + indent_len(text)
-			hi := buffer.line_end(&v.buf, block.last)
+			hi := buffer.line_end(v.buf, block.last)
 			s := v.sels[slice.linear_search(block_of, k) or_else 0]
 			append(&ranges, Range{lo, hi, s, k == block_of[v.primary]})
 		}
@@ -441,7 +441,7 @@ comment_around :: proc(
 	open, close := markers[0], markers[1]
 
 	// The selection is the comment
-	text := string(buffer.read_alloc(&v.buf, from, to))
+	text := string(buffer.read_alloc(v.buf, from, to))
 	inner := strings.trim_space(text)
 	is_comment :=
 		len(inner) >= len(open) + len(close) &&
@@ -452,24 +452,27 @@ comment_around :: proc(
 		hi = from + strings.last_index(text, close) + len(close)
 	} else {
 		// The markers are just outside it, on its lines
-		before, start := line_text_at(v, from)
-		after, after_start := line_text_at(v, to)
-		left := strings.trim_right(before[:from - start], " ")
-		right := strings.trim_left(after[to - after_start:], " ")
-		if !strings.has_suffix(left, open) || !strings.has_prefix(right, close) {
+		near := Near_Text{buf = v.buf}
+		_, first, _ := line_around(v, from)
+		_, _, last := line_around(v, to)
+		lo = blanks_before(&near, from, first, tabs = false) - len(open)
+		if lo < first || !text_is(&near, lo, open) {
 			return
 		}
-		lo = start + len(left) - len(open)
-		hi = to + (len(after) - (to - after_start) - len(right)) + len(close)
+
+		hi = blanks_after(&near, to, last, tabs = false) + len(close)
+		if hi > last || !text_is(&near, hi - len(close), close) {
+			return
+		}
 	}
 
 	// A space inside each marker goes with it
 	a = lo + len(open)
 	b = hi - len(close)
-	if a < b && buffer.byte_at(&v.buf, a) == ' ' {
+	if a < b && buffer.byte_at(v.buf, a) == ' ' {
 		a += 1
 	}
-	if a < b && buffer.byte_at(&v.buf, b - 1) == ' ' {
+	if a < b && buffer.byte_at(v.buf, b - 1) == ' ' {
 		b -= 1
 	}
 	return lo, a, b, hi, true
@@ -511,7 +514,7 @@ change_case :: proc(v: ^View, to: Case_Change) {
 		append(&edits, Text_Edit{lo = r[0], hi = r[1]})
 	}
 	for &e in edits {
-		e.text = case_changed(string(buffer.read_alloc(&v.buf, e.lo, e.hi)), to)
+		e.text = case_changed(string(buffer.read_alloc(v.buf, e.lo, e.hi)), to)
 	}
 
 	moved := make([]Selection, len(v.sels), context.temp_allocator)
@@ -548,7 +551,7 @@ case_moved :: proc(v: ^View, edits: []Text_Edit, offset: int, to: Case_Change) -
 	for e in edits {
 		if offset < e.lo do break
 		if offset <= e.hi {
-			before := string(buffer.read_alloc(&v.buf, e.lo, offset))
+			before := string(buffer.read_alloc(v.buf, e.lo, offset))
 			return e.lo + delta + len(case_changed(before, to))
 		}
 		delta += len(e.text) - (e.hi - e.lo)
@@ -586,8 +589,8 @@ transpose :: proc(v: ^View) {
 		primary := i == v.primary
 		lo, mid, hi, ok := transpose_span(v, s)
 		if ok && lo >= swapped_to {
-			a := string(buffer.read_alloc(&v.buf, lo, mid))
-			b := string(buffer.read_alloc(&v.buf, mid, hi))
+			a := string(buffer.read_alloc(v.buf, lo, mid))
+			b := string(buffer.read_alloc(v.buf, mid, hi))
 			swapped := strings.concatenate({b, a}, context.temp_allocator)
 			n := len(swapped)
 			append(&edits, Text_Edit{lo, hi, swapped, true, {n, n}, primary})
@@ -611,9 +614,9 @@ transpose :: proc(v: ^View) {
 transpose_span :: proc(v: ^View, s: Selection) -> (lo, mid, hi: int, ok: bool) {
 	if s.anchor != s.head do return
 
-	line := buffer.offset_to_line(&v.buf, s.head)
-	start := buffer.line_start(&v.buf, line)
-	end := buffer.line_end(&v.buf, line)
+	line := buffer.offset_to_line(v.buf, s.head)
+	start := buffer.line_start(v.buf, line)
+	end := buffer.line_end(v.buf, line)
 	mid = s.head == end ? prev_boundary(v, s.head) : s.head
 	lo = prev_boundary(v, mid)
 	hi = next_boundary(v, mid)

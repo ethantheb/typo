@@ -186,6 +186,8 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 		if !answered(0) || since < SETTLE_FRAMES {
 			return waited(p, since, "typo ctl's click under way ends")
 		}
+		if !settled(v) do return false
+
 		kept := !shows(v, "answered 1") && v.tree.asks
 		check(p, "nor does a click typo ctl began before it", kept)
 		release_slots()
@@ -202,13 +204,23 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 			return waited(p, since, "it asks again")
 		}
 		check(p, "the user's press gave its pane the keys", g.panes.focused == pane)
+
+		// An Enter already on its way as it shows
 		perf_press(sdl.K_RETURN)
 
 	case 12:
+		if since < SETTLE_FRAMES || !settled(v) {
+			return false
+		}
+		kept := !shows(v, "answered 2") && v.tree.asks
+		check(p, "an Enter as it shows answers nothing", kept)
+		perf_press(sdl.K_RETURN)
+
+	case 13:
 		if !shows(v, "answered 2") do return waited(p, since, "the user's Enter answers it")
 		send(0, pane_job("focus", pane))
 
-	case 13:
+	case 14:
 		if !answered(0) do return waited(p, since, "a request once answered is answered")
 		check(p, "requests go again once it's answered", ok(0))
 		decisions_stop()
@@ -218,6 +230,13 @@ phase_decisions :: proc(p: ^Perf, frame: int) -> bool {
 	dp.step += 1
 	dp.at = frame
 	return false
+}
+
+
+// Whether the pane's decision takes an answer by now
+@(private = "file")
+settled :: proc(v: ^Plugin_View) -> bool {
+	return time.tick_since(v.asked) >= DECISION_SETTLE
 }
 
 

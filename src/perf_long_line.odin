@@ -20,10 +20,10 @@ import "textedit"
 // along it. Each frame costs the columns in view (textedit.Line_Cols), counted
 // from the line's mark before them (textedit.Col_Table), not each place's
 // column counted from its line's start, wherever the view is along the lines.
-// Down, Up and Home at ten thousand carets on a tabs and CJK line cost a pass
-// over the lines, not one per caret. Then all of them at once, each frame read
-// back and drawn again with every column counted from its line's start and
-// waves drawn whole (text_exact_columns): the same pixels
+// Down, Up, word moves and Home at ten thousand carets on a tabs and CJK line
+// cost a pass over the lines, not one per caret. Then all of them at once, each
+// frame read back and drawn again with every column counted from its line's
+// start and waves drawn whole (text_exact_columns): the same pixels
 
 
 // Frames a scenario scrolls across the lines for
@@ -371,13 +371,14 @@ wide_problems_add :: proc(e: ^Editor) {
 }
 
 
-// Down, Up and Home at a caret every hundred bytes of a tabs and CJK line, the
-// view scrolled along it: each key a pass over the lines, the carets where
-// they were on the next line and back, then at the line's start
+// Down, Up, word moves and Home at a caret every hundred bytes of a tabs and
+// CJK line, the view scrolled along it: each key a pass over the lines, the
+// carets where they were on the next line and back, a word on and back, then
+// at the line's start
 @(private = "file")
 long_keys :: proc(p: ^Perf, e: ^Editor) {
 	text, start := textedit.line_text(e, WIDE_LINE)
-	below := buffer.line_start(&e.buf, WIDE_LINE + 1)
+	below := buffer.line_start(e.buf, WIDE_LINE + 1)
 
 	// The carets, the primary halfway with the view there
 	clear(&e.sels)
@@ -412,6 +413,24 @@ long_keys :: proc(p: ^Perf, e: ^Editor) {
 		back = sel.head == start + 100 * i
 	}
 	check(p, "Up puts them back", back)
+
+	// Ctrl+Right and Ctrl+Left: each past the word it is at and back, reading
+	// what is near it
+	right := key_event(sdl.K_RIGHT, sdl.KMOD_LCTRL)
+	left := key_event(sdl.K_LEFT, sdl.KMOD_LCTRL)
+	t = time.tick_now()
+	handle_key_event(&right)
+	result(p, fmt.tprintf("a word right at %d carets", count), ms_since(t), "ms", KEY_LIMIT)
+	past := e.sels[0].head - start
+	by_word := len(e.sels) == count && past > 0
+	for sel, i in e.sels {
+		if !by_word do break
+		by_word = sel.head == start + 100 * i + past
+	}
+	check(p, "Ctrl+Right moves each caret past its word", by_word)
+
+	handle_key_event(&left)
+	check(p, "Ctrl+Left puts them back", e.sels[count - 1].head == start + 100 * (count - 1))
 
 	// Home: all at the line's start, as it has no indentation
 	t = time.tick_now()
@@ -507,7 +526,7 @@ frame_cpu :: proc(f: Frame_Time) -> f64 {
 // The editor's whole text (temp)
 @(private = "file")
 whole_text :: proc(e: ^Editor) -> string {
-	return string(buffer.read_alloc(&e.buf, 0, buffer.length(&e.buf)))
+	return string(buffer.read_alloc(e.buf, 0, buffer.length(e.buf)))
 }
 
 
@@ -596,7 +615,7 @@ long_compare_make :: proc(e: ^Editor) {
 	// From the middle of the first tabs and CJK line into the second, carets
 	// after every sixth comma on both
 	half := len(wide) / 2 - len(wide) / 2 % len(WIDE_PIECE)
-	below := buffer.line_start(&e.buf, WIDE_LINE + 1)
+	below := buffer.line_start(e.buf, WIDE_LINE + 1)
 	append(&e.sels, textedit.Selection{wide_start + half, below + half + 30, -1})
 	for line_start in ([]int{wide_start, below}) {
 		for at, k in offsets_of(wide, ",") {

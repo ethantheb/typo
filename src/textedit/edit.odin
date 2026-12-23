@@ -16,9 +16,17 @@ sel_hi :: proc(s: Selection) -> int {return max(s.anchor, s.head)}
 
 
 // Sorts selections and merges any that overlap (or are identical carets),
-// keeping track of which one is primary
+// keeping track of which one is primary. Every way of setting carets ends here,
+// so one set from what was worked out for another text (a server's problem, a
+// place kept while the text got shorter) is put inside this one
 normalize :: proc(v: ^View) {
 	if len(v.sels) == 0 do return
+
+	length := buffer.length(v.buf)
+	for &s in v.sels {
+		s.anchor = clamp(s.anchor, 0, length)
+		s.head = clamp(s.head, 0, length)
+	}
 	if v.kind != nil && v.kind.snap != nil {
 		v.kind.snap(v)
 	}
@@ -102,35 +110,27 @@ selection_ranges :: proc(v: ^View) -> [][2]int {
 
 // --- Text helpers ------------------------------------------------------------------
 
-// Content of a line (without its line ending), capped at MAX_LINE_SCAN bytes
-line_text :: proc(v: ^View, line: int) -> (text: string, start: int) {
-	start = buffer.line_start(&v.buf, line)
-	end := min(buffer.line_end(&v.buf, line), start + MAX_LINE_SCAN)
-	return string(buffer.read_alloc(&v.buf, start, end)), start
-}
-
-
 // The content of the line holding `offset` (without its line ending), at most
 // MAX_LINE_SCAN bytes of it: on a longer line, a window centred on `offset`, so
 // `offset` is at the window's edge only at the line's
 line_text_at :: proc(v: ^View, offset: int) -> (text: string, start: int) {
-	line := buffer.offset_to_line(&v.buf, offset)
-	line_lo := buffer.line_start(&v.buf, line)
-	line_hi := buffer.line_end(&v.buf, line)
+	line := buffer.offset_to_line(v.buf, offset)
+	line_lo := buffer.line_start(v.buf, line)
+	line_hi := buffer.line_end(v.buf, line)
 
 	start = max(line_lo, min(offset, line_hi) - MAX_LINE_SCAN / 2)
 	end := min(line_hi, start + MAX_LINE_SCAN)
-	return string(buffer.read_alloc(&v.buf, start, end)), start
+	return string(buffer.read_alloc(v.buf, start, end)), start
 }
 
 
 // [lo, hi) of a whole line including its line break
 line_span :: proc(v: ^View, line: int) -> (lo, hi: int) {
-	lo = buffer.line_start(&v.buf, line)
-	if line + 1 < buffer.line_count(&v.buf) {
-		hi = buffer.line_start(&v.buf, line + 1)
+	lo = buffer.line_start(v.buf, line)
+	if line + 1 < buffer.line_count(v.buf) {
+		hi = buffer.line_start(v.buf, line + 1)
 	} else {
-		hi = buffer.length(&v.buf)
+		hi = buffer.length(v.buf)
 	}
 	return
 }
@@ -201,7 +201,7 @@ prev_boundary :: proc(v: ^View, offset: int) -> int {
 
 	buf: [4]u8
 	lo := max(offset - 4, 0)
-	b := buffer.read(&v.buf, lo, offset, buf[:])
+	b := buffer.read(v.buf, lo, offset, buf[:])
 	if b[len(b) - 1] == '\n' && len(b) >= 2 && b[len(b) - 2] == '\r' {
 		return offset - 2
 	}
@@ -212,11 +212,11 @@ prev_boundary :: proc(v: ^View, offset: int) -> int {
 
 
 next_boundary :: proc(v: ^View, offset: int) -> int {
-	n := buffer.length(&v.buf)
+	n := buffer.length(v.buf)
 	if offset >= n do return n
 
 	buf: [4]u8
-	b := buffer.read(&v.buf, offset, min(offset + 4, n), buf[:])
+	b := buffer.read(v.buf, offset, min(offset + 4, n), buf[:])
 	if b[0] == '\r' && len(b) >= 2 && b[1] == '\n' {
 		return offset + 2
 	}
@@ -253,20 +253,27 @@ is_word_byte :: proc(c: u8) -> bool {
 // The word around an offset (the one it is in, or ends), on its line, looking at
 // most `max_len` bytes each way; empty if there is none
 word_span :: proc(v: ^View, offset: int, max_len := 256) -> (lo, hi: int) {
-	line := buffer.offset_to_line(&v.buf, offset)
-	from := max(buffer.line_start(&v.buf, line), offset - max_len)
-	to := min(buffer.line_end(&v.buf, line), offset + max_len)
-	text := buffer.read_alloc(&v.buf, from, to)
+	at, first, last := line_around(v, offset)
+	first = max(first, at - max_len)
+	last = min(last, at + max_len)
 
-	a, b := word_bounds(string(text), offset - from)
-	return from + a, from + b
+	near := Near_Text{buf = v.buf}
+	lo, hi = at, at
+	for lo > first && is_word_byte(near_byte(&near, lo - 1)) {
+		lo -= 1
+	}
+	for hi < last && is_word_byte(near_byte(&near, hi)) {
+		hi += 1
+	}
+	return
 }
 
 
 // The word of `text` around `at` (the one it is in, or ends); empty there if
-// there is none
+// there is none. A place past the text counts as its end
 word_bounds :: proc(text: string, at: int) -> (lo, hi: int) {
-	lo, hi = at, at
+	lo = clamp(at, 0, len(text))
+	hi = lo
 	for lo > 0 && is_word_byte(text[lo - 1]) {
 		lo -= 1
 	}
@@ -278,56 +285,50 @@ word_bounds :: proc(text: string, at: int) -> (lo, hi: int) {
 
 
 // Word boundary left/right of `offset`, staying within the line unless already
-// at its edge (then it moves to the adjacent line)
-word_boundary :: proc(v: ^View, offset: int, dir: int) -> int {
-	text, start := line_text_at(v, offset)
-	i := clamp(offset - start, 0, len(text))
-
-	if dir < 0 {
-		if i <= 0 do return prev_boundary(v, offset)
-
-		for i > 0 && char_class(text[i - 1]) == .Space {
-			i -= 1
-		}
-		if i > 0 {
-			class := char_class(text[i - 1])
-			for i > 0 && char_class(text[i - 1]) == class {
-				i -= 1
-			}
-		}
-	} else {
-		if i >= len(text) do return next_boundary(v, offset)
-
-		for i < len(text) && char_class(text[i]) == .Space {
-			i += 1
-		}
-		if i < len(text) {
-			class := char_class(text[i])
-			for i < len(text) && char_class(text[i]) == class {
-				i += 1
-			}
-		}
+// at its edge (then it moves to the adjacent line). A command moving many
+// carets, in order, passes the same `walk` for all of them
+word_boundary :: proc(v: ^View, offset: int, dir: int, walk: ^Word_Walk = nil) -> int {
+	own: Word_Walk
+	w := walk
+	if w == nil {
+		own = word_walk(v)
+		w = &own
 	}
-	return start + i
+
+	at, first, last := line_around(v, offset)
+	if dir < 0 && at <= first {
+		return prev_boundary(v, offset)
+	}
+	if dir > 0 && at >= last {
+		return next_boundary(v, offset)
+	}
+
+	// Past the blanks, then the characters of one class after them
+	limit := dir < 0 ? first : last
+	i := class_edge(&w.near, at, limit, dir, .Space, &w.blanks)
+	if i == limit do return i
+
+	class := char_class(near_byte(&w.near, dir < 0 ? i - 1 : i))
+	return class_edge(&w.near, i, limit, dir, class, &w.word)
 }
 
 
 // The word (or run of punctuation/space) around offset, for double-click
 word_at :: proc(v: ^View, offset: int) -> (lo, hi: int) {
-	text, start := line_text_at(v, offset)
-	i := offset - start
-	if len(text) == 0 do return offset, offset
+	at, first, last := line_around(v, offset)
+	if first == last do return at, at
 
-	probe := min(i, len(text) - 1)
-	class := char_class(text[probe])
-	a, b := probe, probe
-	for a > 0 && char_class(text[a - 1]) == class {
-		a -= 1
+	near := Near_Text{buf = v.buf}
+	probe := min(at, last - 1)
+	class := char_class(near_byte(&near, probe))
+	lo, hi = probe, probe
+	for lo > first && char_class(near_byte(&near, lo - 1)) == class {
+		lo -= 1
 	}
-	for b < len(text) && char_class(text[b]) == class {
-		b += 1
+	for hi < last && char_class(near_byte(&near, hi)) == class {
+		hi += 1
 	}
-	return start + a, start + b
+	return
 }
 
 
@@ -366,13 +367,13 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 
 	// Replace each, with a caret after it
 	version := v.buf.version
-	buffer.begin(&v.buf, kind, now(), v.sels[:])
+	buffer.begin(v.buf, kind, now(), v.sels[:])
 	clear(&v.sels)
 	delta := 0
 	for r, i in merged {
 		lo, hi := r[0] + delta, r[1] + delta
 		t := merged_texts[i]
-		buffer.replace(&v.buf, lo, hi - lo, t)
+		buffer.replace(v.buf, lo, hi - lo, t)
 		caret := lo + len(t)
 		append(&v.sels, Selection{caret, caret, -1})
 		delta += len(t) - (hi - lo)
@@ -380,7 +381,7 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 
 	v.primary = primary
 	normalize(v)
-	buffer.end(&v.buf, v.sels[:])
+	buffer.end(v.buf, v.sels[:])
 	v.reveal = true
 
 	// Closers typing put move with the edits
@@ -391,6 +392,7 @@ apply :: proc(v: ^View, kind: buffer.Edit_Kind, ranges: [][2]int, texts: []strin
 		}
 		shift_closers(v, version, edits)
 	}
+	take_changes(v)
 }
 
 
@@ -435,7 +437,7 @@ apply_edits :: proc(
 
 	// The selections, unless the edits make them
 	version := v.buf.version
-	buffer.begin(&v.buf, kind, now(), v.sels[:])
+	buffer.begin(v.buf, kind, now(), v.sels[:])
 	switch {
 	case selects:
 		clear(&v.sels)
@@ -451,7 +453,7 @@ apply_edits :: proc(
 	delta := 0
 	for e in edits {
 		lo, hi := e.lo + delta, e.hi + delta
-		buffer.replace(&v.buf, lo, hi - lo, e.text)
+		buffer.replace(v.buf, lo, hi - lo, e.text)
 		if e.selects {
 			if e.primary do primary = len(v.sels)
 			append(&v.sels, Selection{lo + e.sel[0], lo + e.sel[1], -1})
@@ -463,9 +465,10 @@ apply_edits :: proc(
 		v.primary = primary >= 0 ? primary : nearest_selection(v, primary_head)
 	}
 	normalize(v)
-	buffer.end(&v.buf, v.sels[:])
+	buffer.end(v.buf, v.sels[:])
 	if reveal do v.reveal = true
 	if v.closers.count > 0 do shift_closers(v, version, edits)
+	take_changes(v)
 }
 
 
@@ -501,6 +504,39 @@ moved_offset :: proc(offset: int, edits: []Text_Edit) -> int {
 }
 
 
+// Moves a view's selections through edits another view of the same buffer made
+// (each in the text the ones before it left): a place before an edit stays,
+// one after it moves with the text, and one inside what it replaced goes to
+// the end of what it put there
+follow_changes :: proc(v: ^View, changes: []buffer.Change) {
+	if len(changes) == 0 || len(v.sels) == 0 {
+		return
+	}
+
+	for &s in v.sels {
+		for c in changes do s = selection_through(s, c)
+	}
+	forget_closers(v)
+	normalize(v)
+}
+
+
+// Where a selection goes through an edit made elsewhere (follow_changes)
+selection_through :: proc(s: Selection, c: buffer.Change) -> Selection {
+	return {moved_through(s.anchor, c), moved_through(s.head, c), s.col}
+}
+
+
+@(private = "file")
+moved_through :: proc(at: int, c: buffer.Change) -> int {
+	switch {
+	case at <= c.offset:            return at
+	case at >= c.offset + c.old_len: return at + c.new_len - c.old_len
+	}
+	return c.offset + c.new_len
+}
+
+
 // The time (ns) an edit is stamped with (buffer.begin), to tell which ones are
 // close enough to merge. Every edit to a view's buffer uses it
 now :: proc() -> u64 {
@@ -519,6 +555,7 @@ insert :: proc(v: ^View, text: string, kind := buffer.Edit_Kind.Typing) {
 // previous stop)
 delete_text :: proc(v: ^View, dir: int, word: bool, indent_stops := false) {
 	ranges := selection_ranges(v)
+	walk := word_walk(v)
 	for &r, i in ranges {
 		if r[0] != r[1] do continue
 
@@ -535,9 +572,9 @@ delete_text :: proc(v: ^View, dir: int, word: bool, indent_stops := false) {
 		}
 
 		if dir < 0 {
-			r[0] = word ? word_boundary(v, h, -1) : prev_boundary(v, h)
+			r[0] = word ? word_boundary(v, h, -1, &walk) : prev_boundary(v, h)
 		} else {
-			r[1] = word ? word_boundary(v, h, +1) : next_boundary(v, h)
+			r[1] = word ? word_boundary(v, h, +1, &walk) : next_boundary(v, h)
 		}
 	}
 	apply(v, .Deleting, ranges, {""})

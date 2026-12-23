@@ -161,7 +161,7 @@ type_text :: proc(v: ^View, text: string) {
 types_over :: proc(v: ^View, lang: ^Language_Editing, offset: int, c: u8) -> bool {
 	_, closes := pair_closed_by(lang, c)
 	if !closes do return false
-	if offset >= buffer.length(&v.buf) || buffer.byte_at(&v.buf, offset) != c {
+	if offset >= buffer.length(v.buf) || buffer.byte_at(v.buf, offset) != c {
 		return false
 	}
 
@@ -177,7 +177,7 @@ types_over :: proc(v: ^View, lang: ^Language_Editing, offset: int, c: u8) -> boo
 @(private = "file")
 escaped :: proc(v: ^View, offset: int) -> bool {
 	lo := max(offset - 64, 0)
-	before := buffer.read_alloc(&v.buf, lo, offset)
+	before := buffer.read_alloc(v.buf, lo, offset)
 	run := 0
 	for i := len(before) - 1; i >= 0 && before[i] == '\\'; i -= 1 {
 		run += 1
@@ -195,9 +195,9 @@ escaped :: proc(v: ^View, offset: int) -> bool {
 can_auto_close :: proc(v: ^View, lang: ^Language_Editing, p: Pair, offset: int) -> bool {
 	if !p.auto_close do return false
 
-	length := buffer.length(&v.buf)
+	length := buffer.length(v.buf)
 	if offset < length {
-		next := buffer.byte_at(&v.buf, offset)
+		next := buffer.byte_at(v.buf, offset)
 		space := next == ' ' || next == '\t' || next == '\r' || next == '\n'
 		if !space && strings.index_byte(lang.autoclose_before, next) < 0 {
 			return false
@@ -205,7 +205,7 @@ can_auto_close :: proc(v: ^View, lang: ^Language_Editing, p: Pair, offset: int) 
 	}
 
 	if p.open == p.close && offset > 0 {
-		prev := buffer.byte_at(&v.buf, offset - 1)
+		prev := buffer.byte_at(v.buf, offset - 1)
 		if prev == p.open do return false
 		if is_word_byte(prev) && !after_quote_prefix(v, lang, offset) {
 			return false
@@ -222,7 +222,7 @@ after_quote_prefix :: proc(v: ^View, lang: ^Language_Editing, offset: int) -> bo
 	if len(lang.quote_prefixes) == 0 do return false
 
 	lo, _ := word_span(v, offset, 4)
-	word := string(buffer.read_alloc(&v.buf, lo, offset))
+	word := string(buffer.read_alloc(v.buf, lo, offset))
 	for prefix in lang.quote_prefixes {
 		if strings.equal_fold(word, prefix) do return true
 	}
@@ -263,13 +263,13 @@ wrap_selections :: proc(v: ^View, lang: ^Language_Editing, c: u8) -> bool {
 @(private)
 pair_around :: proc(v: ^View, offset: int) -> (lo, hi: int, ok: bool) {
 	if !options.auto_close do return
-	if offset <= 0 || offset >= buffer.length(&v.buf) {
+	if offset <= 0 || offset >= buffer.length(v.buf) {
 		return
 	}
 	if closer_at(v, offset) < 0 do return
 
-	before := buffer.byte_at(&v.buf, offset - 1)
-	after := buffer.byte_at(&v.buf, offset)
+	before := buffer.byte_at(v.buf, offset - 1)
+	after := buffer.byte_at(v.buf, offset)
 	p := pair_opened_by(editing(v), before) or_return
 	if p.close != after do return
 	return offset - 1, offset + 1, true

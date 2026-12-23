@@ -6,7 +6,6 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import "buffer"
 import "git"
 import "process"
 
@@ -87,10 +86,10 @@ git_settle :: proc() {
 @(private)
 open_repo_editor :: proc(pane: ^Pane, path, text: string) -> ^Editor {
 	e := new(Editor)
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone(text))
+	editor_init_text(e, transmute([]u8)strings.clone(text))
 	e.status = .Text
 	e.kind = &TEXT_KIND
-	e.path = strings.clone(path)
+	document_set_path(e.doc, path)
 	append(&e.sels, Selection{0, 0, -1})
 
 	pane^ = {id = 901, content = e}

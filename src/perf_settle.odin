@@ -200,7 +200,9 @@ phase_diff_scroll_settle :: proc(p: ^Perf, frame: int) -> bool {
 	}
 	g.dt = 1.0 / 60
 
+	// Its editor scrolls it while it edits the file
 	scrolling := dv.scroll_y != dv.target_y || dv.glide != 0
+	if diff_editing(dv) do scrolling = editor_scrolling(dv.editor)
 	view := Settle_View {
 		name   = "a diff",
 		area   = dv.areas[.Right],
@@ -228,8 +230,7 @@ place_editor :: proc(data: rawptr, at: f64) {
 place_diff :: proc(data: rawptr, at: f64) {
 	dv := (^Diff_View)(data)
 	y := math.round(f64(diff_max_scroll_y(dv)) * at)
-	dv.scroll_y, dv.target_y = y, y
-	dv.glide = 0
+	diff_view_scroll_to(dv, y)
 }
 
 
@@ -260,7 +261,7 @@ settle_begin :: proc(scrolls: bit_set[Settle_Scroll]) {
 // One check for a view: every scroll it went through came to rest smoothly
 @(private = "file")
 settle_report :: proc(p: ^Perf, name: string) {
-	for f in settle.failures do fmt.println("   ", f)
+	for f in settle.failures do report_note("  %s", f)
 	check(p, fmt.tprintf("%s comes to rest smoothly", name), len(settle.failures) == 0)
 
 	for f in settle.failures do delete(f)

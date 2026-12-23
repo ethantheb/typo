@@ -161,7 +161,8 @@ lsp_hover_forget :: proc(e: ^Editor) {
 // The server's answer: the popup shows it, or closes if there is nothing to show
 lsp_hover_response :: proc(r: langs.Request, resp: lsp.Response) {
 	h := &g.lsp.hover
-	if !h.open || h.editor != request_editor(r) || h.request != r.id || h.client != r.client {
+	asked := request_of(r, h.editor)
+	if !h.open || !asked || h.request != r.id || h.client != r.client {
 		return
 	}
 	h.request = 0
@@ -226,8 +227,8 @@ pointer_char :: proc() -> (e: ^Editor, offset: int, ok: bool) {
 	}
 
 	for p in g.panes.open {
-		ed, is_editor := p.content.(^Editor)
-		if !is_editor || !pane_live(p) || ed.status != .Text || ed.kind.char_at == nil {
+		ed := pane_editor(p)
+		if ed == nil || !pane_live(p) || ed.status != .Text || ed.kind.char_at == nil {
 			continue
 		}
 

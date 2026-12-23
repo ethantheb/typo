@@ -25,16 +25,16 @@ name = "Agent: Ask about the selection"
 key = "command"
 type = "list"
 default = ["claude-agent-acp"]
-description = "The agent's program and its arguments: any agent that speaks the Agent Client Protocol"
+description = "Command that starts the agent, which must speak the Agent Client Protocol"
 
 [[settings]]
 key = "model"
 type = "string"
 default = ""
-description = "The model new and restored sessions use (\"haiku\", \"sonnet\", ...); empty for the agent's own"
+description = "Model to use, e.g. \"sonnet\". Empty uses the agent's default"
 
 [[settings]]
 key = "mode"
 type = "string"
 default = ""
-description = "The mode sessions start in (\"default\", \"acceptEdits\", \"plan\", ...); empty for the agent's own"
+description = "Mode sessions start in, e.g. \"plan\". Empty uses the agent's default"

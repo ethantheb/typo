@@ -1,6 +1,7 @@
 package editor
 
 import "core:fmt"
+import "core:sync"
 import "core:testing"
 
 import "gfx"
@@ -105,10 +106,138 @@ test_pane_rects :: proc(t: ^testing.T) {
 }
 
 
+// The Git pane opens as a column as tall as the work area on the sidebar's side;
+// diffs, files and terminals open beside it, a diff as wide as it can be
+@(test)
+test_git_and_diff_places :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved_panes, saved_w, saved_h := g.panes, g.window_w, g.window_h
+	saved_sidebar, saved_side := g.sidebar_visible, g.settings.sidebar_side
+	defer {
+		g.panes, g.window_w, g.window_h = saved_panes, saved_w, saved_h
+		g.sidebar_visible, g.settings.sidebar_side = saved_sidebar, saved_side
+	}
+
+	view: Git_View
+	e1, e2: Editor
+	terminal: Terminal
+	git_p := Pane{id = 1, content = &view}
+	a, b := Pane{id = 2, content = &e1}, Pane{id = 3, content = &e2}
+	term_p, diff := Pane{id = 4, content = &terminal}, Pane{id = 5}
+
+	Case :: struct {
+		side:       string,
+		w:          i32,
+		git, diff:  string, // the panes once the Git pane opened, then the diff
+		two, alone: string, // the diff with two editors; opened with only the Git pane
+	}
+	cases := [?]Case {
+		{"left", 1440, "(1|(2/4))", "(1|(5/4))", "(1|(5/((2|3)/4)))", "(1|5)"},
+		{"right", 1440, "((2/4)|1)", "((5/4)|1)", "((5/((2|3)/4))|1)", "(5|1)"},
+		{"left", 2400, "(1|(2/4))", "(1|(5/4))", "(1|((5|3)/4))", "(1|5)"},
+	}
+	for c in cases {
+		g.panes = {}
+		g.window_w, g.window_h, g.sidebar_visible = c.w, 900, false
+		g.settings.sidebar_side = c.side
+		root := &g.panes.root
+		append(&g.panes.open, &a, &b, &term_p, &git_p)
+		defer delete(g.panes.open)
+		defer free_tree(root^)
+
+		// A file, a terminal under it, then the Git pane
+		drop_apply(root, &a, place_for(&a))
+		g.panes.last_editor = &a
+		drop_apply(root, &term_p, place_for(&term_p))
+		drop_apply(root, &git_p, place_for_git())
+		expect_tree(t, root^, c.git)
+		layout_tile(root^, work_rect())
+		git_rect := tile_find(root^, &git_p).rect
+		testing.expect_value(t, git_rect.h, work_rect().h)
+		testing.expect(t, abs(git_rect.w - GIT_WIDTH) <= PANE_GAP, "the Git pane's width")
+
+		// A diff takes the editor's place, and gives it back
+		drop_apply(root, &diff, place_for_diff())
+		expect_tree(t, root^, c.diff)
+		drop_apply(root, &a, {kind = .Swap, target = &diff})
+
+		// With two editors side by side, in place of one only if it is wide enough
+		drop_apply(root, &b, place_beside(&b, nil))
+		drop_apply(root, &diff, place_for_diff())
+		expect_tree(t, root^, c.two)
+
+		// With the Git pane alone, whatever opens makes it a column
+		for p in ([?]^Pane{&a, &b, &term_p, &diff}) {
+			drop_apply(root, p, {kind = .Shelf})
+		}
+		drop_apply(root, &diff, place_for_diff())
+		expect_tree(t, root^, c.alone)
+		layout_tile(root^, work_rect())
+		git_w := tile_find(root^, &git_p).rect.w
+		testing.expect(t, abs(git_w - GIT_WIDTH) <= PANE_GAP, "the Git pane's width")
+	}
+}
+
+
+// Beside a terminal alone, a diff goes over it, or next to the Git pane where
+// both have room; files and terminals leave the Git pane's column as tall
+@(test)
+test_places_beside_git :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	saved_panes, saved_w, saved_h := g.panes, g.window_w, g.window_h
+	saved_sidebar, saved_side := g.sidebar_visible, g.settings.sidebar_side
+	defer {
+		g.panes, g.window_w, g.window_h = saved_panes, saved_w, saved_h
+		g.sidebar_visible, g.settings.sidebar_side = saved_sidebar, saved_side
+	}
+
+	view: Git_View
+	e: Editor
+	terminal: Terminal
+	git_p, a := Pane{id = 1, content = &view}, Pane{id = 2, content = &e}
+	term_p, diff := Pane{id = 4, content = &terminal}, Pane{id = 5}
+
+	g.panes = {}
+	g.window_w, g.window_h, g.sidebar_visible = 1440, 900, false
+	g.settings.sidebar_side = "left"
+	root := &g.panes.root
+	append(&g.panes.open, &git_p, &a, &term_p)
+	defer delete(g.panes.open)
+	defer free_tree(root^)
+
+	drop_apply(root, &git_p, place_for_git())
+	drop_apply(root, &term_p, place_for(&term_p))
+	expect_tree(t, root^, "(1|4)")
+	drop_apply(root, &diff, place_for_diff())
+	expect_tree(t, root^, "(1|(5/4))")
+	drop_apply(root, &diff, {kind = .Shelf})
+	drop_apply(root, &a, place_for(&a))
+	expect_tree(t, root^, "(1|(2/4))")
+	drop_apply(root, &a, {kind = .Shelf})
+
+	// A very wide window
+	g.window_w = 2400
+	drop_apply(root, &diff, place_for_diff())
+	expect_tree(t, root^, "(1|(5|4))")
+	drop_apply(root, &diff, {kind = .Shelf})
+
+	// The Git pane moved to the right, then over the terminal
+	drop_apply(root, &git_p, {kind = .Edge, side = .Right})
+	drop_apply(root, &diff, place_for_diff())
+	expect_tree(t, root^, "((5/4)|1)")
+	drop_apply(root, &diff, {kind = .Shelf})
+	drop_apply(root, &git_p, {kind = .Edge, side = .Top})
+	g.window_w = 1440
+	drop_apply(root, &diff, place_for_diff())
+	expect_tree(t, root^, "(5/(1/4))")
+}
+
+
 // A split keeps each side its least width where both fit, the Git pane's more
 // than an editor's; an area too narrow for both shares it in proportion
 @(test)
 test_pane_least_width :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
 	view: Git_View
 	git_p, b := Pane{id = 1, content = &view}, Pane{id = 2}
 	root: ^Tile

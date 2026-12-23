@@ -4,7 +4,6 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
-import "buffer"
 import "textedit"
 
 // Find in an editor: matching with each option, moving between matches, and
@@ -33,7 +32,7 @@ search :: proc(e: ^Editor, query: string, options: bit_set[Find_Option] = {}) {
 @(private = "file")
 open_on :: proc(pane: ^Pane, text: string) -> ^Editor {
 	e := new(Editor)
-	buffer.buffer_init(&e.buf, transmute([]u8)strings.clone(text))
+	editor_init_text(e, transmute([]u8)strings.clone(text))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	append(&e.sels, Selection{0, 0, -1})
@@ -47,7 +46,7 @@ open_on :: proc(pane: ^Pane, text: string) -> ^Editor {
 @(private = "file")
 close_on :: proc(e: ^Editor) {
 	find_close()
-	buffer.buffer_destroy(&e.buf)
+	editor_free_text(e)
 	delete(e.sels)
 	free(e)
 

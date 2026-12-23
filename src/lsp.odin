@@ -45,6 +45,14 @@ Lsp_Install :: struct {
 Open_Target :: union {
 	int,
 	Lsp_Target,
+	Line_Column,
+}
+
+// A 1-based line and column (in characters) as Go to line takes them, 0 for
+// the line's start (typo file:line:column)
+Line_Column :: struct {
+	line:   int,
+	column: int,
 }
 
 Lsp_Target :: struct {
@@ -134,10 +142,29 @@ editor_on_servers :: proc(e: ^Editor) -> bool {
 }
 
 
-// The editor a request was about, or nil (a request about the workspace)
+// The editor a request was about, or nil (a request about the workspace): its
+// document's own view
 request_editor :: proc(r: langs.Request) -> ^Editor {
 	if r.doc == nil do return nil
-	return container_of(r.doc, Editor, "lsp")
+	return container_of(r.doc, Document, "lsp").views[0]
+}
+
+
+// Whether a request was about a view's document: an answer for any of a
+// document's views is for the view that asked (which the feature keeps)
+request_of :: proc(r: langs.Request, e: ^Editor) -> bool {
+	return e != nil && r.doc != nil && r.doc == &e.lsp
+}
+
+
+// The view to show an answer in: the focused one if it is of the request's
+// document, else the document's own
+@(private = "file")
+answer_view :: proc(r: langs.Request) -> ^Editor {
+	if e := focused_editor(); request_of(r, e) {
+		return e
+	}
+	return request_editor(r)
 }
 
 
@@ -156,23 +183,28 @@ langs_config :: proc() -> langs.Config {
 @(private = "file")
 open_documents :: proc() -> []^langs.Doc {
 	docs := make([dynamic]^langs.Doc, context.temp_allocator)
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if !is_editor || !editor_on_servers(e) {
-			continue
-		}
+	for d in all_documents() {
+		e := d.views[0]
+		if !editor_on_servers(e) do continue
 
-		e.lsp.view = &e.tv
-		append(&docs, &e.lsp)
+		if d.lsp.view == nil do d.lsp.view = &e.tv
+		append(&docs, &d.lsp)
 	}
 	return docs[:]
 }
 
 
-// A document is closing: nothing may point at its editor
+// A document is closing: nothing may point at its views
 @(private = "file")
 doc_closing :: proc(d: ^langs.Doc) {
-	e := container_of(d, Editor, "lsp")
+	for e in container_of(d, Document, "lsp").views {
+		lsp_view_closing(e)
+	}
+}
+
+
+// A view is closing: nothing may point at it
+lsp_view_closing :: proc(e: ^Editor) {
 	lsp_hover_forget(e)
 	lsp_completion_forget(e)
 	lsp_rename_forget(e)
@@ -418,7 +450,7 @@ lsp_go_to_definition :: proc(e: ^Editor, offset: int) -> bool {
 definition_response :: proc(r: langs.Request, resp: lsp.Response) {
 	places, _ := resp.result.([]lsp.Place)
 	if resp.error != "" || len(places) == 0 {
-		lsp_hover_message(request_editor(r), r.offset, "No definition found")
+		lsp_hover_message(answer_view(r), r.offset, "No definition found")
 		return
 	}
 
@@ -531,10 +563,11 @@ apply_open_target :: proc(e: ^Editor, target: Open_Target) {
 	// the server read them
 	offset: int
 	switch t in target {
-	case int:        offset = t
-	case Lsp_Target: offset = lsp.offset_at(&e.buf, t.position, t.encoding, .Raw)
+	case int:         offset = t
+	case Lsp_Target:  offset = lsp.offset_at(e.buf, t.position, t.encoding, .Raw)
+	case Line_Column: offset = goto_offset(e.buf, t.line, t.column)
 	}
-	offset = clamp(offset, 0, buffer.length(&e.buf))
+	offset = clamp(offset, 0, buffer.length(e.buf))
 
 	textedit.show_caret(e, false)
 	textedit.set_single_selection(e, {offset, offset, -1})

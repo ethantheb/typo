@@ -71,7 +71,7 @@ FIND_COMMANDS :: bit_set[Command]{
 // on one line. Returns false if no pane is focused
 find_open :: proc() -> bool {
 	p := g.panes.focused
-	if p == nil || !(is_editor(p) || is_terminal(p)) {
+	if p == nil || !(searched_editor(p) != nil || is_terminal(p)) {
 		return false
 	}
 
@@ -85,11 +85,11 @@ find_open :: proc() -> bool {
 	f.typing = true
 
 	// The selection becomes the query
-	if e, ok := p.content.(^Editor); ok && e.status == .Text {
+	if e := searched_editor(p); e != nil && e.status == .Text {
 		s := e.sels[e.primary]
 		lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
 		if lo < hi && hi - lo < 1000 {
-			text := string(buffer.read_alloc(&e.buf, lo, hi))
+			text := string(buffer.read_alloc(e.buf, lo, hi))
 			if !strings.contains_any(text, "\r\n") {
 				line_edit_set(&f.edit, text, 0, len(text))
 			}
@@ -162,11 +162,22 @@ find_frame :: proc() {
 	// stays on its pane until the field is clicked or Find runs elsewhere
 	if f.pane != g.panes.focused do f.typing = false
 
-	switch c in f.pane.content {
-	case ^Editor:   find_editor_frame(f, c)
-	case ^Terminal: find_term_frame(f, c)
-	case ^Git_View, ^Diff_View, ^Plugin_View: // find_open refuses them
+	if e := searched_editor(f.pane); e != nil {
+		find_editor_frame(f, e)
+	} else if t, ok := f.pane.content.(^Terminal); ok {
+		find_term_frame(f, t)
 	}
+}
+
+
+// The editor a pane's find searches: a file's, or a diff's side while it is
+// one; nil for a terminal and panes find refuses
+@(private = "file")
+searched_editor :: proc(p: ^Pane) -> ^Editor {
+	if dv, is_diff := p.content.(^Diff_View); is_diff && !diff_editing(dv) {
+		return nil
+	}
+	return pane_editor(p)
 }
 
 
@@ -175,11 +186,10 @@ find_busy :: proc() -> bool {
 	f := &g.find
 	if !f.open do return false
 
-	switch c in f.pane.content {
-	case ^Editor:   return !f.done && !f.invalid && f.query != ""
-	case ^Terminal: return find_term_busy(f)
-	case ^Git_View, ^Diff_View, ^Plugin_View:
+	if searched_editor(f.pane) != nil {
+		return !f.done && !f.invalid && f.query != ""
 	}
+	if is_terminal(f.pane) do return find_term_busy(f)
 	return false
 }
 
@@ -223,17 +233,13 @@ find_restart :: proc(f: ^Find, jump: bool) {
 	f.jump = jump
 	f.anchor = 0
 
-	switch c in f.pane.content {
-	case ^Editor:
-		if c.status != .Text do return
-		f.version = c.buf.version
-		f.anchor = textedit.sel_lo(c.sels[c.primary])
+	if e := searched_editor(f.pane); e != nil {
+		if e.status != .Text do return
+		f.version = e.buf.version
+		f.anchor = textedit.sel_lo(e.sels[e.primary])
 		f.invalid = .Regex in f.options && !regex_compiles(f.query, f.options)
-
-	case ^Terminal:
-		find_term_restart(f, c)
-
-	case ^Git_View, ^Diff_View, ^Plugin_View:
+	} else if t, ok := f.pane.content.(^Terminal); ok {
+		find_term_restart(f, t)
 	}
 }
 
@@ -307,7 +313,7 @@ find_scan :: proc(f: ^Find, e: ^Editor) {
 		return
 	}
 
-	length := buffer.length(&e.buf)
+	length := buffer.length(e.buf)
 	if .Regex in f.searched {
 		find_scan_regex(f, e, length)
 	} else {
@@ -331,7 +337,7 @@ find_scan_plain :: proc(f: ^Find, e: ^Editor, length: int) {
 	read_lo := max(from - 1, 0)
 	read_hi := min(to + len(f.query) + 1, length)
 
-	text := buffer.read_alloc(&e.buf, read_lo, read_hi)
+	text := buffer.read_alloc(e.buf, read_lo, read_hi)
 	query := f.query
 	if .Match_Case not_in f.searched {
 		ascii_lower(text)
@@ -374,7 +380,7 @@ find_scan_plain :: proc(f: ^Find, e: ^Editor, length: int) {
 // spans lines within one slice
 @(private = "file")
 find_scan_regex :: proc(f: ^Find, e: ^Editor, length: int) {
-	b := &e.buf
+	b := e.buf
 	from := f.scanned
 	to := min(from + FIND_REGEX_BYTES, length)
 	if to < length {
@@ -460,12 +466,10 @@ find_step :: proc(dir: int) -> bool {
 	f := &g.find
 	if !f.open do return false
 
-	switch c in f.pane.content {
-	case ^Editor:
-		find_editor_step(f, c, dir)
-	case ^Terminal:
-		find_term_step(f, c, dir)
-	case ^Git_View, ^Diff_View, ^Plugin_View:
+	if e := searched_editor(f.pane); e != nil {
+		find_editor_step(f, e, dir)
+	} else if t, ok := f.pane.content.(^Terminal); ok {
+		find_term_step(f, t, dir)
 	}
 	return true
 }
@@ -521,7 +525,7 @@ find_run_command :: proc(cmd: Command) -> bool {
 		return find_step(cmd == .Find_Next ? +1 : -1)
 
 	case .Find_Match_Case, .Find_Whole_Word, .Find_Regex:
-		if !f.open || !is_editor(f.pane) {
+		if !f.open || searched_editor(f.pane) == nil {
 			return false
 		}
 		option := Find_Option.Match_Case
@@ -543,7 +547,7 @@ find_handle_event :: proc(event: ^sdl.Event) -> bool {
 
 	if !find_has_keys() {
 		escape := event.type == .KEY_DOWN && event.key.key == sdl.K_ESCAPE
-		in_editor := f.pane == g.panes.focused && is_editor(f.pane)
+		in_editor := f.pane == g.panes.focused && searched_editor(f.pane) != nil
 		if escape && in_editor {
 			find_close()
 			return true
@@ -683,7 +687,7 @@ find_toggle :: proc(
 	cmd: Command,
 ) {
 	f := &g.find
-	available := is_editor(f.pane)
+	available := searched_editor(f.pane) != nil
 	on := available && option in f.options
 
 	fill: clay.Color
@@ -739,12 +743,9 @@ find_status :: proc(f: ^Find) -> string {
 // The number of matches, the current one (or -1), and whether that is all
 @(private = "file")
 find_counts :: proc(f: ^Find) -> (total, current: int, complete: bool) {
-	switch c in f.pane.content {
-	case ^Editor:
+	if searched_editor(f.pane) != nil {
 		return len(f.matches), f.current, f.done && !f.capped
-	case ^Terminal:
-		return find_term_counts(f)
-	case ^Git_View, ^Diff_View, ^Plugin_View:
 	}
+	if is_terminal(f.pane) do return find_term_counts(f)
 	return
 }

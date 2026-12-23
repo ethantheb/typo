@@ -152,11 +152,8 @@ rename_landed :: proc(r: Rename_Result) {
 	}
 
 	// Open files take in their new path (language, highlighter, the watcher)
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && path_within(e.path, r.to) {
-			editor_path_changed(e)
-		}
+	for d in all_documents() {
+		if path_within(d.file, r.to) do editor_path_changed(d.views[0])
 	}
 
 	// So do the Markdown modes chosen this session
@@ -178,23 +175,21 @@ rename_landed :: proc(r: Rename_Result) {
 }
 
 
-// Open files inside `from` take the path they have inside `to`
+// Open files inside `from` take the path they have inside `to`, and so do the
+// diffs of their work tree versions
 @(private = "file")
 editors_moved :: proc(from, to: string) {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if !is_editor || !path_within(e.path, from) {
-			continue
-		}
+	for d in all_documents() {
+		if !path_within(d.file, from) do continue
 
-		rest := e.path[len(from):]
-		renamed := strings.concatenate({to, rest})
-		real := moved_real(e.real, from, to, rest)
-		delete(e.path)
-		e.path = renamed
-		delete(e.real)
-		e.real = real
+		rest := d.file[len(from):]
+		renamed := strings.concatenate({to, rest}, context.temp_allocator)
+		real := moved_real(d.real, from, to, rest)
+		document_set_path(d, renamed)
+		delete(d.real)
+		d.real = real
 	}
+	diff_views_moved(from, to)
 }
 
 
@@ -283,16 +278,21 @@ path_deleted :: proc(path: string) {
 	recent_forget(&g.recent, path)
 	project_pins_forget(path)
 
-	// Close the files that were inside it
+	// Close the files that were inside it, and the diffs of their work tree
+	// versions, whose editors would write them again
 	for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
 		if i >= len(g.panes.open) do continue
 
 		pane := g.panes.open[i]
-		e, is_editor := pane.content.(^Editor)
-		if is_editor && path_within(e.path, path) {
-			pane_close(pane, ask = false)
+		switch c in pane.content {
+		case ^Editor:
+			if path_within(c.path, path) do pane_close(pane, ask = false)
+		case ^Diff_View:
+			if diff_of_work_tree(c, path) do pane_close(pane, ask = false)
+		case ^Terminal, ^Git_View, ^Plugin_View:
 		}
 	}
+	staged_diffs_let_go(path, deleted = true)
 
 	workspace_refresh(&g.workspace)
 	finder_invalidate()

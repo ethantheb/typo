@@ -44,6 +44,7 @@ Persist_Step :: enum {
 @(private = "file")
 pp: struct {
 	sandbox:  herdr.Sandbox,
+	shell:    string, // owned; the shell setting before the phase
 	step:     Persist_Step,
 	since:    time.Tick,
 	pane:     ^Pane,
@@ -206,9 +207,19 @@ phase_persistent_terminal :: proc(p: ^Perf, frame: int) -> bool {
 persist_phase_start :: proc(p: ^Perf) -> bool {
 	ok, why := herdr.sandbox_begin(&pp.sandbox, "typo-herdr-perf")
 	if !ok {
-		fmt.printfln("  skipped: %s", why)
+		report_note("skipped: %s", why)
 		return true
 	}
+
+	// The app's client reaches the session it is started in: one of its own
+	persist_destroy()
+	persist_init()
+
+	// The shell whose commands the phase types
+	shell := &g.settings.user.terminal_shell
+	pp.shell = strings.clone(shell^)
+	set_string(shell, ODIN_OS == .Windows ? "cmd.exe /q /k prompt $G" : "/bin/sh")
+	settings_resolve(&g.settings)
 
 	// New terminals run in herdr-core while the pane opens
 	set_string(&g.settings.terminal_backend, "herdr")
@@ -227,7 +238,16 @@ persist_phase_start :: proc(p: ^Perf) -> bool {
 @(private = "file")
 persist_phase_end :: proc() -> bool {
 	if pp.pane != nil do pane_close(pp.pane, ask = false)
+
+	// The client goes before its core does, and starts again outside the
+	// session, where nothing in the suite makes it connect
+	persist_destroy()
 	herdr.sandbox_end(&pp.sandbox)
+	persist_init()
+
+	set_string(&g.settings.user.terminal_shell, pp.shell)
+	settings_resolve(&g.settings)
+	delete(pp.shell)
 	delete(pp.address)
 	delete(pp.core_id)
 	pp = {}

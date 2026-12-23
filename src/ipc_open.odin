@@ -18,6 +18,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -31,8 +32,31 @@ remote: struct {
 	server:  ipc.Server,
 	running: bool,
 	mutex:   sync.Mutex,
-	queue:   [dynamic][]string, // owned; each request's files, from the server's thread
-	raise:   bool,              // another typo asked this window to come to the front
+	queue:   [dynamic]Queued_Open, // each request's files, from the server's thread
+	raise:   bool,                 // another typo asked this window to come to the front
+}
+
+// Files a typo started in a terminal asked to open
+Queued_Open :: struct {
+	paths:  []string,    // owned
+	places: []ipc.Place, // owned; one per path, or none
+	wait:   ^ipc.Slot,   // typo --wait: filled once their panes have closed
+
+	// The user is asked first (files_ask), and who sent them
+	ask:    bool,
+	caller: Control_Caller,
+	known:  bool, // the caller is one of this window's
+}
+
+// typo --wait: the panes a waiting typo opened, its slot filled once all of
+// them have closed (UI thread)
+@(private = "file")
+waiters: [dynamic]Waiter
+
+@(private = "file")
+Waiter :: struct {
+	panes: []u32, // owned; Pane.id, which a closed pane's file never gets back
+	slot:  ^ipc.Slot,
 }
 
 // Lists this window's endpoint under its project, off the UI thread
@@ -52,6 +76,7 @@ registry: struct {
 // Starts listening for typo started in this window's terminals: files to open,
 // and control requests (control.odin)
 ipc_init :: proc() {
+	permissions_publish()
 	remote.running = ipc.server_start(&remote.server, answer_request, nil, control_answer)
 	if remote.running {
 		// Its own temp allocator
@@ -76,10 +101,15 @@ ipc_destroy :: proc() {
 	delete(registry.shown)
 	registry = {}
 
+	// The waiting typo's are let go as the window closes
+	for w in waiters do waiter_release(w)
+	delete(waiters)
+	waiters = {}
+
 	if remote.running do ipc.server_stop(&remote.server)
 	control_destroy()
 
-	for paths in remote.queue do delete_paths(paths)
+	for q in remote.queue do queued_open_destroy(q)
 	delete(remote.queue)
 	remote = {}
 }
@@ -159,29 +189,72 @@ registry_follow :: proc() {
 // others can't (or answers a raise)
 @(private = "file")
 answer_request :: proc(req: ipc.Request, userdata: rawptr) -> ipc.Reply {
+	// Who asks, and whether they may: a raise is another typo's, unless it comes
+	// from one of this window's callers
+	access, caller, known := files_access(req.caller)
+	if access == .Deny && (known || req.command == .Open) {
+		messages := make([]string, 1, context.temp_allocator)
+		messages[0] = files_denied(caller, known)
+		return {ok = false, messages = messages}
+	}
 	if req.command == .Raise do return answer_raise(req.paths[0])
 
 	accepted := make([dynamic]string)
+	places: [dynamic]ipc.Place // only if it has any
 	problems := make([dynamic]string, context.temp_allocator)
-	for path in req.paths {
-		problem := open_problem(path)
+	for path, i in req.paths {
+		problem: string
+		if caller.origin == .Agent && known {
+			problem = agent_path_problem(path)
+		}
+		if problem == "" do problem = open_problem(path)
 		if problem != "" {
 			append(&problems, fmt.tprintf("%s: %s", path, problem))
 			continue
 		}
 		append(&accepted, strings.clone(path))
+		if i < len(req.places) do append(&places, req.places[i])
+	}
+
+	// Waiting for files of which some can't open would wait for less than
+	// was asked, and the user is asked only about all they can be shown: none
+	// open
+	_, fits := files_shown(accepted[:])
+	too_long := access == .Ask && !fits
+	if too_long do append(&problems, "too many files to ask the user about at once")
+	if too_long || req.wait && len(problems) > 0 {
+		for path in accepted do delete(path)
+		clear(&accepted)
 	}
 
 	// The UI thread takes them next frame
-	if len(accepted) > 0 {
-		sync.guard(&remote.mutex)
-		append(&remote.queue, accepted[:])
-		wake_main_loop(nil)
-	} else {
+	all_open := len(problems) == 0
+	if access == .Ask && len(accepted) > 0 {
+		append(&problems, "typo is asking the user whether to open this")
+	}
+	reply := ipc.Reply{ok = all_open, messages = problems[:]}
+	if len(accepted) == 0 {
 		delete(accepted)
+		delete(places)
+		return reply
 	}
 
-	return {ok = len(problems) == 0, messages = problems[:]}
+	q := Queued_Open {
+		paths  = accepted[:],
+		places = places[:],
+		ask    = access == .Ask,
+		caller = caller,
+		known  = known,
+	}
+	if req.wait {
+		q.wait = ipc.slot_new() // held by the connection too, through the reply
+		reply.wait = q.wait
+	}
+
+	sync.guard(&remote.mutex)
+	append(&remote.queue, q)
+	wake_main_loop(nil)
+	return reply
 }
 
 
@@ -220,6 +293,7 @@ open_problem :: proc(path: string) -> string {
 ipc_frame :: proc() {
 	registry_follow()
 	control_frame()
+	waiters_frame()
 	if g.pending != nil do return
 
 	sync.guard(&remote.mutex)
@@ -228,10 +302,16 @@ ipc_frame :: proc() {
 		defer_action(Open_Files{raise = true})
 		return
 	}
-	if len(remote.queue) == 0 do return
+	if len(remote.queue) == 0 || queue_held() {
+		return
+	}
 
-	paths := pop_front(&remote.queue)
-	defer_action(Open_Files{paths = paths, raise = true})
+	q := pop_front(&remote.queue)
+	if q.ask {
+		files_ask(q)
+		return
+	}
+	defer_action(Open_Files{paths = q.paths, places = q.places, raise = true, wait = q.wait})
 }
 
 
@@ -240,7 +320,106 @@ ipc_busy :: proc() -> bool {
 	if control_busy() do return true
 
 	sync.guard(&remote.mutex)
-	return remote.raise || len(remote.queue) > 0
+	return remote.raise || len(remote.queue) > 0 && !queue_held()
+}
+
+
+// Whether the next files wait to ask the user, who is asked something else
+@(private = "file")
+queue_held :: proc() -> bool {
+	return remote.queue[0].ask && user_decides()
+}
+
+
+// The user allowed files to open (files_ask): they are next
+files_approved :: proc(q: Queued_Open) {
+	q := q
+	q.ask = false
+
+	sync.guard(&remote.mutex)
+	inject_at(&remote.queue, 0, q)
+	wake_main_loop(nil)
+}
+
+
+// Frees files that won't open; a typo waiting for them is answered
+queued_open_destroy :: proc(q: Queued_Open) {
+	open_files_destroy({paths = q.paths, places = q.places, wait = q.wait})
+}
+
+
+// --- Opening ------------------------------------------------------------------------
+
+// Opens the files of the command line or a typo in a terminal, each in a new
+// pane beside the one before, at its place if it has one (when its text is
+// there). With a wait, the waiting typo is answered once they have all closed
+// (waiters_frame). Takes what `a` owns
+open_files_apply :: proc(a: Open_Files) {
+	if a.terminal do panes_new_terminal()
+
+	opened := make([dynamic]u32, context.temp_allocator)
+	beside: ^Pane
+	for path, i in a.paths {
+		beside = panes_open_file_beside(path, beside)
+		append(&opened, beside.id)
+
+		place := i < len(a.places) ? a.places[i] : {}
+		e, is_file := beside.content.(^Editor)
+		if is_file && place != {} {
+			editor_when_ready(e, {target = Line_Column{place.line, place.column}})
+		}
+	}
+
+	if a.wait != nil {
+		append(&waiters, Waiter{slice.clone(opened[:]), a.wait})
+	}
+	delete_paths(a.paths)
+	delete(a.places)
+}
+
+
+// Frees what an Open_Files owns; a typo waiting for its files is answered
+open_files_destroy :: proc(a: Open_Files) {
+	delete_paths(a.paths)
+	delete(a.places)
+	if a.wait != nil do waiter_release({slot = a.wait})
+}
+
+
+// Answers each waiting typo whose files' panes have all closed (or that went
+// away)
+@(private = "file")
+waiters_frame :: proc() {
+	#reverse for w, i in waiters {
+		open := false
+		for id in w.panes {
+			if pane_by_id(id) != nil do open = true
+		}
+		if open && !ipc.slot_abandoned(w.slot) {
+			continue
+		}
+		waiter_release(w)
+		ordered_remove(&waiters, i)
+	}
+}
+
+
+// Tells a waiting typo its files closed, and lets go of the waiter
+@(private = "file")
+waiter_release :: proc(w: Waiter) {
+	_ = ipc.slot_fill(w.slot, .Ok, "")
+	ipc.slot_release(w.slot)
+	delete(w.panes)
+}
+
+
+// The open pane with this id, if any
+@(private = "file")
+pane_by_id :: proc(id: u32) -> ^Pane {
+	for p in g.panes.open {
+		if p.id == id do return p
+	}
+	return nil
 }
 
 

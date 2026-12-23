@@ -19,3 +19,8 @@ frame_platform_gap :: proc() {}
 frame_platform_hit :: proc(p: [2]f32) -> (Frame_Hit, bool) {
 	return .Client, false
 }
+
+
+frame_platform_press :: proc(p: [2]f32, right: bool) -> bool {
+	return false
+}

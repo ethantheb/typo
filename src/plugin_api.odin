@@ -7,7 +7,8 @@ package editor
 // the manifest must grant to make it at all, and its `run` applies the rules
 // that depend on the arguments. Checks that need the disk (where a path really
 // leads) run before the call is handed over, on the plugin's thread
-// (`prepare`, through plugins.env). Every call has a prepare: the plugin's
+// (`prepare`, through plugins.env), once `api_prepare` checked the capability
+// too, so a call that can't be made looks at nothing. Every call has a prepare: the plugin's
 // JSON is decoded there into the fields the call takes, each within its size,
 // and encoded again, so the UI thread reads only those few bytes, and what a
 // prepare adds can't come from the plugin. While the user is being asked
@@ -27,6 +28,7 @@ import "buffer"
 import "ipc"
 import "lsp"
 import "plugins"
+import "safejson"
 import "textedit"
 
 
@@ -264,8 +266,7 @@ api_run :: proc(p: ^plugins.Plugin, name, args: string) -> (ok: bool, result: st
 	for call in API {
 		if call.name != name do continue
 
-		if !api_granted(p, call.cap) {
-			why := fmt.tprintf("%s needs the %s capability", name, API_CAP_NAMES[call.cap])
+		if why := api_refused(p, call); why != "" {
 			return false, ipc.json_string(why)
 		}
 		out, problem := call.run(p, args)
@@ -277,12 +278,27 @@ api_run :: proc(p: ^plugins.Plugin, name, args: string) -> (ok: bool, result: st
 
 
 // From a plugin's thread (plugins.env): the call's arguments decoded there,
-// checked (the disk too) and encoded again; or why the call can't go
+// checked (the disk too) and encoded again; or why the call can't go. Its
+// capability comes first: nothing looks at the disk for a call that can't go
 api_prepare :: proc(p: ^plugins.Plugin, name, args: string) -> (out: string, problem: string) {
 	for call in API {
-		if call.name == name do return call.prepare(p, args)
+		if call.name != name do continue
+
+		if why := api_refused(p, call); why != "" {
+			return "", why
+		}
+		return call.prepare(p, args)
 	}
 	return "", fmt.tprintf("typo has no call %q", plugins.utf8_cut(name, NAME_ARG_MAX))
+}
+
+
+// Why the plugin can't make a call at all (temp): the capability it lacks, or
+// "". The manifest doesn't change while the plugin runs, so any thread asks
+@(private = "file")
+api_refused :: proc(p: ^plugins.Plugin, call: Api_Call) -> string {
+	if api_granted(p, call.cap) do return ""
+	return fmt.tprintf("%s needs the %s capability", call.name, API_CAP_NAMES[call.cap])
 }
 
 
@@ -386,7 +402,7 @@ api_notice_ready :: proc() -> bool {
 // JSON5), never parsing text nested past JSON_DEPTH_MAX
 @(private)
 json_valid :: proc(text: string) -> bool {
-	_, too_deep := plugins.json_scan(text, JSON_DEPTH_MAX)
+	_, too_deep := safejson.scan(text, JSON_DEPTH_MAX)
 	if too_deep do return false
 
 	p := json.make_parser(text, .JSON, false, mem.nil_allocator())
@@ -510,7 +526,7 @@ api_editor_current :: proc(p: ^plugins.Plugin, args: string) -> (result, problem
 		s := e.sels[e.primary]
 		lo := textedit.sel_lo(s)
 		hi := min(textedit.sel_hi(s), lo + SELECTION_MAX + 4)
-		text := string(buffer.read_alloc(&e.buf, lo, hi))
+		text := string(buffer.read_alloc(e.buf, lo, hi))
 		out.selection = plugins.utf8_cut(text, SELECTION_MAX)
 	}
 	return api_result(out), ""
@@ -538,19 +554,11 @@ prepare_open_file :: proc(p: ^plugins.Plugin, args: string) -> (out: string, pro
 		return "", "panes.open takes {path}"
 	}
 
-	// A path relative to the project, to a file on this computer
-	root := plugin_api_root()
-	path, why := plugin_full_path(root, a.path)
+	// Where it really is, then whether a file can be there
+	real, why := plugin_real_path(p, a.path)
 	if why != "" do return "", why
-	if reason := open_problem(path); reason != "" {
+	if reason := open_problem(real); reason != "" {
 		return "", fmt.tprintf("%s: %s", a.path, reason)
-	}
-
-	// Inside the project, where it really is
-	real := resolved_path(path)
-	if p.manifest.caps.fs != .Any {
-		inside := root != "" && path_within(real, resolved_path(root))
-		if !inside do return "", `opening a file outside the project needs fs = "any"`
 	}
 
 	a.path = real
@@ -705,7 +713,7 @@ Command_Args :: struct {
 
 
 // On the plugin's thread: the command, with the project's folder and where it
-// really leads, for the file it may change
+// really leads for a plugin with `fs`, for the file it may change
 @(private = "file")
 prepare_command :: proc(p: ^plugins.Plugin, args: string) -> (out: string, problem: string) {
 	a: struct {
@@ -715,7 +723,9 @@ prepare_command :: proc(p: ^plugins.Plugin, args: string) -> (out: string, probl
 		return "", "commands.run takes {command}"
 	}
 
-	return api_result(Command_Args{command = a.command, reach = project_reach()}), ""
+	out_args := Command_Args{command = a.command}
+	if api_granted(p, .Fs) do out_args.reach = project_reach()
+	return api_result(out_args), ""
 }
 
 
@@ -860,7 +870,9 @@ api_terminal_run :: proc(p: ^plugins.Plugin, args: string) -> (result, problem: 
 		return "", why
 	}
 
+	// One whose processes may use typo ctl may be running it for them
 	pane := panes_run_in_terminal(a.command, a.cwd)
+	if p.manifest.caps.control do pane.content.(^Terminal).origin = .Agent
 	return fmt.tprintf(`{{"pane":"p%d"}}`, pane.id), ""
 }
 

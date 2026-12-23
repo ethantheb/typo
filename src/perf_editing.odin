@@ -1,6 +1,5 @@
 package editor
 
-import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:strconv"
@@ -52,10 +51,10 @@ phase_carets_while_parsing :: proc(p: ^Perf, frame: int) -> bool {
 		syntax.parse_budget_override = 0
 
 		// A caret at a line's end every so many lines
-		lines := buffer.line_count(&e.buf)
+		lines := buffer.line_count(e.buf)
 		clear(&e.sels)
 		for k in 0 ..< CARETS {
-			at := buffer.line_end(&e.buf, 10 + k * (lines - 20) / CARETS)
+			at := buffer.line_end(e.buf, 10 + k * (lines - 20) / CARETS)
 			append(&e.sels, textedit.Selection{at, at, -1})
 		}
 		e.primary = 0
@@ -97,10 +96,11 @@ phase_carets_while_parsing :: proc(p: ^Perf, frame: int) -> bool {
 phase_all_occurrences :: proc(p: ^Perf, frame: int) -> bool {
 	text := strings.repeat("word and ", 2 * textedit.MAX_OCCURRENCES)
 
-	v: textedit.View
-	buffer.buffer_init(&v.buf, transmute([]u8)text)
+	text_buf: buffer.Buffer
+	v := textedit.View{buf = &text_buf}
+	buffer.buffer_init(v.buf, transmute([]u8)text)
 	defer {
-		buffer.buffer_destroy(&v.buf)
+		buffer.buffer_destroy(v.buf)
 		delete(v.sels)
 	}
 	append(&v.sels, textedit.Selection{1, 1, -1})
@@ -231,7 +231,7 @@ ruler_at :: proc(p: ^Perf, e: ^Editor, col: int) -> bool {
 		}
 	}
 	if best_count < h / 3 {
-		fmt.printfln("  ruler: %d of %d pixels at best", best_count, h)
+		report_note("ruler: %d of %d pixels at best", best_count, h)
 		return false
 	}
 

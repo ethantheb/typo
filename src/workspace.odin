@@ -122,7 +122,17 @@ workspace_toggle :: proc(ws: ^Workspace, index: int) {
 		load_children(ws, index)
 	}
 	ws.nodes[index].expanded = !ws.nodes[index].expanded
+	shown_changed(ws, index)
 	rebuild_visible(ws)
+}
+
+
+// After a folder was expanded or collapsed: an ignored one is followed on disk
+// only while it is shown open (workspace_loaded_dirs)
+@(private = "file")
+shown_changed :: proc(ws: ^Workspace, index: int) {
+	_, ignored := ignored_folder(ws.root, ws.nodes[index].path)
+	if ignored do ws.loaded_version += 1
 }
 
 
@@ -139,6 +149,8 @@ workspace_is_folder :: proc(ws: ^Workspace, path: string) -> bool {
 
 // Expands every directory between the root and `path` so it shows in the tree
 workspace_reveal :: proc(ws: ^Workspace, path: string) {
+	if len(ws.nodes) == 0 do return // no project (an empty window)
+
 	index := 0
 	outer: for {
 		for child in ws.nodes[index].children {
@@ -148,7 +160,10 @@ workspace_reveal :: proc(ws: ^Workspace, path: string) {
 			}
 
 			if !node.loaded do load_children(ws, child)
-			ws.nodes[child].expanded = true
+			if !node.expanded {
+				ws.nodes[child].expanded = true
+				shown_changed(ws, child)
+			}
 			index = child
 			continue outer
 		}
@@ -209,15 +224,33 @@ add_node :: proc(ws: ^Workspace, parent: int, entry: listing.Dir_Entry) -> int {
 
 // --- Changes on disk ---------------------------------------------------------------
 
-// The folders whose entries the tree has read, in the temp allocator
+// The folders whose entries the tree has read, in the temp allocator, but
+// those the finder ignores, and any inside them, only while shown open: a
+// build writing there isn't followed for a folder expanded once
 workspace_loaded_dirs :: proc(ws: ^Workspace) -> []string {
 	dirs := make([dynamic]string, context.temp_allocator)
-	for n in ws.nodes {
-		if n.is_dir && n.loaded {
-			append(&dirs, n.path)
-		}
-	}
+	if len(ws.nodes) > 0 do add_loaded(ws, 0, true, &dirs)
 	return dirs[:]
+}
+
+
+// Adds a folder's path and those of the folders in it. `open` when every
+// folder it is in is expanded
+@(private = "file")
+add_loaded :: proc(ws: ^Workspace, index: int, open: bool, dirs: ^[dynamic]string) {
+	n := ws.nodes[index]
+	if !n.is_dir || !n.loaded {
+		return
+	}
+
+	open := open && n.expanded
+	_, ignored := ignored_folder(ws.root, n.path)
+	if ignored && !open {
+		return // nor anything in it
+	}
+
+	append(dirs, n.path)
+	for child in n.children do add_loaded(ws, child, open, dirs)
 }
 
 

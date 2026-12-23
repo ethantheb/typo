@@ -6,3 +6,4 @@ package cli
 
 attach_console :: proc() {}
 detach_console :: proc() {}
+allow_foreground :: proc(pid: int) {}

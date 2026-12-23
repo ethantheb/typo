@@ -123,6 +123,12 @@ conn_client_pid :: proc(c: ^Conn) -> int {
 }
 
 
+// The processes of the typo windows running: not looked up here yet
+window_processes :: proc() -> (pids: []int, ok: bool) {
+	return nil, false
+}
+
+
 // --- Slots (unused until control requests are taken here) --------------------------
 
 Slot_OS :: struct {}
@@ -140,6 +146,17 @@ slot_os_destroy :: proc(s: ^Slot) {}
 // Waits until the slot is filled: never needed while control requests are
 // refused, so it gives up at once
 slot_wait :: proc(call: Control_Call, s: ^Slot) -> bool {
+	return conn_wait(call.conn, s)
+}
+
+
+// Connections are answered one at a time on the server's thread, so none can
+// wait for files to close (`typo --wait`)
+HOLDS_CONNECTIONS :: false
+
+
+@(private)
+conn_wait :: proc(c: ^Conn, s: ^Slot) -> bool {
 	slot_abandon(s)
 	return slot_is_filled(s)
 }

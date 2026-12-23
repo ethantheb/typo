@@ -388,7 +388,7 @@ link_at :: proc(e: ^View, x, y: f32) -> (target: string, wiki, ok: bool) {
 	line, ly := line_at_y(e, y) or_return
 	L := line_layout(e, line)
 	lx := x - e.view.x - e.mdv.col_x
-	start := buffer.line_start(&e.buf, line)
+	start := buffer.line_start(e.buf, line)
 
 	// The link text run under the point
 	hit := -1
@@ -424,7 +424,7 @@ link_at :: proc(e: ^View, x, y: f32) -> (target: string, wiki, ok: bool) {
 		#partial switch s.kind {
 		case .Link, .Image:
 			if s.reference {
-				url = markdown.reference_destination(e.md, &e.buf, url) or_return
+				url = markdown.reference_destination(e.md, e.buf, url) or_return
 			}
 			if !s.embed do url = markdown.unescape(url)
 
@@ -650,13 +650,13 @@ jump_to_heading :: proc(e: ^View, name: string) {
 	if e.md == nil do return
 
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), 0)
+	markdown.doc_update(e.md, e.buf, max(int), 0)
 
 	// A footnote definition
 	if strings.has_prefix(name, "^") {
-		labels := markdown.doc_labels(e.md, &e.buf)
+		labels := markdown.doc_labels(e.md, e.buf)
 		if line, ok := labels[markdown.label_hash(name[1:], true)]; ok {
-			at := buffer.line_start(&e.buf, line)
+			at := buffer.line_start(e.buf, line)
 			textedit.set_single_selection(e, {at, at, -1})
 			e.mdv.caretless = false
 			e.reveal = true
@@ -683,7 +683,7 @@ jump_to_heading :: proc(e: ^View, name: string) {
 		}
 		if heading_slug(text) != want do continue
 
-		at := buffer.line_start(&e.buf, line)
+		at := buffer.line_start(e.buf, line)
 		textedit.set_single_selection(e, {at, at, -1})
 		e.mdv.caretless = false
 		e.reveal = true

@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import clay "../vendor/clay-odin"
 import sdl "../vendor/sdl3"
@@ -15,7 +16,11 @@ import "term"
 // buttons. Enter presses the focused button (arrows and Tab move the focus), Esc
 // the cancel button. A choice, by key or click, is applied at the start of the
 // next frame (dialog_frame), since it may free strings this frame's render
-// commands use. What a choice does is the dialog's Dialog_Purpose
+// commands use. What a choice does is the dialog's Dialog_Purpose.
+//
+// One shows at a time and stays until it is answered: others wait in g.dialogs
+// for it, and for the unsaved-changes flow to end. Only the flow's own question
+// goes before the one up, which comes back after it
 
 
 Dialog_Role :: enum {
@@ -49,6 +54,7 @@ Reloading :: struct {
 Overwriting :: struct {
 	path:    string, // owned; a file being saved over a version typo hasn't read
 	in_flow: bool,   // asked by the unsaved-changes flow's Save, which the answer goes on with
+	exact:   bool,   // saved as it is (see editor_save)
 }
 Opening_Large :: struct {
 	id: u64, // the load of a file larger than the ask_above_mb setting
@@ -68,6 +74,7 @@ Git_Remote_Failed :: struct {
 Opening_Link :: struct {
 	url: string, // owned; a link whose scheme isn't one typo opens without asking
 }
+Control_Asking :: struct {} // typo ctl or typo <file> asking (control_permissions.odin)
 
 Dialog_Purpose :: union {
 	Unsaved_Step,
@@ -83,6 +90,7 @@ Dialog_Purpose :: union {
 	Git_Discarding,
 	Git_Remote_Failed,
 	Opening_Link,
+	Control_Asking,
 }
 
 Dialog :: struct {
@@ -96,12 +104,12 @@ Dialog :: struct {
 	cancel:  int, // the button Esc presses
 	purpose: Dialog_Purpose,
 	choice:  int, // pressed, applied next frame; -1 for none
-	serial:  int, // counts dialogs shown, to tell whether applying a choice showed another
+	shown:   time.Tick, // when it was put up
 }
 
 
-// Shows a dialog. It keeps its own copies of the title, message and labels,
-// which may be temp strings
+// Shows a dialog, or has it wait for its turn. It keeps its own copies of the
+// title, message and labels, which may be temp strings
 dialog_show :: proc(
 	title, message: string,
 	icon: gfx.Icon,
@@ -109,29 +117,125 @@ dialog_show :: proc(
 	focus, cancel: int,
 	purpose: Dialog_Purpose,
 ) {
-	dialog_close()
-	menu_close()
-	control_log(fmt.tprintf("dialog: %s: %s", title, message))
+	if _, is_notice := purpose.(Notice); is_notice && notice_unread(title, message) {
+		return
+	}
 
-	d := &g.dialog
-	d.open = true
-	d.serial += 1
-	d.title = strings.clone(title)
-	d.message = strings.clone(message)
-	d.icon = icon
-	d.count = min(len(buttons), len(d.buttons))
+	d := Dialog {
+		open    = true,
+		title   = strings.clone(title),
+		message = strings.clone(message),
+		icon    = icon,
+		count   = min(len(buttons), len(Dialog{}.buttons)),
+		focus   = focus,
+		cancel  = cancel,
+		purpose = purpose,
+		choice  = -1,
+	}
 	for b, i in buttons[:d.count] {
 		d.buttons[i] = {strings.clone(b.label), b.role}
 	}
-	d.focus, d.cancel = focus, cancel
-	d.purpose = purpose
-	d.choice = -1
+
+	// The unsaved-changes flow's question goes first: the user started what it
+	// is about (quitting) over the dialog up
+	if asked_by_flow(purpose) {
+		if g.dialog.open do inject_at(&g.dialogs, 0, g.dialog)
+		dialog_put_up(d)
+		return
+	}
+
+	if g.dialog.open || g.unsaved.then != nil {
+		append(&g.dialogs, d)
+		return
+	}
+	dialog_put_up(d)
 }
 
 
-// Closes the dialog, freeing what it owns
+// Puts a dialog on the screen, where none is
+@(private = "file")
+dialog_put_up :: proc(d: Dialog) {
+	menu_close()
+	control_log(fmt.tprintf("dialog: %s: %s", d.title, d.message))
+	g.dialog = d
+	g.dialog.shown = time.tick_now()
+}
+
+
+// Whether a notice saying the same is up, not answered yet, or waits
+@(private = "file")
+notice_unread :: proc(title, message: string) -> bool {
+	if notice_says(g.dialog, title, message) do return true
+
+	for d in g.dialogs {
+		if notice_says(d, title, message) do return true
+	}
+	return false
+}
+
+
+@(private = "file")
+notice_says :: proc(d: Dialog, title, message: string) -> bool {
+	_, is_notice := d.purpose.(Notice)
+	return is_notice && d.choice < 0 && d.title == title && d.message == message
+}
+
+
+// Whether a dialog for `P` is up or waits
+dialog_asks :: proc($P: typeid) -> bool {
+	_, up := g.dialog.purpose.(P)
+	if up do return true
+
+	for d in g.dialogs {
+		_, waits := d.purpose.(P)
+		if waits do return true
+	}
+	return false
+}
+
+
+// Takes the dialog up away without answering it. The next one waiting shows
+// at the next frame
 dialog_close :: proc() {
-	d := &g.dialog
+	dialog_free(&g.dialog)
+}
+
+
+// Takes the dialogs for `P` away without answering them, up or waiting
+dialogs_drop :: proc($P: typeid) {
+	_, up := g.dialog.purpose.(P)
+	if up do dialog_close()
+
+	#reverse for &d, i in g.dialogs {
+		_, waits := d.purpose.(P)
+		if !waits do continue
+
+		dialog_free(&d)
+		ordered_remove(&g.dialogs, i)
+	}
+}
+
+
+// Takes every question away without answering it, up or waiting, once what
+// they ask about is gone (the project was left). Notices stay
+@(private)
+dialogs_drop_questions :: proc() {
+	_, notice_up := g.dialog.purpose.(Notice)
+	if !notice_up do dialog_close()
+
+	#reverse for &d, i in g.dialogs {
+		_, is_notice := d.purpose.(Notice)
+		if is_notice do continue
+
+		dialog_free(&d)
+		ordered_remove(&g.dialogs, i)
+	}
+}
+
+
+// Frees what a dialog owns
+@(private = "file")
+dialog_free :: proc(d: ^Dialog) {
 	if !d.open do return
 
 	delete(d.title)
@@ -151,15 +255,19 @@ dialog_close :: proc() {
 		delete_paths(p.tracked)
 		delete(p.seen)
 		delete_paths(p.untracked)
+	case Control_Asking:  control_ask_dropped() // unless it was answered
 	}
 
-	serial := d.serial
-	d^ = {choice = -1, serial = serial}
+	d^ = {choice = -1}
 }
 
 
 dialog_destroy :: proc() {
 	dialog_close()
+	for &d in g.dialogs do dialog_free(&d)
+	delete(g.dialogs)
+	g.dialogs = nil
+
 	unsaved_reset()
 	delete(g.unsaved.asking)
 	delete(g.unsaved.ending)
@@ -174,26 +282,35 @@ show_notice :: proc(title, message: string) {
 
 // --- Per frame ---------------------------------------------------------------------
 
-// Applies a choice made last frame
+// Applies a choice made last frame, then shows the next dialog waiting, unless
+// the choice showed one or the unsaved-changes flow goes on
 dialog_frame :: proc() {
-	d := &g.dialog
-	if !d.open || d.choice < 0 {
-		return
+	for {
+		if g.dialog.open {
+			if g.dialog.choice < 0 do return
+
+			// Taken off the screen first: a dialog its choice shows goes there
+			answered := g.dialog
+			g.dialog = {choice = -1}
+			dialog_apply(answered)
+			dialog_free(&answered)
+			continue
+		}
+
+		if len(g.dialogs) == 0 || g.unsaved.then != nil {
+			return
+		}
+		next := g.dialogs[0]
+		ordered_remove(&g.dialogs, 0)
+		dialog_put_up(next)
 	}
-
-	choice, serial := d.choice, d.serial
-	d.choice = -1
-	dialog_apply(choice)
-
-	// Unless applying it showed another dialog
-	if d.serial == serial do dialog_close()
 }
 
 
-// What a choice does. A dialog shown here replaces this one
+// What the choice made in a dialog does
 @(private = "file")
-dialog_apply :: proc(choice: int) {
-	d := &g.dialog
+dialog_apply :: proc(d: Dialog) {
+	choice := d.choice
 	confirmed := choice != d.cancel
 
 	switch p in d.purpose {
@@ -225,7 +342,7 @@ dialog_apply :: proc(choice: int) {
 		if p.in_flow {
 			unsaved_overwrite_answer(p.path, confirmed)
 		} else {
-			overwrite_answer(p.path, confirmed)
+			overwrite_answer(p.path, confirmed, p.exact)
 		}
 
 	case Opening_Large:
@@ -240,6 +357,9 @@ dialog_apply :: proc(choice: int) {
 	case Opening_Link:
 		if confirmed do _ = sdl.OpenURL(strings.clone_to_cstring(p.url, context.temp_allocator))
 
+	case Control_Asking:
+		control_ask_answer(allowed = confirmed)
+
 	case Unsaved_Step:
 		unsaved_answer((^Pane)(p), choice)
 
@@ -252,11 +372,29 @@ dialog_apply :: proc(choice: int) {
 }
 
 
+// How long a permission dialog shows before it takes an answer: one that
+// appears as the user types or clicks isn't answered by what they were doing
+ANSWER_SETTLE :: 500 * time.Millisecond
+
+
+// Whether a press or key may answer the dialog. One asking what typo ctl may do
+// takes only the user's own input, never typo ctl's
+@(private)
+dialog_takes_answer :: proc() -> bool {
+	d := &g.dialog
+	_, asks := d.purpose.(Control_Asking)
+	if !asks do return true
+
+	return !g.control_input && time.tick_since(d.shown) >= ANSWER_SETTLE
+}
+
+
 // Keys while the dialog is open; it takes them all
 dialog_handle_event :: proc(event: ^sdl.Event) -> bool {
 	d := &g.dialog
 	if !d.open do return false
 	if event.type != .KEY_DOWN do return true
+	if !dialog_takes_answer() do return true
 
 	shift := event.key.mod & sdl.KMOD_SHIFT != {}
 	step := shift ? d.count - 1 : 1
@@ -327,7 +465,8 @@ dialog_ui :: proc() {
 			}) {
 				push_right()
 				for b, i in d.buttons[:d.count] {
-					if dialog_button(clay.ID("DialogButton", u32(i)), b, i == d.focus) {
+					pressed := dialog_button(clay.ID("DialogButton", u32(i)), b, i == d.focus)
+					if pressed && dialog_takes_answer() {
 						d.choice = i
 					}
 				}
@@ -421,17 +560,59 @@ Programs_Step :: enum {
 }
 
 
+// Whether a dialog is a question of the flow's
+@(private = "file")
+asked_by_flow :: proc(purpose: Dialog_Purpose) -> bool {
+	#partial switch p in purpose {
+	case Unsaved_Step, Ending_Programs: return true
+	case Overwriting:                   return p.in_flow
+	}
+	return false
+}
+
+
+// Takes the flow's question away, if one is up. None waits: they go before
+// every other dialog
+@(private = "file")
+flow_question_withdraw :: proc() {
+	if asked_by_flow(g.dialog.purpose) do dialog_close()
+}
+
+
 // Asks about the unsaved changes in `panes`, then does `then`
 resolve_unsaved :: proc(panes: []^Pane, then: After_Unsaved) {
 	unsaved_reset()
 
 	u := &g.unsaved
 	for p in panes {
-		if pane_modified(p) do append(&u.asking, p)
+		if asks_about(p, panes) do append(&u.asking, p)
 	}
 	u.then = then
 
 	unsaved_next()
+}
+
+
+// Whether a pane among `panes` closing is asked about: its document is
+// modified, isn't asked about through another of them, and no view outside
+// them keeps it
+@(private = "file")
+asks_about :: proc(p: ^Pane, panes: []^Pane) -> bool {
+	e := pane_editor(p)
+	if e == nil || !editor_is_modified(e) {
+		return false
+	}
+
+	for asked in g.unsaved.asking {
+		if pane_editor(asked).doc == e.doc do return false
+	}
+	for v in e.views {
+		q := pane_of_view(v)
+		if q == nil || !slice.contains(panes, q) {
+			return false
+		}
+	}
+	return true
 }
 
 
@@ -443,9 +624,13 @@ panes_unsaved :: proc() -> bool {
 }
 
 
+// Ends the flow, its question with it. Dialogs that waited for it show next
 @(private = "file")
 unsaved_reset :: proc() {
 	u := &g.unsaved
+	flow_question_withdraw()
+	if len(g.dialogs) > 0 do wake_main_loop(nil)
+
 	#partial switch t in u.then {
 	case Open_Folder:
 		delete(string(t))
@@ -490,21 +675,33 @@ unsaved_save_failed :: proc(e: ^Editor, problem: string) -> bool {
 }
 
 
-// A pane closed while the flow runs: it isn't asked about, or closed, anymore
+// A pane closed while the flow runs: it isn't asked about, or closed, anymore.
+// A question about it is withdrawn, and the flow goes on with what is left
 unsaved_forget :: proc(p: ^Pane) {
 	u := &g.unsaved
+	moot := false
+
 	if i, found := slice.linear_search(u.asking[:], p); found {
 		ordered_remove(&u.asking, i)
+		moot = i == 0 // the file asked about is the first
 	}
 	if i, found := slice.linear_search(u.ending[:], p); found {
 		u.ending[i] = nil // still the check's i-th shell
 	}
 	if closing, ok := u.then.(Closing_Pane); ok && (^Pane)(closing) == p {
 		u.then = nil
+		moot = true
 	}
 	if repin, ok := u.then.(Repinning); ok && repin.pane == p {
 		u.then = nil
+		moot = true
 	}
+	if !moot do return
+
+	// Not from here, in the middle of closing the pane: at the next unsaved_frame
+	flow_question_withdraw()
+	u.waiting = true
+	wake_main_loop(nil)
 }
 
 
@@ -521,7 +718,7 @@ unsaved_next :: proc() {
 	}
 
 	if len(u.asking) > 0 {
-		e := u.asking[0].content.(^Editor)
+		e := pane_editor(u.asking[0])
 		name := relative_to_root(e.path)
 		dialog_show(
 			"Unsaved changes",
@@ -553,6 +750,7 @@ unsaved_next :: proc() {
 
 	case Open_Folder:
 		project_leave()
+		dialogs_drop_questions()
 		open_folder(string(t))
 
 	case Quit:
@@ -684,19 +882,26 @@ programs_answer :: proc(confirmed: bool) {
 }
 
 
-// Save, Don't save or Cancel for the file asked about
+// Save, Don't save or Cancel for the file in `p`, the pane asked about. One
+// not among those to ask about has closed since: only Cancel means anything
 @(private = "file")
 unsaved_answer :: proc(p: ^Pane, choice: int) {
 	u := &g.unsaved
+	index, asked := slice.linear_search(u.asking[:], p)
 
 	switch choice {
 	case 0: // Save, asking first if the file on disk isn't what typo read
-		e := p.content.(^Editor)
+		if !asked {
+			unsaved_next()
+			return
+		}
+
+		e := pane_editor(p)
 		if ask_overwrite(e, in_flow = true) do return
 		unsaved_save(e)
 
 	case 1: // Don't save
-		ordered_remove(&u.asking, 0)
+		if asked do ordered_remove(&u.asking, index)
 		unsaved_next()
 
 	case: // Cancel
@@ -731,8 +936,8 @@ unsaved_overwrite_answer :: proc(path: string, confirmed: bool) {
 
 	// The file asked about, unless it closed meanwhile
 	if len(u.asking) > 0 {
-		e, is_editor := u.asking[0].content.(^Editor)
-		if is_editor && e.disk.path == path {
+		e := pane_editor(u.asking[0])
+		if e != nil && e.disk.path == path {
 			unsaved_save(e)
 			return
 		}
@@ -764,9 +969,9 @@ ask_delete_file :: proc(path: string, permanent := false) {
 	}
 
 	// Unsaved changes in it go too
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && editor_is_modified(e) && path_within(e.path, path) {
+	for d in all_documents() {
+		e := d.views[0]
+		if editor_is_modified(e) && path_within(e.path, path) {
 			lost := filepath.base(e.path)
 			message = fmt.tprintf("%s Unsaved changes in %s are lost.", message, lost)
 			break

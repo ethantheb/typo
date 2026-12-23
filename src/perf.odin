@@ -52,6 +52,8 @@ Perf :: struct {
 	md_text:          string, // generated Markdown
 	large_text:       string, // the same at ~64 MB, highlighted by the lexer
 
+	quick:            bool, // results aren't held to their limits (TYPO_PERF_QUICK)
+	runs:             [len(PHASES)]bool, // the phases that run
 	phase:            int,
 	frame:            int, // frame within the phase
 	mark_frame:       int, // a phase's own reference frame, for phases that wait between steps
@@ -149,6 +151,14 @@ Phase :: struct {
 	// reported
 	media_limit:  f64,
 	idle:         bool, // let the app sleep between frames
+	// Only timing results, and no later phase needs it: a quick run skips it
+	timing:       bool,
+	// The earlier phase this one builds on (what it left open), run with it
+	// when TYPO_PERF_PHASES picks this one
+	needs:        string,
+	// What the phases after build on (the test files): run whatever
+	// TYPO_PERF_PHASES picks
+	base:         bool,
 }
 
 PHASES := [?]Phase {
@@ -156,15 +166,15 @@ PHASES := [?]Phase {
 	{name = "fonts", step = phase_fonts},
 	{name = "text in cells and subpixels", step = phase_text_rendering},
 	{name = "selection shapes", step = phase_selection_shape},
-	{name = "generate test files", step = phase_generate},
+	{name = "generate test files", step = phase_generate, base = true},
 	{name = "the GPU's device reset or lost", step = phase_gpu_device}, // perf_gpu.odin
-	{name = "buffer (64 MB)", step = phase_buffer},
-	{name = "syntax", step = phase_syntax},
-	{name = "markdown", step = phase_markdown},
-	{name = "fuzzy file search", step = phase_fuzzy},
-	{name = "terminal emulation", step = phase_vt},
+	{name = "buffer (64 MB)", step = phase_buffer, timing = true},
+	{name = "syntax", step = phase_syntax, timing = true},
+	{name = "markdown", step = phase_markdown, timing = true},
+	{name = "fuzzy file search", step = phase_fuzzy, timing = true},
+	{name = "terminal emulation", step = phase_vt, timing = true},
 	{name = "open code file (tree-sitter)", step = phase_open_code, frame_limit = 8},
-	{name = "idle with a file open", step = phase_idle, idle = true},
+	{name = "idle with a file open", step = phase_idle, idle = true, timing = true},
 	{
 		name         = "typing (tree-sitter)",
 		step         = phase_type,
@@ -172,6 +182,7 @@ PHASES := [?]Phase {
 		words_limit  = 1,
 		syntax_limit = 3,
 		marks_limit  = 1,
+		needs        = "open code file (tree-sitter)",
 	},
 	{
 		name         = "typing structure near the top (tree-sitter)",
@@ -179,6 +190,7 @@ PHASES := [?]Phase {
 		frame_limit  = 8,
 		max_limit    = 16,
 		syntax_limit = 3,
+		needs        = "open code file (tree-sitter)",
 	},
 	{
 		name         = "typing at many carets while re-parsing (tree-sitter)", // perf_editing.odin
@@ -190,30 +202,72 @@ PHASES := [?]Phase {
 		step        = phase_word_completion,
 		frame_limit = 8,
 		words_limit = 1,
+		needs       = "open code file (tree-sitter)",
 	},
-	{name = "clicking places the caret", step = phase_click_caret},
-	{name = "moving lines", step = phase_move_lines},
-	{name = "column selection and rulers", step = phase_columns}, // perf_editing.odin
+	{
+		name  = "clicking places the caret",
+		step  = phase_click_caret,
+		needs = "open code file (tree-sitter)",
+	},
+	{
+		name  = "moving lines",
+		step  = phase_move_lines,
+		needs = "open code file (tree-sitter)",
+	},
+	{ // perf_editing.odin
+		name  = "column selection and rulers",
+		step  = phase_columns,
+		needs = "open code file (tree-sitter)",
+	},
 	{name = "select all occurrences", step = phase_all_occurrences},
-	{name = "find in a file (tree-sitter)", step = phase_find, frame_limit = 8},
+	{
+		name        = "find in a file (tree-sitter)",
+		step        = phase_find,
+		frame_limit = 8,
+		needs       = "open code file (tree-sitter)",
+	},
 	{
 		name        = "scrolling (tree-sitter)",
 		step        = phase_scroll,
 		frame_limit = 8,
 		marks_limit = 1,
+		needs       = "open code file (tree-sitter)",
 	},
 	{name = "resizing the window (tree-sitter)", step = phase_resize, frame_limit = 8},
 	{name = "sideways scroll bar", step = phase_sideways},
-	{name = "touchpad scrolling in an editor", step = phase_touchpad_editor}, // perf_scroll.odin
+	{ // perf_scroll.odin
+		name  = "touchpad scrolling in an editor",
+		step  = phase_touchpad_editor,
+		needs = "open code file (tree-sitter)",
+	},
 	{name = "scrolling comes to rest smoothly", step = phase_scroll_settle}, // perf_settle.odin
 	{name = "list numbers (rendered)", step = phase_list_numbers},
 	{name = "go to definition into a file not open", step = phase_jump_closed},
 	{name = "tables: typing, handles, + bars (rendered)", step = phase_tables}, // perf_tables.odin
 	{name = "open Markdown (rendered)", step = phase_open_markdown, frame_limit = 8},
-	{name = "scrolling Markdown (rendered)", step = phase_scroll, frame_limit = 8},
-	{name = "typing in Markdown (rendered)", step = phase_type, frame_limit = 8},
-	{name = "clicking places the caret (rendered)", step = phase_click_caret},
-	{name = "find in Markdown (rendered)", step = phase_find, frame_limit = 8},
+	{
+		name        = "scrolling Markdown (rendered)",
+		step        = phase_scroll,
+		frame_limit = 8,
+		needs       = "open Markdown (rendered)",
+	},
+	{
+		name        = "typing in Markdown (rendered)",
+		step        = phase_type,
+		frame_limit = 8,
+		needs       = "open Markdown (rendered)",
+	},
+	{
+		name  = "clicking places the caret (rendered)",
+		step  = phase_click_caret,
+		needs = "open Markdown (rendered)",
+	},
+	{
+		name        = "find in Markdown (rendered)",
+		step        = phase_find,
+		frame_limit = 8,
+		needs       = "open Markdown (rendered)",
+	},
 	{
 		name        = "moving through a table and code block (rendered)",
 		step        = phase_move_markdown,
@@ -223,14 +277,20 @@ PHASES := [?]Phase {
 		name        = "typing above a long table (rendered)",
 		step        = phase_type_above_table,
 		frame_limit = 8,
+		needs       = "open Markdown (rendered)",
 	},
 	{
 		name        = "typing in a long table's cell (rendered)",
 		step        = phase_type_in_table,
 		frame_limit = 8,
+		needs       = "typing above a long table (rendered)",
 	},
 	{name = "resizing the window, Markdown (rendered)", step = phase_resize, frame_limit = 8},
-	{name = "spaces and tabs in Markdown (rendered)", step = phase_md_whitespace},
+	{
+		name  = "spaces and tabs in Markdown (rendered)",
+		step  = phase_md_whitespace,
+		needs = "open Markdown (rendered)",
+	},
 	{name = "zooming 4 MB Markdown (rendered)", step = phase_zoom_markdown, frame_limit = 8},
 	{
 		name        = "wikilinks while the index is built (rendered)",
@@ -239,7 +299,11 @@ PHASES := [?]Phase {
 		media_limit = 1,
 	},
 	{name = "file finder", step = phase_finder, frame_limit = 8},
-	{name = "open and recent files in the finder", step = phase_finder_ranks},
+	{
+		name  = "open and recent files in the finder",
+		step  = phase_finder_ranks,
+		needs = "open Markdown (rendered)",
+	},
 	{name = "settings window", step = phase_settings, frame_limit = 8},
 	{name = "settings scrolling at any size", step = phase_settings_scrolls},
 	{name = "settings categories", step = phase_settings_categories, frame_limit = 8},
@@ -249,7 +313,12 @@ PHASES := [?]Phase {
 	// perf_polish.odin
 	{name = "bracket marks and border looks", step = phase_polish},
 	{name = "more context menus, settings scroll kept", step = phase_more_menus}, // perf_menus.odin
-	{name = "sidebar behind the panes", step = phase_sidebar, frame_limit = 8},
+	{
+		name        = "sidebar behind the panes",
+		step        = phase_sidebar,
+		frame_limit = 8,
+		needs       = "open code file (tree-sitter)",
+	},
 	// perf_sidebar_size.odin
 	{name = "sidebar width and side", step = phase_sidebar_size, frame_limit = 8},
 	// perf_tree.odin
@@ -262,14 +331,69 @@ PHASES := [?]Phase {
 		step        = phase_git_diff_scroll,
 		frame_limit = 8,
 		git_limit   = 1,
+		needs       = "Git pane on a repository",
 	},
-	{name = "a diff's scrolling comes to rest smoothly", step = phase_diff_scroll_settle},
-	{name = "reverting and staging hunks", step = phase_git_hunks, git_limit = 1},
-	{name = "dragging the Git list's scroll bar", step = phase_git_list_drag, git_limit = 1},
-	{name = "narrow Git and diff panes", step = phase_git_narrow, git_limit = 1},
-	{name = "Git change marks in an editor", step = phase_git_marks, git_limit = 1},
-	{name = "Git items in the sidebar's menus", step = phase_git_menus, git_limit = 1},
-	{name = "Git history and a diff's divider", step = phase_git_history, git_limit = 1},
+	{
+		name  = "a diff's scrolling comes to rest smoothly",
+		step  = phase_diff_scroll_settle,
+		needs = "scrolling a diff of a large file",
+	},
+	{
+		name      = "reverting and staging hunks",
+		step      = phase_git_hunks,
+		git_limit = 1,
+		needs     = "a diff's scrolling comes to rest smoothly",
+	},
+	{
+		name      = "dragging the Git list's scroll bar",
+		step      = phase_git_list_drag,
+		git_limit = 1,
+		needs     = "reverting and staging hunks",
+	},
+	{
+		name      = "narrow Git and diff panes",
+		step      = phase_git_narrow,
+		git_limit = 1,
+		needs     = "dragging the Git list's scroll bar",
+	},
+	{
+		name      = "Git change marks in an editor",
+		step      = phase_git_marks,
+		git_limit = 1,
+		needs     = "narrow Git and diff panes",
+	},
+	{
+		name        = "inline diffs in a large file", // perf_inline.odin
+		step        = phase_inline_diffs,
+		frame_limit = 8,
+		git_limit   = 1,
+		needs       = "Git change marks in an editor",
+	},
+	{
+		name      = "editing a diff's right side",
+		step      = phase_diff_editing,
+		git_limit = 1,
+		needs     = "inline diffs in a large file",
+	},
+	{
+		name        = "expanding a huge change inline",
+		step        = phase_inline_huge_change,
+		frame_limit = 8,
+		git_limit   = 1,
+		needs       = "inline diffs in a large file",
+	},
+	{
+		name      = "Git items in the sidebar's menus",
+		step      = phase_git_menus,
+		git_limit = 1,
+		needs     = "editing a diff's right side",
+	},
+	{
+		name      = "Git history and a diff's divider",
+		step      = phase_git_history,
+		git_limit = 1,
+		needs     = "Git items in the sidebar's menus",
+	},
 	{
 		name         = "a plugin's pane rendering every frame, another stuck", // perf_plugins.odin
 		step         = phase_plugins,
@@ -310,7 +434,12 @@ PHASES := [?]Phase {
 	// perf_themes.odin
 	{name = "a theme switch draws text as a fresh start", step = phase_theme_switch},
 	{name = "font list", step = phase_font_picker, frame_limit = 25},
-	{name = "scrolling with letter spacing", step = phase_letter_spacing, frame_limit = 8},
+	{
+		name        = "scrolling with letter spacing",
+		step        = phase_letter_spacing,
+		frame_limit = 8,
+		needs       = "open code file (tree-sitter)",
+	},
 	// perf_lexer.odin
 	{
 		name         = "typing a string opener near the top (lexer)",
@@ -332,12 +461,41 @@ PHASES := [?]Phase {
 		frame_limit = 8,
 		max_limit   = 16,
 	},
-	{name = "jumping through 64 MB file", step = phase_jump_large, frame_limit = 12},
-	{name = "typing in 64 MB file", step = phase_type, frame_limit = 8, words_limit = 1},
-	{name = "find in 64 MB file", step = phase_find, frame_limit = 12},
-	{name = "saving 64 MB file while frames go on", step = phase_save_large, frame_limit = 8},
-	{name = "session restore of a file that loads slowly", step = phase_restore_slow},
-	{name = "a large file asks first; Cancel opens nothing", step = phase_large_asks},
+	{
+		name        = "jumping through 64 MB file",
+		step        = phase_jump_large,
+		frame_limit = 12,
+		needs       = "open 64 MB file while frames go on (lexer)",
+	},
+	{
+		name        = "typing in 64 MB file",
+		step        = phase_type,
+		frame_limit = 8,
+		words_limit = 1,
+		needs       = "open 64 MB file while frames go on (lexer)",
+	},
+	{
+		name        = "find in 64 MB file",
+		step        = phase_find,
+		frame_limit = 12,
+		needs       = "open 64 MB file while frames go on (lexer)",
+	},
+	{
+		name        = "saving 64 MB file while frames go on",
+		step        = phase_save_large,
+		frame_limit = 8,
+		needs       = "typing in 64 MB file",
+	},
+	{
+		name  = "session restore of a file that loads slowly",
+		step  = phase_restore_slow,
+		needs = "open 64 MB file while frames go on (lexer)",
+	},
+	{
+		name  = "a large file asks first; Cancel opens nothing",
+		step  = phase_large_asks,
+		needs = "open 64 MB file while frames go on (lexer)",
+	},
 	{name = "closing a file while it loads", step = phase_close_loading},
 	{name = "8 MB single-line file", step = phase_long_line, frame_limit = 25},
 	{
@@ -345,27 +503,69 @@ PHASES := [?]Phase {
 		step = phase_long_line_marks,
 	},
 	{name = "terminal full-screen redraws", step = phase_terminal_redraw, frame_limit = 12},
-	{name = "block elements and box drawing fill their cells", step = phase_box_glyphs},
-	{name = "terminal full of block characters", step = phase_terminal_blocks, frame_limit = 12},
+	{
+		name  = "block elements and box drawing fill their cells",
+		step  = phase_box_glyphs,
+		needs = "terminal full-screen redraws",
+	},
+	{
+		name        = "terminal full of block characters",
+		step        = phase_terminal_blocks,
+		frame_limit = 12,
+		needs       = "terminal full-screen redraws",
+	},
 	{
 		name           = "terminal shell output (4 MB)",
 		step           = phase_terminal_output,
 		frame_limit    = 16,
 		terminal_limit = 8,
+		needs          = "terminal full-screen redraws",
 	},
-	{name = "find in the terminal", step = phase_find_terminal, frame_limit = 16},
-	{name = "touchpad scrolling in the terminal", step = phase_touchpad_terminal},
-	{name = "a terminal's scroll bar", step = phase_terminal_scrollbar}, // perf_scroll.odin
+	{
+		name        = "find in the terminal",
+		step        = phase_find_terminal,
+		frame_limit = 16,
+		needs       = "terminal shell output (4 MB)",
+	},
+	{
+		name  = "touchpad scrolling in the terminal",
+		step  = phase_touchpad_terminal,
+		needs = "terminal shell output (4 MB)",
+	},
+	{ // perf_scroll.odin
+		name  = "a terminal's scroll bar",
+		step  = phase_terminal_scrollbar,
+		needs = "terminal shell output (4 MB)",
+	},
+	{ // perf_minimize.odin
+		name  = "minimizing the window",
+		step  = phase_minimize,
+		needs = "terminal shell output (4 MB)",
+	},
 	{
 		name        = "typing beside other panes (tree-sitter)",
 		step        = phase_panes_typing,
 		frame_limit = 8,
+		needs       = "terminal full-screen redraws",
 	},
-	{name = "moving panes", step = phase_panes_moving, frame_limit = 8},
-	{name = "pane title bar and mouse buttons", step = phase_pane_header},
+	{
+		name        = "moving panes",
+		step        = phase_panes_moving,
+		frame_limit = 8,
+		needs       = "typing beside other panes (tree-sitter)",
+	},
+	{
+		name  = "pane title bar and mouse buttons",
+		step  = phase_pane_header,
+		needs = "typing beside other panes (tree-sitter)",
+	},
 	// perf_split.odin
 	{name = "splitting panes, the command palette", step = phase_split_and_palette},
-	{name = "typo <file> in the terminal", step = phase_ipc_open},
+	{
+		name  = "typo <file> in the terminal",
+		step  = phase_ipc_open,
+		needs = "typing beside other panes (tree-sitter)",
+	},
 	// perf_control.odin
 	{name = "typo ctl in the terminal", step = phase_control, control_limit = 1},
 	{
@@ -381,11 +581,27 @@ PHASES := [?]Phase {
 		herdr_limit = 1,
 	},
 	{name = "recent projects popup", step = phase_project_picker},
-	{name = "typo's window frame", step = phase_window_frame},
+	{
+		name  = "typo's window frame",
+		step  = phase_window_frame,
+		needs = "open code file (tree-sitter)",
+	},
 	{name = "the File menu", step = phase_file_menu}, // perf_file_menu.odin
-	{name = "go to line", step = phase_goto_line},
-	{name = "text fields with the mouse and keys", step = phase_text_fields},
-	{name = "zooming panes", step = phase_zoom_panes},
+	{
+		name  = "go to line",
+		step  = phase_goto_line,
+		needs = "typing beside other panes (tree-sitter)",
+	},
+	{
+		name  = "text fields with the mouse and keys",
+		step  = phase_text_fields,
+		needs = "typing beside other panes (tree-sitter)",
+	},
+	{
+		name  = "zooming panes",
+		step  = phase_zoom_panes,
+		needs = "typing beside other panes (tree-sitter)",
+	},
 	{
 		name = "language server (typing)",
 		step = phase_lsp_typing,
@@ -420,9 +636,10 @@ PHASES := [?]Phase {
 		step        = phase_lsp_settings,
 		frame_limit = 8,
 		lsp_limit   = 1,
+		needs       = "language server (typing)",
 	},
 	{name = "the animated caret everywhere, its slider", step = phase_caret}, // perf_caret.odin
-	{name = "idle with the terminal focused", step = phase_idle, idle = true},
+	{name = "idle with the terminal focused", step = phase_idle, idle = true, timing = true},
 }
 
 
@@ -441,13 +658,29 @@ perf_begin :: proc() -> (workspace: string) {
 
 	rand.reset(PERF_SEED)
 	cli.attach_console()
-	fmt.println("typo performance suite")
+
+	// The phases that run: those TYPO_PERF_PHASES names with the ones they
+	// need, and in a quick run (TYPO_PERF_QUICK=1) not those with only timing
+	// results
+	p.quick = os.get_env("TYPO_PERF_QUICK", context.temp_allocator) == "1"
+	only := os.get_env("TYPO_PERF_PHASES", context.temp_allocator)
+	for phase, i in PHASES {
+		chosen := only == "" || phase_chosen(phase.name, only)
+		p.runs[i] = chosen && !(p.quick && phase.timing)
+	}
+	if only != "" do add_needed_phases(&p.runs)
+	planned := make([dynamic]int, context.temp_allocator)
+	for runs, i in p.runs {
+		if runs do append(&planned, i)
+	}
+	report_begin(p.quick, planned[:])
 	return p.dir
 }
 
 
 perf_end :: proc() {
 	p := g.perf
+	report_end()
 	gpu_counter_close(&p.gpu)
 	_ = os.remove_all(p.dir)
 
@@ -471,7 +704,11 @@ perf_end :: proc() {
 
 // Whether the app should keep drawing frames back to back
 perf_running :: proc() -> bool {
-	return g.perf.phase < len(PHASES) && !PHASES[g.perf.phase].idle
+	p := g.perf
+	if p.phase >= len(PHASES) do return false
+
+	// A phase skipped is passed over next frame
+	return !PHASES[p.phase].idle || !p.runs[p.phase]
 }
 
 
@@ -526,12 +763,9 @@ perf_frame :: proc() -> (done, ok: bool) {
 		if p.frame_t0 != {} do append(&p.share_times[kind], took)
 	}
 
-	// This frame's step, moving on to the next phase when one finishes. With
-	// TYPO_PERF_PHASES set, only the phases whose names contain it (or one of
-	// its parts between '|') run (a phase may depend on those before it)
-	only := os.get_env("TYPO_PERF_PHASES", context.temp_allocator)
+	// This frame's step, moving on to the next phase that runs when one finishes
 	for p.phase < len(PHASES) {
-		if p.frame == 0 && only != "" && !phase_chosen(PHASES[p.phase].name, only) {
+		if p.frame == 0 && !p.runs[p.phase] {
 			p.phase += 1
 			continue
 		}
@@ -547,15 +781,34 @@ perf_frame :: proc() -> (done, ok: bool) {
 	p.frame_t0 = time.tick_now()
 	if p.phase < len(PHASES) do return false, false
 
-	// The summary
-	fmt.println()
-	if len(p.failures) == 0 {
-		fmt.printfln("All %d results within limits.", p.results)
-	} else {
-		fmt.printfln("%d of %d results over their limits:", len(p.failures), p.results)
-		for f in p.failures do fmt.printfln("  %s", f)
-	}
+	report_summary(p.results, p.failures[:], time.tick_since(p.begin))
 	return true, len(p.failures) == 0
+}
+
+
+// Adds to the phases picked the base phases and those each needs, and those
+// need in turn
+@(private = "file")
+add_needed_phases :: proc(runs: ^[len(PHASES)]bool) {
+	for phase, i in PHASES {
+		if phase.base do runs[i] = true
+	}
+	#reverse for phase, i in PHASES {
+		if !runs[i] do continue
+
+		needed := phase_index(phase.needs)
+		if needed >= 0 do runs[needed] = true
+	}
+}
+
+
+// The index of the phase with this name, -1 if none
+@(private)
+phase_index :: proc(name: string) -> int {
+	for phase, i in PHASES {
+		if phase.name == name do return i
+	}
+	return -1
 }
 
 
@@ -574,7 +827,7 @@ phase_chosen :: proc(name, only: string) -> bool {
 
 @(private = "file")
 start_phase :: proc(p: ^Perf) {
-	fmt.printfln("\n%s", PHASES[p.phase].name)
+	report_phase_begin(p.phase)
 	clear(&p.frames)
 	for &times in p.share_times do clear(&times)
 
@@ -602,13 +855,13 @@ finish_phase :: proc(p: ^Perf) {
 	errors := g.clay_errors.count - p.clay_errors
 	if errors > 0 {
 		last := string(g.clay_errors.last[:g.clay_errors.last_len])
-		fmt.printfln("  %d Clay errors, the last %v: %s", errors, g.clay_errors.kind, last)
+		report_note("%d Clay errors, the last %v: %s", errors, g.clay_errors.kind, last)
 	}
-	check(p, "Clay lays it out without an error", errors == 0)
+	check(p, "Clay lays it out without an error", errors == 0, quiet = true)
 	if p.most_clips >= CLIP_LIMIT {
-		fmt.printfln("  %d clipping elements in a frame", p.most_clips)
+		report_note("%d clipping elements in a frame", p.most_clips)
 	}
-	check(p, "and with clipping elements to spare", p.most_clips < CLIP_LIMIT)
+	check(p, "and with clipping elements to spare", p.most_clips < CLIP_LIMIT, quiet = true)
 
 	// The worst frame of each share the phase limits
 	limits := share_limits(phase)
@@ -621,6 +874,14 @@ finish_phase :: proc(p: ^Perf) {
 		result(p, fmt.tprintf("%s, UI thread, worst", name), worst, "ms", limits[kind])
 	}
 
+	frame_results(p, phase)
+	report_phase_end(p.phase, time.duration_seconds(time.tick_since(p.phase_t0)), p.frame)
+}
+
+
+// The CPU time of the phase's frames, for a phase that limits it
+@(private = "file")
+frame_results :: proc(p: ^Perf, phase: Phase) {
 	limit := phase.frame_limit
 	if limit == 0 || len(p.frames) < 2 {
 		return
@@ -696,29 +957,24 @@ share_limits :: proc(phase: Phase) -> [Share_Kind]f64 {
 }
 
 
-// Prints a result; one over its limit (if it has one) fails the suite
+// Prints a result; one over its limit (if it has one) fails the suite. A quick
+// run (TYPO_PERF_QUICK) prints it without holding it to its limit
 @(private)
 result :: proc(p: ^Perf, name: string, value: f64, unit: string, limit: f64 = 0) {
 	p.results += 1
-	over := limit > 0 && value > limit
+	if !report_result(name, value, unit, limit) do return
 
-	limit_text := limit > 0 ? fmt.tprintf("limit %.4g", limit) : ""
-	value_text := fmt.tprintf("%.3f", value)
-	verdict := over ? "OVER" : ""
-	fmt.printfln("  %-36s %10s %-5s %-14s%s", name, value_text, unit, limit_text, verdict)
-
-	if over {
-		phase := PHASES[p.phase].name
-		append(&p.failures, fmt.aprintf("%s: %s %.3f %s > %.4g", phase, name, value, unit, limit))
-	}
+	phase := PHASES[p.phase].name
+	append(&p.failures, fmt.aprintf("%s: %s %.3f %s > %.4g", phase, name, value, unit, limit))
 }
 
 
-// Records a functional check; a false one fails the suite
+// Records a functional check; a false one fails the suite. A quiet one is
+// printed only if it fails
 @(private)
-check :: proc(p: ^Perf, name: string, ok: bool) {
+check :: proc(p: ^Perf, name: string, ok: bool, quiet := false) {
 	p.results += 1
-	fmt.printfln("  %-36s %10s", name, ok ? "ok" : "FAILED")
+	report_check(name, ok, quiet)
 	if !ok do append(&p.failures, fmt.aprintf("%s: %s", PHASES[p.phase].name, name))
 }
 
@@ -1217,8 +1473,7 @@ phase_generate :: proc(p: ^Perf, frame: int) -> bool {
 	_ = os.write_entire_file(path_in_dir(p, "flood.txt"), strings.to_string(flood))
 	strings.builder_destroy(&flood)
 
-	elapsed := fmt.tprintf("%.3f", ms_since(t))
-	fmt.printfln("  %-36s %10s ms", "generated 80 MB in 5 files", elapsed)
+	result(p, "generated 80 MB in 5 files", ms_since(t), "ms")
 	return true
 }
 
@@ -1487,7 +1742,7 @@ phase_move_markdown :: proc(p: ^Perf, frame: int) -> bool {
 	e := focused_editor()
 	if frame == 0 {
 		textedit.show_caret(e, true)
-		at := buffer.line_start(&e.buf, 252)
+		at := buffer.line_start(e.buf, 252)
 		textedit.set_single_selection(e, {at, at, -1})
 		e.reveal = true
 		return false
@@ -1504,7 +1759,7 @@ phase_move_markdown :: proc(p: ^Perf, frame: int) -> bool {
 phase_type_above_table :: proc(p: ^Perf, frame: int) -> bool {
 	e := focused_editor()
 	if frame == 0 {
-		at := buffer.line_end(&e.buf, 2)
+		at := buffer.line_end(e.buf, 2)
 		textedit.set_single_selection(e, {at, at, -1})
 		textedit.scroll_to(e, 0)
 		e.reveal = true
@@ -1523,7 +1778,7 @@ phase_type_above_table :: proc(p: ^Perf, frame: int) -> bool {
 phase_type_in_table :: proc(p: ^Perf, frame: int) -> bool {
 	e := focused_editor()
 	if frame == 0 {
-		at := buffer.line_start(&e.buf, 8) + 3
+		at := buffer.line_start(e.buf, 8) + 3
 		textedit.set_single_selection(e, {at, at, -1})
 		textedit.scroll_to(e, 0)
 		e.reveal = true
@@ -1562,7 +1817,7 @@ phase_md_whitespace :: proc(p: ^Perf, frame: int) -> bool {
 // edit is undone
 @(private = "file")
 whitespace_moves_caret :: proc(e: ^Editor, line: int, key: sdl.Keycode) -> bool {
-	at := buffer.line_end(&e.buf, line)
+	at := buffer.line_end(e.buf, line)
 	textedit.set_single_selection(e, {at, at, -1})
 	before := mdview.caret_at(&e.md_view, at).x
 
@@ -1584,7 +1839,7 @@ whitespace_moves_caret :: proc(e: ^Editor, line: int, key: sdl.Keycode) -> bool 
 @(private = "file")
 settle_markdown :: proc(e: ^Editor) {
 	textedit.take_changes(e)
-	markdown.doc_update(e.md, &e.buf, max(int), time.Hour)
+	markdown.doc_update(e.md, e.buf, max(int), time.Hour)
 }
 
 
@@ -1618,7 +1873,7 @@ phase_idle :: proc(p: ^Perf, frame: int) -> bool {
 phase_type :: proc(p: ^Perf, frame: int) -> bool {
 	e := focused_editor()
 	if frame == 0 {
-		mid := buffer.line_start(&e.buf, buffer.line_count(&e.buf) / 2)
+		mid := buffer.line_start(e.buf, buffer.line_count(e.buf) / 2)
 		textedit.show_caret(e, true)
 		textedit.set_single_selection(e, {mid, mid, -1})
 		e.reveal = true
@@ -1643,7 +1898,7 @@ phase_type_structure :: proc(p: ^Perf, frame: int) -> bool {
 	FRAMES :: 80
 
 	if frame == 0 {
-		top := buffer.line_start(&e.buf, 10)
+		top := buffer.line_start(e.buf, 10)
 		textedit.show_caret(e, true)
 		textedit.set_single_selection(e, {top, top, -1})
 		e.reveal = true
@@ -1700,7 +1955,7 @@ phase_word_completion :: proc(p: ^Perf, frame: int) -> bool {
 		}
 
 		check(p, "the file's words are collected", e.words.index != nil)
-		length = buffer.length(&e.buf)
+		length = buffer.length(e.buf)
 		at := text_offset(e, "\treturn total") - 1
 		textedit.set_single_selection(e, {at, at, -1})
 		textedit.insert(e, "\n\t")
@@ -1744,10 +1999,10 @@ phase_word_completion :: proc(p: ^Perf, frame: int) -> bool {
 
 		// The text as it was
 		for _ in 0 ..< 4 {
-			if buffer.length(&e.buf) == length do break
+			if buffer.length(e.buf) == length do break
 			run_command(.Undo)
 		}
-		check(p, "the text is as it was", buffer.length(&e.buf) == length)
+		check(p, "the text is as it was", buffer.length(e.buf) == length)
 		return true
 	}
 	return false
@@ -1791,7 +2046,7 @@ phase_sideways :: proc(p: ^Perf, frame: int) -> bool {
 	case 5:
 		max_x, _ := editor_sideways(e)
 		check(p, "no sideways bar while the lines fit", max_x == 0)
-		end := buffer.line_end(&e.buf, 150)
+		end := buffer.line_end(e.buf, 150)
 		textedit.set_single_selection(e, {end, end, -1})
 		e.reveal = true
 
@@ -2502,7 +2757,7 @@ phase_settings_categories :: proc(p: ^Perf, frame: int) -> bool {
 
 		clicked_row := w.zone == .Rows && w.focus == 1
 		check(p, "a click on a row gives it the keys without the ring", clicked_row && !w.row_ring)
-		perf_type("editor font")
+		perf_type("monospace font")
 		next_step(p, &step, frame)
 
 	case 5: // a group's name finds its settings; then a setting in a group
@@ -3087,9 +3342,12 @@ clipped_point :: proc(r: gfx.Rect) -> (at: [2]f32, found: bool) {
 }
 
 
-// How long phase_menu_dialogs leaves the menu, a field or a dialog up
+// How long phase_menu_dialogs leaves the menu, a field or a dialog up at least,
+// and after that while something animates, up to MENU_SHOW_MAX
 @(private = "file")
-MENU_SHOW_TIME :: 700 * time.Millisecond
+MENU_SHOW_TIME :: 100 * time.Millisecond
+@(private = "file")
+MENU_SHOW_MAX :: 2 * time.Second
 
 
 // Where the open context menu has the item that runs `cmd`, or -1
@@ -3107,8 +3365,8 @@ menu_item_index :: proc(cmd: Menu_Command) -> int {
 // Right-clicks a file in the tree, picks Rename, types a new name in place of
 // the selected one (the name before the extension) and presses Enter; then
 // edits that file and closes it, answering "Don't save"; then makes a new file
-// from the menu under the files. The menu, the fields and the dialog stay up
-// for a moment so the window can be looked at
+// from the menu under the files. The menu, the fields and the dialog are acted
+// on once they have come to rest
 @(private = "file")
 phase_menu_dialogs :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
@@ -3562,7 +3820,8 @@ folder_index :: proc(path: string) -> int {
 // Whether what phase_menu_dialogs showed at `since` should stay up longer
 @(private = "file")
 menu_still_showing :: proc(since: time.Tick) -> bool {
-	return time.tick_since(since) < MENU_SHOW_TIME
+	shown := time.tick_since(since)
+	return shown < MENU_SHOW_TIME || (g.animating && shown < MENU_SHOW_MAX)
 }
 
 
@@ -3875,7 +4134,7 @@ phase_move_lines :: proc(p: ^Perf, frame: int) -> bool {
 	third = strings.clone(third, context.temp_allocator)
 	fourth = strings.clone(fourth, context.temp_allocator)
 
-	start := buffer.line_start(&e.buf, 3)
+	start := buffer.line_start(e.buf, 3)
 	textedit.set_single_selection(e, {start, start, -1})
 
 	run_command(.Move_Line_Down)
@@ -3977,10 +4236,10 @@ perf_find_query :: proc(e: ^Editor) -> string {
 // for a file too big to read whole in a frame
 @(private = "file")
 perf_find_counts :: proc(e: ^Editor, query: string) -> [2]int {
-	length := buffer.length(&e.buf)
+	length := buffer.length(e.buf)
 	if length > 8 << 20 do return {-1, -1}
 
-	text := string(buffer.read_alloc(&e.buf, 0, length))
+	text := string(buffer.read_alloc(e.buf, 0, length))
 	lower := strings.to_lower(text, context.temp_allocator)
 	return {strings.count(lower, query), strings.count(text, query)}
 }
@@ -4767,7 +5026,7 @@ phase_panes_typing :: proc(p: ^Perf, frame: int) -> bool {
 		// The caret in the middle of the code
 		e := focused_editor()
 		textedit.show_caret(e, true)
-		mid := buffer.line_start(&e.buf, buffer.line_count(&e.buf) / 2)
+		mid := buffer.line_start(e.buf, buffer.line_count(e.buf) / 2)
 		textedit.set_single_selection(e, {mid, mid, -1})
 		e.reveal = true
 		p.mark_frame = -1
@@ -4908,7 +5167,7 @@ phase_pane_header :: proc(p: ^Perf, frame: int) -> bool {
 
 		// A jump in the code
 		caret = e.sels[e.primary].head
-		target := buffer.line_start(&e.buf, 5)
+		target := buffer.line_start(e.buf, 5)
 		jump_to(e.path, target)
 
 	case 5:
@@ -5052,10 +5311,10 @@ phase_text_fields :: proc(p: ^Perf, frame: int) -> bool {
 		g.mouse_down = false
 		check(p, "focusing another pane takes the keys from the find field", !find_has_keys())
 
-		length := buffer.length(&notes.buf)
+		length := buffer.length(notes.buf)
 		current := f.current
 		perf_press(sdl.K_RETURN)
-		went := buffer.length(&notes.buf) > length && f.current == current
+		went := buffer.length(notes.buf) > length && f.current == current
 		check(p, "Enter goes to the pane focused after the find field", went)
 		run_command(.Undo)
 		next_step(p, &step, frame)
@@ -5323,7 +5582,7 @@ phase_goto_line :: proc(p: ^Perf, frame: int) -> bool {
 
 @(private = "file")
 caret_line_of :: proc(e: ^Editor) -> int {
-	return buffer.offset_to_line(&e.buf, e.sels[e.primary].head)
+	return buffer.offset_to_line(e.buf, e.sels[e.primary].head)
 }
 
 
@@ -5389,7 +5648,7 @@ phase_zoom_panes :: proc(p: ^Perf, frame: int) -> bool {
 	case 0: // the caret in the middle of the code, which has the keys
 		pane_focus(pp.code)
 		textedit.show_caret(code, true)
-		mid := buffer.line_start(&code.buf, buffer.line_count(&code.buf) / 2)
+		mid := buffer.line_start(code.buf, buffer.line_count(code.buf) / 2)
 		textedit.set_single_selection(code, {mid, mid, -1})
 		code.center, code.reveal = true, true
 
@@ -5525,7 +5784,7 @@ phase_zoom_markdown :: proc(p: ^Perf, frame: int) -> bool {
 		open_loaded(path_in_dir(p, "notes.md"))
 		e := focused_editor()
 		textedit.show_caret(e, true)
-		mid := buffer.line_start(&e.buf, buffer.line_count(&e.buf) / 2)
+		mid := buffer.line_start(e.buf, buffer.line_count(e.buf) / 2)
 		textedit.set_single_selection(e, {mid, mid, -1})
 		e.center, e.reveal = true, true
 		p.mark_frame = -1
@@ -5636,7 +5895,7 @@ phase_lsp_typing :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 		check(p, "the server starts and gets the file", true)
-		mid := buffer.line_start(&e.buf, buffer.line_count(&e.buf) / 2)
+		mid := buffer.line_start(e.buf, buffer.line_count(e.buf) / 2)
 		textedit.show_caret(e, true)
 		textedit.set_single_selection(e, {mid, mid, -1})
 		e.reveal = true
@@ -5793,7 +6052,7 @@ phase_lsp_features :: proc(p: ^Perf, frame: int) -> bool {
 		if waited < 3 do return false
 
 		s := e.sels[e.primary]
-		all := textedit.sel_lo(s) == 0 && textedit.sel_hi(s) == buffer.length(&e.buf)
+		all := textedit.sel_lo(s) == 0 && textedit.sel_hi(s) == buffer.length(e.buf)
 		check(p, "its Select all selects everything", all && !g.menu.open)
 
 		// Next problem: the first FIXME, shown in the hover
@@ -5859,7 +6118,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		functions := strings.count(buffer.text(&e.buf), " :: proc")
+		functions := strings.count(buffer.text(e.buf), " :: proc")
 		outline := listed && len(f.items) == 2 * functions
 		outline = outline && f.items[0].label == "item_0" && f.items[1].depth == 1
 		check(p, "Go to symbol in file lists the outline", outline)
@@ -5924,7 +6183,7 @@ phase_lsp_finder :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		uses := count_words(buffer.text(&e.buf), "total")
+		uses := count_words(buffer.text(e.buf), "total")
 		check(p, "Find references lists every one", listed && len(f.items) == uses)
 		first := listed ? f.items[0].label : ""
 		check(p, "each with its line", strings.has_prefix(first, "item_0 :: proc"))
@@ -6082,7 +6341,7 @@ phase_lsp_completion :: proc(p: ^Perf, frame: int) -> bool {
 		line, _ := caret_line(e)
 		s := e.sels[e.primary]
 		lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
-		chosen := string(buffer.read_alloc(&e.buf, lo, hi))
+		chosen := string(buffer.read_alloc(e.buf, lo, hi))
 		check(p, "a snippet goes in as text", line == "\tcall(arg, )")
 		check(p, "with its placeholder selected", chosen == "arg")
 
@@ -6152,7 +6411,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 
 	switch step {
 	case 0: // Rename on "total", then Esc
-		uses = count_words(buffer.text(&e.buf), "total")
+		uses = count_words(buffer.text(e.buf), "total")
 		at := text_offset(e, "total") + 2
 		textedit.set_single_selection(e, {at, at, -1})
 		run_command(.Rename)
@@ -6195,7 +6454,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 			return false
 		}
 
-		text := buffer.text(&e.buf)
+		text := buffer.text(e.buf)
 		renamed := count_words(text, "total") == 0 && count_words(text, "sum_all") == uses
 		check(p, "every use in the open file is renamed", renamed)
 		data, _ := os.read_entire_file(uses_path, context.temp_allocator)
@@ -6205,7 +6464,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "the caret stays in the name", in_name)
 
 		run_command(.Undo)
-		check(p, "one undo takes it back", count_words(buffer.text(&e.buf), "total") == uses)
+		check(p, "one undo takes it back", count_words(buffer.text(e.buf), "total") == uses)
 
 		// A line for the server's edit to change
 		textedit.insert(e, "\n// FIXME\n")
@@ -6217,7 +6476,7 @@ phase_lsp_rename :: proc(p: ^Perf, frame: int) -> bool {
 		step, step_at = 6, time.tick_now()
 
 	case 6:
-		made := strings.contains(buffer.text(&e.buf), "// FIXED")
+		made := strings.contains(buffer.text(e.buf), "// FIXED")
 		if !made && waited_ms < 3000 {
 			return false
 		}
@@ -6254,7 +6513,7 @@ signature_param :: proc() -> string {
 // The caret's line
 @(private = "file")
 caret_line :: proc(e: ^Editor) -> (text: string, start: int) {
-	line := buffer.offset_to_line(&e.buf, e.sels[e.primary].head)
+	line := buffer.offset_to_line(e.buf, e.sels[e.primary].head)
 	return textedit.line_text(e, line)
 }
 
@@ -6282,7 +6541,7 @@ selected_label :: proc() -> string {
 // Where `s` first is in an editor's text, or 0
 @(private = "file")
 text_offset :: proc(e: ^Editor, s: string) -> int {
-	return max(strings.index(buffer.text(&e.buf), s), 0)
+	return max(strings.index(buffer.text(e.buf), s), 0)
 }
 
 

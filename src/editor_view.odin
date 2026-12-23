@@ -66,22 +66,32 @@ editor_char_width :: proc(zoom: f32) -> f32 {
 editor_frame :: proc(e: ^Editor, element: clay.ElementId, interactive: bool) {
 	if e.status != .Text do return
 
-	textedit.take_changes(e)
-
 	r, placed := element_rect(element)
 	if placed do e.view = r
-	e.char_w = editor_char_width(textedit.zoom(e))
-
-	e.kind.frame_begin(e)
-	if interactive do editor_mouse(e)
-	editor_reveal(e)
-	editor_animate(e)
-	e.kind.frame_end(e)
+	editor_update(e, interactive)
 
 	if !e.shown {
 		ready := placed && editor_ready(e)
 		e.shown = ready || sdl.GetTicksNS() - e.opened_at > EDITOR_SHOW_WAIT
 	}
+}
+
+
+// The view's part of the frame, its bounds known. The scroll is kept within the
+// text in every frame, whether or not the mouse reaches the view: a reload under
+// a dialog or a smaller font in the settings leaves it past the text's end
+@(private)
+editor_update :: proc(e: ^Editor, interactive: bool) {
+	textedit.take_changes(e)
+	e.problems = e.lsp.marks[:] // the document's, which another view's edits move
+	e.char_w = editor_char_width(textedit.zoom(e))
+
+	e.kind.frame_begin(e)
+	if interactive do editor_mouse(e)
+	clamp_scroll(e)
+	editor_reveal(e)
+	editor_animate(e)
+	e.kind.frame_end(e)
 }
 
 
@@ -97,9 +107,11 @@ editor_ready :: proc(e: ^Editor) -> bool {
 editor_busy :: proc(e: ^Editor) -> bool {
 	if e.status != .Text do return false
 
+	// Gaps ease only in the text view
 	return !e.shown ||
+	       e.gaps.moving && e.kind == &TEXT_KIND ||
 	       e.dragging && g.mouse_down ||
-	       syntax.highlighter_busy(&e.hl, &e.buf) ||
+	       syntax.highlighter_busy(&e.hl, e.buf) ||
 	       e.md != nil && markdown.doc_busy(e.md) ||
 	       editor_scrolling(e) ||
 	       editor_scrollbar_dragged(e)
@@ -149,9 +161,12 @@ editor_has_glyph :: proc(r: rune) -> bool {
 // --- Mouse -------------------------------------------------------------------------
 
 // Whether a point is over the text, where a click places the caret (not the
-// gutter or the scroll bar)
+// gutter, the scroll bar or an inline diff's buttons)
 editor_text_hit :: proc(e: ^Editor, p: [2]f32) -> bool {
-	return !scrollbar_hit(e, p) && e.kind.over_text(e, p)
+	if scrollbar_hit(e, p) || inline_buttons_at(e, p) {
+		return false
+	}
+	return e.kind.over_text(e, p)
 }
 
 
@@ -182,7 +197,6 @@ editor_mouse :: proc(e: ^Editor) {
 	}
 
 	if editor_scrollbar_mouse(e) || (k.capture != nil && k.capture(e)) {
-		clamp_scroll(e)
 		return
 	}
 
@@ -229,7 +243,7 @@ editor_mouse :: proc(e: ^Editor) {
 			if block {
 				e.drag_mode = .Block
 			} else {
-				lo, hi = textedit.line_span(e, buffer.offset_to_line(&e.buf, offset))
+				lo, hi = textedit.line_span(e, buffer.offset_to_line(e.buf, offset))
 				e.drag_mode = .Line
 			}
 			textedit.set_single_selection(e, {lo, hi, -1})
@@ -253,8 +267,6 @@ editor_mouse :: proc(e: ^Editor) {
 		}
 		e.dragging = false
 	}
-
-	clamp_scroll(e)
 }
 
 
@@ -297,7 +309,7 @@ editor_drag :: proc(e: ^Editor, p: [2]f32) {
 		if e.drag_mode == .Word {
 			lo, hi = textedit.word_at(e, offset)
 		} else {
-			lo, hi = textedit.line_span(e, buffer.offset_to_line(&e.buf, offset))
+			lo, hi = textedit.line_span(e, buffer.offset_to_line(e.buf, offset))
 		}
 
 		if lo < textedit.sel_lo(o) {
@@ -498,6 +510,7 @@ draw_editor :: proc(e: ^Editor, b: clay.BoundingBox, scale: f32) {
 	if e.status != .Text || e.char_w <= 0 || !e.shown {
 		return
 	}
+	e.problems = e.lsp.marks[:]
 
 	// The carets go through the caret motion: drawn by the kind in place, or
 	// over the text while they move. Not while the keys are in a field over
@@ -507,6 +520,7 @@ draw_editor :: proc(e: ^Editor, b: clay.BoundingBox, scale: f32) {
 	e.kind.draw(e, {b.x, b.y, b.width, b.height}, scale, caret_on)
 	gfx.carets_end()
 
+	draw_diff_side_marks(e, scale)
 	draw_scrollbars(e, scale)
 }
 

@@ -119,16 +119,17 @@ disk_path_changed :: proc(e: ^Editor) {
 }
 
 
-// Saves, first asking if the file on disk isn't what typo last read or wrote
-save_or_ask :: proc(e: ^Editor) {
-	if !ask_overwrite(e) do editor_save(e)
+// Saves, first asking if the file on disk isn't what typo last read or wrote;
+// `exact` saves the text as it is (see editor_save)
+save_or_ask :: proc(e: ^Editor, exact := false) {
+	if !ask_overwrite(e, exact = exact) do editor_save(e, exact)
 }
 
 
 // Asks before saving over a file on disk typo hasn't read (save_or_ask, and
 // the unsaved-changes flow's Save with `in_flow`, which the answer goes on
 // with). False if there is nothing to ask
-ask_overwrite :: proc(e: ^Editor, in_flow := false) -> bool {
+ask_overwrite :: proc(e: ^Editor, in_flow := false, exact := false) -> bool {
 	doubt := disk_doubt(e)
 	what: string
 	switch doubt {
@@ -150,18 +151,18 @@ ask_overwrite :: proc(e: ^Editor, in_flow := false) -> bool {
 		{{"Save over it", .Danger}, {"Cancel", .Normal}},
 		focus = 1,
 		cancel = 1,
-		purpose = Overwriting{strings.clone(e.disk.path), in_flow},
+		purpose = Overwriting{strings.clone(e.disk.path), in_flow, exact},
 	)
 	return true
 }
 
 
 // The answer to save_or_ask's dialog
-overwrite_answer :: proc(path: string, confirmed: bool) {
+overwrite_answer :: proc(path: string, confirmed: bool, exact := false) {
 	if !confirmed do return
 
 	if e := editor_watching(path); e != nil {
-		editor_save(e)
+		editor_save(e, exact)
 	}
 }
 
@@ -244,10 +245,9 @@ drop_pending :: proc(e: ^Editor) {
 // The open editor whose file the watcher knows by `path`
 @(private = "file")
 editor_watching :: proc(path: string) -> ^Editor {
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if is_editor && e.status == .Text && e.disk.path == path {
-			return e
+	for d in all_documents() {
+		if d.status == .Text && d.disk.path == path {
+			return d.views[0]
 		}
 	}
 	return nil
@@ -260,7 +260,7 @@ editor_watching :: proc(path: string) -> ^Editor {
 apply_batch :: proc(r: Watch_Batch) {
 	workspace_apply_listings(&g.workspace, r.listings)
 	if r.structure do finder_files_changed()
-	git_workspace_changed()
+	if r.outside do git_workspace_changed()
 	watch_result_destroy(r)
 }
 
@@ -306,7 +306,7 @@ file_missing :: proc(r: File_Missing) {
 @(private = "file")
 version_arrived :: proc(e: ^Editor, version: Disk_Version) {
 	drop_pending(e)
-	if buffer.is_modified(&e.buf) {
+	if buffer.is_modified(e.buf) {
 		e.disk.pending = version
 		e.disk.reload = 0
 		return
@@ -324,7 +324,7 @@ start_reload :: proc(e: ^Editor, version: Disk_Version) {
 	job := Reload_Job {
 		path    = strings.clone(e.disk.path),
 		serial  = reload_serial,
-		old     = buffer.snapshot(&e.buf),
+		old     = buffer.snapshot(e.buf),
 		version = version,
 	}
 	watch_post_job(job)
@@ -365,19 +365,19 @@ reload_apply :: proc(e: ^Editor, hunks: []diff.Hunk, data: []u8) {
 		edits[i] = {lo = h.old_lo, hi = h.old_hi, text = string(data[h.new_lo:h.new_hi])}
 	}
 	textedit.apply_edits(e, .Other, edits, reveal = false)
-	buffer.mark_saved(&e.buf)
+	buffer.mark_saved(e.buf)
 }
 
 
-// Shows the dialog for the first file with a version waiting, if no dialog is
-// open
+// Shows the dialog for the first file with a version waiting, unless the user
+// is asked something else
 @(private = "file")
 ask_about_change :: proc() {
-	if g.dialog.open do return
+	if user_asked() do return
 
-	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if !is_editor || e.status != .Text || e.disk.pending == nil {
+	for d in all_documents() {
+		e := d.views[0]
+		if e.status != .Text || e.disk.pending == nil {
 			continue
 		}
 

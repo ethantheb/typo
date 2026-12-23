@@ -464,7 +464,7 @@ cell_index :: proc(cells: []Table_Cell, at: int) -> int {
 // a table's header or body row
 @(private)
 cell_text_at :: proc(e: ^View, offset: int) -> (lo, hi: int, ok: bool) {
-	cells, start := md_row_cells(e, buffer.offset_to_line(&e.buf, offset)) or_return
+	cells, start := md_row_cells(e, buffer.offset_to_line(e.buf, offset)) or_return
 	c := cells[cell_index(cells, offset - start)]
 	return start + c.text_lo, start + c.text_hi, true
 }
@@ -482,13 +482,13 @@ snap_carets :: proc(e: ^View) {
 	// Parse up to the last caret
 	last := 0
 	for s in e.sels do last = max(last, s.head)
-	last_line := buffer.offset_to_line(&e.buf, last)
-	markdown.doc_update(e.md, &e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
+	last_line := buffer.offset_to_line(e.buf, last)
+	markdown.doc_update(e.md, e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
 
 	for &s in e.sels {
 		if s.anchor != s.head do continue
 
-		line := buffer.offset_to_line(&e.buf, s.head)
+		line := buffer.offset_to_line(e.buf, s.head)
 		kind := e.md.lines[line].kind
 		if kind != .Table_Row && kind != .Table_Delim && !markdown.is_table_header(e.md, line) {
 			continue
@@ -541,8 +541,8 @@ cell_drag :: proc(e: ^View, origin: Selection, offset: int) -> bool {
 @(private = "file")
 cell_rectangle :: proc(e: ^View, origin: Selection, offset: int) -> bool {
 	begin_caches(e)
-	from := buffer.offset_to_line(&e.buf, origin.anchor)
-	to := buffer.offset_to_line(&e.buf, offset)
+	from := buffer.offset_to_line(e.buf, origin.anchor)
+	to := buffer.offset_to_line(e.buf, offset)
 	t := table_at(e, from)
 	if t == nil || table_at(e, to) != t {
 		return false
@@ -592,8 +592,8 @@ replace_cells :: proc(e: ^View, text: string, kind: buffer.Edit_Kind) -> bool {
 	// Parse up to the last selection
 	last := 0
 	for s in e.sels do last = max(last, textedit.sel_hi(s))
-	last_line := buffer.offset_to_line(&e.buf, last)
-	markdown.doc_update(e.md, &e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
+	last_line := buffer.offset_to_line(e.buf, last)
+	markdown.doc_update(e.md, e.buf, last_line + markdown.LOOKAHEAD_LINES, 0)
 
 	// What replaces each selection
 	plans := make([]Plan, len(e.sels), context.temp_allocator)
@@ -601,8 +601,8 @@ replace_cells :: proc(e: ^View, text: string, kind: buffer.Edit_Kind) -> bool {
 	for s, i in e.sels {
 		lo, hi := textedit.sel_lo(s), textedit.sel_hi(s)
 		plans[i] = {lo, hi, len(text), text}
-		line := buffer.offset_to_line(&e.buf, lo)
-		if lo == hi || buffer.offset_to_line(&e.buf, hi) != line {
+		line := buffer.offset_to_line(e.buf, lo)
+		if lo == hi || buffer.offset_to_line(e.buf, hi) != line {
 			continue
 		}
 
@@ -643,16 +643,17 @@ replace_cells :: proc(e: ^View, text: string, kind: buffer.Edit_Kind) -> bool {
 	}
 
 	// Apply them as one edit
-	buffer.begin(&e.buf, kind, textedit.now(), e.sels[:])
+	buffer.begin(e.buf, kind, textedit.now(), e.sels[:])
 	delta := 0
 	for p, i in plans {
-		buffer.replace(&e.buf, p.lo + delta, p.hi - p.lo, p.insert)
+		buffer.replace(e.buf, p.lo + delta, p.hi - p.lo, p.insert)
 		caret := p.lo + delta + p.caret
 		e.sels[i] = {caret, caret, -1}
 		delta += len(p.insert) - (p.hi - p.lo)
 	}
 	textedit.normalize(e)
-	buffer.end(&e.buf, e.sels[:])
+	buffer.end(e.buf, e.sels[:])
+	textedit.take_changes(e)
 
 	e.reveal = true
 	return true

@@ -34,6 +34,14 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 }
 
 
+// Deletes a file. True once it is gone
+@(private)
+delete_file :: proc(path: string) -> (gone: bool) {
+	err := os.remove(path)
+	return err == nil || err == .Not_Exist
+}
+
+
 // Whether the file can't be written
 @(private)
 read_only :: proc(path: string) -> bool {

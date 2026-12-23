@@ -40,8 +40,10 @@ Place :: enum {
 
 // Puts `tmp` in place of `target`. ReplaceFileW keeps the original's
 // attributes, ACLs, streams and creation time. It moves the original to a
-// backup name of save's own, deleted once the new text is in place, so a
-// replace that fails half way leaves it where the problem can say
+// backup name of save's own, deleted once the new text is in place (later if
+// another program holds it), so a replace that fails half way leaves it where
+// the problem can say. Without a backup name ReplaceFileW picks one itself, and
+// leaves the original under it when it can't delete it
 @(private)
 replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) {
 	tmp_w := longpath.wide(tmp)
@@ -51,7 +53,7 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 	backup := temporary_name(target)
 	backup_w := longpath.wide(backup)
 	if replace_file(target_w, tmp_w, backup_w) {
-		win.DeleteFileW(backup_w)
+		discard(backup)
 		return .Replaced, ""
 	}
 	problem := fmt.tprintf("it can't be replaced (error %d)", win.GetLastError())
@@ -78,7 +80,7 @@ replace :: proc(tmp, target: string, exists: bool) -> (Replace_Outcome, string) 
 	outcome, put_problem := put_new(tmp_w, target_w)
 	moved_aside := look(backup_w) == .There
 	if outcome == .Replaced {
-		if moved_aside do win.DeleteFileW(backup_w)
+		if moved_aside do discard(backup)
 		return .Replaced, ""
 	}
 	if moved_aside {
@@ -109,6 +111,15 @@ replace_file :: proc(target_w, tmp_w, backup_w: win.wstring) -> bool {
 
 	flags := win.DWORD(REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS)
 	return bool(ReplaceFileW(target_w, tmp_w, backup_w, flags, nil, nil))
+}
+
+
+// Deletes a file. True once it is gone, or on its way: the system finishes the
+// delete when the last program that has it open closes it
+@(private)
+delete_file :: proc(path: string) -> (gone: bool) {
+	if win.DeleteFileW(longpath.wide(path)) do return true
+	return win.GetLastError() == win.ERROR_FILE_NOT_FOUND
 }
 
 

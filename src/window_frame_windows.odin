@@ -26,7 +26,7 @@ AUTOHIDE_GAP :: 2
 
 foreign import comctl32 "system:Comctl32.lib"
 
-@(private = "file", default_calling_convention = "system")
+@(private, default_calling_convention = "system")
 foreign comctl32 {
 	RemoveWindowSubclass :: proc(
 		hwnd: win.HWND,
@@ -172,7 +172,13 @@ frame_subclass :: proc "system" (
 	case win.WM_NCMOUSELEAVE, win.WM_MOUSEMOVE:
 		set_max_state(false, false)
 
+	// A press the system takes is outside whatever is open: it closes that
+	// next frame, and the system still drags, snaps or resizes
+	case win.WM_NCRBUTTONDOWN, win.WM_NCRBUTTONDBLCLK:
+		window_frame_system_pressed(right = true)
+
 	case win.WM_NCLBUTTONDOWN, win.WM_NCLBUTTONDBLCLK:
+		window_frame_system_pressed(right = false)
 		if wparam == win.HTMAXBUTTON {
 			set_max_state(true, true)
 			return 0
@@ -273,26 +279,10 @@ frame_hit_test :: proc(hwnd: win.HWND, lparam: win.LPARAM) -> (win.LRESULT, bool
 // units: a WM_NCHITTEST sent to typo's own window, for the perf suite's check
 // that the frame is set up on it. False for answers typo doesn't give
 frame_platform_hit :: proc(p: [2]f32) -> (Frame_Hit, bool) {
-	hwnd := frame_hwnd(g.window)
-	w, h: i32
-	_ = sdl.GetWindowSize(g.window, &w, &h)
-	if hwnd == nil || w <= 0 {
-		return .Client, false
-	}
+	hwnd, at, ok := screen_lparam(p)
+	if !ok do return .Client, false
 
-	// The point in the client area's pixels, then on the screen
-	client: win.RECT
-	win.GetClientRect(hwnd, &client)
-	pixels_per_coord := f32(client.right) / f32(w)
-	s := g.coord_scale > 0 ? g.coord_scale : 1
-	at := p * s * pixels_per_coord
-	point := win.POINT{i32(at.x), i32(at.y)}
-	win.ClientToScreen(hwnd, &point)
-
-	x := uint(u32(point.x) & 0xFFFF)
-	y := uint(u32(point.y) & 0xFFFF)
-	answer := win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, win.LPARAM(x | y << 16))
-
+	answer := win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, at)
 	switch answer {
 	case win.HTCLIENT:      return .Client, true
 	case win.HTCAPTION:     return .Caption, true
@@ -307,6 +297,54 @@ frame_platform_hit :: proc(p: [2]f32) -> (Frame_Hit, bool) {
 	case win.HTBOTTOMRIGHT: return .Bottom_Right, true
 	}
 	return .Client, false
+}
+
+
+// Sends typo's own window a press the system takes at a point, as the system
+// sends it, for the perf suite: a right press, or a left one on the maximize
+// button (typo's to handle, let go of after), as a left press on the strip
+// would start the system's modal move. False where it can't be sent
+frame_platform_press :: proc(p: [2]f32, right: bool) -> bool {
+	hwnd, at, ok := screen_lparam(p)
+	if !ok do return false
+
+	hit := win.WPARAM(win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, at))
+	if hit == win.HTCLIENT do return false
+
+	if right {
+		win.SendMessageW(hwnd, win.WM_NCRBUTTONDOWN, hit, at)
+		return true
+	}
+	if hit != win.HTMAXBUTTON do return false
+
+	win.SendMessageW(hwnd, win.WM_NCLBUTTONDOWN, hit, at)
+	win.SendMessageW(hwnd, win.WM_NCMOUSELEAVE, 0, 0)
+	return true
+}
+
+
+// A point of the window in the layout's units as a message's screen point
+@(private = "file")
+screen_lparam :: proc(p: [2]f32) -> (hwnd: win.HWND, at: win.LPARAM, ok: bool) {
+	hwnd = frame_hwnd(g.window)
+	w, h: i32
+	_ = sdl.GetWindowSize(g.window, &w, &h)
+	if hwnd == nil || w <= 0 {
+		return nil, 0, false
+	}
+
+	// The point in the client area's pixels, then on the screen
+	client: win.RECT
+	win.GetClientRect(hwnd, &client)
+	pixels_per_coord := f32(client.right) / f32(w)
+	s := g.coord_scale > 0 ? g.coord_scale : 1
+	pixels := p * s * pixels_per_coord
+	point := win.POINT{i32(pixels.x), i32(pixels.y)}
+	win.ClientToScreen(hwnd, &point)
+
+	x := uint(u32(point.x) & 0xFFFF)
+	y := uint(u32(point.y) & 0xFFFF)
+	return hwnd, win.LPARAM(x | y << 16), true
 }
 
 

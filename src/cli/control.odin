@@ -22,6 +22,7 @@ Control_Exit :: enum {
 	Usage     = 2,
 	No_Window = 3, // none runs, or none has this terminal
 	Declined  = 4, // the user said no
+	Denied    = 5, // the user's settings don't allow it
 }
 
 // The first argument that makes a control command (a file named so opens as ./ctl)
@@ -30,6 +31,48 @@ CONTROL_WORD :: "ctl"
 // How long `restart` waits for the new window to take the project
 @(private = "file")
 RESTART_WAIT :: 20 * time.Second
+
+// The commands in short (`typo ctl --help`)
+@(private = "file")
+CONTROL_HELP :: `Usage: typo ctl <command> [arguments]
+
+Controls the typo window from one of its own terminals. Prints JSON on
+stdout, a problem on stderr. Never opens a window.
+
+Panes:
+  ls                                  panes, layout and focus
+  do <command> [--pane P]             a command, named as in settings.toml
+  open <file>[:line[:col]] [--at P --side S] [--focus]
+  terminal [--pinned | --local] [--name N] [--at P --side S] [--hidden]
+           [--focus] [-- <command line>]
+  move P (--side S --of Q | --edge S | --shelf)
+  focus P | close P | maximize P | maximize --off | rename P <name>
+  diff <file> [--staged] [--focus]
+  git open | git message (<text> | -)
+  plugin [--timeout S] P [<command> [<arg>...]]
+  restart [--exe <path>]
+  permissions                         what this caller may do
+
+Testing:
+  wait idle [--timeout S]
+  screenshot [P] --out <file.png>
+  click (<id> | <x>,<y>) [--right | --double]
+  drag <from> <to>
+  hover (<id> | <x>,<y>)
+  keys <chord>...
+  type <text>
+  ui <id>...
+  log [--lines N]
+
+P and Q are panes: p<id> (from ls), self, focused or an open file's path.
+S is left, right, top or bottom.
+
+Exit codes: 0 done, 1 refused or failed, 2 bad arguments, 3 no typo window
+has this terminal, 4 the user declined, 5 not allowed by the user's settings
+(Settings, Permissions).
+
+typo ctl --skill prints the full manual, written for coding agents.
+`
 
 // The manual for agents (`typo ctl --skill`)
 @(private = "file")
@@ -40,9 +83,30 @@ window. It works only from typo's own terminals (and what a plugin pane with
 the control capability runs, as that pane) and never opens a window.
 Output is JSON on stdout; a problem is one line on stderr.
 
+## What you may do
+
+The user's settings say what you may do, by kind: "allow", "ask" (typo asks
+the user, naming what you asked for, and your command waits for their answer)
+or "deny". Look first:
+
+  typo ctl permissions                {"caller":"agent","permissions":{"look":"allow",...}}
+
+  look      ls, ui, screenshot, wait, log
+  open      open, diff, git, move, focus, maximize, rename; do with commands that
+            only show or arrange (toggle_sidebar, go_to_definition, zoom_in, ...)
+  close     close, do close_pane
+  run       terminal, type, keys, click, drag, hover, plugin, every other do
+  restart   restart
+
+The caller is "agent" for what the Agent pane's agent runs, and in terminals an
+agent opened; "terminal" in those the user opened. A denied request exits with 5
+and names the setting. Don't look for a way around it: say what you wanted to do,
+and the user can do it or change the setting. click, drag and hover are never
+asked about (typo can't say what they would press), so they need "allow".
+
 ## The window
 
-  typo ctl ls                         panes (ids, kinds, rects), layout, focus
+  typo ctl ls                       panes (ids, kinds, rects), layout, focus
   typo ctl do <command> [--pane P]    a command as its keys would run it, named as
                                       in settings.toml (save, toggle_sidebar, ...)
   typo ctl open <file>[:line[:col]] [--at P --side S] [--focus]
@@ -98,7 +162,8 @@ a typo started for the test rather than the user's window.
 ## Exit codes
 
   0 done, 1 refused or failed (stderr says why), 2 bad arguments,
-  3 no typo window has this terminal, 4 the user declined
+  3 no typo window has this terminal, 4 the user declined,
+  5 the user's settings don't allow it
 
 ## Working on typo itself
 
@@ -118,9 +183,13 @@ control_main :: proc(args: []string) -> int {
 		fmt.print(CONTROL_SKILL)
 		return int(Control_Exit.Done)
 	}
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.print(CONTROL_HELP)
+		return int(len(args) == 0 ? Control_Exit.Usage : Control_Exit.Done)
+	}
 	request, problem := control_parse(args)
 	if problem != "" {
-		fmt.eprintfln("typo ctl: %s (typo ctl --skill lists the commands)", problem)
+		fmt.eprintfln("typo ctl: %s (typo ctl --help lists the commands)", problem)
 		return int(Control_Exit.Usage)
 	}
 	data, err := json.marshal(request, allocator = context.temp_allocator)
@@ -159,10 +228,12 @@ control_main :: proc(args: []string) -> int {
 		case .Not_Mine:
 			continue
 		case .Error:
-			fmt.eprintfln("typo ctl: %s", reply_message(reply.json))
-			return int(Control_Exit.Failed)
+			message, denied := reply_problem(reply.json)
+			fmt.eprintfln("typo ctl: %s", message)
+			return int(denied ? Control_Exit.Denied : Control_Exit.Failed)
 		case .Declined:
-			fmt.eprintfln("typo ctl: %s", reply_message(reply.json))
+			message, _ := reply_problem(reply.json)
+			fmt.eprintfln("typo ctl: %s", message)
 			return int(Control_Exit.Declined)
 		case .Ok:
 		}
@@ -187,8 +258,8 @@ control_parse :: proc(args: []string) -> (request: ipc.Control_Args, problem: st
 	request.cmd = args[0]
 	rest := args[1:]
 	switch request.cmd {
-	case "ls":
-		if len(rest) > 0 do return {}, "ls takes no arguments"
+	case "ls", "permissions":
+		if len(rest) > 0 do return {}, fmt.tprintf("%s takes no arguments", request.cmd)
 
 	case "restart":
 		for i := 0; i < len(rest); i += 1 {
@@ -204,8 +275,8 @@ control_parse :: proc(args: []string) -> (request: ipc.Control_Args, problem: st
 		// Without --exe, the typo run here: the one installed, not the one the
 		// window runs from (an install moves that aside)
 		if request.exe == "" {
-			own, err := os.get_executable_path(context.temp_allocator)
-			if err == nil do request.exe = own
+			own, found := window_program()
+			if found do request.exe = own
 		}
 
 	case "screenshot":
@@ -465,25 +536,6 @@ pane_arg :: proc(ref: string) -> string {
 }
 
 
-// "path:line:col" or "path:line" as its parts; a drive's colon isn't one
-@(private = "file")
-split_place :: proc(s: string) -> (path: string, line, col: int) {
-	path = s
-	for _ in 0 ..< 2 {
-		colon := strings.last_index_byte(path, ':')
-		if colon <= 1 do break
-
-		n, ok := strconv.parse_int(path[colon + 1:], 10)
-		if !ok || n <= 0 {
-			break
-		}
-		col, line = line, n
-		path = path[:colon]
-	}
-	return
-}
-
-
 // What was piped in (temp)
 @(private = "file")
 read_stdin :: proc() -> string {
@@ -501,26 +553,19 @@ piped_text :: proc(data: string) -> string {
 }
 
 
-
-// A path made absolute from where typo ctl runs (temp)
-@(private = "file")
-absolute :: proc(path: string) -> (abs: string, ok: bool) {
-	result, err := os.get_absolute_path(path, context.temp_allocator)
-	return result, err == nil
-}
-
-
-// The message in an error's JSON
-@(private = "file")
-reply_message :: proc(data: string) -> string {
-	Message :: struct {
+// The message in an error's JSON, and whether a setting denied the request
+// (its `denied` names it)
+@(private)
+reply_problem :: proc(data: string) -> (message: string, denied: bool) {
+	Problem :: struct {
 		message: string,
+		denied:  string,
 	}
-	m: Message
-	if json.unmarshal_string(data, &m, allocator = context.temp_allocator) != nil {
-		return data
+	p: Problem
+	if json.unmarshal_string(data, &p, allocator = context.temp_allocator) != nil {
+		return data, false
 	}
-	return m.message
+	return p.message, p.denied != ""
 }
 
 
@@ -534,8 +579,8 @@ restart_wait :: proc(project, old: string, reply: string) -> int {
 		for e in ipc.project_endpoints(project) {
 			if e == old do continue
 
-			answer, err := ipc.send_control(e, `{"cmd":"ls"}`)
-			if err == .None && answer.status == .Ok {
+			answer, err := ipc.send_control(e, `{"cmd":"permissions"}`)
+			if err == .None && answer.status != .Not_Mine {
 				fmt.println(reply)
 				return int(Control_Exit.Done)
 			}

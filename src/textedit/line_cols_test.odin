@@ -317,17 +317,18 @@ test_col_table_follows_the_text :: proc(t: ^testing.T) {
 	append(&doc, string(over))
 	append(&doc, "\nend")
 
-	v: View
-	buffer.buffer_init(&v.buf, slice.clone(doc[:]))
-	defer buffer.buffer_destroy(&v.buf)
+	text: buffer.Buffer
+	v := View{buf = &text}
+	buffer.buffer_init(v.buf, slice.clone(doc[:]))
+	defer buffer.buffer_destroy(v.buf)
 	table: Col_Table
 	defer col_table_destroy(&table)
 
 	for round in 0 ..< 3 {
 		// Every line, the over-long one at places past what is read too
-		for line in 0 ..< buffer.line_count(&v.buf) {
+		for line in 0 ..< buffer.line_count(v.buf) {
 			text, start := line_text(&v, line)
-			whole := buffer.line_end(&v.buf, line) - start
+			whole := buffer.line_end(v.buf, line) - start
 			n := len(text)
 			testing.expect_value(t, col_table_indent(&table, &v, line), indent_len(text))
 
@@ -366,14 +367,14 @@ test_col_table_follows_the_text :: proc(t: ^testing.T) {
 		// and length as they were; then it is indented, every line after it
 		// moved on
 		at := len("short\n\t")
-		buffer.begin(&v.buf, .Other, now(), nil)
+		buffer.begin(v.buf, .Other, now(), nil)
 		if round == 0 {
-			testing.expect_value(t, string(buffer.read_alloc(&v.buf, at, at + 3)), "ppp")
-			buffer.replace(&v.buf, at, 3, "漢")
+			testing.expect_value(t, string(buffer.read_alloc(v.buf, at, at + 3)), "ppp")
+			buffer.replace(v.buf, at, 3, "漢")
 		} else {
-			buffer.replace(&v.buf, len("short\n"), 0, "\t \t")
+			buffer.replace(v.buf, len("short\n"), 0, "\t \t")
 		}
-		buffer.end(&v.buf, nil)
+		buffer.end(v.buf, nil)
 	}
 }
 

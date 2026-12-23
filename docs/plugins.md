@@ -21,7 +21,8 @@ design, "Phases" in what order it comes.
   `control` too (granted only beside `process`), spawn's
   `control = <view>` starts a process with `TYPO_IPC` that, with what it runs,
   controls the window through `typo ctl` as that view's pane (agent_control.md, Who
-  is calling).
+  is calling), held to the user's settings for agents (its Permissions), as are the
+  terminals such a plugin opens.
 - **Limits** (host.odin, plugins.odin), so a plugin can't stall or crash typo:
   - Memory: `MEMORY_LIMIT` per state (its allocator). Everything the host does in a
     state runs in a protected call (`protect`), so running out of memory there is an
@@ -81,12 +82,15 @@ design, "Phases" in what order it comes.
   `COMMAND_LINE_MAX`), runs the checks that need the disk, and encodes them again;
   the UI thread reads only those few bytes, however much the plugin sent (documents
   cross as snapshots, not JSON). A call typo doesn't have is refused there. An entry
-  names the capability a call needs, checked by `api_run`:
+  names the capability a call needs, checked by `api_prepare` before anything looks
+  at the disk for it, and again by `api_run`:
   - `editor.current` needs `fs`, and gives the selection only of a file the plugin may
     read (anywhere with `fs = "any"`, in the project with `fs = "project"`).
   - `panes.open` needs nothing in the project, as the user sees the file and the
-    plugin doesn't; outside it, `fs = "any"`. The path is resolved where it really
-    leads first (`..`, links, junctions), on the plugin's thread. Before anything
+    plugin doesn't; outside it, `fs = "any"`. A path outside the project as written
+    is refused before the disk is asked about it, so the answer doesn't say what is
+    there; the rest are resolved where they really lead (`..`, links, junctions), on
+    the plugin's thread (`plugin_real_path`). Before anything
     looks at it, a path to another machine than the project's share or to a device
     is refused, whatever the plugin's `fs` (`plugin_full_path`, `localpath.resolve`),
     and so is one through a symbolic link or junction below the project's folder that
@@ -234,7 +238,10 @@ design, "Phases" in what order it comes.
     meanwhile, and while a decision select's menu is open, typo ctl's requests
     that move input, the focus or the layout are turned away (`decision_shown`;
     those that look go on). This stops the direct approval of a prompt only, not
-    an agent that runs other programs (docs/agent_control.md, Not a sandbox).
+    an agent that runs other programs (docs/agent_control.md, Not a sandbox). A
+    decision's button takes nothing until it has shown `DECISION_SETTLE`, nor a key
+    that soon after typing, so a message sent with a double Enter approves nothing;
+    a held key presses no button.
 
   Colors are theme names (`tree.odin`'s `color_of`). Text areas and scrolls keep their
   state on the UI thread, keyed by node id, and lose it when a tree no longer has the
@@ -524,7 +531,8 @@ a new UI tree replaces the old one, last drawn the frame before, which goes back
 the plugin's thread to be freed. The UI thread runs no Lua and builds no trees: they
 arrive as flat node arrays in an arena, built on the plugin's thread. It does decode
 a call's JSON arguments, which are small; anything that needs the disk is checked on
-the plugin's thread before the call is handed over (`prepare`).
+the plugin's thread before the call is handed over (`prepare`), once the capability
+it needs is known to be granted.
 
 ## The API
 
@@ -711,8 +719,8 @@ attack, a plugin that turns bad in an update, not containing a determined one.
   window through `typo ctl`; only with `process`). Most plugins need none. They don't
   imply each other (`process` is full access in practice, but grants no `fs`).
 - **Enforced at the API.** `typo.process` isn't in the Lua state of a plugin without
-  `process`. Every other call is checked by `api_run` against the capability its
-  entry names; `fs = "project"` checks paths against the project, where they really
+  `process`. Every other call is checked by `api_prepare` and `api_run` against the
+  capability its entry names; `fs = "project"` checks paths against the project, where they really
   lead; `network` will check hosts. Lua's own `io`, `os.execute`, `os.remove`,
   `package.loadlib`, `debug`, `string.dump` and `newproxy` are removed, `load` takes
   text only (bytecode can break out of the VM), and `require` loads only from the

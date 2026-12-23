@@ -2,6 +2,7 @@
 package editor
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import win "core:sys/windows"
 
@@ -60,6 +61,16 @@ send_window_to_back :: proc(hwnd: rawptr) {
 }
 
 
+// Minimizes the window, or puts it back, without activating it or another
+minimize_window_quietly :: proc(hwnd: rawptr, minimized: bool) {
+	if hwnd == nil do return
+
+	how := i32(minimized ? win.SW_SHOWMINNOACTIVE : win.SW_SHOWNOACTIVATE)
+	_ = win.ShowWindow(win.HWND(hwnd), how)
+	if !minimized do send_window_to_back(hwnd)
+}
+
+
 // CPU time (user + kernel) used by this process so far
 process_cpu_ns :: proc() -> i64 {
 	creation, exit, kernel, user: win.FILETIME
@@ -84,6 +95,17 @@ process_age_ns :: proc() -> i64 {
 @(private = "file")
 filetime :: proc(t: win.FILETIME) -> i64 {
 	return i64(t.dwHighDateTime) << 32 | i64(t.dwLowDateTime)
+}
+
+
+// Whether stdout is a console that takes escape codes (turned on for it)
+console_takes_colors :: proc() -> bool {
+	handle := win.HANDLE(os.fd(os.stdout))
+	mode: win.DWORD
+	if !win.GetConsoleMode(handle, &mode) do return false
+
+	with_codes := mode | win.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+	return bool(win.SetConsoleMode(handle, with_codes))
 }
 
 

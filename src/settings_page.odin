@@ -30,8 +30,10 @@ import "gfx"
 
 // --- Sizes -------------------------------------------------------------------------
 
-SETTINGS_WIDTH  :: 920
-SETTINGS_MARGIN :: 48 // above and below the panel
+SETTINGS_WIDTH  :: 760 // the widest that keeps rows' controls beside their text
+SETTINGS_MARGIN :: 48  // above and below the room the panel is centered in
+SETTINGS_SIDES  :: 16  // beside it, at the least
+SETTINGS_SHARE  :: 0.8 // of that room the panel takes, each way
 
 SETTINGS_PAD    :: 16  // inside the panel, above and below, and beside the categories
 CONTENT_PAD     :: 24  // beside the settings
@@ -91,8 +93,9 @@ CATEGORY_ICONS := [Section]gfx.Icon {
 	.Markdown         = .File_Text,
 	.Terminal         = .Terminal,
 	.Completions      = .Text_Cursor,
-	.Language_Servers = .Server,
+	.Language_Servers = .Code,
 	.Plugins          = .Puzzle,
+	.Permissions      = .Shield,
 	.Keybindings      = .Keyboard,
 	.Advanced         = .Sliders,
 }
@@ -106,12 +109,21 @@ Bindings_Place :: struct {
 }
 
 
-// The panel: centered, below the caption strip, as wide as the window allows
+// The panel: centered below the caption strip, a share of the room the window
+// leaves, no wider than SETTINGS_WIDTH. A narrow window's panel stays wide
+// enough to list the categories by name where the room allows it
 settings_rect :: proc() -> gfx.Rect {
-	w := min(SETTINGS_WIDTH, f32(g.window_w) - 32)
-	h := max(f32(g.window_h) - 2 * SETTINGS_MARGIN, 200)
-	x := math.floor((f32(g.window_w) - w) / 2) // modal_at places it on whole pixels
-	return {x, SETTINGS_MARGIN, w, h}
+	room_w := f32(g.window_w) - 2 * SETTINGS_SIDES
+	room_h := f32(g.window_h) - 2 * SETTINGS_MARGIN
+
+	named := min(room_w, NAV_RAIL_BELOW)
+	w := min(SETTINGS_WIDTH, max(room_w * SETTINGS_SHARE, named))
+	h := max(room_h * SETTINGS_SHARE, 200)
+
+	// modal_at places it on whole pixels
+	x := math.floor((f32(g.window_w) - w) / 2)
+	y := math.floor(SETTINGS_MARGIN + max(room_h - h, 0) / 2)
+	return {x, y, w, h}
 }
 
 

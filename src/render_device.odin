@@ -37,6 +37,13 @@ LOST_DRIVER_TIME :: 10 * time.Second
 // How often the driver typo started with is checked while it draws with another
 PROBE_EVERY :: 5 * time.Second
 
+// LOST_DRIVER_TIME and PROBE_EVERY as they are used: the perf suite, which
+// waits them out, shortens them
+render_device_waits := struct {
+	lost_driver: time.Duration,
+	probe_every: time.Duration,
+}{LOST_DRIVER_TIME, PROBE_EVERY}
+
 // Going back to that driver is tried this often before typo stays where it is
 @(private = "file")
 BACK_TRIES :: 3
@@ -152,7 +159,7 @@ render_device_frame :: proc() -> bool {
 		renderer_drop(device.wanted, 0)
 		device.going_back = true
 	} else if event == .Lost && gfx.renderer != nil {
-		renderer_drop(string(sdl.GetRendererName(gfx.renderer)), LOST_DRIVER_TIME)
+		renderer_drop(string(sdl.GetRendererName(gfx.renderer)), render_device_waits.lost_driver)
 	}
 
 	// A renderer
@@ -166,7 +173,7 @@ render_device_frame :: proc() -> bool {
 	// while there was none took stand-in sizes
 	generation := gfx.text_system.generation
 	if !gfx.renderer_restore() {
-		renderer_drop(string(sdl.GetRendererName(gfx.renderer)), LOST_DRIVER_TIME)
+		renderer_drop(string(sdl.GetRendererName(gfx.renderer)), render_device_waits.lost_driver)
 		_ = sdl.SetHint(sdl.HINT_MAIN_CALLBACK_RATE, RETRY_RATE)
 		return false
 	}
@@ -292,7 +299,7 @@ renderer_made :: proc() {
 		return
 	}
 	sdl.Log("%s is used until %s works again", cstr(name), cstr(device.wanted))
-	probe_start(PROBE_EVERY << uint(device.back_failed))
+	probe_start(render_device_waits.probe_every << uint(device.back_failed))
 }
 
 

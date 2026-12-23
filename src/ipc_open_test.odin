@@ -31,6 +31,9 @@ test_forward_to_window :: proc(t: ^testing.T) {
 	no_folder := fmt.tprintf("%s%cmissing%cx.md", dir, os.Path_Separator, os.Path_Separator)
 
 	// The window's listener, named in the environment as in its terminals
+	permitted: Permissions_Fixture
+	permissions_begin(&permitted)
+	defer permissions_end(&permitted)
 	ipc_init()
 	defer ipc_destroy()
 	env := ipc_shell_env()

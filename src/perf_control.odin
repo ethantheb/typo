@@ -3,7 +3,8 @@ package editor
 // Perf phase for agent control (control.odin): `typo ctl ls` and a screenshot
 // run in one of the window's terminals are answered, with that terminal as
 // `self`; the same request from a process outside its terminals (this one) is
-// refused, and one made while a dialog asks the user is turned away
+// refused, and one made while a dialog asks the user is turned away. One the
+// settings ask about goes on once the user presses Allow once
 
 import "core:encoding/json"
 import "core:fmt"
@@ -13,6 +14,7 @@ import "core:strings"
 import "core:thread"
 import "core:time"
 
+import clay "../vendor/clay-odin"
 import "ipc"
 
 
@@ -34,6 +36,8 @@ pc: struct {
 	since:    time.Tick,
 	outsider: ^thread.Thread, // asks from outside the terminals
 	refused:  bool,           // its answer was not_mine (set by its thread)
+
+	permission: string, // terminals' look permission, put back at the end
 }
 
 
@@ -77,7 +81,7 @@ phase_control :: proc(p: ^Perf, frame: int) -> bool {
 		data, _ := os.read_entire_file(control_file("ls.json"), context.temp_allocator)
 		parsed := json.unmarshal(data, &ls, allocator = context.temp_allocator) == nil
 		answered := parsed && len(ls.panes) > 0
-		if !answered do fmt.printfln("  (it wrote: %q)", string(data))
+		if !answered do report_note("(it wrote: %q)", string(data))
 		check(p, "typo ctl in a terminal is answered", answered)
 		check(p, "and its terminal is the caller", ls.self == fmt.tprintf("p%d", pc.pane.id))
 		check(p, "a screenshot is written", os.is_file(control_file("shot.png")))
@@ -104,6 +108,46 @@ phase_control :: proc(p: ^Perf, frame: int) -> bool {
 		check(p, "a request while the user is asked is turned away", turned_away)
 
 		dialog_close()
+
+		// The same request once the user is asked about it
+		pc.permission = g.settings.permissions[.Terminal][.Look]
+		g.settings.permissions[.Terminal][.Look] = ACCESS_NAMES[.Ask]
+		permissions_publish()
+		pane_close(pc.asker, ask = false)
+		pc.asker = run_control_script("third", {"ls > asked.txt 2>&1"})
+		pc.since = time.tick_now()
+		pc.step = 3
+		return false
+
+	case 3:
+		// Its dialog, up for long enough to take an answer
+		asked := dialog_asks(Control_Asking)
+		if time.tick_since(pc.since) < CONTROL_WAIT {
+			if !asked do return false
+			if time.tick_since(g.dialog.shown) < ANSWER_SETTLE + 100 * time.Millisecond {
+				return false
+			}
+		}
+		check(p, "a request the settings ask about shows a dialog", asked)
+
+		// Allow once
+		button, _ := element_rect(clay.ID("DialogButton", 0))
+		g.mouse_pos = {button.x + button.w / 2, button.y + button.h / 2}
+		g.mouse_pressed = true
+		pc.since = time.tick_now()
+		pc.step = 4
+		return false
+
+	case 4:
+		answer, _ := os.read_entire_file(control_file("asked.txt"), context.temp_allocator)
+		if len(answer) == 0 && time.tick_since(pc.since) < CONTROL_WAIT {
+			return false
+		}
+		answered := strings.contains(string(answer), `"panes"`)
+		check(p, "a press on Allow once lets it go on", answered && !g.dialog.open)
+
+		g.settings.permissions[.Terminal][.Look] = pc.permission
+		permissions_publish()
 		pane_close(pc.pane, ask = false)
 		pane_close(pc.asker, ask = false)
 		_ = os.remove_all(pc.dir)

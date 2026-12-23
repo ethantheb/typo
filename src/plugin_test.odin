@@ -102,10 +102,9 @@ test_plugin_open_file_reach :: proc(t: ^testing.T) {
 	}
 
 	// A project with a file, and a file beside it
-	base, _ := filepath.join(
-		{os.get_env("TEMP", context.temp_allocator), "typo_plugin_reach"},
-		context.temp_allocator,
-	)
+	tmp := os.temp_directory(context.temp_allocator) or_else "."
+	folder := fmt.tprintf("typo-plugin-reach-%d", os.get_pid())
+	base, _ := filepath.join({tmp, folder}, context.temp_allocator)
 	project, _ := filepath.join({base, "project"}, context.temp_allocator)
 	inside, _ := filepath.join({project, "a.txt"}, context.temp_allocator)
 	outside, _ := filepath.join({base, "outside.txt"}, context.temp_allocator)
@@ -257,6 +256,83 @@ test_plugin_paths_stay_local :: proc(t: ^testing.T) {
 	open_plugin_link("docs/a.md")
 	opened, is_open := g.pending.(Open_File)
 	testing.expectf(t, is_open && path_within(string(opened), root), "%v", g.pending)
+}
+
+
+// A call the plugin may not make is refused before its arguments are looked
+// at, and a path outside the project gets one answer whatever is there: a
+// plugin without `fs` learns nothing of the disk outside the project, and
+// nothing there is looked at for it
+@(test)
+test_plugin_calls_refused_before_the_disk :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	root := temp_project("plugin-refused")
+	beside := temp_project("plugin-refused-beside")
+	defer os.remove_all(root)
+	defer os.remove_all(beside)
+	defer {
+		close_test_project()
+		api_destroy()
+	}
+	open_project(root)
+	api_follow_project()
+	bare := fake_plugin("bare")
+	defer plugins.destroy(bare)
+
+	// Without the capability: that, not what the disk says of the path
+	calls := [?][3]string {
+		{"files.open", "fs", `{"path":"missing.txt"}`},
+		{"files.apply", "fs", `{"edits":1}`},
+		{"editor.current", "fs", `{}`},
+		{"terminal.run", "process", `{"command":"x","cwd":"no-such-folder"}`},
+	}
+	for call in calls {
+		out, problem := api_prepare(bare, call[0], call[2])
+		needs := fmt.tprintf("%s needs the %s capability", call[0], call[1])
+		testing.expectf(t, out == "" && problem == needs, "%s: %q, %q", call[0], out, problem)
+	}
+
+	// A command without `fs` doesn't have the project's folder looked at
+	out, problem := api_prepare(bare, "commands.run", `{"command":"find_next"}`)
+	testing.expect_value(t, problem, "")
+	real_root := fmt.tprintf("%q", resolved_path(root))
+	testing.expectf(t, !strings.contains(out, real_root), "%s", out)
+
+	// Outside the project: a file, a missing one, a folder, a missing folder,
+	// and through a link to another machine
+	_ = write_in(beside, "there.txt", "x")
+	outside := make([dynamic]string, context.temp_allocator)
+	append(&outside, in_dir(beside, "there.txt"), in_dir(beside, "missing.txt"))
+	append(&outside, beside, in_dir(beside, "no-folder", "a.txt"))
+	when ODIN_OS == .Windows {
+		remote := in_dir(beside, "remote")
+		_ = os.make_directory(remote)
+		made := localpath.make_junction(remote, `\??\UNC\typo-test.invalid\s\`)
+		if !testing.expect(t, made, "no junction to a share could be made here") do return
+		append(&outside, in_dir(remote, "a.txt"))
+	}
+	reader := fake_plugin("reader", {fs = .Project})
+	defer plugins.destroy(reader)
+	for path in outside {
+		args := fmt.tprintf(`{{"path":%q}}`, path)
+		want := fmt.tprintf(`%s is outside the project, which needs fs = "any"`, path)
+		_, problem = api_prepare(bare, "panes.open", args)
+		testing.expect_value(t, problem, want)
+		_, problem = api_prepare(reader, "files.open", args)
+		testing.expect_value(t, problem, want)
+	}
+
+	// In it all the same: in another case on Windows, and named as it leads
+	_ = write_in(root, "a.txt", "x")
+	inside := make([dynamic]string, context.temp_allocator)
+	append(&inside, in_dir(root, "a.txt"), in_dir(resolved_path(root), "a.txt"))
+	when ODIN_OS == .Windows {
+		append(&inside, strings.to_upper(in_dir(root, "a.txt"), context.temp_allocator))
+	}
+	for path in inside {
+		_, problem = api_prepare(bare, "panes.open", fmt.tprintf(`{{"path":%q}}`, path))
+		testing.expectf(t, problem == "", "%s: %q", path, problem)
+	}
 }
 
 

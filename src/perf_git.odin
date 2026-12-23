@@ -246,6 +246,34 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		}
 		check(p, "Open Git pane again keeps one Git pane", panes == 1)
 
+		// The status bar's button closes it
+		check(p, "the status bar's Git button is there", click_once(clay.ID("GitStatus")))
+		p.mark_frame = frame
+		step = 20
+
+	case 20: // closed; the button again
+		if frame < p.mark_frame + 3 || g.animating {
+			return false
+		}
+		check(p, "the status bar's Git button closes the pane", git_pane() == nil)
+		check(p, "the button is there still", click_once(clay.ID("GitStatus")))
+		p.mark_frame = frame
+		step = 21
+
+	case 21: // open again, with the message typed; the same row selected
+		if frame < p.mark_frame + 3 || g.animating {
+			return false
+		}
+		gv := perf_git_view()
+		check(p, "the button again opens the pane", gv != nil)
+		if gv == nil do return true
+
+		message := text_area_string(&gv.message)
+		check(p, "the pane opens with the message it had", message == "Perf commit")
+		perf_press(sdl.K_ESCAPE)
+		perf_press(sdl.K_DOWN)
+		perf_press(sdl.K_DOWN)
+
 		// Rows unclipped, as when a tall list has spent the frame's budget
 		row_clips_off = true
 		p.mark_frame = frame
@@ -351,8 +379,9 @@ phase_git_diff_scroll :: proc(p: ^Perf, frame: int) -> bool {
 }
 
 
-// The hunk buttons, clicked: the first hunk reverted in the file on disk (no
-// editor has it open), the next staged. Then the workspace comes back
+// The hunk buttons, clicked: the first hunk reverted in the diff's editor and
+// saved (no other editor has the file open), the next staged. Then the
+// workspace comes back
 phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) hunks: int
@@ -367,7 +396,7 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 			return true
 		}
 		hunks = len(dv.rows.hunks)
-		dv.scroll_y, dv.target_y = 0, 0
+		diff_view_scroll_to(dv, 0)
 		return false
 	}
 
@@ -380,8 +409,9 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 		gp.since = time.tick_now()
 		step = 1
 
-	case 1: // reverted on disk, and the diff loads again
+	case 1: // reverted and saved, and the diff loads again
 		reverted := dv.status == .Ready && len(dv.rows.hunks) == hunks - 1
+		reverted &= dv.editor == nil || !editor_is_modified(dv.editor)
 		if git_waiting(reverted) do return false
 
 		check(p, "the arrow reverts its hunk, and the diff follows", reverted)
@@ -392,8 +422,7 @@ phase_git_hunks :: proc(p: ^Perf, frame: int) -> bool {
 
 		// The next hunk at the top
 		lh := f64(diff_line_height(dv))
-		dv.scroll_y = f64(dv.rows.starts[0]) * lh
-		dv.target_y = dv.scroll_y
+		diff_view_scroll_to(dv, f64(dv.rows.starts[0]) * lh)
 		p.mark_frame = frame
 		step = 2
 
@@ -508,6 +537,16 @@ phase_git_list_drag :: proc(p: ^Perf, frame: int) -> bool {
 
 	case 4:
 		check(p, "a release outside the pane ends the drag", gv.list_drag == nil)
+		git_list_scroll(git_p, top = true)
+
+		// The Git pane over the status bar's Git button
+		g.sidebar_visible = false
+		p.mark_frame = frame
+		step = 6
+
+	case 6: // rows the pane cuts off lie over the button, out of view
+		check(p, "all of the Git button takes a press", git_button_whole())
+		g.sidebar_visible = true
 		git_list_drag_end(gv, mouse, window)
 		p.mark_frame = frame
 		step = 5
@@ -517,6 +556,29 @@ phase_git_list_drag :: proc(p: ^Perf, frame: int) -> bool {
 		return back || frame > p.mark_frame + 120
 	}
 	return false
+}
+
+
+// Whether the status bar's Git button is typo's and under the pointer at every
+// point of it, none of it the window's background
+@(private = "file")
+git_button_whole :: proc() -> bool {
+	defer clay.SetPointerState(g.mouse_pos, g.mouse_down)
+
+	id := clay.ID("GitStatus")
+	button, found := element_rect(id)
+	if !found do return false
+
+	size := [2]f32{f32(g.window_w), f32(g.window_h)}
+	for y := button.y + 0.5; y < button.y + button.h; y += 1 {
+		for x := button.x + 0.5; x < button.x + button.w; x += 1 {
+			if window_frame_hit({x, y}, size, true) != .Client do return false
+
+			clay.SetPointerState({x, y}, false)
+			if !clay.PointerOver(id) do return false
+		}
+	}
+	return true
 }
 
 
@@ -661,6 +723,14 @@ mark_point :: proc(e: ^Editor, hunk: int) -> [2]f32 {
 }
 
 
+// A right-click on a change's mark
+@(private = "file")
+right_click_mark :: proc(e: ^Editor, hunk: int) {
+	g.mouse_pos = mark_point(e, hunk)
+	g.right_pressed = true
+}
+
+
 // A press on a change's mark
 @(private = "file")
 press_mark :: proc(e: ^Editor, hunk: int) {
@@ -684,7 +754,6 @@ big_marks :: proc(e: ^Editor, count: int) -> bool {
 
 
 // The text of a line of an editor (temp)
-@(private = "file")
 line_of :: proc(e: ^Editor, line: int) -> string {
 	text, _ := textedit.line_text(e, line)
 	return text
@@ -698,7 +767,8 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 	@(static) step: int
 	@(static) pane: ^Pane
 	gp := &git_perf
-	BIG_CHANGES :: BIG_LINES / BIG_EVERY - 2 // the hunks' phase reverted one and staged one
+	BIG_CHANGES :: BIG_LINES / BIG_EVERY - 1 // the hunks' phase reverted one
+	CHANGE      :: 2                         // the one worked on: after a line typed and one staged
 
 	if frame == 0 {
 		step = 0
@@ -723,6 +793,8 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		if git_waiting(e.changes.known) do return false
 
 		check(p, "each changed line of the large file is marked", big_marks(e, BIG_CHANGES))
+		staged := len(e.changes.hunks) > 0 && e.changes.hunks[0].parts == {.Staged}
+		check(p, "the change staged keeps its mark", staged)
 		result(p, "change marks of the large file after opening", ms_since(gp.since), "ms", 3000)
 
 		textedit.set_single_selection(e, {0, 0, -1})
@@ -741,7 +813,7 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		if !added do return true
 
 		lh := f64(text_line_height(e))
-		e.scroll_y = f64(hunks[1].new_lo - 2) * lh
+		e.scroll_y = f64(hunks[CHANGE].new_lo - 2) * lh
 		e.target_y = e.scroll_y
 		p.mark_frame = frame
 		step = 2
@@ -749,13 +821,41 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 	case 2: // a press on its mark
 		if frame < p.mark_frame + 2 do return false
 
-		check(p, "a change's mark is under the pointer", change_at(e, mark_point(e, 1)) == 1)
-		press_mark(e, 1)
+		under := change_at(e, mark_point(e, CHANGE))
+		check(p, "a change's mark is under the pointer", under == CHANGE)
+		press_mark(e, CHANGE)
+		p.mark_frame = frame
+		step = 11
+
+	case 11: // the change shown in place; a press on it again
+		if frame < p.mark_frame + 2 || e.gaps.moving {
+			return false
+		}
+		shown := len(e.inline.open) == 1 && inline_is_open(e, e.changes.hunks[CHANGE])
+		check(p, "a press on a change's mark expands it", shown && !g.menu.open)
+
+		// Its buttons aren't text to the pointer, which is an arrow there
+		buttons, placed := element_rect(e.inline.buttons)
+		middle := [2]f32{buttons.x + buttons.w / 2, buttons.y + buttons.h / 2}
+		beside := [2]f32{buttons.x - 20, middle.y}
+		arrow := placed && !editor_text_hit(e, middle) && editor_text_hit(e, beside)
+		check(p, "the pointer isn't over text on the change's buttons", arrow)
+
+		press_mark(e, CHANGE)
+		p.mark_frame = frame
+		step = 12
+
+	case 12: // collapsed; a right-click on its mark
+		if frame < p.mark_frame + 2 || e.gaps.moving {
+			return false
+		}
+		check(p, "another collapses it", len(e.inline.open) == 0)
+		right_click_mark(e, CHANGE)
 		step = 3
 
 	case 3: // its menu: Open diff
 		menu := g.menu.open && g.menu.count == 4 && g.menu.title == "Changed lines"
-		check(p, "a press on a change's mark opens its menu", menu)
+		check(p, "a right-click on a change's mark opens its menu", menu)
 		check(p, "Open diff is the menu's first item", click_once(clay.ID("MenuItem", 0)))
 		gp.since = time.tick_now()
 		step = 4
@@ -773,11 +873,11 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		beside := diff_pane.rect.x > pane.rect.x && dv.area == .Changes
 		check(p, "the diff opens right of the editor", beside)
 		lh := f64(diff_line_height(dv))
-		row_y := f64(diff.row_of_line(&dv.rows, e.changes.hunks[1].new_lo, true)) * lh
+		row_y := f64(diff.row_of_line(&dv.rows, e.changes.hunks[CHANGE].new_lo, true)) * lh
 		in_view := row_y >= dv.target_y && row_y < dv.target_y + f64(dv.areas[.Right].h)
 		check(p, "the diff shows the change", in_view)
 
-		press_mark(e, 1)
+		right_click_mark(e, CHANGE)
 		step = 5
 
 	case 5: // the menu again: Revert change
@@ -788,7 +888,7 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 	case 6: // reverted in the editor (the item runs the frame after the click); then undone
 		if frame < p.mark_frame + 2 do return false
 
-		line := e.changes.hunks[1].new_lo
+		line := e.changes.hunks[CHANGE].new_lo
 		reverted := !strings.contains(line_of(e, line), "changed")
 		check(p, "Revert change puts the staged line back", reverted)
 		check(p, "the editor is left unsaved", editor_is_modified(e))
@@ -804,14 +904,14 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 
 		check(p, "the change undone is marked again", marked)
 		lh := f64(text_line_height(e))
-		e.scroll_y = f64(e.changes.hunks[1].new_lo - 2) * lh
+		e.scroll_y = f64(e.changes.hunks[CHANGE].new_lo - 2) * lh
 		e.target_y = e.scroll_y
 		p.mark_frame = frame
 		step = 8
 
 	case 8: // its menu
 		if frame < p.mark_frame + 2 do return false
-		press_mark(e, 1)
+		right_click_mark(e, CHANGE)
 		step = 9
 
 	case 9: // Stage change
@@ -819,11 +919,12 @@ phase_git_marks :: proc(p: ^Perf, frame: int) -> bool {
 		gp.since = time.tick_now()
 		step = 10
 
-	case 10: // staged: its mark goes with the new status
-		staged := len(e.changes.hunks) == BIG_CHANGES
+	case 10: // staged: its mark says so with the new status
+		same := len(e.changes.hunks) == BIG_CHANGES + 1
+		staged := same && e.changes.hunks[CHANGE].parts == {.Staged}
 		if git_waiting(staged) do return false
 
-		check(p, "Stage change takes the change's mark away", staged)
+		check(p, "Stage change keeps the change's mark, as staged", staged)
 		cached := perf_git(gp.repo, "diff", "--cached", "--unified=0", "--no-color", "big.odin")
 		check(p, "the index has the staged line", strings.contains(cached, "// line 2000 changed"))
 
@@ -1196,8 +1297,8 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 			git_perf_end()
 			return true
 		}
-		revert, stage := hunk_actions_of(dv)
-		check(p, "nothing in a commit's diff stages or reverts", !revert && !stage)
+		actions := hunk_actions(dv, 0)
+		check(p, "nothing in a commit's diff stages or reverts", actions == {})
 
 		left, right := dv.areas[.Left], dv.areas[.Right]
 		left_before = left.w

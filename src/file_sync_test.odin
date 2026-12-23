@@ -100,7 +100,7 @@ test_file_there_now_asks_before_saving :: proc(t: ^testing.T) {
 	testing.expect(t, g.dialog.open && asking, "Ctrl+S didn't ask")
 	data, _ := os.read_entire_file(path, context.temp_allocator)
 	testing.expect_value(t, string(data), "theirs\n")
-	testing.expect_value(t, buffer.text(&e.buf), "mine")
+	testing.expect_value(t, buffer.text(e.buf), "mine")
 }
 
 

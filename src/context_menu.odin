@@ -14,7 +14,7 @@ import "textedit"
 // The right-click menu: on a file or folder in the tree or the space under it,
 // on a file under RECENT (files and folders with Git items: git_menu.odin), on
 // a pane's title, on a terminal on the shelf, on an editor's text, on an
-// editor's change mark (a left press: git_marks.odin), on
+// editor's change mark (git_marks.odin), on
 // the shelf's + and the status bar's terminal button (what new terminals are),
 // on a keybinding's or a language server's row in the settings window, a
 // plugin's select (its options, plugin_view.odin) or a rendered table's row or
@@ -49,6 +49,7 @@ Menu_Command :: enum {
 	Editor_Command, // runs the item's `command` in the editor
 	Open_Change_Diff, // the change's diff, beside the editor
 	Stage_Change,
+	Unstage_Change,
 	Revert_Change,
 	Plugin_Choice,  // an option of a plugin's select: the plugin hears the change
 	Table_Edit,     // the item's `table_op` on `table`, in the pane's editor
@@ -177,15 +178,6 @@ TERMINAL_ITEMS := [?]Menu_Item {
 DEFAULT_ITEMS := [?]Menu_Item {
 	{label = "Local", icon = .Terminal, cmd = .Default_Local},
 	{label = "Pinned", icon = .Pin, cmd = .Default_Pinned},
-}
-
-// An editor's change mark
-@(private = "file")
-CHANGE_ITEMS := [?]Menu_Item {
-	{label = "Open diff",     icon = .Git_Compare, cmd = .Open_Change_Diff},
-	{label = "Stage change",  icon = .Plus,        cmd = .Stage_Change},
-	{separator = true},
-	{label = "Revert change", icon = .Undo,        cmd = .Revert_Change},
 }
 
 // A rendered table's row handle, each running its `table_op` (open_table_menu
@@ -469,13 +461,19 @@ context_menu_frame :: proc() {
 		}
 	}
 
-	// An editor's text
+	// An editor's text, a diff's side's too
 	for p in g.panes.open {
-		e, is_editor := p.content.(^Editor)
-		if !is_editor || !pane_live(p) || e.status != .Text {
+		e := pane_editor(p)
+		if e == nil || !pane_live(p) || e.status != .Text {
 			continue
 		}
-		if pointer_in(clay.ID("PaneBody", p.id)) && editor_text_hit(e, g.mouse_pos) {
+
+		if !pointer_in(editor_element(p)) do continue
+		if hunk := change_at(e, g.mouse_pos); hunk >= 0 {
+			open_change_menu(e, hunk)
+			return
+		}
+		if editor_text_hit(e, g.mouse_pos) {
 			open_editor_menu(p, e)
 			return
 		}
@@ -610,13 +608,29 @@ open_editor_menu :: proc(p: ^Pane, e: ^Editor) {
 }
 
 
-// The menu on an editor's change mark (hunk `hunk` of its change marks)
+// The menu on an editor's change mark (hunk `hunk` of its change marks): what
+// applies to it, staged or not
 open_change_menu :: proc(e: ^Editor, hunk: int) {
 	p := pane_of_editor(e)
 	if p == nil do return
 
 	pane_focus(p)
-	menu_open(CHANGE_ITEMS[:], "", p, .Title)
+	parts := e.changes.hunks[hunk].parts
+	items := make([dynamic]Menu_Item, context.temp_allocator)
+	append(&items, Menu_Item{label = "Open diff", icon = .Git_Compare, cmd = .Open_Change_Diff})
+	if .Unstaged in parts {
+		append(&items, Menu_Item{label = "Stage change", icon = .Plus, cmd = .Stage_Change})
+	}
+	if .Staged in parts {
+		append(&items, Menu_Item{label = "Unstage change", icon = .Minus, cmd = .Unstage_Change})
+	}
+	if .Unstaged in parts {
+		label := .Staged in parts ? "Revert to staged version" : "Revert change"
+		append(&items, Menu_Item{separator = true})
+		append(&items, Menu_Item{label = label, icon = .Undo, cmd = .Revert_Change})
+	}
+
+	menu_open(items[:], "", p, .Title)
 	g.menu.title = change_title(e, hunk)
 	g.menu.change = {hunk, e.changes.generation}
 }
@@ -654,8 +668,8 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	switch cmd {
 	case .Editor_Command:
 		// The item's command, in the editor the menu is on
-		e, is_editor := m.pane.content.(^Editor)
-		if is_editor do editor_run_command(e, m.items[m.chosen_index].command)
+		e := pane_editor(m.pane)
+		if e != nil do editor_run_command(e, m.items[m.chosen_index].command)
 	case .New_File:        create_start(m.path, folder = false)
 	case .New_Folder:      create_start(m.path, folder = true)
 	case .Rename_File:     rename_start_file(m.path, m.place, m.pane)
@@ -676,7 +690,7 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Default_Pinned:  persist_set_wanted(true)
 	case .Close_Pane:      pane_close(m.pane)
 	case .App_Command:     run_command(m.items[m.chosen_index].command)
-	case .Open_Change_Diff, .Stage_Change, .Revert_Change:
+	case .Open_Change_Diff, .Stage_Change, .Unstage_Change, .Revert_Change:
 		run_change_command(cmd)
 	case .Git_Open_Changes, .Git_Mark_Resolved, .Git_Stage, .Git_Unstage, .Git_Discard:
 		git_menu_run(cmd, m.path)
@@ -685,8 +699,8 @@ run_menu_command :: proc(cmd: Menu_Command) {
 	case .Table_Edit:
 		// On the table as it was when the menu opened (table_edit refuses
 		// another text)
-		e, is_editor := m.pane.content.(^Editor)
-		if is_editor && e.status == .Text {
+		e := pane_editor(m.pane)
+		if e != nil && e.status == .Text {
 			op := m.items[m.chosen_index].table_op
 			mdview.table_edit(&e.md_view, m.table, op)
 		}
@@ -703,12 +717,13 @@ run_menu_command :: proc(cmd: Menu_Command) {
 @(private = "file")
 run_change_command :: proc(cmd: Menu_Command) {
 	m := &g.menu
-	e, is_editor := m.pane.content.(^Editor)
-	if !is_editor do return
+	e := pane_editor(m.pane)
+	if e == nil do return
 
 	#partial switch cmd {
 	case .Open_Change_Diff: git_change_open_diff(m.pane, e, m.change)
 	case .Stage_Change:     git_change_stage(e, m.change)
+	case .Unstage_Change:   git_change_unstage(e, m.change)
 	case .Revert_Change:    git_change_revert(e, m.change)
 	}
 }

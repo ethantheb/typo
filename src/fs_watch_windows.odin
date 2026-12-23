@@ -3,6 +3,7 @@ package editor
 
 import "core:strings"
 import win32 "core:sys/windows"
+import "core:thread"
 import "core:time"
 
 import "longpath"
@@ -28,6 +29,15 @@ NOTIFY_FILTER ::
 @(private = "file")
 SHARE_ALL :: win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE
 
+@(private = "file")
+ERROR_NOTIFY_ENUM_DIR :: 1022
+
+@(private = "file")
+EMPTY_MAX :: 32 // reads in a row that only said events were lost, before giving up
+
+@(private = "file")
+JOIN_STEP_MS :: 20 // between tries at ending what the thread is blocked in
+
 Watch_Platform :: struct {
 	wake:    win32.HANDLE, // set from any thread to end a wait
 	dir:     win32.HANDLE, // the root, or nil
@@ -35,6 +45,16 @@ Watch_Platform :: struct {
 	ov:      win32.OVERLAPPED,
 	buffer:  []u32, // DWORD aligned, as the call requires
 	reading: bool,  // a read is under way
+	empty:   int,   // reads in a row that said nothing but that events were lost
+	has_id:  bool,  // the file system tells the same folder's identity twice alike
+}
+
+// Which folder a handle or a path leads to
+@(private = "file")
+Folder_Id :: struct {
+	volume: win32.DWORD,
+	high:   win32.DWORD,
+	low:    win32.DWORD,
 }
 
 
@@ -54,7 +74,23 @@ platform_destroy :: proc(p: ^Watch_Platform) {
 }
 
 
-// Starts watching a folder and everything in it
+// Waits for the watcher thread, told to stop, to end. A call it is blocked in
+// (a drive that went away can hold one for tens of seconds) is cancelled
+platform_join :: proc(t: ^thread.Thread) {
+	for win32.WaitForSingleObject(t.win32_thread, JOIN_STEP_MS) == win32.WAIT_TIMEOUT {
+		platform_interrupt(t)
+	}
+}
+
+
+// Cancels the file call the thread is blocked in, if any: it fails there
+// (Busy, as what it asked isn't known). Doesn't wait
+platform_interrupt :: proc(t: ^thread.Thread) {
+	CancelSynchronousIo(t.win32_thread)
+}
+
+
+// Starts watching a folder and everything in it. False if it can't
 platform_open :: proc(p: ^Watch_Platform, root: string) -> bool {
 	flags := win32.FILE_FLAG_BACKUP_SEMANTICS | win32.FILE_FLAG_OVERLAPPED
 	h := win32.CreateFileW(
@@ -69,7 +105,17 @@ platform_open :: proc(p: ^Watch_Platform, root: string) -> bool {
 	if h == win32.INVALID_HANDLE_VALUE do return false
 
 	p.dir = h
-	return start_read(p)
+	p.empty = 0
+	if !start_read(p) {
+		platform_close(p)
+		return false
+	}
+
+	// Whether the folder can be told from another put in its place
+	there, there_ok := folder_at(root)
+	watched, watched_ok := folder_of(p.dir)
+	p.has_id = there_ok && watched_ok && there == watched
+	return true
 }
 
 
@@ -94,6 +140,50 @@ platform_active :: proc(p: ^Watch_Platform) -> bool {
 }
 
 
+// Whether the folder watched is still the one at `root`. The watch follows a
+// folder that is renamed, and may stay silent once its drive went away, so
+// this asks: one lookup of the path and one of the handle
+platform_still_there :: proc(p: ^Watch_Platform, root: string) -> bool {
+	watched := folder_of(p.dir) or_return
+	there := folder_at(root) or_return
+	return !p.has_id || there == watched
+}
+
+
+@(private = "file")
+folder_at :: proc(path: string) -> (id: Folder_Id, ok: bool) {
+	h := win32.CreateFileW(
+		longpath.wide(path),
+		0,
+		SHARE_ALL,
+		nil,
+		win32.OPEN_EXISTING,
+		win32.FILE_FLAG_BACKUP_SEMANTICS,
+		nil,
+	)
+	if h == win32.INVALID_HANDLE_VALUE do return {}, false
+	defer win32.CloseHandle(h)
+
+	return folder_of(h)
+}
+
+
+@(private = "file")
+folder_of :: proc(h: win32.HANDLE) -> (id: Folder_Id, ok: bool) {
+	info: win32.BY_HANDLE_FILE_INFORMATION
+	if !win32.GetFileInformationByHandle(h, &info) do return {}, false
+	return {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow}, true
+}
+
+
+// Whether a path is a folder, without opening it. False if it can't be told
+platform_is_folder :: proc(path: string) -> bool {
+	attrs := win32.GetFileAttributesW(longpath.wide(path))
+	if attrs == win32.INVALID_FILE_ATTRIBUTES do return false
+	return attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+
 // Ends a wait early. Safe from any thread
 platform_wake :: proc(p: ^Watch_Platform) {
 	win32.SetEvent(p.wake)
@@ -101,11 +191,14 @@ platform_wake :: proc(p: ^Watch_Platform) {
 
 
 // Waits up to `timeout` for notifications, appending them to `events` (paths
-// in the temp allocator). Returns true if some were lost
+// in the temp allocator; those inside ignored folders too, whatever is shown
+// from there). Returns true if some were lost. A watch that failed isn't
+// active after this
 platform_wait :: proc(
 	p: ^Watch_Platform,
 	root: string,
 	timeout: time.Duration,
+	inside: ^Watch_Inside,
 	events: ^[dynamic]Watch_Event,
 ) -> (
 	overflow: bool,
@@ -121,11 +214,18 @@ platform_wait :: proc(
 	p.reading = false
 	bytes: win32.DWORD
 	if !win32.GetOverlappedResult(p.dir, &p.ov, &bytes, false) {
-		// Too many changes to list (ERROR_NOTIFY_ENUM_DIR), or the folder went away
-		overflow = true
+		// The folder or its drive went away: read again, it could fail the same
+		// way at once, forever
+		if win32.GetLastError() != ERROR_NOTIFY_ENUM_DIR do return false
+		overflow = true // too many changes to list
 	} else if bytes == 0 {
-		overflow = true // the buffer overflowed
+		// The buffer overflowed. Over and over, it is a drive that answers with
+		// nothing: the watch ends, to be opened again later
+		p.empty += 1
+		if p.empty > EMPTY_MAX do return true
+		overflow = true
 	} else {
+		p.empty = 0
 		data := ([^]u8)(raw_data(p.buffer))[:bytes]
 		parse_notifications(data, root, events)
 	}
@@ -258,6 +358,8 @@ open_error :: proc(err: win32.DWORD, wpath: win32.wstring) -> Read_Error {
 		return volume_there(wpath) ? .Missing : .Failed
 	case win32.ERROR_SHARING_VIOLATION, win32.ERROR_LOCK_VIOLATION:
 		return .Busy
+	case win32.ERROR_OPERATION_ABORTED: // platform_interrupt
+		return .Busy
 	}
 	return .Failed
 }
@@ -267,6 +369,7 @@ foreign import kernel32 "system:Kernel32.lib"
 
 @(default_calling_convention = "system", private = "file")
 foreign kernel32 {
+	CancelSynchronousIo :: proc(thread: win32.HANDLE) -> win32.BOOL ---
 	GetVolumePathNameW :: proc(
 		name: win32.LPCWSTR,
 		root: win32.LPWSTR,

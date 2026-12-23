@@ -32,7 +32,7 @@ pair_editor :: proc(path, text: string) -> ^Editor {
 	e.path = strings.clone(path)
 	editor_attach(e)
 	e.on_edit = pair_test_on_edit
-	syntax.highlighter_open(&e.hl, &e.buf, path)
+	syntax.highlighter_open(&e.hl, e.buf, path)
 	return e
 }
 
@@ -41,7 +41,7 @@ pair_editor :: proc(path, text: string) -> ^Editor {
 @(private = "file")
 pair_test_on_edit :: proc(v: ^textedit.View, changes: []buffer.Change) {
 	e := editor_of(v)
-	syntax.highlighter_update(&e.hl, &e.buf, changes)
+	syntax.highlighter_update(&e.hl, e.buf, changes)
 }
 
 
