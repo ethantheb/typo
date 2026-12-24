@@ -106,6 +106,14 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   - Stamps hash patches with LF line endings (`.gitattributes` keeps them LF), and the
     clones in `build/deps` have `core.autocrlf=false`, so a patch's stamp is the same
     in every checkout.
+- On Windows Odin links into `LINK_OUT` (`%TEMP%\typo_build\<hash of the repo path>`)
+  and build.py copies the finished file to build/ (`copy_linked`): a linker writing
+  straight into a synced folder takes seconds longer. The old executable is replaced
+  whole or, when it is running or held, stays, and the build fails saying so.
+- typo builds with Odin dev-2026-09 and dev-2026-12. What differs is picked where it
+  is used (`INFO_POINTERS` in lsp/json_write.odin, `ODIN_VERSION` in
+  `mdview.scale_pixels`): drop the older side once nobody builds with it. Not with
+  2026-10: it can lose writes made through `for k, &v in map` (#7737).
 - libgit2 (`LIBGIT2_VERSION`, patched; bindings for what typo uses and its license in
   vendor/libgit2) is built with nothing that reaches the network (the git command line
   pushes, pulls and fetches) and its bundled zlib, regex and http parser, as a build
@@ -134,6 +142,10 @@ odin check src -vet-unused -vet-unused-imports    quick type check (after one bu
   that uses it, or another global that changes, starts with
   `sync.guard(&app_state_lock)`. The helpers that change `g` (making an editor) fail a
   test that doesn't hold it (`expect_app_state_held`).
+- A perf suite passes only if its log ends with its summary's last line
+  (`perf_cut_short`), whatever it exited with: one stopped from outside (an
+  antivirus) can exit with 0. `build_test.py` tests build.py's own steps, with
+  stand-ins for the programs, beside the unit tests of a run of every package.
 - `--quick` builds the perf binary with `-o:minimal` (build/typo-perf-quick, seconds
   instead of a minute or more) and runs it with `TYPO_PERF_QUICK=1` beside the unit
   tests: every check, but results aren't held to their limits (the summary counts
@@ -1286,8 +1298,9 @@ and `lsp`) stand alone.
   stored: `row_at` finds one (a `Git_Row_Kind`) from the sections' sizes and the open
   commit's place in the log (`detail_at`). Keys: Up/Down, Enter (diff,
   collapse or open), Space (stage or unstage), Delete (discard), Tab/Esc into and out
-  of the box. Ctrl+Shift+G or the status bar's branch item (which closes it while
-  it is in view) opens it as a column
+  of the box; a header the mouse pressed isn't highlighted, and the first of them to act
+  on it only highlights it (`Git_View.unmarked`). Ctrl+Shift+G or the status bar's
+  branch item (which closes it while it is in view) opens it as a column
   as tall as the work area on the sidebar's side, `GIT_WIDTH` wide (`place_for_git`).
   A diff opens beside it, as wide as it can (`place_for_diff`): in place of the editor
   in use if that is wide enough (`DIFF_ROOM`), else over the rest, or a column where
@@ -1808,6 +1821,8 @@ path_deleted :: proc(path: string) {
   is parsed through `safejson.parse` or `unmarshal`, never core's `json` directly: it
   recurses a level per array or object, so deep text overflows the thread's stack. A
   message refused must still be answered or fail its request (`receive_unreadable`).
+  Core's parser refuses text with a byte that isn't UTF-8 (since Odin 2026-12), so
+  what parses with it directly passes `safejson.decoded`, as `parse` does.
   The TOML reader holds files to the same depth (`toml.MAX_DEPTH`).
 - Reading a file the user works on goes through `read_file_shared` (never blocks other
   programs), off the UI thread; opening one in an editor through `editor_open`, then

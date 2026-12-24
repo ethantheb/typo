@@ -295,6 +295,9 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		letter_right := before_letters[1].x + before_letters[1].w
 		inside := long_r.w > 0 && row_right <= pane_right + 0.5 && letter_right <= row_right
 		check(p, "a file's long name is cut to its row", inside)
+		section := clay.ID("GitSection", u32(gp_pane.id) << 4 | u32(git.Area.Untracked))
+		section_r, _ := element_rect(section)
+		check(p, "a file's highlight leaves its indent out", long_r.x >= section_r.x + 10)
 		mouse = g.mouse_pos
 		g.mouse_pos = {long_r.x + long_r.w / 2, long_r.y + long_r.h / 2}
 		p.mark_frame = frame
@@ -1282,6 +1285,13 @@ phase_git_history :: proc(p: ^Perf, frame: int) -> bool {
 		if frame < p.mark_frame + 2 do return false
 		gv := git_pane().content.(^Git_View)
 		check(p, "a press on the history's header opens it", !gv.history_collapsed)
+
+		// Pressed with the mouse it isn't highlighted; Enter then only highlights it
+		unmarked := gv.selected.kind == .History && gv.unmarked
+		check(p, "the header pressed keeps no highlight", unmarked)
+		perf_press(sdl.K_RETURN)
+		marked := !gv.unmarked && !gv.history_collapsed
+		check(p, "the first Enter highlights it, closing nothing", marked)
 
 		// The upstream's tag on the older commit's row, the arrow on the newer's
 		tag, tagged := element_rect(clay.ID("GitUpstreamTag", git_pane().id))

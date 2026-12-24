@@ -513,7 +513,7 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 	long_name := strings.concatenate({"x", accents}, context.temp_allocator)
 	filler := strings.repeat("y", PLUGIN_STATE_MAX, context.temp_allocator)
 	big_state := fmt.tprintf(`{{"x": "%s"}}`, filler)
-	numbers := `"caret": -5, "scroll_y": 1e999, "scroll_x": -1e999`
+	numbers := `"caret": -5, "scroll_y": -7, "scroll_x": -1.5`
 	panes := make([dynamic]string, context.temp_allocator)
 	append(&panes, fmt.tprintf(`{{"name": %q, %s}}`, long_name, numbers))
 	append(&panes, `{"file": "\\\\server\\share\\x.txt"}`)
@@ -535,7 +535,7 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 		`{{"window": {{"w": 2147483647, "h": -4}}, ` +
 		`"expanded": ["src", "\\\\server\\share", "\\??\\UNC\\localhost\\C$"], ` +
 		`"recent_files": ["\\\\.\\pipe\\x", "notes.md", "\\??\\UNC\\h\\s\\f.txt"], ` +
-		`"layout": [{{"pane": -1, "ratio": 1e999, "children": [{{"pane": 0}}, {{"pane": 8}}]}}], ` +
+		`"layout": [{{"pane": -1, "ratio": 0.5, "children": [{{"pane": 0}}, {{"pane": 8}}]}}], ` +
 		`"panes": [%s]}}`,
 		strings.join(panes[:], ", ", context.temp_allocator),
 	)
@@ -546,7 +546,6 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.window.w, i32(SESSION_WINDOW_MAX))
 	testing.expect_value(t, s.window.h, i32(0))
 	testing.expect_value(t, len(s.panes), SESSION_PANES_MAX)
-	testing.expect_value(t, s.layout[0].ratio, f32(0.5))
 
 	first := s.panes[0]
 	testing.expect(t, len(first.name) <= SESSION_NAME_MAX, "the name wasn't cut")
@@ -555,7 +554,6 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 	testing.expect_value(t, first.caret, 0)
 	testing.expect_value(t, first.scroll_y, 0)
 	testing.expect_value(t, first.scroll_x, 0)
-	testing.expect(t, !math.is_nan(first.scroll_y))
 
 	// Paths typo doesn't write are dropped before anything looks at them
 	when ODIN_OS == .Windows {
@@ -586,6 +584,56 @@ test_session_file_read_as_untrusted :: proc(t: ^testing.T) {
 	persist_restore(&fits, "", "", {120, 40})
 	testing.expect_value(t, huge.let_go_at, [2]u16{})
 	testing.expect_value(t, fits.let_go_at, [2]u16{120, 40})
+}
+
+
+// A number past what a float holds never reaches a view, and loses no more than
+// what holds it: made finite where core's parser reads it as infinity, else (since
+// Odin 2026-12) its pane isn't restored, or for a split's the layout
+@(test)
+test_session_numbers_past_a_float :: proc(t: ^testing.T) {
+	Case :: struct {
+		numbers: string, // the first pane's
+		ratio:   string,
+	}
+	cases := []Case {
+		{`"scroll_y": 1e999`, "0.25"},
+		{`"scroll_y": -1e999`, "0.25"},
+		{`"scroll_x": 1e999`, "0.25"},
+		{`"scroll_x": 1e200`, "0.25"},
+		{`"scroll_y": 3`, "1e999"},
+		{`"scroll_y": 3`, "-1e999"},
+	}
+	for c in cases {
+		text := fmt.tprintf(
+			`{{"expanded": ["src"], "layout": [{{"pane": -1, "ratio": %s, ` +
+			`"children": [{{"pane": 0}}, {{"pane": 1}}]}}], ` +
+			`"panes": [{{"file": "a.txt", %s}}, {{"file": "b.txt", "scroll_y": 12}}]}}`,
+			c.ratio, c.numbers,
+		)
+		s, ok := session_parse(transmute([]u8)text, context.temp_allocator)
+		testing.expectf(t, ok && len(s.expanded) == 1, "%v: the rest wasn't read", c)
+
+		for p in s.panes {
+			testing.expectf(t, finite(p.scroll_y) && finite(f64(p.scroll_x)), "%v", c)
+		}
+		for tile in s.layout {
+			testing.expectf(t, finite(f64(tile.ratio)), "%v", c)
+		}
+
+		// The pane beside it stays, and so does the layout
+		if c.ratio != "0.25" do continue
+		both := len(s.panes) == 2 && len(s.layout) == 1
+		if !testing.expectf(t, both, "%v: the other pane was lost", c) do continue
+		testing.expect_value(t, s.panes[1].file, "b.txt")
+		testing.expect_value(t, s.panes[1].scroll_y, 12)
+	}
+}
+
+
+@(private = "file")
+finite :: proc(x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x)
 }
 
 

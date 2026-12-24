@@ -115,6 +115,20 @@ test_scan_never_counts_less :: proc(t: ^testing.T) {
 }
 
 
+// Bytes that aren't UTF-8 are read as U+FFFD, each its own, and lose neither
+// the message nor what is beside them
+@(test)
+test_text_not_utf8 :: proc(t: ^testing.T) {
+	value, problem := parse("{\"k\xe9\": \"caf\xe9 \xe2\x82 é\", \"n\": 1}")
+	testing.expect_value(t, problem, Problem.None)
+
+	object, is_object := value.(json.Object)
+	if !testing.expect(t, is_object) do return
+	testing.expect_value(t, object["k\uFFFD"].(json.String) or_else "", "caf\uFFFD \uFFFD\uFFFD é")
+	testing.expect_value(t, object["n"].(json.Integer) or_else 0, 1)
+}
+
+
 // A float that no int holds isn't a whole number
 @(test)
 test_whole_numbers :: proc(t: ^testing.T) {

@@ -9,6 +9,7 @@ package lsp
 // written here as core:encoding/json writes them (field names, tags, omitempty,
 // map keys); numbers, booleans and runes by core:encoding/json
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
@@ -16,6 +17,26 @@ import "core:reflect"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
+
+
+// Whether type info's variants are pointers, as they are since Odin 2026-12
+@(private = "file")
+INFO_POINTERS :: intrinsics.type_is_variant_of(
+	type_of(runtime.Type_Info{}.variant),
+	^runtime.Type_Info_Struct,
+)
+
+when INFO_POINTERS {
+	@(private = "file")
+	Struct_Info           :: ^runtime.Type_Info_Struct
+	@(private = "file")
+	Enumerated_Array_Info :: ^runtime.Type_Info_Enumerated_Array
+} else {
+	@(private = "file")
+	Struct_Info           :: runtime.Type_Info_Struct
+	@(private = "file")
+	Enumerated_Array_Info :: runtime.Type_Info_Enumerated_Array
+}
 
 
 // `v` as JSON, from the temp allocator; "null" for a value JSON can't hold
@@ -33,49 +54,47 @@ write_json :: proc(sb: ^strings.Builder, v: any) -> bool {
 		return true
 	}
 
-	ti := runtime.type_info_base(type_info_of(v.id))
-	#partial switch info in ti.variant {
-	case runtime.Type_Info_String:
+	#partial switch reflect.underlying_type_kind(v.id) {
+	case .String:
 		s, is_string := reflect.as_string(v)
 		if !is_string do return false
 		write_json_string(sb, s)
 		return true
 
-	case runtime.Type_Info_Struct:
+	case .Struct:
 		strings.write_byte(sb, '{')
 		first := true
 		ok := write_fields(sb, v, &first)
 		strings.write_byte(sb, '}')
 		return ok
 
-	case runtime.Type_Info_Array,
-	     runtime.Type_Info_Slice,
-	     runtime.Type_Info_Dynamic_Array,
-	     runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+	case .Array, .Slice, .Dynamic_Array, .Fixed_Capacity_Dynamic_Array:
 		return write_list(sb, v)
 
-	case runtime.Type_Info_Enumerated_Array:
-		return write_enum_array(sb, v, info)
+	case .Enumerated_Array:
+		return write_enum_array(sb, v)
 
-	case runtime.Type_Info_Map:
+	case .Map:
 		return write_map(sb, v)
 
-	case runtime.Type_Info_Union:
+	case .Union:
 		return write_json(sb, reflect.get_union_variant(v))
 
-	case runtime.Type_Info_Pointer:
+	case .Pointer:
 		// Only JSON's null is a pointer
 		if v.id != typeid_of(json.Null) do return false
 		strings.write_string(sb, "null")
 		return true
 
-	case runtime.Type_Info_Any:
+	case .Any:
 		return false
 	}
 
 	// Numbers, booleans, enums, bit sets (and what core refuses too)
-	opt: json.Marshal_Options
-	return json.marshal_to_builder(sb, v, &opt) == nil
+	text, err := json.marshal(v, {}, context.temp_allocator)
+	if err != nil do return false
+	strings.write_bytes(sb, text)
+	return true
 }
 
 
@@ -156,7 +175,7 @@ write_escape :: proc(sb: ^strings.Builder, c: u8) {
 // core:encoding/json names them; `using _: T` fields' members in their place
 @(private = "file")
 write_fields :: proc(sb: ^strings.Builder, v: any, first: ^bool) -> bool {
-	info := runtime.type_info_base(type_info_of(v.id)).variant.(runtime.Type_Info_Struct)
+	info := runtime.type_info_base(type_info_of(v.id)).variant.(Struct_Info)
 
 	for name, i in info.names[:info.field_count] {
 		// "key,flags"
@@ -177,7 +196,7 @@ write_fields :: proc(sb: ^strings.Builder, v: any, first: ^bool) -> bool {
 		}
 
 		// Embedded: its members go in this object
-		if key == "" && info.usings[i] && name == "_" {
+		if key == "" && is_using(info, i) && name == "_" {
 			if !write_fields(sb, field, first) do return false
 			continue
 		}
@@ -192,6 +211,17 @@ write_fields :: proc(sb: ^strings.Builder, v: any, first: ^bool) -> bool {
 }
 
 
+// Whether a struct's field is a `using` one
+@(private = "file")
+is_using :: proc(info: Struct_Info, i: int) -> bool {
+	when INFO_POINTERS {
+		return .Using in info.field_flags[i]
+	} else {
+		return info.usings[i]
+	}
+}
+
+
 // Whether an omitempty field is left out, as core:encoding/json decides: an
 // empty string, slice, dynamic array or map; a nil any, typeid, pointer,
 // multi-pointer, procedure, union, empty bit set or SOA pointer. Numbers,
@@ -200,28 +230,27 @@ write_fields :: proc(sb: ^strings.Builder, v: any, first: ^bool) -> bool {
 is_empty :: proc(v: any) -> bool {
 	if v == nil do return true
 
-	ti := runtime.type_info_core(type_info_of(v.id))
-	#partial switch info in ti.variant {
-	case runtime.Type_Info_String:
+	#partial switch reflect.type_kind(runtime.typeid_core(v.id)) {
+	case .String:
 		switch x in v {
 		case string:    return x == ""
 		case cstring:   return x == nil || x == ""
 		case string16:  return x == ""
 		case cstring16: return x == nil || x == ""
 		}
-	case runtime.Type_Info_Any:
+	case .Any:
 		return v.(any) == nil
-	case runtime.Type_Info_Type_Id:
+	case .Type_Id:
 		return v.(typeid) == nil
-	case runtime.Type_Info_Pointer, runtime.Type_Info_Multi_Pointer, runtime.Type_Info_Procedure:
+	case .Pointer, .Multi_Pointer, .Procedure:
 		return (^rawptr)(v.data)^ == nil
-	case runtime.Type_Info_Dynamic_Array:
+	case .Dynamic_Array:
 		return (^runtime.Raw_Dynamic_Array)(v.data).len == 0
-	case runtime.Type_Info_Slice:
+	case .Slice:
 		return (^runtime.Raw_Slice)(v.data).len == 0
-	case runtime.Type_Info_Union, runtime.Type_Info_Bit_Set, runtime.Type_Info_Soa_Pointer:
+	case .Union, .Bit_Set, .Soa_Pointer:
 		return reflect.is_nil(v)
-	case runtime.Type_Info_Map:
+	case .Map:
 		return (^runtime.Raw_Map)(v.data).len == 0
 	}
 	return false
@@ -266,11 +295,11 @@ write_map :: proc(sb: ^strings.Builder, v: any) -> bool {
 @(private = "file")
 key_name :: proc(key: any) -> (name: string, ok: bool) {
 	ti := runtime.type_info_base(type_info_of(key.id))
-	#partial switch info in ti.variant {
-	case runtime.Type_Info_String:
+	#partial switch reflect.type_kind(ti.id) {
+	case .String:
 		return reflect.as_string(key)
-	case runtime.Type_Info_Integer:
-		if info.signed {
+	case .Integer:
+		if reflect.is_signed(ti) {
 			n := reflect.as_i64(key) or_return
 			return fmt.tprint(n), true
 		}
@@ -284,23 +313,21 @@ key_name :: proc(key: any) -> (name: string, ok: bool) {
 // An enumerated array as an object keyed by its enum's names, as
 // core:encoding/json writes one
 @(private = "file")
-write_enum_array :: proc(
-	sb: ^strings.Builder,
-	v: any,
-	info: runtime.Type_Info_Enumerated_Array,
-) -> bool {
-	index := runtime.type_info_base(info.index).variant.(runtime.Type_Info_Enum)
+write_enum_array :: proc(sb: ^strings.Builder, v: any) -> bool {
+	info := runtime.type_info_base(type_info_of(v.id)).variant.(Enumerated_Array_Info)
+	names := reflect.enum_field_names(info.index.id)
+	values := reflect.enum_field_values(info.index.id)
 
 	strings.write_byte(sb, '{')
 	first := true
 	for i in 0 ..< info.count {
 		value := info.min_value + runtime.Type_Info_Enum_Value(i)
-		at, named := slice.linear_search(index.values, value)
+		at, named := slice.linear_search(values, value)
 		if !named do continue
 
 		if !first do strings.write_byte(sb, ',')
 		first = false
-		write_json_string(sb, index.names[at])
+		write_json_string(sb, names[at])
 		strings.write_byte(sb, ':')
 		elem := any{rawptr(uintptr(v.data) + uintptr(i * info.elem_size)), info.elem.id}
 		if !write_json(sb, elem) do return false

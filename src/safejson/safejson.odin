@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:mem"
 import "core:reflect"
 import "core:strings"
+import "core:unicode/utf8"
 
 // Reading JSON that came from outside (a repository's session, a language
 // server, herdr-core, `typo ctl`, a plugin). core:encoding/json goes down a
@@ -66,6 +67,22 @@ scan :: proc(text: string, most := MAX_DEPTH) -> (s: Shape, too_deep: bool) #no_
 }
 
 
+// The text with U+FFFD for each byte that starts no UTF-8 character, as a
+// decoder reads it: core's parser refuses the whole text for one, though a
+// server quoting a Latin-1 file may send it. The text itself when it has none
+decoded :: proc(text: string, allocator := context.temp_allocator) -> string {
+	if utf8.valid_string(text) do return text
+
+	sb := strings.builder_make(0, len(text) + 16, allocator)
+	for i := 0; i < len(text); {
+		r, size := utf8.decode_rune_in_string(text[i:])
+		strings.write_rune(&sb, r)
+		i += max(size, 1)
+	}
+	return strings.to_string(sb)
+}
+
+
 // Parses text, unless it nests past MAX_DEPTH
 parse :: proc(
 	text: string,
@@ -77,7 +94,9 @@ parse :: proc(
 	_, too_deep := scan(text)
 	if too_deep do return nil, .Too_Deep
 
-	v, err := json.parse_string(text, .JSON, parse_integers = true, allocator = allocator)
+	// The values are copies, so the decoded text needn't last as long as they do
+	plain := decoded(text)
+	v, err := json.parse_string(plain, .JSON, parse_integers = true, allocator = allocator)
 	if err != nil do return nil, .Invalid
 	return v, .None
 }

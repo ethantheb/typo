@@ -277,14 +277,15 @@ test_problems_follow_edits :: proc(t: ^testing.T) {
 @(test)
 test_problems_older_than_the_edits_kept :: proc(t: ^testing.T) {
 	sync.guard(&app_state_lock)
-	e: Editor
+	e := new(Editor)
 	defer {
 		langs.doc_close(&e.lsp)
-		editor_free_text(&e)
+		editor_free_text(e)
 		delete(e.sels)
+		free(e)
 	}
 	TEXT :: 2000
-	editor_init_text(&e, transmute([]u8)strings.repeat("x", TEXT))
+	editor_init_text(e, transmute([]u8)strings.repeat("x", TEXT))
 	e.status = .Text
 	e.kind = &TEXT_KIND
 	e.on_edit = test_on_edit
@@ -296,7 +297,7 @@ test_problems_older_than_the_edits_kept :: proc(t: ^testing.T) {
 	// A character deleted at a time, more edits than are kept
 	before := e.buf.version
 	for len(e.lsp.edits) == 0 || e.lsp.edits[0].version <= before + 1 {
-		edit_at(&e, 0, 1, "")
+		edit_at(e, 0, 1, "")
 	}
 	langs.problems_set(&e.lsp, &a, make_problems({TEXT - 5, TEXT}), before)
 	testing.expect_value(t, len(e.problems), 0)
@@ -312,9 +313,9 @@ test_problems_older_than_the_edits_kept :: proc(t: ^testing.T) {
 
 	// One past the end all the same (a server's own mistake)
 	langs.problems_set(&e.lsp, &a, make_problems({TEXT, TEXT + 5}), e.buf.version)
-	testing.expect(t, lsp_step_problem(&e, 1))
+	testing.expect(t, lsp_step_problem(e, 1))
 	testing.expect_value(t, e.sels[0], Selection{end, end, -1})
-	lo, hi := textedit.word_span(&e, TEXT)
+	lo, hi := textedit.word_span(e, TEXT)
 	testing.expect(t, lo <= hi && hi <= end)
 }
 
@@ -1035,23 +1036,25 @@ test_words_off_in_prose :: proc(t: ^testing.T) {
 	defer reset_words()
 
 	doc: markdown.Doc
-	md, text, code: Editor
+	md := new(Editor)
+	defer free(md)
+	text, code: Editor
 	docs: [3]Document
 	md.doc, text.doc, code.doc = &docs[0], &docs[1], &docs[2]
 	md.status, md.path, md.md = .Text, "notes.md", &doc
 	text.status, text.path = .Text, "notes.TXT"
 	code.status, code.path = .Text, "config.yaml"
-	testing.expect_value(t, words_mode(&md), Words_Mode.Disabled)
+	testing.expect_value(t, words_mode(md), Words_Mode.Disabled)
 	testing.expect_value(t, words_mode(&text), Words_Mode.Disabled)
 	testing.expect_value(t, words_mode(&code), Words_Mode.Fallback)
 
 	// Typing asks for nothing
-	lsp_typed(&md, "abc")
+	lsp_typed(md, "abc")
 	testing.expect(t, g.lsp.completion.due == nil)
-	testing.expect(t, !lsp_trigger_completion(&md))
+	testing.expect(t, !lsp_trigger_completion(md))
 
 	g.settings.words_in_text_files = true
-	testing.expect_value(t, words_mode(&md), Words_Mode.Fallback)
+	testing.expect_value(t, words_mode(md), Words_Mode.Fallback)
 	testing.expect_value(t, words_mode(&text), Words_Mode.Fallback)
 }
 

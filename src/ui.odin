@@ -408,6 +408,20 @@ list_row :: proc(
 	gap: u16 = 2,
 	insets: [2]u16 = {LIST_ROW_INSET, LIST_ROW_INSET},
 ) -> bool {
+	return open_list_row(id, selected, height, left, gap, insets)
+}
+
+
+// Opens a row's two elements, which close_row closes: for list_row and rows
+// made from it
+@(private)
+open_list_row :: proc(
+	id: clay.ElementId,
+	selected: bool,
+	height: f32,
+	left, gap: u16,
+	insets: [2]u16,
+) -> bool {
 	// The inset
 	clay._OpenElement()
 	clay.ConfigureOpenElement({

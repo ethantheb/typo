@@ -54,11 +54,15 @@ ROW_BUTTONS_WIDTH :: 2 * ROW_BUTTON + ROW_BUTTON_GAP
 COMMIT_INSET :: 14
 @(private = "file")
 COMMIT_FILE_INSET :: 34
+// How far an indented row's highlight starts before its icon
+@(private = "file")
+HIGHLIGHT_PAD :: 6
 
 Git_View :: struct {
 	message:   Text_Area,
 	typing:    bool,           // the message box has the keys
 	selected:  Git_Row_Key,    // owned path; the row the keys act on
+	unmarked:  bool,           // a header the mouse pressed: highlighted once a key is
 	reveal:    bool,           // scroll the selected row into view when next laid out
 	collapsed: bit_set[git.Area],
 	history_collapsed: bool, // true when the pane opens
@@ -315,6 +319,17 @@ git_view_handle_event :: proc(p: ^Pane, gv: ^Git_View, event: ^sdl.Event) -> boo
 	at := row_index(gv, gv.selected)
 	row: Git_Row
 	if at >= 0 do row = row_at(gv, at)
+
+	// A header the mouse pressed: the first key that would act on it only
+	// highlights it, so nothing happens to a row that doesn't show as selected
+	unmarked := gv.unmarked
+	gv.unmarked = false
+	if unmarked && at >= 0 {
+		switch event.key.key {
+		case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_SPACE, sdl.K_DELETE, sdl.K_BACKSPACE:
+			return true
+		}
+	}
 
 	switch event.key.key {
 	case sdl.K_UP:
@@ -946,12 +961,20 @@ reveal_selected :: proc(gv: ^Git_View, scroll: clay.ScrollContainerData) {
 }
 
 
+// Whether a header or a commit shows as selected
+@(private = "file")
+row_marked :: proc(p: ^Pane, gv: ^Git_View, key: Git_Row_Key) -> bool {
+	has_keys := g.panes.focused == p && !gv.typing
+	return has_keys && !gv.unmarked && same_row(gv.selected, key)
+}
+
+
 // A section's header: a chevron, its name and count, and on hover its buttons
 @(private = "file")
 section_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	key := row_key(row)
 	id := clay.ID("GitSection", u32(p.id) << 4 | u32(row.area))
-	selected := g.panes.focused == p && !gv.typing && same_row(gv.selected, key)
+	selected := row_marked(p, gv, key)
 	collapsed := row.area in gv.collapsed
 
 	if list_row(id, selected, GIT_ROW_HEIGHT, SECTION_INSET, SECTION_GAP) {
@@ -968,13 +991,24 @@ section_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId)
 	if clicked(id, list) && !on_row_button(p, key) {
 		toggle_section(gv, row.area)
 		set_selected(gv, key)
+		gv.unmarked = true
 	}
+}
+
+
+// A row indented under its section, as list_row, its icon at `left`: the
+// highlight starts just before the icon, the indent left out of it
+@(private = "file", deferred_none = close_row)
+indented_row :: proc(id: clay.ElementId, selected: bool, left: u16) -> bool {
+	insets := [2]u16{LIST_ROW_INSET + left - HIGHLIGHT_PAD, LIST_ROW_INSET}
+	return open_list_row(id, selected, GIT_ROW_HEIGHT, HIGHLIGHT_PAD, FILE_GAP, insets)
 }
 
 
 // Selects a row by its key (a click)
 @(private = "file")
 set_selected :: proc(gv: ^Git_View, key: Git_Row_Key) {
+	gv.unmarked = false
 	gv.selected.kind = key.kind
 	gv.selected.area = key.area
 	gv.selected.commit = key.commit
@@ -992,7 +1026,7 @@ file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	selected := same_row(gv.selected, key)
 	focused := g.panes.focused == p && !gv.typing
 
-	if list_row(id, selected && focused, GIT_ROW_HEIGHT, FILE_INSET, FILE_GAP) {
+	if indented_row(id, selected && focused, FILE_INSET) {
 		hovered := clay.Hovered()
 		name_color := e.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
 		icon(file_icon(e.path), row_icon_color(selected), 14)
@@ -1080,7 +1114,7 @@ choose_row :: proc(gv: ^Git_View, key: Git_Row_Key) {
 history_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) {
 	key := row_key(row)
 	id := clay.ID("GitHistory", p.id)
-	selected := g.panes.focused == p && !gv.typing && same_row(gv.selected, key)
+	selected := row_marked(p, gv, key)
 
 	if list_row(id, selected, GIT_ROW_HEIGHT, SECTION_INSET, SECTION_GAP) {
 		icon(gv.history_collapsed ? .Chevron_Right : .Chevron_Down, gfx.theme.text_dim, 13)
@@ -1093,6 +1127,7 @@ history_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId)
 	if clicked(id, list) {
 		gv.history_collapsed = !gv.history_collapsed
 		set_selected(gv, key)
+		gv.unmarked = true
 	}
 }
 
@@ -1107,12 +1142,12 @@ commit_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.ElementId) 
 	log := &g.git.log
 	key := row_key(row)
 	id := clay.ID("GitLogCommit", row_hash(p, key))
-	selected := g.panes.focused == p && !gv.typing && same_row(gv.selected, key)
+	selected := row_marked(p, gv, key)
 	open, has_open := g.git.detail_id.?
 	is_open := has_open && open == c.id
 	at_upstream := log.upstream_at >= 0 && &log.commits[log.upstream_at] == c
 
-	if list_row(id, selected, GIT_ROW_HEIGHT, COMMIT_INSET, FILE_GAP) {
+	if indented_row(id, selected, COMMIT_INSET) {
 		icon(is_open ? .Chevron_Down : .Chevron_Right, gfx.theme.text_faint, 11)
 
 		// The summary, ending in "…" where the room its box had last frame ends
@@ -1214,7 +1249,7 @@ commit_file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.Elemen
 	selected := same_row(gv.selected, key)
 	focused := g.panes.focused == p && !gv.typing
 
-	if list_row(id, selected && focused, GIT_ROW_HEIGHT, COMMIT_FILE_INSET, FILE_GAP) {
+	if indented_row(id, selected && focused, COMMIT_FILE_INSET) {
 		name_color := f.kind == .Deleted ? gfx.theme.text_dim : gfx.theme.text
 		icon(file_icon(f.path), row_icon_color(selected), 14)
 
@@ -1251,7 +1286,7 @@ commit_file_row :: proc(p: ^Pane, gv: ^Git_View, row: Git_Row, list: clay.Elemen
 @(private = "file")
 loading_row :: proc(p: ^Pane, row: Git_Row) {
 	id := clay.ID("GitCommitLoading", p.id)
-	if list_row(id, false, GIT_ROW_HEIGHT, COMMIT_FILE_INSET, FILE_GAP) {
+	if indented_row(id, false, COMMIT_FILE_INSET) {
 		label("Reading…", gfx.theme.text_faint, FONT_SIZE_SMALL)
 	}
 }

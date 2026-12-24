@@ -7,15 +7,17 @@ import win "core:sys/windows"
 // The executable in memory: where it is, and its writable data
 
 
-// The bytes of the executable's .data section, where its globals are
+// The bytes of a section of the executable that holds globals, nil if it has
+// none: ".data", or ".bss" for those that start as zeros, which MSVC's linker
+// puts in .data and others (Odin's radlink) keep apart
 @(private)
-image_data :: proc() -> []u8 {
+image_section :: proc(name: string) -> []u8 {
 	base, headers := image()
 	first := uintptr(&headers.OptionalHeader) + uintptr(headers.FileHeader.SizeOfOptionalHeader)
 	sections := ([^]pe.Section_Header32)(first)
 
 	for &section in sections[:headers.FileHeader.NumberOfSections] {
-		if strings.trim_right_null(string(section.name[:])) == ".data" {
+		if strings.trim_right_null(string(section.name[:])) == name {
 			start := base + uintptr(section.virtual_address)
 			return ([^]u8)(start)[:section.virtual_size]
 		}

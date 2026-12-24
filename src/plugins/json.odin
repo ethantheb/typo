@@ -98,7 +98,8 @@ json_push :: proc(L: ^lua.State, text: string) -> (ok: bool, problem: string) {
 
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	context.allocator = context.temp_allocator
-	parser := json.make_parser_from_string(text, .JSON, parse_integers = true)
+	plain := safejson.decoded(text)
+	parser := json.make_parser_from_string(plain, .JSON, parse_integers = true)
 	value, err := json.parse_value(&parser)
 	if err != nil do return false, JSON_INVALID
 

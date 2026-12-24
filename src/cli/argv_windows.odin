@@ -2,6 +2,7 @@
 package cli
 
 import "base:runtime"
+import "core:os"
 import "core:sync"
 import win "core:sys/windows"
 
@@ -29,7 +30,7 @@ read_command_line :: proc() {
 	count: i32
 	wide := win.CommandLineToArgvW(win.GetCommandLineW(), &count)
 	if wide == nil {
-		command_line_args = runtime_args()
+		command_line_args = os.args
 		return
 	}
 	defer win.LocalFree(wide)
@@ -43,13 +44,4 @@ read_command_line :: proc() {
 		args[i] = arg
 	}
 	command_line_args = args
-}
-
-
-// os.args, should the wide command line be unreadable
-@(private = "file")
-runtime_args :: proc() -> []string {
-	args := make([]string, len(runtime.args__), runtime.heap_allocator())
-	for arg, i in runtime.args__ do args[i] = string(arg)
-	return args
 }

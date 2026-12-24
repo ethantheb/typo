@@ -44,6 +44,8 @@ to build/obj/logs/<name>.log; a failure shows the end of its log.
      writes them out the first time the terminal starts.
   5. odin build src. A freshly linked executable is sometimes briefly locked
      (e.g. by antivirus scanning) and the next link fails; that is retried.
+     On Windows it is linked in LINK_OUT, in the temp folder, and copied into
+     build/, as linking into a synced folder (Google Drive) takes seconds.
 
 All libraries are linked statically and the fonts are embedded, so the
 executable is the only file typo needs. It still links the system C library
@@ -77,10 +79,10 @@ development packages.
 """
 
 import argparse
+import contextlib
 import ctypes
 import functools
 import hashlib
-import io
 import json
 import os
 import platform
@@ -88,27 +90,32 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
-import traceback
-import urllib.request
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
+
+# What only a download or a failure needs (urllib, tarfile, zipfile, traceback)
+# is imported there, as importing them takes a tenth of a second
 
 ROOT = Path(__file__).resolve().parent
 OUT  = ROOT / "build"
 OBJ  = OUT / "obj"
 LOGS = OBJ / "logs"  # each dependency's build output
 
+# This checkout's name in the temp folder
+CHECKOUT = hashlib.sha1(str(ROOT).encode()).hexdigest()[:8]
+
 # Unit test executables, outside the repository: a synced folder (Google Drive)
 # can hold a freshly linked file's name and fail the next link
-TEST_OUT = Path(tempfile.gettempdir()) / "typo_tests" / hashlib.sha1(
-    str(ROOT).encode()
-).hexdigest()[:8]
+TEST_OUT = Path(tempfile.gettempdir()) / "typo_tests" / CHECKOUT
+
+# Where Windows' executables are linked before they are copied into build/
+# (link_locally): a linker writes a file in pieces, which takes seconds on a
+# synced folder, and a copy a tenth of one
+LINK_OUT = Path(tempfile.gettempdir()) / "typo_build" / CHECKOUT
 
 # Unit test packages built and run at once
 TEST_WORKERS = 6
@@ -482,6 +489,11 @@ def find_or_fetch_zig():
     if exe.exists():
         return str(exe)
 
+    import io
+    import tarfile
+    import urllib.request
+    import zipfile
+
     # Download and check it
     say(f"Downloading Zig {ZIG_VERSION}...")
     with urllib.request.urlopen("https://ziglang.org/download/index.json") as r:
@@ -555,6 +567,10 @@ def build_ghostty_source():
 
 def fetch_ghostty_prebuilt():
     """Downloads the release's Windows zip and keeps its static library."""
+    import io
+    import urllib.request
+    import zipfile
+
     # The release server refuses urllib's default user agent
     say(f"Downloading libghostty-vt {GHOSTTY_VERSION}...")
     request = urllib.request.Request(GHOSTTY_PREBUILT_URL, headers={"User-Agent": "typo-build"})
@@ -776,6 +792,10 @@ def fetch_conpty():
     if up_to_date(stamp, CONPTY_VERSION, *outputs):
         return
 
+    import io
+    import urllib.request
+    import zipfile
+
     # Download and check the package
     say(f"Downloading ConPTY {CONPTY_VERSION}...")
     url = (
@@ -846,6 +866,7 @@ def build_logged(name, step):
             if not ok:
                 log_line(log, str(e.code))
         except Exception:
+            import traceback
             ok = False
             log_line(log, traceback.format_exc().rstrip("\n"))
         finally:
@@ -902,19 +923,33 @@ def console_front_command(com):
 
 
 def version_flags():
-    """The commit built, for `typo --version` (cli.COMMIT): git describe's name
-    for it, "-dirty" with uncommitted changes. None outside a git checkout."""
+    """The flag for the commit built, none outside a git checkout."""
+    commit = commit_built().result()
+    return [commit_define(commit)] if commit else []
+
+
+@functools.cache
+def commit_built():
+    """Asks git for the commit built, for `typo --version` (cli.COMMIT), on a
+    thread, once: git takes a while, so main asks before it checks the
+    dependencies."""
+    pool = ThreadPoolExecutor(1)
+    asked = pool.submit(describe_commit)
+    pool.shutdown(wait=False)
+    return asked
+
+
+def describe_commit():
+    """git describe's name for the commit, "-dirty" with uncommitted changes, ""
+    outside a git checkout."""
     try:
         found = subprocess.run(
             ["git", "describe", "--always", "--dirty", "--abbrev=10"],
             cwd=ROOT, capture_output=True, text=True,
         )
     except OSError:
-        return []
-    commit = found.stdout.strip()
-    if found.returncode != 0 or not commit:
-        return []
-    return [commit_define(commit)]
+        return ""
+    return found.stdout.strip() if found.returncode == 0 else ""
 
 
 def commit_define(commit):
@@ -939,22 +974,70 @@ def define_problems():
 
 def odin_build(cmd, cancel=None):
     """Runs an Odin build; returns whether it succeeded and what it printed. A
-    link that fails on a locked executable is retried. Setting `cancel` ends it."""
-    output = ""
+    link or a copy that fails on a locked executable is retried. Setting `cancel`
+    ends it."""
+    cmd, linked, exe = link_locally(cmd)
+    output, problem = "", ""
+    built = False
     for attempt in range(1, 5):
-        ok, out = run_captured(cmd, cancel)
-        output += out
-        if ok:
-            return True, output
+        if not built:
+            built, out = run_captured(cmd, cancel)
+            output += out
+            locked = any(e in out for e in LINK_LOCK_ERRORS)
 
-        locked = any(e in out for e in LINK_LOCK_ERRORS)
+        if built:
+            problem, locked = copy_linked(linked, exe, "-debug" in cmd)
+            if not problem:
+                return True, output
+
         cancelled = cancel is not None and cancel.is_set()
         if attempt == 4 or not locked or cancelled:
-            return False, output
+            return False, output + problem
 
         output += f"(executable locked, retrying in 1s: attempt {attempt})\n"
         time.sleep(1)
     return False, output
+
+
+def link_locally(cmd):
+    """An Odin build of an executable in build/ as one that links it in LINK_OUT,
+    then where that is and where it goes: the same place if it isn't moved
+    (another folder's, or not Windows, where none of this is slow)."""
+    i = next(i for i, arg in enumerate(cmd) if str(arg).startswith("-out:"))
+    exe = Path(cmd[i].removeprefix("-out:"))
+    if not IS_WINDOWS or not exe.is_relative_to(OUT):
+        return cmd, exe, exe
+
+    linked = LINK_OUT / exe.relative_to(OUT)
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    return [*cmd[:i], f"-out:{linked}", *cmd[i + 1:]], linked, exe
+
+
+def copy_linked(linked, exe, debug):
+    """Puts a linked executable in its place, a debug build's .pdb too. Returns
+    what went wrong ("" if nothing) and whether trying again may help, as with a
+    file in use. The one there is replaced whole or stays as it was."""
+    if linked == exe:
+        return "", False
+
+    files = [(linked, exe)]
+    if debug:
+        files.append((linked.with_suffix(".pdb"), exe.with_suffix(".pdb")))
+    for src, dst in files:
+        new = dst.with_name(dst.name + ".new")
+        try:
+            shutil.copy2(src, new)
+            new.replace(dst)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                new.unlink(missing_ok=True)
+            in_use = isinstance(e, PermissionError)
+            hint = "Is it running, or held by another program? " if in_use else ""
+            return (
+                f"NOT UPDATED: {dst} is still the old one ({e.strerror}). {hint}"
+                f"The new one is {src}\n"
+            ), in_use
+    return "", False
 
 
 def run_captured(cmd, cancel=None):
@@ -1128,6 +1211,9 @@ SPLIT_FLAGS = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_LOG_STATE_CHANG
 TEST_STATE  = re.compile(r"Test #\d+ \w+\.(\w+) changed state to (\w+)\.")
 TEST_COUNT  = re.compile(r"^Finished (\d+) tests? in ", re.MULTILINE)
 
+# The perf suite's last line, once it has run every phase
+PERF_SUMMARY = re.compile(r"\d+ phases in \d+m [\d.]+s\. ")
+
 # Lines of a passed package's log worth showing
 TEST_NOTE_MARKS = ("[WARN", "[ERROR")
 
@@ -1175,13 +1261,14 @@ def run_tests(packages, perf, quick):
     fake_cmd = ["odin", "build", "src/lsp/fake_server", f"-out:{FAKE_LSP_EXE}", "-o:speed"]
     TEST_OUT.mkdir(parents=True, exist_ok=True)
 
-    pool = ThreadPoolExecutor(5)
+    pool = ThreadPoolExecutor(6)
     fake = None
     if perf or any(p in NEEDS_FAKE_LSP for p in packages):
         fake = pool.submit(timed, odin_build, fake_cmd, cancel)
     perf_build = pool.submit(timed, odin_build, perf_cmd, cancel) if perf else None
     style = pool.submit(timed, style_problems) if packages else None
     defines = pool.submit(timed, define_problems) if packages else None
+    script = pool.submit(timed, script_problems) if packages else None
     perf_run = None
     if perf and quick:
         perf_run = pool.submit(timed, perf_beside, exe, fake, perf_build)
@@ -1191,6 +1278,7 @@ def run_tests(packages, perf, quick):
         if packages:
             ok &= report_problems("code style", *result_of(style))
             ok &= report_problems("commits' names as defines", *result_of(defines))
+            ok &= report_problems("build.py's own tests", *result_of(script))
             ok &= run_unit_tests(packages, fake, cancel, times)
 
         # The builds
@@ -1211,7 +1299,7 @@ def run_tests(packages, perf, quick):
         elif perf:
             print(flush=True)
             perf_started = time.time()
-            ok &= run_perf(exe, quick=False)
+            ok &= run_perf(exe, perf_env(quick=False))
             times["perf suite"] = time.time() - perf_started
     except KeyboardInterrupt:
         cancel.set()
@@ -1249,11 +1337,39 @@ def perf_env(quick):
     return env
 
 
-def run_perf(exe, quick):
-    """Runs the perf suite on this console; returns whether it passed."""
-    cmd = [str(exe), "--perf"]
-    result = subprocess.run(cmd, cwd=ROOT, env=perf_env(quick), creationflags=NORMAL_PRIORITY)
-    return result.returncode == 0
+def run_perf(exe, env, **output):
+    """Runs the perf suite, its output on this console or where `output` says;
+    returns whether it passed. One that ended without its summary didn't,
+    whatever its exit code: a program stopped from outside (an antivirus, the
+    task manager) can end with 0."""
+    log = Path(env["TYPO_PERF_LOG"])
+    log.unlink(missing_ok=True)  # an earlier run's summary
+    result = subprocess.run(
+        [str(exe), "--perf"], cwd=ROOT, env=env, creationflags=NORMAL_PRIORITY, **output,
+    )
+
+    problem = perf_cut_short(log)
+    if problem:
+        message = f"\nThe perf suite FAILED: {problem} (exit code {result.returncode:#x})\n"
+        out = output.get("stdout")
+        if out:
+            out.write(message.encode())
+        else:
+            print(message, flush=True)
+    return result.returncode == 0 and not problem
+
+
+def perf_cut_short(log):
+    """What is wrong with a perf suite's log that doesn't end with its summary's
+    last line (report_summary in src/perf_report.odin), "" if it does."""
+    if not log.exists():
+        return f"it left no log ({log})"
+    lines = log.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = [line for line in lines if line.strip()]
+    if lines and PERF_SUMMARY.match(lines[-1]):
+        return ""
+    last = lines[-1].strip() if lines else "nothing"
+    return f"it ended before its summary, its log's last line: {last}"
 
 
 def perf_beside(exe, fake, perf_build):
@@ -1268,12 +1384,7 @@ def perf_beside(exe, fake, perf_build):
     env = perf_env(quick=True)
     env["TYPO_PERF_COLOR"] = "1" if _color else "0"
     with open(TEST_OUT / "perf-quick.txt", "wb") as out:
-        cmd = [str(exe), "--perf"]
-        result = subprocess.run(
-            cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
-            creationflags=NORMAL_PRIORITY,
-        )
-    return result.returncode == 0
+        return run_perf(exe, env, stdout=out, stderr=subprocess.STDOUT)
 
 
 def show_perf_beside(perf_run):
@@ -1368,6 +1479,12 @@ def style_problems():
     return problems
 
 
+def script_problems():
+    """What build_test.py, this script's tests, says; "" if they pass."""
+    ok, output = run_captured([sys.executable, str(ROOT / "build_test.py")])
+    return "" if ok else output
+
+
 def report_problems(name, problems, secs):
     """Prints a check's line and its problems; returns whether it passed."""
     print(status_line(problems == "", secs, name), flush=True)
@@ -1425,7 +1542,23 @@ def test_package(package, fake, cancel):
     # keep reading it waiting forever
     with open(log, "wb") as out:
         result = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
-    return package, result.returncode == 0, log, time.time() - started
+    passed = result.returncode == 0
+    if not passed and NO_TESTS in log.read_text(encoding="utf-8", errors="replace"):
+        passed = check_testless(package, log)
+    return package, passed, log, time.time() - started
+
+
+# What Odin since 2026-12 fails a package with that has no tests: src/trash's
+# are for Linux only
+NO_TESTS = "no procedures with @(test) attribute found"
+
+
+def check_testless(package, log):
+    """Checks that a package without tests on this system compiles, as a test
+    run did up to Odin 2026-11."""
+    ok, output = run_captured(["odin", "check", package, "-no-entry-point"])
+    log.write_text(f"{package} has no tests on this system\n{output}", encoding="utf-8")
+    return ok
 
 
 def test_split(package, exe, cancel):
@@ -1576,6 +1709,7 @@ def main():
         parser.error("--test with packages runs no performance suite: leave out --perf and --quick")
 
     lower_priority()
+    commit_built()
 
     # Dependencies, each only when missing or out of date
     OUT.mkdir(exist_ok=True)

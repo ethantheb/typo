@@ -1891,7 +1891,9 @@ test_line_mark :: proc(t: ^testing.T) {
 @(test)
 test_doc_changes_on_a_long_line :: proc(t: ^testing.T) {
 	CARETS :: 200
-	LINE :: 1 << 20
+	LINE   :: 1 << 20
+	TRIES  :: 5
+	LIMIT  :: 400 * time.Millisecond
 
 	for valid in ([]bool{true, false}) {
 		line := make([]u8, LINE)
@@ -1921,15 +1923,20 @@ test_doc_changes_on_a_long_line :: proc(t: ^testing.T) {
 				undone[CARETS - 1 - k] = {at + k, 1, ""}
 			}
 
-			start := time.tick_now()
-			changes := doc_changes(&w, &doc, typed)
+			// The quickest of a few tries: the machine may be busy with other tests
+			changes: [dynamic]Content_Change
+			took := time.MAX_DURATION
+			for try := 0; try < TRIES && took >= LIMIT; try += 1 {
+				start := time.tick_now()
+				changes = doc_changes(&w, &doc, typed)
+				doc_changes(&w, &doc, undone)
+				took = min(took, time.tick_since(start))
+			}
 			testing.expect_value(t, len(changes), CARETS)
-			doc_changes(&w, &doc, undone)
-			took := time.tick_since(start)
 
 			// Reading the line once takes a few ms; each position reading it took
 			// seconds
-			testing.expectf(t, took < 400 * time.Millisecond, "%v, %v: %v", valid, enc, took)
+			testing.expectf(t, took < LIMIT, "%v, %v: %v", valid, enc, took)
 			testing.expect(t, buffer.length(&doc.text) == LINE)
 
 			// The last caret's position, counted on from the others': after the

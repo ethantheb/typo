@@ -40,7 +40,20 @@ report :: proc(t: ^testing.T, self: testing.Test_Signature, name: string) {
 // if it isn't there
 @(private)
 all_tests :: proc(self: testing.Test_Signature, name: string) -> []testing.Internal_Test {
-	data := image_data()
+	for section in ([]string{".data", ".bss"}) {
+		tests := tests_in(image_section(section), self, name)
+		if len(tests) > 0 do return tests
+	}
+	return nil
+}
+
+
+@(private = "file")
+tests_in :: proc(
+	data: []u8,
+	self: testing.Test_Signature,
+	name: string,
+) -> []testing.Internal_Test {
 	words := slice.reinterpret([]uintptr, data)
 	STRIDE :: size_of(testing.Internal_Test) / size_of(uintptr)
 

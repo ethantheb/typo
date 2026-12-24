@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -274,9 +275,11 @@ decode_file :: proc(job: ^Image_Job) -> Decode_Outcome {
 		return .Done
 	}
 	w, h, channels: i32
+	top_down := bmp_turn_over(data)
 	pixels := stbi.load_from_memory(raw_data(data), i32(len(data)), &w, &h, &channels, 4)
 	if pixels == nil do return .Done
 	defer stbi.image_free(pixels)
+	if top_down do turn_rows_over(pixels, {int(w), int(h)})
 
 	// Keep its pixels, scaled down if it's too large
 	d.w, d.h = int(w), int(h)
@@ -285,12 +288,64 @@ decode_file :: proc(job: ^Image_Job) -> Decode_Outcome {
 		d.w = max(int(f32(d.w) * scale), 1)
 		d.h = max(int(f32(d.h) * scale), 1)
 		d.pixels = make([]u8, d.w * d.h * 4, heap)
-		stbi.resize_uint8(pixels, w, h, 0, raw_data(d.pixels), i32(d.w), i32(d.h), 0, 4)
+		scale_pixels(pixels, {int(w), int(h)}, raw_data(d.pixels), {d.w, d.h})
 	} else {
 		d.pixels = make([]u8, d.w * d.h * 4, heap)
 		copy(d.pixels, pixels[:d.w * d.h * 4])
 	}
 	return .Done
+}
+
+
+// Has a BMP stored from its top row down (a height below zero) say it is stored
+// from the bottom up, returning whether it was one: stb_image 2.34 refuses
+// those. Its rows are then decoded upside down
+@(private = "file")
+bmp_turn_over :: proc(data: []u8) -> bool {
+	HEADER_SIZE_AT :: 14
+	HEIGHT_AT      :: 22
+	if len(data) < HEIGHT_AT + 4 || !strings.has_prefix(string(data), "BM") {
+		return false
+	}
+
+	// An older, smaller header has no height below zero
+	if endian.unchecked_get_u32le(data[HEADER_SIZE_AT:]) < 40 do return false
+
+	height := i32(endian.unchecked_get_u32le(data[HEIGHT_AT:]))
+	if height >= 0 || height == min(i32) {
+		return false
+	}
+
+	endian.unchecked_put_u32le(data[HEIGHT_AT:], u32(-height))
+	return true
+}
+
+
+// Puts RGBA pixels' rows in the opposite order
+@(private = "file")
+turn_rows_over :: proc(pixels: [^]u8, size: [2]int) {
+	row := size.x * 4
+	for y in 0 ..< size.y / 2 {
+		above := pixels[y * row:][:row]
+		below := pixels[(size.y - 1 - y) * row:][:row]
+		slice.swap_between(above, below)
+	}
+}
+
+
+// Scales RGBA pixels to another size: each channel on its own, as stored
+@(private)
+scale_pixels :: proc(src: [^]u8, from: [2]int, dst: [^]u8, to: [2]int) {
+	// Odin's stb_image_resize is version 2 since 2026-12
+	when ODIN_VERSION >= "dev-2026-12" {
+		stbi.resize_uint8_linear(
+			src, i64(from.x), i64(from.y), 0,
+			dst, i64(to.x), i64(to.y), 0,
+			stbi.PIXEL_LAYOUT_RGBA_NO_AW,
+		)
+	} else {
+		stbi.resize_uint8(src, i32(from.x), i32(from.y), 0, dst, i32(to.x), i32(to.y), 0, 4)
+	}
 }
 
 

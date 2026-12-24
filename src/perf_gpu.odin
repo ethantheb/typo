@@ -464,7 +464,7 @@ save_gpu_frames :: proc() {
 		file := fmt.tprintf("typo-perf-gpu-%v-%s.png", pg.round, name)
 		path := fmt.tprintf("%s%c%s", tmp, os.Path_Separator, file)
 		cpath := strings.clone_to_cstring(path, context.temp_allocator)
-		_ = stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(frames[i]), i32(w * 4))
+		_ = stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(frames[i]), 0) // 0: packed rows
 		report_note("%s: %s", name, path)
 	}
 }

@@ -473,6 +473,17 @@ test_json_limits :: proc(t: ^testing.T) {
 }
 
 
+// A byte that isn't UTF-8 in JSON a plugin decodes is read as U+FFFD
+@(test)
+test_json_decode_not_utf8 :: proc(t: ^testing.T) {
+	source := `typo.send("json", typo.json.decode('["caf\233", 1]'))`
+	p := start_test_plugin(source)
+	defer destroy(p)
+
+	testing.expect_value(t, expect_call(t, p, "json"), "[\"caf\uFFFD\",1]")
+}
+
+
 // One string past a call's or json.encode's limit, as a value or a key, is
 // refused whole, nothing handed over
 @(test)

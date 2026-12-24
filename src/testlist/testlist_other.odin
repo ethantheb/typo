@@ -5,7 +5,7 @@ package testlist
 
 
 @(private)
-image_data :: proc() -> []u8 {
+image_section :: proc(name: string) -> []u8 {
 	return nil
 }
 

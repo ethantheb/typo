@@ -42,6 +42,13 @@ free_tree :: proc(t: ^Tile) {
 }
 
 
+// A pane for the layout alone (temp)
+@(private = "file")
+temp_pane :: proc(id: u32, content: Pane_Content = nil) -> ^Pane {
+	return new_clone(Pane{id = id, content = content}, context.temp_allocator)
+}
+
+
 @(private = "file")
 expect_tree :: proc(t: ^testing.T, root: ^Tile, want: string, loc := #caller_location) {
 	testing.expect_value(t, shape(root), want, loc = loc)
@@ -121,9 +128,9 @@ test_git_and_diff_places :: proc(t: ^testing.T) {
 	view: Git_View
 	e1, e2: Editor
 	terminal: Terminal
-	git_p := Pane{id = 1, content = &view}
-	a, b := Pane{id = 2, content = &e1}, Pane{id = 3, content = &e2}
-	term_p, diff := Pane{id = 4, content = &terminal}, Pane{id = 5}
+	git_p := temp_pane(1, &view)
+	a, b := temp_pane(2, &e1), temp_pane(3, &e2)
+	term_p, diff := temp_pane(4, &terminal), temp_pane(5)
 
 	Case :: struct {
 		side:       string,
@@ -141,39 +148,39 @@ test_git_and_diff_places :: proc(t: ^testing.T) {
 		g.window_w, g.window_h, g.sidebar_visible = c.w, 900, false
 		g.settings.sidebar_side = c.side
 		root := &g.panes.root
-		append(&g.panes.open, &a, &b, &term_p, &git_p)
+		append(&g.panes.open, a, b, term_p, git_p)
 		defer delete(g.panes.open)
 		defer free_tree(root^)
 
 		// A file, a terminal under it, then the Git pane
-		drop_apply(root, &a, place_for(&a))
-		g.panes.last_editor = &a
-		drop_apply(root, &term_p, place_for(&term_p))
-		drop_apply(root, &git_p, place_for_git())
+		drop_apply(root, a, place_for(a))
+		g.panes.last_editor = a
+		drop_apply(root, term_p, place_for(term_p))
+		drop_apply(root, git_p, place_for_git())
 		expect_tree(t, root^, c.git)
 		layout_tile(root^, work_rect())
-		git_rect := tile_find(root^, &git_p).rect
+		git_rect := tile_find(root^, git_p).rect
 		testing.expect_value(t, git_rect.h, work_rect().h)
 		testing.expect(t, abs(git_rect.w - GIT_WIDTH) <= PANE_GAP, "the Git pane's width")
 
 		// A diff takes the editor's place, and gives it back
-		drop_apply(root, &diff, place_for_diff())
+		drop_apply(root, diff, place_for_diff())
 		expect_tree(t, root^, c.diff)
-		drop_apply(root, &a, {kind = .Swap, target = &diff})
+		drop_apply(root, a, {kind = .Swap, target = diff})
 
 		// With two editors side by side, in place of one only if it is wide enough
-		drop_apply(root, &b, place_beside(&b, nil))
-		drop_apply(root, &diff, place_for_diff())
+		drop_apply(root, b, place_beside(b, nil))
+		drop_apply(root, diff, place_for_diff())
 		expect_tree(t, root^, c.two)
 
 		// With the Git pane alone, whatever opens makes it a column
-		for p in ([?]^Pane{&a, &b, &term_p, &diff}) {
+		for p in ([?]^Pane{a, b, term_p, diff}) {
 			drop_apply(root, p, {kind = .Shelf})
 		}
-		drop_apply(root, &diff, place_for_diff())
+		drop_apply(root, diff, place_for_diff())
 		expect_tree(t, root^, c.alone)
 		layout_tile(root^, work_rect())
-		git_w := tile_find(root^, &git_p).rect.w
+		git_w := tile_find(root^, git_p).rect.w
 		testing.expect(t, abs(git_w - GIT_WIDTH) <= PANE_GAP, "the Git pane's width")
 	}
 }
@@ -194,41 +201,41 @@ test_places_beside_git :: proc(t: ^testing.T) {
 	view: Git_View
 	e: Editor
 	terminal: Terminal
-	git_p, a := Pane{id = 1, content = &view}, Pane{id = 2, content = &e}
-	term_p, diff := Pane{id = 4, content = &terminal}, Pane{id = 5}
+	git_p, a := temp_pane(1, &view), temp_pane(2, &e)
+	term_p, diff := temp_pane(4, &terminal), temp_pane(5)
 
 	g.panes = {}
 	g.window_w, g.window_h, g.sidebar_visible = 1440, 900, false
 	g.settings.sidebar_side = "left"
 	root := &g.panes.root
-	append(&g.panes.open, &git_p, &a, &term_p)
+	append(&g.panes.open, git_p, a, term_p)
 	defer delete(g.panes.open)
 	defer free_tree(root^)
 
-	drop_apply(root, &git_p, place_for_git())
-	drop_apply(root, &term_p, place_for(&term_p))
+	drop_apply(root, git_p, place_for_git())
+	drop_apply(root, term_p, place_for(term_p))
 	expect_tree(t, root^, "(1|4)")
-	drop_apply(root, &diff, place_for_diff())
+	drop_apply(root, diff, place_for_diff())
 	expect_tree(t, root^, "(1|(5/4))")
-	drop_apply(root, &diff, {kind = .Shelf})
-	drop_apply(root, &a, place_for(&a))
+	drop_apply(root, diff, {kind = .Shelf})
+	drop_apply(root, a, place_for(a))
 	expect_tree(t, root^, "(1|(2/4))")
-	drop_apply(root, &a, {kind = .Shelf})
+	drop_apply(root, a, {kind = .Shelf})
 
 	// A very wide window
 	g.window_w = 2400
-	drop_apply(root, &diff, place_for_diff())
+	drop_apply(root, diff, place_for_diff())
 	expect_tree(t, root^, "(1|(5|4))")
-	drop_apply(root, &diff, {kind = .Shelf})
+	drop_apply(root, diff, {kind = .Shelf})
 
 	// The Git pane moved to the right, then over the terminal
-	drop_apply(root, &git_p, {kind = .Edge, side = .Right})
-	drop_apply(root, &diff, place_for_diff())
+	drop_apply(root, git_p, {kind = .Edge, side = .Right})
+	drop_apply(root, diff, place_for_diff())
 	expect_tree(t, root^, "((5/4)|1)")
-	drop_apply(root, &diff, {kind = .Shelf})
-	drop_apply(root, &git_p, {kind = .Edge, side = .Top})
+	drop_apply(root, diff, {kind = .Shelf})
+	drop_apply(root, git_p, {kind = .Edge, side = .Top})
 	g.window_w = 1440
-	drop_apply(root, &diff, place_for_diff())
+	drop_apply(root, diff, place_for_diff())
 	expect_tree(t, root^, "(5/(1/4))")
 }
 

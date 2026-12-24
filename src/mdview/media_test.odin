@@ -541,6 +541,25 @@ test_md_image_limits :: proc(t: ^testing.T) {
 }
 
 
+// Scaling takes each channel on its own, as stored: neither brightened as sRGB
+// nor weighted by alpha, whichever version of stb_image_resize Odin has
+@(test)
+test_md_scale_pixels :: proc(t: ^testing.T) {
+	// Even stripes of clear black and solid gray, down to one pixel each way
+	src: [64][4]u8
+	for &p, i in src {
+		if i % 2 == 1 do p = {200, 200, 200, 255}
+	}
+	dst: [1][4]u8
+	scale_pixels(&src[0][0], {8, 8}, &dst[0][0], {1, 1})
+
+	for c in dst[0].rgb {
+		testing.expectf(t, abs(int(c) - 100) <= 3, "scaled to %v", dst[0])
+	}
+	testing.expectf(t, abs(int(dst[0].a) - 127) <= 3, "scaled to %v", dst[0])
+}
+
+
 // An image is read whichever way up its rows are stored: a BMP says from the
 // top down with a height below zero
 @(test)
@@ -559,6 +578,13 @@ test_md_image_top_down :: proc(t: ^testing.T) {
 		d := decode_at(path)
 		shown := d.pixels != nil && [2]int{d.w, d.h} == {2, 2}
 		testing.expectf(t, shown, "height %d isn't decoded", height)
+
+		// The first row stored is white: the bottom one, or the top one
+		white := height > 0 ? 1 : 0
+		for y in 0 ..< (shown ? 2 : 0) {
+			want: u8 = y == white ? 255 : 0
+			testing.expectf(t, d.pixels[y * 2 * 4] == want, "height %d, row %d", height, y)
+		}
 		delete(d.pixels, runtime.heap_allocator())
 	}
 
@@ -571,7 +597,7 @@ test_md_image_top_down :: proc(t: ^testing.T) {
 }
 
 
-// A 24-bit BMP's bytes (temp), with the rows of a 2 by 2 one
+// A 24-bit BMP's bytes (temp), with the rows of a 2 by 2 one, the first white
 @(private = "file")
 bmp_file :: proc(width, height: i32) -> []u8 {
 	Header :: struct #packed {
@@ -598,6 +624,7 @@ bmp_file :: proc(width, height: i32) -> []u8 {
 		bits        = 24,
 	}
 	copy(file, mem.ptr_to_bytes(&header))
+	slice.fill(file[size_of(Header):][:ROWS / 2], 255)
 	return file
 }
 
