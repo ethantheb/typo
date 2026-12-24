@@ -3,7 +3,7 @@
 How typo is put together: its parts, its threads, a frame, the window's UI, documents
 and edits, the main flows between them, and the programs it runs. Each diagram is
 followed by what its parts do and how they meet. Names in `code` are the code's own
-(procs, types, files), to jump to; CLAUDE.md has each subsystem in detail.
+(procs, types, files), to jump to; docs/notes/ has each subsystem in detail.
 
 typo is one process with one window. Its UI thread owns the window, the renderer,
 Clay's layout and all app state (`g: App`, main.odin). Whatever waits (on a disk, a
@@ -173,7 +173,7 @@ executable is the only runtime file, with ConPTY's two files embedded and writte
 %LOCALAPPDATA%\typo the first time a shell starts (`extract_conpty`,
 term/pty_windows.odin). mdview also uses SDL, SDL_ttf and Clay, and textedit SDL's
 key codes. render_device_windows.odin uses Direct3D 11 and DXGI to probe the GPU.
-The patches are in patches/ and described in CLAUDE.md.
+The patches are in patches/ and described in docs/notes/build.md.
 
 ### How a lower package reaches the app
 
