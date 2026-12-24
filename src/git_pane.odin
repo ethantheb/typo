@@ -538,20 +538,33 @@ row_entries :: proc(row: Git_Row) -> []git.Entry {
 
 @(private = "file")
 stage_or_unstage :: proc(row: Git_Row) {
+	if row_changing(row) do return // Space pressed again
+
 	entries := row_entries(row)
+	whole: Maybe(git.Area)
+	if row.kind == .Section do whole = row.area
 	if row.area == .Staged {
-		git_unstage(entries)
+		git_unstage(entries, whole = whole)
 		return
 	}
 
 	paths := make([]string, len(entries), context.temp_allocator)
 	for e, i in entries do paths[i] = e.path
-	git_stage(paths)
+	git_stage(paths, whole = whole)
+}
+
+
+// Whether a row's file is being staged, unstaged or discarded, or for a
+// section's header all of its files
+@(private = "file")
+row_changing :: proc(row: Git_Row) -> bool {
+	return git_is_changing(row.area, row.entry != nil ? row.entry.path : "")
 }
 
 
 @(private = "file")
 discard_row :: proc(row: Git_Row) {
+	if row_changing(row) do return
 	if row.area == .Changes || row.area == .Untracked {
 		git_discard_ask(row_entries(row))
 	}
@@ -1153,6 +1166,20 @@ git_file_row_ids :: proc(
 }
 
 
+// A file's row's button that stages it, and the spinner there while it is
+// staged, unstaged or discarded (perf reads them)
+git_file_button_ids :: proc(
+	p: ^Pane,
+	area: git.Area,
+	path: string,
+) -> (
+	stage, changing: clay.ElementId,
+) {
+	h := row_hash(p, {kind = .File, area = area, path = path})
+	return clay.ID("GitStage", h), clay.ID("GitChanging", h)
+}
+
+
 // The arrow on a commit's row that says it isn't pushed (perf reads it)
 git_unpushed_id :: proc(p: ^Pane, c: ^git.Commit_Info) -> clay.ElementId {
 	key := Git_Row_Key{kind = .Commit, commit = c.id}
@@ -1247,8 +1274,9 @@ ago :: proc(at: i64) -> string {
 }
 
 
-// Stage, unstage and discard, as the row's area allows, shown on hover. Their
-// room is kept on every row, so a row laid out the same either way
+// Stage, unstage and discard, as the row's area allows, shown on hover; while
+// one is under way a spinner is in their place, hovered or not. Their room is
+// kept on every row, so a row laid out the same either way
 @(private = "file")
 row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId, shown: bool) {
 	if clay.UI()({
@@ -1258,7 +1286,12 @@ row_buttons :: proc(p: ^Pane, row: Git_Row, list: clay.ElementId, shown: bool) {
 			childAlignment = {x = .Right, y = .Center},
 		},
 	}) {
-		if shown do row_button_icons(p, row)
+		if row_changing(row) {
+			id := clay.ID("GitChanging", row_hash(p, row_key(row)))
+			spinner(id, ROW_BUTTON, 12)
+		} else if shown {
+			row_button_icons(p, row)
+		}
 	}
 }
 
@@ -1301,6 +1334,7 @@ on_row_button :: proc(p: ^Pane, key: Git_Row_Key) -> bool {
 	h := row_hash(p, key)
 	return pointer_in(clay.ID("GitDiscard", h)) ||
 	       pointer_in(clay.ID("GitUnstage", h)) ||
+	       pointer_in(clay.ID("GitChanging", h)) || // pressed again
 	       pointer_in(clay.ID("GitStage", h))
 }
 

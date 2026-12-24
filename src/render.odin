@@ -99,6 +99,8 @@ render_clay_commands :: proc(commands: ^clay.ClayArray(clay.RenderCommand), scal
 				draw_slider(c, b, scale)
 			case Ring_Draw:
 				gfx.draw_ring(b, c.amount, RING_THICKNESS, c.color, gfx.theme.border)
+			case Spinner_Draw:
+				gfx.draw_spinner(b, c.turn, SPINNER_THICKNESS, gfx.theme.text, gfx.theme.border)
 			}
 
 		case .Image:

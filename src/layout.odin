@@ -18,6 +18,10 @@ STATUSBAR_HEIGHT :: 24
 
 
 build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
+	// Set again by what still moves: elements as they are declared (a spinner), and
+	// transitions as EndLayout runs them
+	g.animating = false
+
 	clay.BeginLayout()
 	g.row_clips = 0
 	g.plugin_drawn = {}
@@ -55,7 +59,6 @@ build_ui :: proc() -> clay.ClayArray(clay.RenderCommand) {
 		dialog_ui()
 	}
 
-	g.animating = false // set again by any transition still running (see transition)
 	return clay.EndLayout(g.dt)
 }
 

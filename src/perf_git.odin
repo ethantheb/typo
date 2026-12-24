@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 import clay "../vendor/clay-odin"
@@ -310,8 +311,63 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		hovered := pointer_in(long_row)
 		same := letters[0] == before_letters[0] && letters[1] == before_letters[1]
 		check(p, "hovering a long name's row moves no change letter", hovered && same)
-		g.mouse_pos = mouse
 		row_clips_off = false
+
+		// Staged with its button, the status after it held back
+		hold_status()
+		stage, _ := git_file_button_ids(gp_pane, .Untracked, LONG_NAME)
+		check(p, "the hovered row has its Stage button", click_once(stage))
+		gp.since = time.tick_now()
+		step = 12
+
+	case 12: // a spinner in the button's place, a press on it doing nothing
+		gp_pane := git_pane()
+		stage, changing := git_file_button_ids(gp_pane, .Untracked, LONG_NAME)
+		_, spins := element_rect(changing)
+		if git_waiting(spins) do return false
+
+		_, has_button := element_rect(stage)
+		check(p, "a file being staged shows a spinner, not its button", spins && !has_button)
+		check(p, "the spinner can be pressed", click_once(changing))
+		p.mark_frame = frame
+		step = 13
+
+	case 13: // the pointer away
+		if frame < p.mark_frame + 2 do return false
+
+		_, dv := perf_diff_view()
+		check(p, "a press on the spinner opens no diff", dv == nil)
+		g.mouse_pos = mouse
+		p.mark_frame = frame
+		step = 14
+
+	case 14: // still going round; then the status comes
+		if frame < p.mark_frame + 3 do return false
+
+		_, changing := git_file_button_ids(git_pane(), .Untracked, LONG_NAME)
+		_, spins := element_rect(changing)
+		check(p, "the spinner stays with the pointer away, and turns", spins && g.animating)
+		sync.post(&status_let_go)
+		gp.since = time.tick_now()
+		step = 15
+
+	case 15: // staged; put back for the steps after
+		done := s.counts[.Staged] == 2 && !git_busy()
+		if git_waiting(done) do return false
+
+		_, changing := git_file_button_ids(git_pane(), .Staged, LONG_NAME)
+		_, spins := element_rect(changing)
+		staged := s.counts[.Staged] == 2 && !git_is_changing(.Untracked, LONG_NAME)
+		check(p, "the file staged, no spinner is left", staged && !spins)
+		for e in git.entries_in(s, .Staged) {
+			if e.path == LONG_NAME do git_unstage({e})
+		}
+		gp.since = time.tick_now()
+		step = 16
+
+	case 16:
+		done := s.counts[.Untracked] == 1 && !git_busy()
+		if git_waiting(done) do return false
 
 		// The large file's diff
 		git_open_diff("big.odin", .Changes, focus = true)
@@ -340,6 +396,21 @@ phase_git_pane :: proc(p: ^Perf, frame: int) -> bool {
 		return true
 	}
 	return false
+}
+
+
+@(private = "file")
+status_let_go: sync.Sema
+
+
+// The Git worker's next status waits, once it lists files, for status_let_go
+@(private = "file")
+hold_status :: proc() {
+	w := &g.git.worker
+	sync.guard(&w.mutex)
+	w.files_listed = proc(r: ^git.Repo) {
+		sync.wait(&status_let_go)
+	}
 }
 
 

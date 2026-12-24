@@ -59,6 +59,8 @@ Worker :: struct {
 	retrying:       bool, // a failed status not handed over yet waits for its retry
 	events:         [dynamic]Event,
 	cli:            Cli,
+	posted:         u64,    // requests asked for so far
+	settled:        u64,    // of those, done and followed by a status (worker_settled)
 	fail_statuses:  int,    // tests: how many of the statuses to come fail
 	fail_why:       string, // a literal; why they do
 	files_listed:   proc(r: ^Repo), // tests: runs in the next status (status_files_listed)
@@ -232,11 +234,22 @@ worker_set_folder :: proc(w: ^Worker, folder: string) {
 }
 
 
-// Queues a request, taking what it owns
-worker_post :: proc(w: ^Worker, r: Request) {
+// Queues a request, taking what it owns. Returns its number, for worker_settled
+worker_post :: proc(w: ^Worker, r: Request) -> u64 {
 	sync.guard(&w.mutex)
 	append(&w.requests, r)
+	w.posted += 1
 	sync.cond_signal(&w.cond)
+	return w.posted
+}
+
+
+// The number of the last request that is over: done, and the status that shows
+// it handed over, or failed through its quick retries. Asked before worker_take,
+// that status is among the events taken
+worker_settled :: proc(w: ^Worker) -> u64 {
+	sync.guard(&w.mutex)
+	return w.settled
 }
 
 
@@ -349,6 +362,7 @@ Work :: struct {
 	repo:         Repo,
 	opened:       bool,
 	folder_gen:   int,
+	taken:        u64,       // requests taken so far (Worker.posted)
 	generation:   u64,
 	next_refresh: time.Tick, // refreshes wait for this
 	next_poll:    time.Tick,
@@ -397,6 +411,7 @@ worker_proc :: proc(w: ^Worker) {
 			}
 			requests = slice.clone(w.requests[:], context.temp_allocator)
 			clear(&w.requests)
+			work.taken = w.posted
 
 			due := time.tick_diff(work.next_refresh, time.tick_now()) >= 0
 			refresh = w.refresh_wanted && due
@@ -443,6 +458,9 @@ worker_proc :: proc(w: ^Worker) {
 
 		if sync.guard(&w.mutex) {
 			w.working = false
+			if work.failures == 0 || work.failures >= STATUS_TRIES {
+				w.settled = work.taken
+			}
 		}
 	}
 }

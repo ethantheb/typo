@@ -366,6 +366,31 @@ icon_button :: proc(
 }
 
 
+// What a spinner's custom element draws
+Spinner_Draw :: struct {
+	turn: f32, // how far round it is, 0 to 1
+}
+
+SPINNER_TURN      :: 900_000_000 // ns; a turn of a spinner
+SPINNER_THICKNESS :: 0.28        // of its radius
+
+
+// Says that something is under way, in a square button's place: a ring turning.
+// Keeps frames coming while it is laid out
+spinner :: proc(id: clay.ElementId, size, ring: f32) {
+	g.animating = true
+	if clay.UI(id)({
+		layout = {
+			sizing = {clay.SizingFixed(size), clay.SizingFixed(size)},
+			childAlignment = {x = .Center, y = .Center},
+		},
+	}) {
+		turn := f32(sdl.GetTicksNS() % SPINNER_TURN) / SPINNER_TURN
+		custom_element({}, Spinner_Draw{turn}, ring)
+	}
+}
+
+
 // A list row's inset from each side of its list, and its padding at the right
 LIST_ROW_INSET :: 6
 LIST_ROW_RIGHT :: 4
@@ -436,6 +461,7 @@ Custom_Data :: union {
 	Caption_Glyph,
 	Slider_Draw,
 	Ring_Draw,
+	Spinner_Draw,
 }
 
 
@@ -916,7 +942,7 @@ element_at :: proc(id: clay.ElementId, r: gfx.Rect) -> bool {
 
 
 // Clay's ease-out, noting that a transition is still running so the frame loop
-// keeps drawing (g.animating, cleared before each clay.EndLayout)
+// keeps drawing (g.animating, cleared as each layout begins)
 @(private)
 ease_out :: proc "c" (args: clay.TransitionCallbackArguments) -> bool {
 	done := clay.EaseOut(args)

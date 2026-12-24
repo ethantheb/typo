@@ -751,6 +751,66 @@ draw_ring :: proc(b: clay.BoundingBox, amount, thickness: f32, c, track: clay.Co
 }
 
 
+// A spinner's steps round its ring, and the part of it its head fades in over
+@(private = "file")
+SPINNER_SEGMENTS :: 48
+
+@(private = "file")
+SPINNER_HEAD :: 0.06
+
+
+// A ring filling the box, in `c` at its head, `turn` (0 to 1) of the way round,
+// fading behind it into `track`. An arc with ends would hop: they have hard
+// edges, which at an icon's size move a pixel at a time. `thickness` is a share
+// of its radius
+draw_spinner :: proc(b: clay.BoundingBox, turn, thickness: f32, c, track: clay.Color) {
+	flush_text()
+
+	radius := min(b.width, b.height) / 2
+	center := [2]f32{b.x + b.width / 2, b.y + b.height / 2}
+	inner := radius * (1 - thickness)
+	radii := [4]f32{radius + 0.5, radius - 0.5, inner + 0.5, max(inner - 0.5, 0)}
+	head, tail := to_fcolor(c), to_fcolor(track)
+
+	verts: [4 * (SPINNER_SEGMENTS + 1)]sdl.Vertex
+	for s in 0 ..= SPINNER_SEGMENTS {
+		// How far behind the head, and how much of its color is left there
+		behind := f32(s) / SPINNER_SEGMENTS
+		left := 1 - behind / (1 - SPINNER_HEAD)
+		if left < 0 do left = (behind - (1 - SPINNER_HEAD)) / SPINNER_HEAD
+		left = math.pow(left, 1.5)
+		color := sdl.FColor{
+			math.lerp(tail.r, head.r, left),
+			math.lerp(tail.g, head.g, left),
+			math.lerp(tail.b, head.b, left),
+			math.lerp(tail.a, head.a, left),
+		}
+		clear := color
+		clear.a = 0
+
+		// Outside the ring, its outer edge, its inner edge, inside it
+		angle := (turn - behind) * math.TAU - QUARTER
+		colors := [4]sdl.FColor{clear, color, color, clear}
+		for k in 0 ..< 4 {
+			at := center + radii[k] * [2]f32{math.cos(angle), math.sin(angle)}
+			verts[s * 4 + k] = {position = {at.x, at.y}, color = colors[k]}
+		}
+	}
+
+	// Two triangles between each pair of neighboring circles, per step
+	indices: [18 * SPINNER_SEGMENTS]i32
+	n := 0
+	for s in 0 ..< SPINNER_SEGMENTS {
+		for k in 0 ..< 3 {
+			a, b := i32(s * 4 + k), i32((s + 1) * 4 + k)
+			copy(indices[n:], []i32{a, a + 1, b, a + 1, b + 1, b})
+			n += 6
+		}
+	}
+	_ = sdl.RenderGeometry(renderer, nil, &verts[0], len(verts), &indices[0], len(indices))
+}
+
+
 @(private = "file")
 QUARTER :: f32(math.PI / 2)
 

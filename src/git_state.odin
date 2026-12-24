@@ -37,6 +37,9 @@ Git_State :: struct {
 	ticker:  sdl.TimerID,   // wakes the loop each second while it runs, for its time
 	note:    Git_Note,      // how the last command went, shown in the pane
 
+	// Files being staged, unstaged or discarded, until a status shows them so
+	changing: [dynamic]Git_Changing,
+
 	// Why the status can't be read, "" while it can (owned). The worker keeps
 	// trying; `status` is the last one read
 	status_problem: string,
@@ -51,6 +54,14 @@ Git_State :: struct {
 	detail:    git.Commit_Detail, // the open commit's message and files, once read
 	detail_id: Maybe(git.Oid),    // the commit open in the section
 	detail_at: int,               // where it is in the log; -1 for none
+}
+
+// A change of the index or the files the worker was asked for
+Git_Changing :: struct {
+	number: u64,                // the request's (git.worker_settled)
+	areas:  bit_set[git.Area],  // the sections its files are listed in
+	whole:  Maybe(git.Area),    // asked for all of a section
+	paths:  map[string]struct{}, // owned; its files
 }
 
 // A line the Git pane shows under its buttons; one saying a command went
@@ -88,6 +99,8 @@ git_destroy :: proc() {
 	git.repo_info_destroy(&gs.info)
 	git.status_destroy(&gs.status)
 	history_forget()
+	git_changing_forget()
+	delete(gs.changing)
 	delete(gs.problem)
 	delete(gs.note.text)
 	delete(gs.status_problem)
@@ -126,6 +139,7 @@ git_open_folder :: proc(folder: string) {
 	git.repo_info_destroy(&gs.info)
 	git.status_destroy(&gs.status)
 	history_forget()
+	git_changing_forget()
 	gs.loaded = false
 	git_set_note("", false)
 	set_string(&gs.status_problem, "")
@@ -169,6 +183,7 @@ git_frame :: proc() {
 	gs := &g.git
 	if !gs.running do return
 
+	settled := git.worker_settled(&gs.worker) // before the events, which show it
 	for &e in git.worker_take(&gs.worker) {
 		switch &x in e {
 		case git.Repo_Opened:
@@ -235,6 +250,7 @@ git_frame :: proc() {
 		}
 		git.event_destroy(&e)
 	}
+	git_changing_forget(settled)
 }
 
 
@@ -335,18 +351,21 @@ git_commit_loaded :: proc() -> bool {
 
 // --- Changing the repository -------------------------------------------------------
 
-// Stages files (paths relative to the work tree). With `notice` (asked from
-// outside the Git pane) a failure shows in a dialog too
-git_stage :: proc(paths: []string, notice := false) {
+// Stages files (paths relative to the work tree), `whole` the section they are
+// all of. With `notice` (asked from outside the Git pane) a failure shows in a
+// dialog too
+git_stage :: proc(paths: []string, notice := false, whole: Maybe(git.Area) = nil) {
 	uitime.timed(&git_ui)
 	if len(paths) == 0 do return
 	request := git.Stage{paths = owned.clone_all(paths), notice = notice}
-	git.worker_post(&g.git.worker, request)
+	number := git.worker_post(&g.git.worker, request)
+	git_changing_add(number, {.Conflicts, .Changes, .Untracked}, paths, whole)
 }
 
 
-// Unstages files; a rename's old path comes along
-git_unstage :: proc(entries: []git.Entry, notice := false) {
+// Unstages files, `whole` the section they are all of; a rename's old path comes
+// along
+git_unstage :: proc(entries: []git.Entry, notice := false, whole: Maybe(git.Area) = nil) {
 	uitime.timed(&git_ui)
 	paths := make([dynamic]string, context.temp_allocator)
 	for e in entries {
@@ -355,7 +374,57 @@ git_unstage :: proc(entries: []git.Entry, notice := false) {
 	}
 	if len(paths) == 0 do return
 	request := git.Unstage{paths = owned.clone_all(paths[:]), notice = notice}
-	git.worker_post(&g.git.worker, request)
+	number := git.worker_post(&g.git.worker, request)
+	git_changing_add(number, {.Staged}, paths[:], whole)
+}
+
+
+// Notes files a request changes, which their rows show until it is over
+@(private = "file")
+git_changing_add :: proc(
+	number: u64,
+	areas: bit_set[git.Area],
+	paths: []string,
+	whole: Maybe(git.Area) = nil,
+) {
+	c := Git_Changing{number = number, areas = areas, whole = whole}
+
+	// All of a section can be thousands of files, and needs none of them named
+	if whole == nil {
+		reserve(&c.paths, len(paths))
+		for path in paths {
+			if path not_in c.paths do c.paths[strings.clone(path)] = {}
+		}
+	}
+	append(&g.git.changing, c)
+}
+
+
+// Forgets the changes that are over, up to the request numbered `settled`
+@(private = "file")
+git_changing_forget :: proc(settled := max(u64)) {
+	list := &g.git.changing
+	for len(list) > 0 && list[0].number <= settled {
+		for path in list[0].paths do delete(path)
+		delete(list[0].paths)
+		ordered_remove(list, 0)
+	}
+}
+
+
+// Whether a file is being staged, unstaged or discarded where it is listed; with
+// path "", whether all of the section is
+git_is_changing :: proc(area: git.Area, path: string) -> bool {
+	for c in g.git.changing {
+		if whole, is_whole := c.whole.?; is_whole {
+			if whole == area do return true
+			continue
+		}
+		if path != "" && area in c.areas && path in c.paths {
+			return true
+		}
+	}
+	return false
 }
 
 
@@ -439,7 +508,7 @@ git_discard_answer :: proc(d: Git_Discarding, confirmed: bool) {
 			seen   = slice.clone(d.seen),
 			notice = d.notice,
 		}
-		git.worker_post(w, request)
+		git_changing_add(git.worker_post(w, request), {.Changes}, d.tracked)
 	}
 	if len(d.untracked) > 0 {
 		request := git.Delete_Untracked{
@@ -447,7 +516,7 @@ git_discard_answer :: proc(d: Git_Discarding, confirmed: bool) {
 			to_trash = true,
 			notice   = d.notice,
 		}
-		git.worker_post(w, request)
+		git_changing_add(git.worker_post(w, request), {.Untracked}, d.untracked)
 	}
 }
 

@@ -129,6 +129,84 @@ test_git_running_note :: proc(t: ^testing.T) {
 }
 
 
+@(private = "file")
+status_reading: sync.Sema
+
+@(private = "file")
+status_goes_on: sync.Sema
+
+
+// Holds the worker's next status once it lists files, until status_goes_on
+@(private = "file")
+hold_next_status :: proc() {
+	w := &g.git.worker
+	sync.guard(&w.mutex)
+	w.files_listed = proc(r: ^git.Repo) {
+		sync.post(&status_reading)
+		sync.wait(&status_goes_on)
+	}
+}
+
+
+// A file staged counts as changing until the status that shows it staged is
+// taken, only where it was listed; so does one whose staging fails, and none
+// does once another folder is opened
+@(test)
+test_git_changing_until_the_status_shows_it :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	dir := temp_repo(t, "git-changing", "a.txt", "a\n")
+	if dir == "" do return
+	defer os.remove_all(dir)
+
+	open_repo(t, dir)
+	defer git_destroy()
+	write_in(dir, "a.txt", "changed\n")
+	write_in(dir, "b.txt", "new\n")
+	git_workspace_changed()
+	git_settle()
+
+	// Staged already, the status after it not read yet
+	hold_next_status()
+	git_stage({"a.txt"})
+	sync.wait(&status_reading)
+	git_frame()
+	testing.expect(t, git_is_changing(.Changes, "a.txt"), "forgotten before a status shows it")
+	testing.expect(t, !git_is_changing(.Staged, "a.txt"), "changing where it isn't listed yet")
+	testing.expect(t, !git_is_changing(.Untracked, "b.txt"), "another file is changing")
+	testing.expect(t, !git_is_changing(.Changes, ""), "the whole section is")
+
+	sync.post(&status_goes_on)
+	git_settle()
+	testing.expect_value(t, g.git.status.counts[.Staged], 1)
+	testing.expect_value(t, len(g.git.changing), 0)
+
+	// All of a section
+	hold_next_status()
+	git_unstage(git.entries_in(&g.git.status, .Staged), whole = .Staged)
+	sync.wait(&status_reading)
+	git_frame()
+	testing.expect(t, git_is_changing(.Staged, ""), "the section isn't changing")
+	testing.expect(t, git_is_changing(.Staged, "a.txt"), "nor its file")
+	sync.post(&status_goes_on)
+	git_settle()
+	testing.expect_value(t, len(g.git.changing), 0)
+
+	// Failing, the statuses after it too
+	lock := write_in(dir, ".git/index.lock", "")
+	git.worker_fail_statuses(&g.git.worker, git.STATUS_TRIES)
+	git_stage({"a.txt"})
+	testing.expect(t, git_is_changing(.Changes, "a.txt"), "not changing as it is asked for")
+	git_settle()
+	testing.expect_value(t, len(g.git.changing), 0)
+	_ = os.remove(lock)
+
+	// Another folder
+	git_stage({"a.txt"})
+	git_open_folder("")
+	testing.expect_value(t, len(g.git.changing), 0)
+}
+
+
 // Takes the worker's events until `done` (5 s at most); whether it came
 @(private = "file")
 git_until :: proc(done: proc() -> bool) -> bool {

@@ -100,7 +100,7 @@ App :: struct {
 	fonts:           gfx.System_Fonts,
 	settings_window: Settings_Window,
 	in_modal:        bool, // building a popup's UI (see ui_interactive)
-	animating:       bool, // a Clay transition was unfinished at the end of the last layout
+	animating:       bool, // something was still moving in the last layout (build_ui)
 	over_text_field: bool, // the pointer is over a text field (or selecting in one) this frame
 	measure_stale:   bool, // the interface font changed: Clay's measurements are reset next frame
 	tooltip:         Tooltip_State,

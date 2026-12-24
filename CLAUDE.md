@@ -1274,7 +1274,8 @@ and `lsp`) stand alone.
   under way beside its title (`git_title_note`); a commit message box (Ctrl+Enter
   commits), Commit (its key in the tooltip) and push, pull and fetch; the files in
   collapsible sections with stage/unstage/discard buttons on hover (discard asks
-  first); then HISTORY (collapsed when the pane opens): the branch's commits
+  first), a spinner in their place while one is under way, until the status that
+  shows it (`Git_State.changing`, `git.worker_settled`); then HISTORY (collapsed when the pane opens): the branch's commits
   (`g.git.log`, read again whenever HEAD or the upstream moves, `git_history_follow`
   keyed on `Status.head` and `upstream_head`), summaries cut with "…" (`fitted_text`),
   an accent arrow on commits not pushed and the upstream's name in a tag on its
