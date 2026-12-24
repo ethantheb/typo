@@ -90,6 +90,10 @@ phase_file_menu :: proc(p: ^Perf, frame: int) -> bool {
 		fm.pane = panes_open_file_beside(file)
 		editor_wait_loaded(fm.pane.content.(^Editor))
 		g.sidebar_visible = false
+
+		// Wherever earlier phases left the tree, its first folders are in view
+		tree := clay.GetScrollContainerData(clay.ID("SidebarFiles"))
+		if tree.found do tree.scrollPosition.y = 0
 		return false
 	}
 	waited := frame - fm.mark

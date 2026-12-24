@@ -266,6 +266,15 @@ app_init :: proc "c" (appstate: ^rawptr, argc: i32, argv: [^]cstring) -> sdl.App
 	io_init()
 	io_post_recover()
 
+	// Copies of unsaved text, and those a crash left (unsaved_copies.odin)
+	other_settings := os.get_env("TYPO_SETTINGS", context.temp_allocator)
+	copies_init(copies_path(other_settings))
+
+	// Nor does a test instance touch the user's extracted ConPTY
+	when ODIN_OS == .Windows {
+		term.conpty_apart = other_settings != ""
+	}
+
 	// The words of files, for word completions
 	words_init()
 
@@ -461,6 +470,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	session_end_frame()
 	unsaved_frame()
 	file_sync_frame()
+	copies_frame()
 	git_frame()
 	diff_views_frame()
 	mdview.media_frame()
@@ -659,7 +669,7 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 		if !panes_unsaved() && !busy && !ends_shells {
 			return .SUCCESS
 		}
-		resolve_unsaved(g.panes.open[:], Quit{})
+		resolve_unsaved(Quit{})
 
 	case .KEY_DOWN, .TEXT_INPUT:
 		handle_key_event(event)
@@ -862,6 +872,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	context = g.ctx
 
 	save_on_leaving()
+	copies_quitting()
 
 	// Gone at once, as the threads below may still be finishing their work
 	_ = sdl.HideWindow(g.window)
@@ -884,6 +895,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	rename_destroy()
 	dialog_destroy()
 	panes_destroy()
+	copies_destroy()
 	plugins_destroy()
 	persist_destroy()
 	file_load_destroy()
@@ -1125,7 +1137,7 @@ apply_pending_action :: proc() {
 		if a.raise do raise_window()
 
 	case Open_Folder:
-		resolve_unsaved(g.panes.open[:], a) // takes the string
+		resolve_unsaved(a) // takes the string
 
 	case Open_Window:
 		launch_window(string(a))

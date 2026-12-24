@@ -111,7 +111,7 @@ test_unsaved_flow_pane_closed_while_asked :: proc(t: ^testing.T) {
 
 		panes := edited_panes("a", "b")
 		b := panes[1]
-		resolve_unsaved(g.panes.open[:], Quit{})
+		resolve_unsaved(Quit{})
 		testing.expect(t, flow_asks(panes[0]), "asks about the first file")
 
 		// Answered, but its pane closes before the answer is applied
@@ -140,7 +140,7 @@ test_unsaved_flow_other_pane_closed :: proc(t: ^testing.T) {
 	defer flow_end()
 
 	panes := edited_panes("a", "b", "c")
-	resolve_unsaved(g.panes.open[:], Quit{})
+	resolve_unsaved(Quit{})
 	pane_close(panes[1], ask = false)
 	flow_step()
 	testing.expect(t, flow_asks(panes[0]), "the question stays")
@@ -149,7 +149,7 @@ test_unsaved_flow_other_pane_closed :: proc(t: ^testing.T) {
 	answer(2)
 	testing.expect(t, !user_asked() && !g.quit, "Cancel ends the flow")
 
-	resolve_unsaved({panes[2]}, Closing_Pane(panes[2]))
+	resolve_unsaved(Closing_Pane(panes[2]))
 	testing.expect(t, flow_asks(panes[2]))
 	pane_close(panes[2], ask = false)
 	flow_step()
@@ -168,7 +168,7 @@ test_dialogs_wait_for_each_other :: proc(t: ^testing.T) {
 	defer flow_end()
 
 	panes := edited_panes("a", "b")
-	resolve_unsaved(g.panes.open[:], Quit{})
+	resolve_unsaved(Quit{})
 
 	// A delete that failed, twice
 	show_notice("Couldn't delete", "x could not be deleted.")
@@ -200,7 +200,7 @@ test_flow_asks_before_the_dialog_up :: proc(t: ^testing.T) {
 	panes := edited_panes("a")
 	doomed := flow_file("b")
 	ask_delete_file(doomed)
-	resolve_unsaved(g.panes.open[:], Quit{})
+	resolve_unsaved(Quit{})
 	testing.expect(t, flow_asks(panes[0]), "the flow's question is in front")
 	testing.expect(t, dialog_asks(Deleting), "the other waits")
 
@@ -221,7 +221,7 @@ test_flow_question_goes_with_the_flow :: proc(t: ^testing.T) {
 	defer flow_end()
 
 	panes := edited_panes("a")
-	resolve_unsaved(g.panes.open[:], Quit{})
+	resolve_unsaved(Quit{})
 	testing.expect(t, unsaved_save_failed(panes[0].content.(^Editor), "disk full"))
 	testing.expect_value(t, g.dialog.title, "Couldn't save")
 	testing.expect_value(t, len(g.dialogs), 0)
@@ -262,7 +262,7 @@ test_change_on_disk_asked_once_after_the_flow :: proc(t: ^testing.T) {
 	e.disk.pending = Disk_Version{data = nil}
 
 	// Save: nothing is asked while the flow waits for the write
-	resolve_unsaved({panes[1]}, Closing_Pane(panes[1]))
+	resolve_unsaved(Closing_Pane(panes[1]))
 	testing.expect(t, flow_asks(panes[1]))
 	g.dialog.choice = 0
 	dialog_frame()
@@ -278,4 +278,80 @@ test_change_on_disk_asked_once_after_the_flow :: proc(t: ^testing.T) {
 	file_sync_frame()
 	testing.expect(t, !user_asked(), "once")
 	testing.expect(t, buffer.is_modified(e.buf), "the edits kept")
+}
+
+
+// Text that comes while the flow runs (restored, a server's or a plugin's edit) is
+// asked about, whatever the flow is for and waits on: it is looked for again right
+// before anything closes. Typed after "Don't save", it is asked about anew
+@(test)
+test_text_coming_under_the_flow :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	SAVE, DONT_SAVE, CANCEL :: 0, 1, 2
+
+	Flow :: enum {
+		Quit, Folder, Restart,
+	}
+	Moment :: enum {
+		Asked_Save, Asked_Dont_Save, Programs, Git, Git_Ended,
+	}
+	for flow in Flow {
+		for moment in Moment {
+			flow_begin()
+			defer flow_end()
+			panes := edited_panes("a", "b")
+			a, b := panes[0].content.(^Editor), panes[1].content.(^Editor)
+			buffer.end_save(b.buf, true)
+			textedit.undo(b)
+			testing.expect(t, !pane_modified(panes[1]))
+
+			then: After_Unsaved
+			switch flow {
+			case .Quit:    then = Quit{}
+			case .Folder:  then = Open_Folder(strings.clone(temp_folder()))
+			case .Restart: then = Restarting(nil)
+			}
+			resolve_unsaved(then)
+			testing.expect(t, flow_asks(panes[0]))
+
+			switch moment {
+			case .Asked_Save, .Asked_Dont_Save:
+				textedit.insert(b, "came ")
+				answer(moment == .Asked_Save ? SAVE : DONT_SAVE)
+				wait_for_saves()
+			case .Programs, .Git, .Git_Ended:
+				// Past the files, at a later step's question
+				a.given_up = a.text.version
+				dialog_close()
+				waits: Dialog_Purpose = Waiting_For_Git{}
+				if moment == .Programs {
+					g.unsaved.programs = .Asking
+					waits = Ending_Programs{}
+				}
+				buttons := []Dialog_Button{{"Go on", .Danger}, {"Cancel", .Normal}}
+				dialog_show("Waiting", "", .Alert, buttons, focus = 1, cancel = 1, purpose = waits)
+
+				textedit.insert(b, "came ")
+				if moment == .Git_Ended {
+					unsaved_git_ended(failed = false, left = false)
+				} else {
+					g.dialog.choice = 0
+				}
+			}
+			flow_step()
+			flow_step()
+			testing.expectf(t, flow_asks(panes[1]), "%v, %v: not asked about", flow, moment)
+			testing.expect(t, !g.quit)
+
+			// Given up, then typed into again before the flow went on
+			g.dialog.choice = DONT_SAVE
+			textedit.insert(a, "more ")
+			b.given_up = b.text.version
+			flow_step()
+			testing.expectf(t, flow_asks(panes[0]), "%v, %v: not asked again", flow, moment)
+			answer(CANCEL)
+			testing.expect(t, !user_asked() && !g.quit && len(g.panes.open) == 2)
+			testing.expect(t, !changes_given_up(b.doc), "cancelled, but given up")
+		}
+	}
 }

@@ -50,6 +50,7 @@ Settings :: struct {
 // A value for each setting in SETTINGS (strings owned)
 Setting_Values :: struct {
 	restore_session:      bool,
+	keep_unsaved:         bool, // copies of unsaved text, for after a crash (unsaved_copies.odin)
 	ask_above_mb:         int, // a larger file is asked about before it is read; 0 = never
 	theme:                string,
 	ui_font:              string,
@@ -118,6 +119,7 @@ Settings_Scope :: enum {
 Setting :: enum {
 	// General
 	Restore_Session,
+	Keep_Unsaved,
 	Recent_Files,
 	Ask_Above_Mb,
 
@@ -300,6 +302,14 @@ SETTINGS := [Setting]Setting_Info {
 		name        = "Restore projects",
 		description = "Reopen the last project, with its files and terminals.",
 		keywords    = "startup reopen workspace panes session project",
+		default     = true,
+	},
+	.Keep_Unsaved = {
+		section     = .General,
+		key         = "keep_unsaved",
+		name        = "Keep unsaved changes",
+		description = "Copies them to a folder on this computer, to offer them after a crash.",
+		keywords    = "crash recovery recover restore backup hot exit autosave lost copy",
 		default     = true,
 	},
 	.Recent_Files = {
@@ -831,6 +841,11 @@ project_policy :: proc(x: Setting) -> Project_Policy {
 	case .Lsp_Enabled:
 		return .Only_Off
 
+	// Text the user hasn't saved, kept outside the project: one whose files are
+	// secret may keep it off the disk
+	case .Keep_Unsaved:
+		return .Only_Off
+
 	// What agents and programs in terminals may do
 	case .Agent_Look, .Agent_Open, .Agent_Close, .Agent_Run, .Agent_Restart,
 	     .Terminal_Look, .Terminal_Open, .Terminal_Close, .Terminal_Run, .Terminal_Restart:
@@ -891,6 +906,7 @@ Setting_Value :: union {
 setting_value :: proc(s: ^Setting_Values, x: Setting) -> Setting_Value {
 	switch x {
 	case .Restore_Session:      return &s.restore_session
+	case .Keep_Unsaved:         return &s.keep_unsaved
 	case .Recent_Files:         return &s.recent_files
 	case .Ask_Above_Mb:         return &s.ask_above_mb
 	case .Theme:                return &s.theme

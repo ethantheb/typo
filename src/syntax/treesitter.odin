@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 
 import "../buffer"
+import "../detached"
 import "../uitime"
 
 // Tree-sitter backend. The parser reads straight from the piece tree through
@@ -304,9 +305,7 @@ Old_Trees :: [3]^TSTree
 // let go of one
 @(private = "file")
 delete_trees_later :: proc(trees: Old_Trees) {
-	// From the heap, not the caller's allocator: the thread may outlive a test
-	context.allocator = runtime.heap_allocator()
-	thread.create_and_start_with_poly_data(trees, delete_trees, self_cleanup = true)
+	detached.start(trees, delete_trees)
 }
 
 

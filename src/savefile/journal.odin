@@ -20,7 +20,6 @@ package savefile
 
 import "base:runtime"
 import "core:fmt"
-import "core:hash/xxhash"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -51,7 +50,12 @@ STAGE_EXT := [Stage]string {
 RECORD_FORMAT :: "typo save "
 
 @(private = "file")
-RECORD_START :: RECORD_FORMAT + "1"
+RECORD_START :: RECORD_FORMAT + "2"
+
+// The format before, the same but for its hash: of a text of some lengths, or
+// saved in pieces, it could be another than the text's (hash.odin)
+@(private = "file")
+RECORD_START_1 :: RECORD_FORMAT + "1"
 
 @(private = "file")
 RECORD_END :: "end"
@@ -76,6 +80,7 @@ Record :: struct {
 	existed: bool,
 	length:  i64,    // the new text's
 	hash:    u64,
+	unsure:  bool,   // the hash may be wrong (RECORD_START_1)
 }
 
 // A file whose save a crash cut short and recover left as it is
@@ -236,13 +241,12 @@ record_name :: proc(stage: Stage) -> string {
 
 @(private)
 hash_parts :: proc(parts: [][]u8) -> (length: i64, hash: u64) {
-	state, _ := xxhash.XXH3_create_state(context.temp_allocator)
+	state := hash_begin()
 	for part in parts {
-		if len(part) == 0 do continue
 		length += i64(len(part))
-		xxhash.XXH3_64_update(state, part)
+		hash_add(state, part)
 	}
-	return length, xxhash.XXH3_64_digest(state)
+	return length, hash_end(state)
 }
 
 
@@ -275,12 +279,11 @@ recover :: proc(remote := false, stop: ^bool = nil) -> []Told {
 		if !read do continue
 		if is_remote(r.target) != remote do continue
 
-		// This program's from here, so another window starting leaves it alone
+		// This program's from here, so another window starting leaves it alone.
+		// Of two at it at once one gets it
 		stage := stage_of(info.name)
 		claimed := record_name(stage)
-		if moved, _ := move(path, claimed); moved != .None {
-			continue
-		}
+		if !take(path, claimed) do continue
 
 		// One not whole: its save hadn't made anything yet
 		if !whole {
@@ -323,10 +326,7 @@ left_behind :: proc(name: string) -> bool {
 		return false
 	}
 
-	// Process ids come again: the same program has the same start too
-	started, running := process.process_running(pid)
-	known := started != 0 && start != 0
-	return !running || known && started != start
+	return !process.still_runs(pid, start)
 }
 
 
@@ -339,15 +339,17 @@ record_read :: proc(path: string) -> (r: Record, whole: bool, read: bool) {
 	if err != nil do return
 
 	fields := strings.split(string(data), "\x00", context.temp_allocator)
-	if strings.has_prefix(fields[0], RECORD_FORMAT) && fields[0] != RECORD_START {
+	known := fields[0] == RECORD_START || fields[0] == RECORD_START_1
+	if strings.has_prefix(fields[0], RECORD_FORMAT) && !known {
 		return
 	}
 	read = true
-	if len(fields) != 8 || fields[0] != RECORD_START || fields[7] != RECORD_END {
+	if len(fields) != 8 || !known || fields[7] != RECORD_END {
 		return
 	}
 
 	r = Record{target = fields[1], tmp = fields[2], backup = fields[3]}
+	r.unsure = fields[0] == RECORD_START_1
 	r.existed = fields[4] == "1"
 	length_ok, hash_ok: bool
 	r.length, length_ok = strconv.parse_i64_of_base(fields[5], 10)
@@ -410,7 +412,7 @@ recover_save :: proc(r: Record, stage: Stage, record: string) -> (settled: bool,
 		whole, read = holds_text(r.tmp, r)
 		if !read do return false, ""
 	}
-	if tmp == .There && !whole {
+	if tmp == .There && !whole && !maybe_whole(r) {
 		started := !empty(r.tmp)
 		untouched := r.existed && target == .There && backup == .Gone
 		if untouched || !started {
@@ -447,6 +449,17 @@ holds_text :: proc(path: string, r: Record) -> (holds: bool, read: bool) {
 
 	length, hash := hash_file(path) or_return
 	return length == r.length && hash == r.hash, true
+}
+
+
+// Whether the new text's file may be whole though its hash isn't the record's: it
+// is as long as it, and the record's may be wrong
+@(private = "file")
+maybe_whole :: proc(r: Record) -> bool {
+	if !r.unsure do return false
+
+	info, err := os.stat(longpath.utf8(r.tmp), context.temp_allocator)
+	return err != nil || info.size == r.length
 }
 
 

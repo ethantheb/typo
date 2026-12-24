@@ -108,6 +108,13 @@ end_save :: proc(b: ^Buffer, ok: bool) {
 }
 
 
+// Whether the text is the one the write under way writes, not edited since
+is_being_saved :: proc(b: ^Buffer) -> bool {
+	h := &b.history
+	return h.writing && h.applied == h.write_point
+}
+
+
 // Whether `applied` is a state a step must not change: saved, or being written
 @(private = "file")
 is_kept_state :: proc(h: ^History) -> bool {

@@ -14,6 +14,8 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+import "../detached"
+
 
 // A local terminal's backend
 Local :: struct {
@@ -93,7 +95,7 @@ shell_start :: proc(
 	sh.outgoing = make([dynamic]u8)
 	sh.users = 2
 
-	thread.create_and_start_with_poly_data(sh, shell_proc, self_cleanup = true)
+	detached.start(sh, shell_proc)
 	return sh
 }
 

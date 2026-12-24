@@ -172,7 +172,11 @@ process_running :: proc(pid: int) -> (started: u64, running: bool) {
 	if pid <= 0 do return 0, false
 
 	found := posix.kill(posix.pid_t(pid), .NONE) == .OK || posix.errno() == .EPERM
-	return 0, found
+	if !found do return 0, false
+
+	ended: bool
+	started, ended = process_start(pid)
+	return started, !ended
 }
 
 

@@ -6,6 +6,7 @@ package process
 // of its own), inheriting only its three pipe ends, inside a job object so it
 // and anything it starts end with typo or with process_kill
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -467,15 +468,19 @@ process_close :: proc(p: ^Process) {
 
 
 // Whether a process `pid` (not one started here) runs, and when it started
-// (FILETIME ticks; 0 if it can't be asked), which tells it from a later one
-// given the same id
+// (FILETIME ticks; 0 if it can't be told), which tells it from a later one
+// given the same id. A service's or another user's, which can't be opened, is
+// found in the system's list
 process_running :: proc(pid: int) -> (started: u64, running: bool) {
 	STILL_ACTIVE :: 259
 
 	if pid <= 0 do return 0, false
 	handle := win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, false, win.DWORD(pid))
 	if handle == nil {
-		return 0, win.GetLastError() != win.ERROR_INVALID_PARAMETER
+		if win.GetLastError() == win.ERROR_INVALID_PARAMETER {
+			return 0, false
+		}
+		return process_listed(pid)
 	}
 	defer win.CloseHandle(handle)
 
@@ -487,9 +492,76 @@ process_running :: proc(pid: int) -> (started: u64, running: bool) {
 
 	created, exited, kernel, user: win.FILETIME
 	if !win.GetProcessTimes(handle, &created, &exited, &kernel, &user) {
-		return 0, true
+		return process_listed(pid)
 	}
 	return u64(created.dwHighDateTime) << 32 | u64(created.dwLowDateTime), true
+}
+
+
+foreign import ntdll "system:ntdll.lib"
+
+@(private = "file", default_calling_convention = "system")
+foreign ntdll {
+	NtQuerySystemInformation :: proc(
+		class: i32,
+		information: rawptr,
+		length: win.ULONG,
+		needed: ^win.ULONG,
+	) -> win.NTSTATUS ---
+}
+
+// SYSTEM_PROCESS_INFORMATION up to what is read of it, as winternl.h and the
+// system's own tools have it
+@(private = "file")
+Listed_Process :: struct {
+	next:       u32, // bytes to the next one, 0 for the last
+	threads:    u32,
+	_:          [3]u64,
+	created:    u64, // FILETIME ticks
+	_:          [2]u64,
+	name:       win.UNICODE_STRING,
+	priority:   i32,
+	process_id: uintptr,
+}
+
+
+// process_running from the system's list of processes, which needs no right to
+// open them. One that can't be listed is taken to run
+@(private)
+process_listed :: proc(pid: int) -> (started: u64, running: bool) {
+	PROCESS_INFORMATION :: 5
+	LENGTH_MISMATCH :: 0xC0000004
+	ROOM :: 64 * 1024 // for those started since the length was asked
+
+	list: []u64
+	defer delete(list, runtime.heap_allocator())
+	for _ in 0 ..< 8 {
+		needed: win.ULONG
+		length := win.ULONG(len(list) * size_of(u64))
+		status := NtQuerySystemInformation(
+			PROCESS_INFORMATION,
+			raw_data(list),
+			length,
+			&needed,
+		)
+		if u32(status) == LENGTH_MISMATCH {
+			delete(list, runtime.heap_allocator())
+			list = make([]u64, (int(needed) + ROOM) / size_of(u64), runtime.heap_allocator())
+			continue
+		}
+		if status != 0 do return 0, true
+
+		at := uintptr(raw_data(list))
+		for {
+			p := (^Listed_Process)(at)
+
+			// One that ended stays listed while a handle to it is open
+			if p.process_id == uintptr(pid) do return p.created, p.threads > 0
+			if p.next == 0 do return 0, false
+			at += uintptr(p.next)
+		}
+	}
+	return 0, true
 }
 
 

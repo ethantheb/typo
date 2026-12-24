@@ -59,6 +59,9 @@ phase_terminal_start :: proc(p: ^Perf, frame: int) -> bool {
 		term.shell_delay = slow_shell
 		start_terminal(ODIN_OS == .Windows ? "cmd.exe /q /k prompt $G" : "/bin/sh")
 		check(p, "it isn't started before it is drawn", !ts.pane.content.(^Terminal).spawned)
+		when ODIN_OS == .Windows {
+			check(p, "the user's extracted ConPTY is left alone", term.conpty_apart)
+		}
 		perf_type("echo typed")
 		next_step(.Starting)
 		return false

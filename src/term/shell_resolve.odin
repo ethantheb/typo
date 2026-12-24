@@ -8,7 +8,8 @@ package term
 import "base:runtime"
 import "core:strings"
 import "core:sync"
-import "core:thread"
+
+import "../detached"
 
 
 // Each shell setting looked up, kept for the process (the heap allocator)
@@ -73,9 +74,7 @@ shell_prefetch :: proc(shell: string) {
 		shells.pending[strings.clone(shell, heap)] = true
 	}
 
-	// The thread frees itself, maybe after the caller's allocator is gone
-	context.allocator = heap
-	thread.run_with_poly_data(strings.clone(shell), prefetch_proc)
+	detached.start(strings.clone(shell, heap), prefetch_proc)
 }
 
 

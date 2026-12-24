@@ -304,3 +304,40 @@ test_shell_that_cannot_start :: proc(t: ^testing.T) {
 	session_spawn(&s, "cmd.exe /c echo typo-second-try", "")
 	testing.expect(t, pump_until(&s, "typo-second-try"), "another doesn't start")
 }
+
+
+// A test's shells, through the bundled ConPTY or the built-in one, leave what the
+// user's typo wrote out alone: nothing is deleted there, nor written. Nor is
+// anything deleted where they write theirs, which other tests' use meanwhile
+@(test)
+test_extracted_conpty_left_alone :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+
+	sync.guard(&cwd_lock) // the environment is the process's too
+
+	base := os.temp_directory(context.temp_allocator) or_else "."
+	dir, _ := os.make_directory_temp(base, "typo-conpty-test", context.temp_allocator)
+	defer os.remove_all(dir)
+	theirs := fmt.tprintf(`%s\typo\conpty-theirs`, dir)
+	_ = os.make_directory_all(theirs)
+	tests := fmt.tprintf(`%s\typo-conpty\conpty-test-%d`, base, os.get_pid())
+	_ = os.make_directory_all(tests)
+	defer os.remove(tests)
+
+	before := os.get_env("LOCALAPPDATA", context.temp_allocator)
+	_ = os.set_env("LOCALAPPDATA", dir)
+	defer _ = os.set_env("LOCALAPPDATA", before)
+
+	for bundled in ([]bool{true, false}) {
+		s: Session
+		testing.expect(t, session_init(&s, 60, 10, noop, nil))
+		defer session_destroy(&s)
+		session_spawn(&s, "cmd.exe /c echo typo-conpty-shell", "", bundled_conpty = bundled)
+		testing.expect(t, pump_until(&s, "typo-conpty-shell"), "the shell doesn't run")
+	}
+
+	infos, _ := os.read_all_directory_by_path(fmt.tprintf(`%s\typo`, dir), context.temp_allocator)
+	testing.expect_value(t, len(infos), 1)
+	testing.expect(t, os.is_dir(theirs), "the user's was deleted")
+	testing.expect(t, os.is_dir(tests), "the tests' was deleted")
+}

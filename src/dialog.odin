@@ -97,6 +97,9 @@ Dialog_Purpose :: union {
 	Git_Discarding,
 	Git_Remote_Failed,
 	Opening_Link,
+	Restoring_Unsaved,
+	Unsaved_Told,
+	Copies_Failing,
 	Control_Asking,
 }
 
@@ -112,6 +115,8 @@ Dialog :: struct {
 	purpose: Dialog_Purpose,
 	choice:  int, // pressed, applied next frame; -1 for none
 	shown:   time.Tick, // when it was put up
+	typed:   time.Tick, // the last key that isn't one for a dialog
+	pressed: time.Tick, // the last key but Enter
 }
 
 
@@ -124,7 +129,9 @@ dialog_show :: proc(
 	focus, cancel: int,
 	purpose: Dialog_Purpose,
 ) {
-	if _, is_notice := purpose.(Notice); is_notice && notice_unread(title, message) {
+	if notice_unread(purpose, title, message) {
+		told, is_told := purpose.(Unsaved_Told)
+		if is_told do delete(told.names)
 		return
 	}
 
@@ -166,12 +173,18 @@ dialog_put_up :: proc(d: Dialog) {
 	control_log(fmt.tprintf("dialog: %s: %s", d.title, d.message))
 	g.dialog = d
 	g.dialog.shown = time.tick_now()
+
+	// A frame shows its buttons once they take an answer
+	if dialog_is_careful() {
+		wake_after(u32(time.duration_milliseconds(ANSWER_SETTLE)) + 20)
+	}
 }
 
 
 // Whether a notice saying the same is up, not answered yet, or waits
 @(private = "file")
-notice_unread :: proc(title, message: string) -> bool {
+notice_unread :: proc(purpose: Dialog_Purpose, title, message: string) -> bool {
+	if !is_notice(purpose) do return false
 	if notice_says(g.dialog, title, message) do return true
 
 	for d in g.dialogs {
@@ -183,8 +196,18 @@ notice_unread :: proc(title, message: string) -> bool {
 
 @(private = "file")
 notice_says :: proc(d: Dialog, title, message: string) -> bool {
-	_, is_notice := d.purpose.(Notice)
-	return is_notice && d.choice < 0 && d.title == title && d.message == message
+	same := d.title == title && d.message == message
+	return same && d.choice < 0 && is_notice(d.purpose)
+}
+
+
+// Whether a dialog has nothing to answer but that it was read
+@(private = "file")
+is_notice :: proc(purpose: Dialog_Purpose) -> bool {
+	#partial switch _ in purpose {
+	case Notice, Unsaved_Told, Copies_Failing: return true
+	}
+	return false
 }
 
 
@@ -242,7 +265,7 @@ dialogs_drop_questions :: proc() {
 @(private = "file")
 is_message :: proc(d: Dialog) -> bool {
 	#partial switch _ in d.purpose {
-	case Notice, Saves_Cut_Short: return true
+	case Notice, Saves_Cut_Short, Unsaved_Told, Copies_Failing: return true
 	}
 	return false
 }
@@ -271,6 +294,8 @@ dialog_free :: proc(d: ^Dialog) {
 		delete_paths(p.tracked)
 		delete(p.seen)
 		delete_paths(p.untracked)
+	case Restoring_Unsaved: offer_dropped(p) // the copies without an answer
+	case Unsaved_Told:    delete(p.names)
 	case Control_Asking:  control_ask_dropped() // unless it was answered
 	}
 
@@ -330,7 +355,7 @@ dialog_apply :: proc(d: Dialog) {
 	confirmed := choice != d.cancel
 
 	switch p in d.purpose {
-	case Notice:
+	case Notice, Copies_Failing:
 
 	case Saves_Cut_Short:
 		io_post_told({owned.clone_all(p.records)})
@@ -376,6 +401,12 @@ dialog_apply :: proc(d: Dialog) {
 	case Opening_Link:
 		if confirmed do _ = sdl.OpenURL(strings.clone_to_cstring(p.url, context.temp_allocator))
 
+	case Restoring_Unsaved:
+		offer_answer(p, choice)
+
+	case Unsaved_Told:
+		offer_told(p)
+
 	case Control_Asking:
 		control_ask_answer(allowed = confirmed)
 
@@ -394,20 +425,70 @@ dialog_apply :: proc(d: Dialog) {
 }
 
 
-// How long a permission dialog shows before it takes an answer: one that
-// appears as the user types or clicks isn't answered by what they were doing
+// How long after a careful dialog came up, or after typing, it takes no answer: one
+// that appears as the user types or clicks isn't answered by what they were doing
 ANSWER_SETTLE :: 500 * time.Millisecond
 
 
-// Whether a press or key may answer the dialog. One asking what typo ctl may do
-// takes only the user's own input, never typo ctl's
+// Whether the dialog asks what typo ctl may do, or is about unsaved text: whether to
+// restore it, how long it is kept, or that it isn't copied
+@(private = "file")
+dialog_is_careful :: proc() -> bool {
+	#partial switch _ in g.dialog.purpose {
+	case Control_Asking, Restoring_Unsaved, Unsaved_Told, Copies_Failing: return true
+	}
+	return false
+}
+
+
+// Whether the dialog has only just come up, too soon for an answer. Its buttons are
+// dimmed meanwhile
+@(private)
+dialog_settling :: proc() -> bool {
+	return dialog_is_careful() && time.tick_since(g.dialog.shown) < ANSWER_SETTLE
+}
+
+
+// Whether a press on a button may answer the dialog. A careful one takes only the
+// user's own, never typo ctl's
 @(private)
 dialog_takes_answer :: proc() -> bool {
-	d := &g.dialog
-	_, asks := d.purpose.(Control_Asking)
-	if !asks do return true
+	return !dialog_settling() && !(g.control_input && dialog_is_careful())
+}
 
-	return !g.control_input && time.tick_since(d.shown) >= ANSWER_SETTLE
+
+// Whether a key may: a careful dialog takes none as the user goes on typing. Enter
+// chooses only a while after any other key, as a Tab and an Enter are typed into a
+// text too; pressed again and again it does in the end
+@(private = "file")
+dialog_takes_key :: proc(event: sdl.KeyboardEvent) -> bool {
+	if !dialog_takes_answer() do return false
+	if !dialog_is_careful() do return true
+
+	// A key held down since before says nothing
+	if event.repeat do return false
+
+	since := is_enter(event.key) ? g.dialog.pressed : g.dialog.typed
+	return time.tick_since(since) >= ANSWER_SETTLE
+}
+
+
+// Notes when the user pressed a key other than Enter. A key held down counts once,
+// so one that is stuck doesn't keep the dialog from being answered, and typo ctl's
+// say nothing of what the user does
+@(private = "file")
+dialog_note_key :: proc(event: sdl.KeyboardEvent) {
+	if g.control_input || event.repeat || is_enter(event.key) {
+		return
+	}
+	g.dialog.pressed = time.tick_now()
+	if !is_dialog_key(event.key) do g.dialog.typed = g.dialog.pressed
+}
+
+
+@(private = "file")
+is_enter :: proc(key: sdl.Keycode) -> bool {
+	return key == sdl.K_RETURN || key == sdl.K_KP_ENTER
 }
 
 
@@ -416,7 +497,9 @@ dialog_handle_event :: proc(event: ^sdl.Event) -> bool {
 	d := &g.dialog
 	if !d.open do return false
 	if event.type != .KEY_DOWN do return true
-	if !dialog_takes_answer() do return true
+
+	dialog_note_key(event.key)
+	if !dialog_takes_key(event.key) do return true
 
 	shift := event.key.mod & sdl.KMOD_SHIFT != {}
 	step := shift ? d.count - 1 : 1
@@ -429,6 +512,18 @@ dialog_handle_event :: proc(event: ^sdl.Event) -> bool {
 	case sdl.K_RIGHT:                  d.focus = min(d.focus + 1, d.count - 1)
 	}
 	return true
+}
+
+
+// Whether a dialog has a use for the key, alone or, as Shift, with another
+@(private = "file")
+is_dialog_key :: proc(key: sdl.Keycode) -> bool {
+	switch key {
+	case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_ESCAPE, sdl.K_TAB, sdl.K_LEFT, sdl.K_RIGHT,
+	     sdl.K_LSHIFT, sdl.K_RSHIFT, sdl.K_LCTRL, sdl.K_RCTRL, sdl.K_LALT, sdl.K_RALT:
+		return true
+	}
+	return false
 }
 
 
@@ -513,8 +608,10 @@ dialog_ui :: proc() {
 				layout = {sizing = {width = clay.SizingGrow()}, padding = {top = 6}, childGap = 8},
 			}) {
 				push_right()
+				settling := dialog_settling()
 				for b, i in d.buttons[:d.count] {
-					pressed := dialog_button(clay.ID("DialogButton", u32(i)), b, i == d.focus)
+					id := clay.ID("DialogButton", u32(i))
+					pressed := dialog_button(id, b, i == d.focus, settling)
 					if pressed && dialog_takes_answer() {
 						d.choice = i
 					}
@@ -525,8 +622,14 @@ dialog_ui :: proc() {
 }
 
 
+// How much of the panel's color covers a button that takes no answer yet
 @(private = "file")
-dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bool {
+DIALOG_DIM :: 150
+
+
+// `dimmed`: it takes no answer yet
+@(private = "file")
+dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused, dimmed: bool) -> bool {
 	// A plain button lightens under the pointer; a filled one steps away from its label
 	bg, fg := gfx.theme.hover, gfx.theme.text
 	hover_bg := bg
@@ -546,13 +649,20 @@ dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bo
 		border = {color = gfx.theme.text_bright, width = clay.BorderOutside(1)}
 	}
 
+	resting: clay.Color
+	if dimmed {
+		resting = gfx.theme.panel
+		resting.a = DIALOG_DIM
+		hover_bg, overlay = bg, resting
+	}
+
 	if clay.UI(id)({
 		layout = {
 			padding = {left = 14, right = 14, top = 6, bottom = 6},
 			childAlignment = {y = .Center},
 		},
 		backgroundColor = clay.Hovered() ? hover_bg : bg,
-		overlayColor = clay.Hovered() ? overlay : {},
+		overlayColor = clay.Hovered() ? overlay : resting,
 		cornerRadius = clay.CornerRadiusAll(6),
 		border = border,
 	}) {
@@ -569,7 +679,9 @@ dialog_button :: proc(id: clay.ElementId, b: Dialog_Button, focused: bool) -> bo
 // would end, about those (terminal_programs.odin); then does what was asked,
 // unless cancelled. Before each question, and before doing it, the flow waits
 // for every write under way to land (the writer thread saves): a file a write
-// saved isn't asked about, and a failed write stops the flow. Last, a git
+// saved isn't asked about, and a failed write stops the flow. It looks for
+// unsaved changes anew each time, so it never ends text that came while it
+// waited; "Don't save" is for the text as it was then (Document.given_up). Last, a git
 // command quitting would end (a commit with its hooks, a push) is waited for,
 // a dialog saying so with a way to go on without it: a hook can run forever.
 // One that fails stops the flow, so its reason is seen
@@ -633,27 +745,51 @@ flow_question_withdraw :: proc() {
 }
 
 
-// Asks about the unsaved changes in `panes`, then does `then`
-resolve_unsaved :: proc(panes: []^Pane, then: After_Unsaved) {
+// Asks about the unsaved changes in the panes `then` closes, then does it
+resolve_unsaved :: proc(then: After_Unsaved) {
 	unsaved_reset()
-
-	u := &g.unsaved
-	for p in panes {
-		if asks_about(p, panes) do append(&u.asking, p)
-	}
-	u.then = then
-
+	g.unsaved.then = then
 	unsaved_next()
 }
 
 
+// Whether the flow runs, or typo is about to quit: no text is restored meanwhile
+unsaved_flow_runs :: proc() -> bool {
+	return g.unsaved.then != nil || g.quit
+}
+
+
+// The panes `then` closes
+@(private = "file")
+panes_closed_by :: proc(then: After_Unsaved) -> []^Pane {
+	switch t in then {
+	case Closing_Pane:
+		panes := make([]^Pane, 1, context.temp_allocator)
+		panes[0] = (^Pane)(t)
+		return panes
+	case Open_Folder, Quit, Restarting:
+		return g.panes.open[:]
+	case Repinning: // a terminal, which it doesn't close
+	}
+	return nil
+}
+
+
+// Whether the user chose to lose the document's changes, as they are
+@(private)
+changes_given_up :: proc(d: ^Document) -> bool {
+	version, given_up := d.given_up.?
+	return given_up && version == d.text.version
+}
+
+
 // Whether a pane among `panes` closing is asked about: its document is
-// modified, isn't asked about through another of them, and no view outside
-// them keeps it
+// modified, isn't given up or asked about through another of them, and no view
+// outside them keeps it
 @(private = "file")
 asks_about :: proc(p: ^Pane, panes: []^Pane) -> bool {
 	e := pane_editor(p)
-	if e == nil || !editor_is_modified(e) {
+	if e == nil || !editor_is_modified(e) || changes_given_up(e.doc) {
 		return false
 	}
 
@@ -678,11 +814,16 @@ panes_unsaved :: proc() -> bool {
 }
 
 
-// Ends the flow, its question with it. Dialogs that waited for it show next
+// Ends the flow, its question with it. What waited for it goes on: dialogs, and
+// text being restored. Unless it is `done`, nothing the user gave up is lost
 @(private = "file")
-unsaved_reset :: proc() {
+unsaved_reset :: proc(done := false) {
 	u := &g.unsaved
+	if !done {
+		for d in all_documents() do d.given_up = nil
+	}
 	flow_question_withdraw()
+	if u.then != nil do wake_main_loop(nil)
 	if len(g.dialogs) > 0 do wake_main_loop(nil)
 
 	#partial switch t in u.then {
@@ -761,16 +902,20 @@ unsaved_forget :: proc(p: ^Pane) {
 
 
 // Asks about the next file, or, with none left, does what was asked. Waits
-// for writes under way first; files saved meanwhile aren't asked about
+// for writes under way first. The files are looked for anew: one saved meanwhile
+// isn't asked about, one changed or restored meanwhile is
 @(private = "file")
 unsaved_next :: proc() {
 	u := &g.unsaved
+	clear(&u.asking)
+	panes := panes_closed_by(u.then)
+	for p in panes {
+		if asks_about(p, panes) do append(&u.asking, p)
+	}
+
 	u.waiting = saves_pending()
 	if u.waiting do return
 
-	for len(u.asking) > 0 && !pane_modified(u.asking[0]) {
-		ordered_remove(&u.asking, 0)
-	}
 
 	if len(u.asking) > 0 {
 		e := pane_editor(u.asking[0])
@@ -827,7 +972,7 @@ unsaved_next :: proc() {
 		restart_go((^Control_Job)(t))
 	}
 
-	unsaved_reset()
+	unsaved_reset(done = true)
 }
 
 
@@ -1035,7 +1180,7 @@ unsaved_git_ended :: proc(failed, left: bool) {
 @(private = "file")
 unsaved_answer :: proc(p: ^Pane, choice: int) {
 	u := &g.unsaved
-	index, asked := slice.linear_search(u.asking[:], p)
+	asked := slice.contains(u.asking[:], p)
 
 	switch choice {
 	case 0: // Save, asking first if the file on disk isn't what typo read
@@ -1052,7 +1197,10 @@ unsaved_answer :: proc(p: ^Pane, choice: int) {
 		}
 
 	case 1: // Don't save
-		if asked do ordered_remove(&u.asking, index)
+		if asked {
+			d := pane_editor(p).doc
+			d.given_up = d.text.version
+		}
 		unsaved_next()
 
 	case: // Cancel

@@ -109,6 +109,7 @@ Share_Kind :: enum {
 	Marks,
 	Plugin,
 	Media,
+	Copies,
 }
 
 Phase :: struct {
@@ -151,6 +152,9 @@ Phase :: struct {
 	// (taking images and lookups, following the workspace's index); 0 = not
 	// reported
 	media_limit:  f64,
+	// Limit (ms) on the copies of unsaved text's work on the UI thread in any
+	// frame (snapshots, offering and restoring them); 0 = not reported
+	copies_limit: f64,
 	idle:         bool, // let the app sleep between frames
 	// Only timing results, and no later phase needs it: a quick run skips it
 	timing:       bool,
@@ -184,6 +188,7 @@ PHASES := [?]Phase {
 		words_limit  = 1,
 		syntax_limit = 3,
 		marks_limit  = 1,
+		copies_limit = 1,
 		needs        = "open code file (tree-sitter)",
 	},
 	{
@@ -482,6 +487,12 @@ PHASES := [?]Phase {
 		max_limit    = 16,
 		syntax_limit = 3,
 	},
+	{ // perf_unsaved.odin
+		name         = "unsaved text copied, and restored after a crash",
+		step         = phase_unsaved,
+		copies_limit = 2, // a snapshot of thousands of pieces each time
+	},
+	{name = "a typo killed with unsaved text", step = phase_crash}, // perf_crash.odin
 	{
 		name        = "open 64 MB file while frames go on (lexer)",
 		step        = phase_open_large,
@@ -495,11 +506,12 @@ PHASES := [?]Phase {
 		needs       = "open 64 MB file while frames go on (lexer)",
 	},
 	{
-		name        = "typing in 64 MB file",
-		step        = phase_type,
-		frame_limit = 8,
-		words_limit = 1,
-		needs       = "open 64 MB file while frames go on (lexer)",
+		name         = "typing in 64 MB file",
+		step         = phase_type,
+		frame_limit  = 8,
+		words_limit  = 1,
+		copies_limit = 1,
+		needs        = "open 64 MB file while frames go on (lexer)",
 	},
 	{
 		name        = "find in 64 MB file",
@@ -837,6 +849,8 @@ perf_frame :: proc() -> (done, ok: bool) {
 	p.frame_t0 = time.tick_now()
 	if p.phase < len(PHASES) do return false, false
 
+	// What the phases left unsaved goes with them, unsaid after the summary
+	for d in all_documents() do d.given_up = d.text.version
 	report_summary(p.results, p.failures[:], time.tick_since(p.begin))
 	return true, len(p.failures) == 0
 }
@@ -990,6 +1004,7 @@ share_of :: proc(kind: Share_Kind) -> (share: ^uitime.Share, name: string) {
 	case .Marks:    return &marks_ui, "word and bracket marks"
 	case .Plugin:   return &plugins.ui_share, "plugins"
 	case .Media:    return &mdview.media_ui, "Markdown's images and links"
+	case .Copies:   return &copies_ui, "copies of unsaved text"
 	}
 	return nil, ""
 }
@@ -1009,6 +1024,7 @@ share_limits :: proc(phase: Phase) -> [Share_Kind]f64 {
 		.Marks    = phase.marks_limit,
 		.Plugin   = phase.plugin_limit,
 		.Media    = phase.media_limit,
+		.Copies   = phase.copies_limit,
 	}
 }
 
@@ -1763,8 +1779,11 @@ open_timed :: proc(p: ^Perf, name: string) {
 close_files :: proc() {
 	for i := len(g.panes.open) - 1; i >= 0; i -= 1 {
 		pane := g.panes.open[i]
-		_, is_editor := pane.content.(^Editor)
-		if is_editor do pane_close(pane, ask = false)
+		e, is_editor := pane.content.(^Editor)
+		if !is_editor do continue
+
+		e.given_up = e.text.version
+		pane_close(pane, ask = false)
 	}
 }
 

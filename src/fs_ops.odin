@@ -365,7 +365,10 @@ path_deleted :: proc(path: string) {
 		pane := g.panes.open[i]
 		switch c in pane.content {
 		case ^Editor:
-			if path_within(c.path, path) do pane_close(pane, ask = false)
+			if path_within(c.path, path) {
+				c.given_up = c.text.version // deleted, what wasn't saved with it
+				pane_close(pane, ask = false)
+			}
 		case ^Diff_View:
 			if diff_of_work_tree(c, path) do pane_close(pane, ask = false)
 		case ^Terminal, ^Git_View, ^Plugin_View:

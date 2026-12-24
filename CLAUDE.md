@@ -256,8 +256,9 @@ environment); `toml` imports `safejson`; `words` imports `buffer` and `textedit`
 `toml`, `uitime`, `syntax`, `diff`, `markdown`, `safejson`, `owned` and vendor/luajit,
 reaching the app only through `plugins.env` (plugin_host.odin); `cli` (the command line,
 before SDL starts) imports `ipc`, and `console` (typo.com) imports `cli`; `savefile` and
-`listing` import `longpath`, `savefile` also `process`. `process`, `fuzzy`, `ipc`, `diff`, `trash`,
-`longpath`, `localpath`, `safejson`, `owned`, `uitime` and `bom` (used by the app, `git`
+`listing` import `longpath`, `savefile` also `process`; `recovery` imports `savefile`,
+`longpath` and `process`. `process`, `fuzzy`, `ipc`, `diff`, `trash`,
+`longpath`, `localpath`, `safejson`, `owned`, `uitime`, `detached` and `bom` (used by the app, `git`
 and `lsp`) stand alone.
 
 - **Paths from content** (localpath/): a path a document or a plugin names (an
@@ -441,6 +442,44 @@ and `lsp`) stand alone.
   waits for writes (`unsaved_frame`); `io_destroy` finishes queued writes. Without the
   threads (unit tests), or from a thread other than the one that started them (another
   test's), a job runs at once on the calling thread.
+- **Unsaved text after a crash** (unsaved_copies.odin, unsaved_offer.odin, recovery/):
+  a document with unsaved edits has a copy in %LOCALAPPDATA%\typo\unsaved (elsewhere
+  the system's state folder; beside settings.toml when `TYPO_SETTINGS` names it, so
+  tests never reach the user's: `copies_path`; plain text; `keep_unsaved`, on by
+  default; a project may only turn it off), made on a thread of its own, not the save
+  writer (a slow save mustn't hold copies up): `COPY_REST` after the last edit,
+  `COPY_EVERY` into steady typing, further apart for large texts (`copy_pace`; none
+  over `recovery.TEXT_MAX`). Each is a new file (its number never given again), those
+  before it deleted once it is whole. When one can't be written twice in a row the user
+  is told once (`Copies_Failing`), again only after it worked. It goes once nothing is unsaved
+  (`copies_frame`), and as the document closes or typo quits if the user chose to lose
+  the text (`copy_wanted`, `Document.given_up`: the version of the text they gave up);
+  however else that happens it stays. A file's name says whose it is (process id and
+  start time, `process.still_runs`), so a running typo's are never touched, and
+  `savefile.take` lets one typo only take over those of one that is gone (a plain
+  rename can succeed for two at once on Windows). The looker thread looks for those at
+  a start (after `savefile.recover`), and when a project or file opens, checks them
+  (hash, `localpath`) and compares them with the disk. A document's newest copy that
+  can't be read, or is a newer typo's, leaves that document alone, looked at again
+  after `COPIES_LOOK_AGAIN` (its file named in a notice once that didn't help); only
+  ones cut short are passed over. One question for a
+  project's (`Restoring_Unsaved`) says when each text is from; of several copies of a
+  file the newest is offered. Only the user's own input answers it, no key while they
+  type and nothing for `ANSWER_SETTLE` after it shows, its buttons dimmed
+  (`dialog_is_careful`). Restoring is an undo step over the text there is
+  (`apply_hunks`), never a write, and waits while the unsaved-changes flow runs; if the
+  file isn't the version the text comes from, saving asks first (`Disk_State.base`).
+  Unanswered ones are given back and asked about again when the project or file next
+  opens; those of other projects, and files on other computers, are named in a notice
+  (`Unsaved_Told`). Discarded ones, older ones and those that ended typo `COPY_TRIES`
+  times in a row (counted in the name; not while a session's restore mark is out) or are
+  damaged are kept aside as `.unsaved.aside`. Any goes `recovery.KEPT_DAYS` after the
+  user was first told of it (answered the question or the notice), never before: days
+  counted in the file's name at each start, a week at most between two, so neither a
+  wrong clock nor a changed file time deletes one early (recovery/expiry.odin). A file
+  another program holds is deleted or set aside later (`finish_held`). Quitting waits for the threads only so long
+  (`thread_ended`, as for the config thread). `copies_ui` is the UI thread's share
+  (`copies_limit`).
 - **A byte order mark** (bom/): a UTF-8 file's isn't text. Whatever reads a file or a Git
   version for its text takes it off (`bom.strip`, after hashing: hashes and sizes are of
   all the bytes), so offsets are in the text after it, and whatever writes puts it back:
@@ -699,7 +738,9 @@ and `lsp`) stand alone.
   several frames too, the rows of before staying on screen until it is whole
   (`Pump.repainting`, at most `REPAINT_HOLD`). On Windows a
   local shell is started and ended on a thread of its own (term/local.odin): what is
-  typed before it runs waits (`Session.awaited`, `early`). It
+  typed before it runs waits (`Session.awaited`, `early`). The bundled ConPTY is written
+  out to %LOCALAPPDATA%\typo\conpty-<hash>, for tests and a typo with `TYPO_SETTINGS`
+  to the temp folder, deleting nothing (`term.conpty_apart`). It
   runs in ConPTY, which keeps its own copy of the screen, and the two must
   stay row for row the same or the shell draws on the wrong row: on resize ghostty
   doesn't pull scrollback down and its reflow trims trailing spaces (`pty_semantics`,
@@ -769,6 +810,8 @@ and `lsp`) stand alone.
   question (`asked_by_flow`) goes in front of the one up, which comes back after it. An
   answer is for what the dialog's purpose names: when the pane the flow asks about
   closes, `unsaved_forget` withdraws the question and the flow goes on with the next file.
+  The flow looks for unsaved changes anew before each question and before it does what
+  was asked, so text that came meanwhile (typed, restored) is asked about too.
   Leaving the project drops the questions about it, not the notices.
 - **The session ending** (session_end*.odin): Windows asks before a logoff, a shutdown or
   an installer closing typo (`WM_QUERYENDSESSION`, answered in a subclass of its own, as
@@ -1495,7 +1538,7 @@ src/                 package editor: the app
                      the settings window (its page, state and controls, servers,
                      plugins)
   config_io.odin     The config thread; state_file.odin what a window changes in state.json
-  detached.odin      Threads nobody waits for (`start_detached`)
+  detached.odin      Threads nobody waits for (`start_detached`) or only so long
   project.odin       The project and its .typo folder; session.odin its saved state
   layout.odin        Window layout: caption strip, "Main" (sidebar, panes), status bar
   window_frame*.odin typo's caption strip, the system's hit test and size loop
@@ -1523,6 +1566,7 @@ src/                 package editor: the app
                      (`resolved_path`, holding nothing open), deleting a folder for
                      good (`remove_tree`)
   file_*.odin        Loader and writer threads; opening and saving; changes on disk
+  unsaved_*.odin     Copies of unsaved text, and offering them after a crash
   finder.odin        The finder; find*.odin find in a pane; goto_line.odin go to line
   command_palette.odin  The command palette (a finder source)
   workspace.odin     Lazy file tree (listed on a thread), folder dialog
@@ -1579,7 +1623,12 @@ src/console/         typo.com, the console front of a release build on Windows
 src/diff/            Line diffs (Myers), side-by-side rows, changed words, line endings
 src/savefile/        Writing a file without losing it (links, permissions, attributes);
                      moving one without replacing another (`move`); ending saves a crash
-                     left half way (`recover`)
+                     left half way (`recover`); taking a file another process may
+                     want too (`take`); a text's hash in pieces (hash.odin: never
+                     core's streaming XXH3 directly, wrong for some lengths before
+                     Odin 2026-12)
+src/recovery/        The copies of unsaved text on disk: names, format, whose they are,
+                     expiry
 src/longpath/        Paths past MAX_PATH for Win32 and core:os calls (the long form)
 src/listing/         Listing folders without opening each file (FindFirstFileW on
                      Windows), in the tree's order, and walking a folder's files
@@ -1593,6 +1642,7 @@ src/bom/             A file's UTF-8 byte order mark, kept out of its text
 src/localpath/       Paths written in content checked before anything looks at them:
                      local files, or the base's own share, and no link on the way to
                      another machine
+src/detached/        Threads that free themselves, once their starter let go of them
 src/safejson/        JSON from outside: how deep and big it is before core's parser
                      (which recurses) sees it, reading it a field at a time
 vendor/              clay-odin, tree-sitter* (do not edit); sdl3 bindings pointed at the
@@ -1858,6 +1908,10 @@ path_deleted :: proc(path: string) {
   `gfx.fallbacks_opening`. Text is measured through `gfx.string_pixels` (or
   `text_width`), which does both. FreeType allows no font closed while another thread
   opens one: open and close them with `open_with` and `close_font` only.
+- A thread nobody waits for is started with `detached.start` (`start_detached` in the
+  app), never core:thread's `self_cleanup` or `run`: `thread.start` unlocks the
+  thread's mutex after a quick one has freed itself, and what has the memory by then
+  is damaged (a thread being started at the time never ran).
 - Temp allocator for per-frame data; free owned data (tests use the tracking allocator).
 - `@(private = "file")` for single-file helpers, `@(private)` for package internals.
 

@@ -11,6 +11,7 @@ import "langs"
 import "markdown"
 import sdl "../vendor/sdl3"
 import "mdview"
+import "recovery"
 import "textedit"
 
 // Opening and saving files without the UI thread waiting on them. An editor
@@ -377,14 +378,9 @@ ask_about_large :: proc() {
 		if e.load.ask != .Waiting do continue
 
 		e.load.ask = .Asked
-		message := fmt.tprintf(
-			"%s is %s. Opening it takes at least that much memory.",
-			filepath.base(e.path),
-			size_text(e.load.size),
-		)
 		dialog_show(
 			"Open a large file?",
-			message,
+			large_file_message(filepath.base(e.path), e.load.size),
 			.Alert,
 			{{"Open", .Primary}, {"Cancel", .Normal}},
 			focus = 0,
@@ -393,6 +389,18 @@ ask_about_large :: proc() {
 		)
 		return
 	}
+}
+
+
+// What the question says of a file this large (temp)
+large_file_message :: proc(name: string, size: i64) -> string {
+	copied := !g.settings.keep_unsaved || size <= recovery.TEXT_MAX
+	return fmt.tprintf(
+		"%s is %s. Opening it takes at least that much memory.%s",
+		name,
+		size_text(size),
+		copied ? "" : " It is too large for its unsaved changes to come back after a crash.",
+	)
 }
 
 
@@ -631,7 +639,7 @@ save_write :: proc(e: ^Editor) {
 		make_dirs = e.new_file || e.disk.missing,
 	}
 	if e.save.over != .Replace || rename_under_way(e.path) {
-		job.seen = disk_seen(e)
+		job.seen = disk_seen(e.doc)
 	}
 	if r, done := io_post_write(job); done {
 		save_landed(e, r)
@@ -740,6 +748,7 @@ file_load_frame :: proc() {
 		case Write_Result:
 			e := editor_saving(r.id)
 			if e == nil {
+				copy_save_landed(r.id, r.ok)
 				if r.doubt != .None do save_refused(r.path)
 				io_result_destroy(r)
 				continue

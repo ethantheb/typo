@@ -245,6 +245,7 @@ editor_close :: proc(e: ^Editor) {
 // Closes what follows the document's text, through its last view
 @(private = "file")
 document_close :: proc(e: ^Editor) {
+	copy_closing(e.doc)
 	editor_io_close(e)
 	langs.doc_close(&e.lsp)
 	words_close(e)

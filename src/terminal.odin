@@ -277,7 +277,7 @@ terminal_cwd :: proc(t: ^Terminal) -> string {
 // Pins or unpins a terminal, asking first if a program runs in it (the
 // unsaved-changes flow), as its shell restarts
 terminal_ask_repin :: proc(p: ^Pane, pinned: bool) {
-	resolve_unsaved({}, Repinning{p, pinned})
+	resolve_unsaved(Repinning{p, pinned})
 }
 
 

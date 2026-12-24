@@ -32,6 +32,15 @@ Spawn_Options :: struct {
 }
 
 
+// Whether the process that had an id and a start (process_running's) runs still:
+// ids come again, not with the same start. While a start isn't known (0) it is
+// taken to
+still_runs :: proc(pid: int, started: u64) -> bool {
+	now, running := process_running(pid)
+	return running && (now == started || now == 0 || started == 0)
+}
+
+
 // The environment's entries, each "NAME=value", with `extra` in place of the
 // ones they name (temp)
 merged_env :: proc(inherited, extra: []string) -> []string {

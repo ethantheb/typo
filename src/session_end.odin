@@ -38,6 +38,9 @@ session_may_end :: proc() -> bool {
 		return true
 	}
 
+	// The system may end typo anyway, once it is tired of waiting
+	copies_now()
+
 	session_end_refuse(session_end_reason())
 	session_end.refused = true
 	if !quitting() {
@@ -56,7 +59,7 @@ session_end_frame :: proc() {
 	if session_end.asking {
 		session_end.asking = false
 		raise_window()
-		resolve_unsaved(g.panes.open[:], Quit{})
+		resolve_unsaved(Quit{})
 	}
 	if !quitting() {
 		session_end.refused = false
@@ -66,16 +69,17 @@ session_end_frame :: proc() {
 
 
 // The session ends, and typo may be ended as soon as this returns: its state is
-// saved and the writes and a git command under way finish now, within
-// SESSION_END_WAIT. Then it
-// quits, as it must for an installer that has it closed
+// saved, text left unsaved is copied, and the writes and a git command under
+// way finish now, within SESSION_END_WAIT. Then it quits, as it must for an
+// installer that has it closed
 session_ends :: proc() {
 	if g.perf != nil do return
 
 	session_save(leaving = false)
+	copies_session_ends()
 
 	start := time.tick_now()
-	for io_writing() || config_busy() || git_process_running() {
+	for io_writing() || config_busy() || copies_writing() || git_process_running() {
 		if time.tick_since(start) > SESSION_END_WAIT do break
 		time.sleep(SESSION_END_POLL)
 	}

@@ -127,18 +127,18 @@ test_leaving_without_waiting_for_git :: proc(t: ^testing.T) {
 	if dir == "" do return
 	defer commit_end(dir)
 
-	resolve_unsaved({}, Open_Folder(strings.clone(dir)))
+	resolve_unsaved(Open_Folder(strings.clone(dir)))
 	testing.expect(t, waiting_shown(), "opening a folder waits")
 	g.dialog.choice = 1
 	step()
 	testing.expect(t, !user_asked() && git_command_running(), "Cancel keeps both")
 
-	resolve_unsaved({}, Restarting(nil))
+	resolve_unsaved(Restarting(nil))
 	testing.expect(t, waiting_shown(), "restarting waits")
 	g.dialog.choice = 1
 	step()
 
-	resolve_unsaved({}, Quit{})
+	resolve_unsaved(Quit{})
 	testing.expect(t, waiting_shown() && !g.quit, "quitting waits")
 	g.dialog.choice = 0
 	step()
@@ -154,7 +154,7 @@ test_failed_commit_stops_quitting :: proc(t: ^testing.T) {
 	if dir == "" do return
 	defer commit_end(dir)
 
-	resolve_unsaved({}, Quit{})
+	resolve_unsaved(Quit{})
 	write_in(dir, "refuse", "")
 	write_in(dir, "go", "")
 	wait_ended()
@@ -175,7 +175,7 @@ test_command_of_the_repository_left :: proc(t: ^testing.T) {
 
 	git_open_folder("")
 	testing.expect(t, g.git.remote == nil && git_command_running())
-	resolve_unsaved({}, Quit{})
+	resolve_unsaved(Quit{})
 	testing.expect(t, waiting_shown() && !g.quit, "quitting waits")
 	g.dialog.choice = 1
 	step()

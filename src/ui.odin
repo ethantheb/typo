@@ -170,6 +170,30 @@ fitted_middle :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.Body
 }
 
 
+// A path cut to fit `max_w` as fitted_middle does, its file's name whole where it
+// fits: what goes is the end of its folders (temp)
+fitted_path :: proc(s: string, max_w: f32, size: u16, font := gfx.Font_Id.Body) -> string {
+	if max_w <= 0 || clay_text_width(s, font, size) <= max_w {
+		return s
+	}
+	slash := strings.last_index_any(s, `/\`)
+	if slash < 0 do return fitted_middle(s, max_w, size, font)
+
+	name := s[slash:]
+	cut := strings.concatenate({"…", name}, context.temp_allocator)
+	room := max_w - clay_text_width(cut, font, size)
+	if room < 0 do return fitted_middle(name[1:], max_w, size, font)
+
+	// As much of the start as Clay finds room for
+	head := text_fit_prefix(s[:slash], room, size, font)
+	for head > 0 && clay_text_width(s[:head], font, size) > room {
+		_, last := utf8.decode_last_rune_in_string(s[:head])
+		head -= last
+	}
+	return strings.concatenate({s[:head], cut}, context.temp_allocator)
+}
+
+
 // A label in a smaller font beside text of `beside`'s size, in a row centred
 // vertically, with its baseline on that text's: a line's text is centred in
 // its line box, which puts a smaller font's baseline higher, so it moves down

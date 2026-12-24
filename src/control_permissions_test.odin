@@ -281,7 +281,7 @@ test_asked_requests :: proc(t: ^testing.T) {
 	key(sdl.K_RETURN)
 	testing.expect(t, g.dialog.open, "answered as it showed")
 
-	g.dialog.shown = time.tick_add(g.dialog.shown, -time.Second)
+	dialog_seen_a_while()
 	g.control_input = true
 	key(sdl.K_LEFT)
 	key(sdl.K_RETURN)
@@ -290,6 +290,7 @@ test_asked_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.dialog.focus, g.dialog.cancel)
 
 	// The user's Enter alone denies
+	dialog_seen_a_while()
 	key(sdl.K_RETURN)
 	testing.expect(t, !g.dialog.open)
 	testing.expect_value(t, ipc.slot_reply(slot).status, ipc.Control_Status.Declined)
@@ -352,7 +353,7 @@ test_asked_requests :: proc(t: ^testing.T) {
 	// Shown again after the flow's question, it takes no answer at once
 	_, slot = request(.Agent, {cmd = "log"})
 	control_frame()
-	g.dialog.shown = time.tick_add(g.dialog.shown, -time.Second)
+	dialog_seen_a_while()
 	dialog_show("Unsaved changes", "", .Alert, step, 0, 0, Unsaved_Step(nil))
 	dialog_close()
 	dialog_frame()
@@ -366,9 +367,23 @@ test_asked_requests :: proc(t: ^testing.T) {
 @(private = "file")
 ask_and_allow :: proc() {
 	control_frame()
-	g.dialog.shown = time.tick_add(g.dialog.shown, -time.Second)
+	dialog_seen_a_while()
 	key(sdl.K_LEFT)
+
+	// Not right after another key, as text has them
 	key(sdl.K_RETURN)
+	dialog_seen_a_while()
+	key(sdl.K_RETURN)
+}
+
+
+// As if the dialog had been up, and no key pressed, for a while
+@(private)
+dialog_seen_a_while :: proc() {
+	d := &g.dialog
+	for tick in ([]^time.Tick{&d.shown, &d.typed, &d.pressed}) {
+		if tick^ != {} do tick^ = time.tick_add(tick^, -2 * ANSWER_SETTLE)
+	}
 }
 
 
@@ -602,8 +617,9 @@ test_typo_file_needs_the_permission :: proc(t: ^testing.T) {
 	ipc_frame()
 	testing.expect(t, g.dialog.open && g.pending == nil, "it wasn't asked about")
 	testing.expectf(t, strings.contains(g.dialog.message, "a.txt"), "%s", g.dialog.message)
-	g.dialog.shown = time.tick_add(g.dialog.shown, -time.Second)
+	dialog_seen_a_while()
 	key(sdl.K_LEFT)
+	dialog_seen_a_while()
 	key(sdl.K_RETURN)
 	ipc_frame()
 	a, opens := g.pending.(Open_Files)
@@ -615,7 +631,7 @@ test_typo_file_needs_the_permission :: proc(t: ^testing.T) {
 	_, _ = ipc.send(endpoint, req)
 	ipc_frame()
 	testing.expect(t, g.dialog.open)
-	g.dialog.shown = time.tick_add(g.dialog.shown, -time.Second)
+	dialog_seen_a_while()
 	key(sdl.K_RETURN)
 	ipc_frame()
 	testing.expect(t, g.pending == nil && !ipc_busy(), "declined files open")

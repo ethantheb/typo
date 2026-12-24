@@ -145,6 +145,38 @@ test_crash_while_writing :: proc(t: ^testing.T) {
 }
 
 
+// A record of the format before may have the wrong hash of a whole text: that
+// text is kept, and named. One not as long as it was to be still goes
+@(test)
+test_wrong_hash_of_an_older_record :: proc(t: ^testing.T) {
+	dir, path := crash_dir(t)
+	defer crash_done(dir)
+	_ = os.write_entire_file(path, OLD)
+
+	crash_at(t, path, .Written)
+	record_of_before()
+	expect_told(t, dir, path, NEW)
+	testing.expect_value(t, text_at(path), OLD)
+
+	crash_at(t, path, .Half_Written)
+	record_of_before()
+	testing.expect_value(t, len(recover()), 0)
+	testing.expect_value(t, text_at(path), OLD)
+	expect_settled(t, dir)
+}
+
+
+// Makes the record there is one of the format before, with another hash
+@(private = "file")
+record_of_before :: proc() {
+	path, _ := os.join_path({test_journal, names_in(test_journal)[0]}, context.temp_allocator)
+	fields := strings.split(text_at(path), "\x00", context.temp_allocator)
+	fields[0] = "typo save 1"
+	fields[6] = "12345"
+	_ = os.write_entire_file(path, strings.join(fields, "\x00", context.temp_allocator))
+}
+
+
 // Written where it is (hard links) and cut short: it stays as it is, whatever it
 // was made since, a start of the new text or nothing included
 @(test)
@@ -245,6 +277,15 @@ test_crash_leaves_others_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, text_at(path), OLD)
 	testing.expect(t, os.exists(own_path), "a running program's record was taken")
 
+	// One whose process id is a service's by now, which can't be opened (4 is
+	// always the System process)
+	when ODIN_OS == .Windows {
+		service, _ := os.join_path({test_journal, "4-1-9.save"}, context.temp_allocator)
+		_ = os.rename(own_path, service)
+		testing.expect_value(t, len(recover()), 1)
+		testing.expect(t, !os.exists(service), "it is taken for a running program's")
+	}
+
 	testing.expect_value(t, text_at(lookalike), "the user's")
 }
 
@@ -262,7 +303,7 @@ test_newer_records_stay :: proc(t: ^testing.T) {
 	whole := text_at(record)
 	_ = os.remove(record)
 
-	newer, _ := strings.replace(whole, "typo save 1", "typo save 2", 1, context.temp_allocator)
+	newer, _ := strings.replace(whole, "typo save 2", "typo save 3", 1, context.temp_allocator)
 	Case :: struct {
 		name, text: string,
 		stays:      bool,

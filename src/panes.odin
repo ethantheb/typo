@@ -764,7 +764,7 @@ pane_focus :: proc(p: ^Pane) {
 pane_close :: proc(p: ^Pane, ask := true) -> bool {
 	ps := &g.panes
 	if ask && (pane_loses_changes(p) || terminal_alive(p)) {
-		resolve_unsaved({p}, Closing_Pane(p))
+		resolve_unsaved(Closing_Pane(p))
 		return false
 	}
 

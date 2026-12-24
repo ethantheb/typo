@@ -6,7 +6,6 @@ package ipc
 // local clients only. All I/O is overlapped, so each wait can time out and
 // the server's waits also end when it is told to stop
 
-import "base:runtime"
 import "core:crypto"
 import "core:fmt"
 import "core:mem"
@@ -14,7 +13,8 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import win "core:sys/windows"
-import "core:thread"
+
+import "../detached"
 
 
 @(private = "file")
@@ -219,10 +219,8 @@ serve :: proc(s: ^Server) {
 			c := new(Connection, s.allocator)
 			c^ = {server = s, pipe = pipe}
 
-			// The thread frees its own record once it has ended, which can be
-			// after server_stop: not from an allocator the caller may end
-			context.allocator = runtime.heap_allocator()
-			thread.create_and_start_with_poly_data(c, run_connection, self_cleanup = true)
+			// Its thread can end after server_stop
+			detached.start(c, run_connection)
 		}
 	}
 }

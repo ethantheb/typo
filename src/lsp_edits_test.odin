@@ -195,6 +195,14 @@ test_edit_question_is_bounded :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, fitted_middle("añb→cdefgh", 5 * 6, 12), "añ…gh")
 
+	// A path keeps its file's name whole where it fits
+	path :: `folder\another\name.txt`
+	testing.expect_value(t, fitted_path(path, 23 * 6, 12), path)
+	testing.expect_value(t, fitted_path(path, 14 * 6, 12), `fold…\name.txt`)
+	testing.expect_value(t, fitted_path(path, 8 * 6, 12), "name.txt")
+	testing.expect_value(t, fitted_path(path, 5 * 6, 12), "na…xt")
+	testing.expect_value(t, fitted_path("folder/añb", 6 * 6, 12), "f…/añb")
+
 	label := edit_label(strings.repeat("line\n", 100, context.temp_allocator))
 	testing.expect(t, len(label) < 100 && !strings.contains(label, "\n"), label)
 	free_all(context.temp_allocator)

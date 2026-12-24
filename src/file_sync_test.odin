@@ -355,7 +355,7 @@ test_doubt_under_the_flow :: proc(t: ^testing.T) {
 	key_type("mine ")
 	_ = os.write_entire_file(path, "theirs, longer\n")
 	key_press(t, "Ctrl+S")
-	resolve_unsaved({pane}, Closing_Pane(pane))
+	resolve_unsaved(Closing_Pane(pane))
 	testing.expect(t, !g.dialog.open, "asked before the save landed")
 	wait_for_saves()
 	unsaved_frame()
@@ -396,7 +396,7 @@ test_unsaved_flow_asks_before_saving_over :: proc(t: ^testing.T) {
 
 	// Closing asks about the unsaved changes; Save (the focused button) asks
 	// about the file on disk
-	resolve_unsaved({pane}, Closing_Pane(pane))
+	resolve_unsaved(Closing_Pane(pane))
 	_, unsaved := g.dialog.purpose.(Unsaved_Step)
 	testing.expect(t, g.dialog.open && unsaved, "closing didn't ask")
 	key_press(t, "Return")

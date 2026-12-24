@@ -147,6 +147,7 @@ project_read :: proc(r: ^Project_Read) -> (taken: bool) {
 // herdr-core, and come back when the project opens
 project_leave :: proc() {
 	save_on_leaving()
+	offers_leave()
 	panes_close_all()
 }
 

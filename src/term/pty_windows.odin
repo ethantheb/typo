@@ -63,6 +63,12 @@ builtin: Conpty
 @(private = "file")
 conpty_lock: sync.Mutex
 
+// For a test run, or a typo on other settings than the user's (TYPO_SETTINGS: the perf
+// suite, a test instance): the bundled ConPTY is written out to a folder of the temp
+// folder's, and nothing is deleted. What the user's typo uses is left alone. Set
+// before the first shell starts
+conpty_apart := ODIN_TEST
+
 
 // The bundled ConPTY, written out and loaded on first use, for one console more
 // (release_bundled_conpty); nil if unavailable
@@ -102,7 +108,7 @@ release_bundled_conpty :: proc() {
 
 
 // Unloads the bundled conpty.dll unless a console uses it, and deletes the
-// extracted copies. Loading it again later starts over
+// extracted copies, unless it runs apart. Loading it again later starts over
 @(private = "file")
 drop_bundled_conpty :: proc() {
 	sync.guard(&conpty_lock)
@@ -135,9 +141,9 @@ load_builtin_conpty :: proc() -> ^Conpty {
 }
 
 
-// Writes the embedded ConPTY to %LOCALAPPDATA%\typo\conpty-<hash>, unless an
-// earlier run already did, and returns the path of conpty.dll there ("" if it
-// can't be written). Writing a new version removes the folders of older ones
+// Writes the embedded ConPTY to conpty-<hash> in conpty_root, unless an earlier
+// run already did, and returns the path of conpty.dll there ("" if it can't be
+// written). Writing a new version removes the folders of older ones
 @(private = "file")
 extract_conpty :: proc() -> string {
 	root := conpty_root()
@@ -160,9 +166,15 @@ extract_conpty :: proc() -> string {
 }
 
 
-// %LOCALAPPDATA%\typo, or "" if LOCALAPPDATA isn't set
+// %LOCALAPPDATA%\typo, or apart from it typo-conpty in the temp folder; "" if there
+// is none
 @(private = "file")
 conpty_root :: proc() -> string {
+	if conpty_apart {
+		temp, err := os.temp_directory(context.temp_allocator)
+		return err == nil ? fmt.tprintf(`%s\typo-conpty`, temp) : ""
+	}
+
 	local := os.get_env("LOCALAPPDATA", context.temp_allocator)
 	return local != "" ? fmt.tprintf(`%s\typo`, local) : ""
 }
@@ -172,6 +184,8 @@ conpty_root :: proc() -> string {
 // typo is using can't be fully deleted; a later call removes the rest
 @(private = "file")
 remove_conpty_folders :: proc(keep := "") {
+	if conpty_apart do return
+
 	root := conpty_root()
 	if root == "" do return
 

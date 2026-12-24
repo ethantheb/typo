@@ -138,7 +138,7 @@ restore_begin :: proc(path, root: string) -> (skip, is_marked: bool) {
 	marks := make([dynamic]Restoring, context.temp_allocator)
 	for m in marks_in(text) {
 		switch {
-		case mark_running(m):
+		case process.still_runs(m.pid, m.started):
 			append(&marks, m)
 		case same_path(m.root, root):
 			times = max(times, m.times)
@@ -181,14 +181,6 @@ restore_end :: proc() {
 		if !mine do append(&marks, m)
 	}
 	state_compose(marked, text, {}, {}, marks[:])
-}
-
-
-// Whether the typo that made a mark still runs
-@(private = "file")
-mark_running :: proc(m: Restoring) -> bool {
-	started, running := process.process_running(m.pid)
-	return running && started == m.started
 }
 
 

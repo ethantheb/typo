@@ -870,7 +870,7 @@ restart_begin :: proc(job: ^Control_Job) {
 		return
 	}
 
-	resolve_unsaved(g.panes.open[:], Restarting(job))
+	resolve_unsaved(Restarting(job))
 }
 
 
@@ -986,7 +986,7 @@ restart_launch :: proc(call: ipc.Control_Call, plan: ^Restart_Plan) -> ipc.Contr
 // Restart typo (the command): the unsaved-changes flow, as quitting has, then
 // restart_go saves the session and a new typo starts in this project
 restart_app :: proc() {
-	resolve_unsaved(g.panes.open[:], Restarting(nil))
+	resolve_unsaved(Restarting(nil))
 }
 
 

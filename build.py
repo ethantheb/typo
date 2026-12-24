@@ -154,10 +154,12 @@ TEST_PACKAGES = [
     "src/process",
     "src/trash",
     "src/savefile",
+    "src/recovery",
     "src/listing",
     "src/longpath",
     "src/localpath",
     "src/safejson",
+    "src/detached",
 ]
 
 # Tree-sitter: the runtime and grammars, compiled into one static library
@@ -1271,7 +1273,7 @@ def run_tests(packages, perf, quick):
     script = pool.submit(timed, script_problems) if packages else None
     perf_run = None
     if perf and quick:
-        perf_run = pool.submit(timed, perf_beside, exe, fake, perf_build)
+        perf_run = start_perf_beside(pool, exe, fake, perf_build)
 
     try:
         ok = True
@@ -1370,6 +1372,13 @@ def perf_cut_short(log):
         return ""
     last = lines[-1].strip() if lines else "nothing"
     return f"it ended before its summary, its log's last line: {last}"
+
+
+def start_perf_beside(pool, exe, fake, perf_build):
+    """Has `pool` run perf_beside; returns its future. An earlier run's output
+    goes first, or show_perf_beside would print it while the builds go on."""
+    (TEST_OUT / "perf-quick.txt").unlink(missing_ok=True)
+    return pool.submit(timed, perf_beside, exe, fake, perf_build)
 
 
 def perf_beside(exe, fake, perf_build):

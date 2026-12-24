@@ -140,6 +140,7 @@ test_project_policy_holds_for_every_setting :: proc(t: ^testing.T) {
 		testing.expect_value(t, project_policy(x), Project_Policy.Never)
 	}
 	testing.expect_value(t, project_policy(.Lsp_Enabled), Project_Policy.Only_Off)
+	testing.expect_value(t, project_policy(.Keep_Unsaved), Project_Policy.Only_Off)
 }
 
 

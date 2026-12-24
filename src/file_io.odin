@@ -2,7 +2,6 @@ package editor
 
 import "base:runtime"
 import "core:fmt"
-import "core:hash/xxhash"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -224,6 +223,7 @@ io: struct {
 	writer:     ^thread.Thread,
 	lister:     ^thread.Thread,
 	recoverer:  ^thread.Thread, // once asked for (io_post_recover)
+	recovered:  bool,           // it is done with files on this computer
 
 	// Shared, under the mutex
 	mutex:      sync.Mutex,
@@ -527,6 +527,15 @@ io_post_recover :: proc() {
 	ctx := runtime.default_context()
 	ctx.allocator = context.allocator
 	io.recoverer = thread.create_and_start(recover_proc, ctx)
+}
+
+
+// Whether saves cut short of files on this computer are still being finished
+io_recovering :: proc() -> bool {
+	if !io_here() || io.recoverer == nil {
+		return false
+	}
+	return !sync.atomic_load(&io.recovered)
 }
 
 
@@ -871,17 +880,15 @@ write_file :: proc(job: ^Write_Job) -> (r: Write_Result) {
 	parts[0] = bom.prefix(job.bom)
 	for span, i in job.text.spans do parts[i + 1] = span.text
 
-	hasher, _ := xxhash.XXH3_create_state(context.temp_allocator)
-	for part in parts {
-		if len(part) > 0 do xxhash.XXH3_64_update(hasher, part)
-	}
+	hasher := savefile.hash_begin()
+	for part in parts do savefile.hash_add(hasher, part)
 	if problem := savefile.save(job.path, parts); problem != "" {
 		r.problem = strings.clone(problem)
 		return
 	}
 
 	r.ok = true
-	r.hash = xxhash.XXH3_64_digest(hasher)
+	r.hash = savefile.hash_end(hasher)
 	r.stamp, _ = file_stamp(job.path)
 	r.generation = watch_file_synced(job.path, r.hash, r.stamp)
 	return
@@ -1144,6 +1151,10 @@ recover_proc :: proc() {
 				records[i] = strings.clone(t.record)
 			}
 			post_result(Recover_Result{strings.join(lines, "\n\n"), records})
+		}
+		if !remote {
+			sync.atomic_store(&io.recovered, true)
+			wake_main_loop(nil)
 		}
 		free_all(context.temp_allocator)
 	}

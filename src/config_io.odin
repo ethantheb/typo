@@ -162,7 +162,7 @@ Retry :: struct {
 
 @(private = "file")
 config: struct {
-	running:   bool, // UI thread only
+	running:   bool, // UI thread only; stays on while its thread couldn't be ended
 	worker:    ^thread.Thread,
 	timer:     sdl.TimerID,
 	allocator: runtime.Allocator, // the app's: the timer's jobs are freed with it
@@ -194,8 +194,18 @@ config_init :: proc() {
 }
 
 
-// Stops the timer and the thread, once every job asked for is done; edits
-// kept to be tried again get a last try
+// Quitting waits this long for the last settings to be written: their folder can be
+// on a computer that went away
+@(private = "file")
+CONFIG_STOP_WAIT :: 3 * time.Second
+
+// Tests: has the thread wait before its next job, as in a call that doesn't return
+@(private)
+config_hold: bool
+
+
+// Stops the timer and the thread, once every job asked for is done, waiting only so
+// long; edits kept to be tried again get a last try
 config_destroy :: proc() {
 	if config.running {
 		_ = sdl.RemoveTimer(config.timer)
@@ -205,7 +215,11 @@ config_destroy :: proc() {
 			config.stop = true
 		}
 		sync.cond_signal(&config.cond)
-		thread.join(config.worker)
+		if !thread_ended(config.worker, CONFIG_STOP_WAIT) {
+			// It still uses all of this, and ends with the process
+			log_text("the last settings weren't written: no answer from their folder")
+			return
+		}
 		thread.destroy(config.worker)
 	} else {
 		restore_end()
@@ -540,6 +554,9 @@ config_proc :: proc() {
 			return
 		}
 
+		when ODIN_TEST {
+			for sync.atomic_load(&config_hold) do time.sleep(time.Millisecond)
+		}
 		result := run_job(&job)
 		if sync.guard(&config.mutex) {
 			if result != nil do append(&config.results, result)

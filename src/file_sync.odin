@@ -6,7 +6,6 @@ import "core:time"
 
 import "buffer"
 import "diff"
-import "textedit"
 
 // What the watcher found (fs_watch.odin), applied on the UI thread. The tree's
 // loaded folders and the finder's index follow files other programs add,
@@ -20,7 +19,8 @@ import "textedit"
 //  - A deleted or moved-away file keeps its text and counts as unsaved,
 //    "(deleted)" in the status bar; saving writes it again. If it comes back,
 //    that is a change like any other.
-//  - Saving over a version on disk typo hasn't read asks first.
+//  - Saving over a version on disk typo hasn't read asks first, and so does saving
+//    text restored after a crash over a version it doesn't come from.
 
 
 // An editor's file on disk
@@ -30,6 +30,8 @@ Disk_State :: struct {
 	hash:       u64,        // of the text last read or written
 	stamp:      File_Stamp, // the file's then, or of a version the user kept theirs over
 	missing:    bool,       // deleted or moved away
+	base:       Maybe(Disk_Seen), // the older version text restored after a crash comes
+	                              // from, until the text is the file's again
 	pending:    Maybe(Disk_Version), // a newer version waiting for the user's choice
 	reload:     int,                 // the reload under way (its serial), or 0
 }
@@ -92,6 +94,7 @@ disk_saved :: proc(e: ^Editor, hash: u64, stamp: File_Stamp, generation: u32) {
 	e.disk.hash = hash
 	e.disk.stamp = stamp
 	e.disk.missing = false
+	e.disk.base = nil
 	e.disk.generation = generation
 	e.new_file = false
 
@@ -136,9 +139,14 @@ save_or_ask :: proc(e: ^Editor, exact := false) {
 }
 
 
-// The file on disk as typo last read or wrote it, for the writer to compare
-disk_seen :: proc(e: ^Editor) -> Disk_Seen {
-	return {stamp = e.disk.stamp, hash = e.disk.hash, gone = e.new_file || e.disk.missing}
+// The file on disk as the text comes from: as typo last read or wrote it, for the
+// writer to compare, or for restored text as it was then
+disk_seen :: proc(d: ^Document) -> Disk_Seen {
+	base, is_older := d.disk.base.?
+	if is_older && !document_gone(d) && buffer.is_modified(&d.text) {
+		return base
+	}
+	return {stamp = d.disk.stamp, hash = d.disk.hash, gone = document_gone(d)}
 }
 
 
@@ -207,6 +215,7 @@ reload_answer :: proc(path: string, reload: bool) {
 	// The version on disk isn't a change anymore (nor new, for a file opened as
 	// new); saving replaces it unasked
 	e.disk.stamp = version.stamp
+	e.disk.base = nil
 	e.new_file = false
 	watch_file_kept(e.disk.path, version.stamp)
 	delete(version.data)
@@ -219,6 +228,7 @@ disk_synced :: proc(e: ^Editor, hash: u64, stamp: File_Stamp) {
 	e.disk.hash = hash
 	e.disk.stamp = stamp
 	e.disk.missing = false
+	e.disk.base = nil
 	e.new_file = false
 	e.disk.generation = watch_file_synced(e.disk.path, hash, stamp)
 }
@@ -356,11 +366,7 @@ reload_ready :: proc(r: Reload_Ready) {
 // as one undo step. Carets and scroll stay where they were in the text
 @(private)
 reload_apply :: proc(e: ^Editor, hunks: []diff.Hunk, data: []u8) {
-	edits := make([]textedit.Text_Edit, len(hunks), context.temp_allocator)
-	for h, i in hunks {
-		edits[i] = {lo = h.old_lo, hi = h.old_hi, text = string(data[h.new_lo:h.new_hi])}
-	}
-	textedit.apply_edits(e, .Other, edits, reveal = false)
+	apply_hunks(e, hunks, data)
 	buffer.mark_saved(e.buf)
 }
 

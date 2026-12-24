@@ -195,7 +195,7 @@ test_unsaved_flow_waits_for_writes :: proc(t: ^testing.T) {
 	// Close, Save: still open until the write lands
 	pane, e := open_pane(path)
 	textedit.insert(e, "a")
-	resolve_unsaved({pane}, Closing_Pane(pane))
+	resolve_unsaved(Closing_Pane(pane))
 	_, asking := g.dialog.purpose.(Unsaved_Step)
 	testing.expect(t, g.dialog.open && asking)
 
@@ -211,7 +211,7 @@ test_unsaved_flow_waits_for_writes :: proc(t: ^testing.T) {
 	_, e = open_pane(path)
 	textedit.insert(e, "b")
 	editor_save(e)
-	resolve_unsaved(g.panes.open[:], Quit{})
+	resolve_unsaved(Quit{})
 	testing.expect(t, !g.quit && !g.dialog.open, "waits for the write")
 	quit := flow_frames(proc() -> bool { return g.quit })
 	testing.expect(t, quit && !g.dialog.open, "then quits, unasked")

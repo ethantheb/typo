@@ -299,3 +299,34 @@ user_saved :: proc() -> bool {
 project_loaded :: proc() -> bool {
 	return !project_loading()
 }
+
+
+// The settings' folder doesn't answer (it is on a computer that is gone): quitting
+// waits a while only
+@(test)
+test_quit_with_config_stuck :: proc(t: ^testing.T) {
+	sync.guard(&app_state_lock)
+	dir := temp_project("config-stuck")
+	defer os.remove_all(dir)
+	path := write_in(dir, "settings.toml", "")
+	saved := user_fixture(path)
+	defer user_fixture_end(saved)
+	config_init()
+
+	sync.atomic_store(&config_hold, true)
+	g.settings.user.indent_size = 2
+	settings_changed()
+	start := time.tick_now()
+	config_destroy()
+	took := time.tick_since(start)
+	testing.expectf(t, took < 6 * time.Second, "typo quit after %v", took)
+
+	// What is asked of it after waits, never done on the UI thread
+	testing.expect(t, config_busy())
+	settings_changed()
+	testing.expect_value(t, read_in(dir, "settings.toml"), "")
+
+	sync.atomic_store(&config_hold, false)
+	config_destroy()
+	testing.expect(t, strings.contains(read_in(dir, "settings.toml"), "indent_size = 2"))
+}

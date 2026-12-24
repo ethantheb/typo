@@ -42,7 +42,10 @@ Document :: struct {
 	lsp:        langs.Doc,          // the document on its language servers
 	disk:       Disk_State,         // the file on disk, as the watcher sees it (file_sync.odin)
 	words:      Word_State,         // its words, for word completions (word_completion.odin)
+	copy:       Copy_State,         // the copy of its unsaved text (unsaved_copies.odin)
 	changes:    Change_Marks,       // its lines against the staged version (git_marks.odin)
+	given_up:   Maybe(u64),         // the version of the text the user chose to lose, asked
+	                                // as it was to close (the unsaved-changes flow)
 	real:       string,             // owned; where the path really leads (links, junctions,
 	                                // subst drives), as the loader found it; "" until then
 
@@ -168,6 +171,7 @@ document_free :: proc(d: ^Document) {
 document_set_path :: proc(d: ^Document, path: string) {
 	delete(d.file)
 	d.file = strings.clone(path)
+	d.copy.moves += 1
 	for v in d.views do v.tv.path = d.file
 }
 
@@ -213,6 +217,9 @@ document_edited :: proc(e: ^Editor, changes: []buffer.Change) {
 	if d.md != nil do markdown.doc_edit(d.md, changes)
 	langs.doc_changed(&d.lsp, changes)
 	if len(changes) > 0 do words_edited(e)
+
+	// Undone to what is on disk: what is typed from here on comes from that
+	if !buffer.is_modified(&d.text) do d.disk.base = nil
 
 	for v in d.views {
 		widest_line_edited(v, changes)

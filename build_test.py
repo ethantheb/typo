@@ -2,10 +2,14 @@
 """Tests of build.py's own steps, run by build.py --test. They build and run
 no program: stand-ins write what one would."""
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +67,29 @@ class Perf_Suite(In_A_Folder):
         source = (build.ROOT / "src/perf_report.odin").read_text(encoding="utf-8")
         self.assertIn('"%d phases in %dm %04.1fs."', source)
         self.assertIn('add_line(fmt.tprintf("%s The full log: %s", took', source)
+
+
+class Perf_Beside(In_A_Folder):
+    def test_an_earlier_runs_output_is_not_shown(self):
+        console = self.dir / "perf-quick.txt"
+        console.write_text("an earlier run's\n")
+        looked = threading.Event()
+
+        def stand_in(exe, fake, perf_build):
+            looked.wait(10)  # the builds go on while the output is first looked at
+            console.write_text("this run's\n")
+            return True
+
+        with (
+            mock.patch.object(build, "TEST_OUT", self.dir),
+            mock.patch.object(build, "perf_beside", stand_in),
+            mock.patch.object(build.time, "sleep", lambda secs: looked.set()),
+            contextlib.redirect_stdout(io.StringIO()) as shown,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            passed, _ = build.show_perf_beside(build.start_perf_beside(pool, "", None, None))
+        self.assertTrue(passed)
+        self.assertEqual(shown.getvalue().split(), ["this", "run's"])
 
 
 class Testless_Package(In_A_Folder):
